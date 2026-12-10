@@ -741,3 +741,870 @@ fn test_mldsa_slot_signatures_three_nodes_tower() {
 fn test_mldsa_slot_signatures_three_nodes_tower_gate_off() {
     run(false, false);
 }
+
+// ---------------------------------------------------------------------------
+// Two-node cluster (mldsa-tests/two-node-report.sh).
+// ---------------------------------------------------------------------------
+
+/// Report rows of the two-node test: logged, and appended as JSON lines to
+/// the file named by `X1_TWO_NODE_REPORT` (if set) as they are decided, so a
+/// run that stops early still reports what it checked.
+struct Checks {
+    out: Option<std::fs::File>,
+    failed: Vec<String>,
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl Checks {
+    fn new() -> Self {
+        let out = std::env::var("X1_TWO_NODE_REPORT").ok().map(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap()
+        });
+        Self {
+            out,
+            failed: vec![],
+        }
+    }
+
+    fn line(&mut self, line: String) {
+        use std::io::Write;
+        if let Some(out) = self.out.as_mut() {
+            writeln!(out, "{line}").unwrap();
+            out.flush().unwrap();
+        }
+    }
+
+    fn row(&mut self, id: &str, feature: &str, status: &str, detail: &str) {
+        info!("two-node {status} {id} {feature}: {detail}");
+        if status == "FAIL" {
+            self.failed.push(id.to_string());
+        }
+        self.line(format!(
+            "{{\"id\":{},\"feature\":{},\"status\":{},\"detail\":{}}}",
+            json_str(id),
+            json_str(feature),
+            json_str(status),
+            json_str(detail)
+        ));
+    }
+
+    fn check(&mut self, id: &str, feature: &str, ok: bool, detail: String) {
+        self.row(id, feature, if ok { "PASS" } else { "FAIL" }, &detail);
+    }
+
+    fn meta(&mut self, key: &str, value: &str) {
+        self.line(format!(
+            "{{\"meta\":{},\"value\":{}}}",
+            json_str(key),
+            json_str(value)
+        ));
+    }
+}
+
+/// Start a two-node cluster: node 0 (85% of the stake) with `--mldsa-identity
+/// key0 --mldsa-identity-next key0_next`, node 1 (15%) with `--mldsa-identity
+/// key1`. Node 1 stays under 20% so that, once its blocks are rejected,
+/// node 0 alone skips them and finalizes its own (Alpenglow: 80% fast
+/// finalization, 60% skip certificate). Restarts a cluster that does not
+/// root within a minute (see the module comment).
+fn start_two_node_cluster(
+    key0: &Arc<MlDsaIdentityKeypair>,
+    key0_next: &Arc<MlDsaIdentityKeypair>,
+    key1: &Arc<MlDsaIdentityKeypair>,
+) -> (LocalCluster, Vec<ValidatorKeys>, u32) {
+    use solana_ledger::blockstore_options::BlockstoreCleanupStrategy;
+    // --limit-ledger-size equivalent; well above what one run writes, so
+    // nothing the checks read is purged.
+    let max_shreds = std::env::var("X1_TWO_NODE_MAX_SHREDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300_000);
+    // Slot time = 64 ticks x tick_us. These are debug builds: the ML-DSA
+    // code is unoptimized, and a follower must replay the previous leader's
+    // last block (and check its slot signature) before its own window
+    // starts, or it skips the window (ReplayIsBehind). At 200 ms slots the
+    // 15% node led almost no block, so slots default to 64 x 9.375 ms =
+    // 600 ms here.
+    let tick_us = std::env::var("X1_TWO_NODE_TICK_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9_375u64);
+    for attempt in 1..=6 {
+        let keys: Vec<ValidatorKeys> = (0..2).map(|_| ValidatorKeys::new()).collect();
+        let mut validator_configs =
+            make_identical_validator_configs(&ValidatorConfig::default_for_test(), 2);
+        validator_configs[0].mldsa_identity = Some(key0.clone());
+        validator_configs[0].mldsa_identity_next = Some(key0_next.clone());
+        validator_configs[1].mldsa_identity = Some(key1.clone());
+        for config in &mut validator_configs {
+            config.blockstore_cleanup_strategy =
+                BlockstoreCleanupStrategy::CountDataShreds(max_shreds);
+        }
+        let mut config = ClusterConfig {
+            validator_configs,
+            validator_keys: Some(keys.iter().map(|k| (k.clone(), true)).collect()),
+            node_stakes: vec![DEFAULT_NODE_STAKE * 17, DEFAULT_NODE_STAKE * 3],
+            poh_config: solana_poh_config::PohConfig::new_sleep(Duration::from_micros(tick_us)),
+            mint_lamports: DEFAULT_MINT_LAMPORTS,
+            // Every feature active from genesis (the X1 gates and alpenglow)
+            // except upstream's slot-time reductions, which would override
+            // the genesis slot time below with 200 ms slots.
+            deactivated_features: slot_time_features().to_vec(),
+            ..ClusterConfig::default()
+        };
+        let mut cluster = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
+        let rpc = RpcClient::new_socket_with_commitment(
+            cluster.entry_point_info.rpc().unwrap(),
+            CommitmentConfig::confirmed(),
+        );
+        if try_wait_for_root(&rpc, 8, Duration::from_secs(60)).is_some() {
+            info!(
+                "two-node cluster: {} us ticks, {} ms slots",
+                tick_us,
+                tick_us * 64 / 1000
+            );
+            return (cluster, keys, attempt);
+        }
+        info!("attempt {attempt}: the cluster did not root a slot in 60 s; starting a new one");
+        let ledgers: Vec<_> = keys
+            .iter()
+            .map(|k| cluster.ledger_path(&k.node_keypair.pubkey()))
+            .collect();
+        cluster.close_preserve_ledgers();
+        for ledger in ledgers {
+            let _ = std::fs::remove_dir_all(ledger);
+        }
+    }
+    panic!("no two-node cluster rooted a slot in six attempts");
+}
+
+/// Upstream's slot-time reduction features (not X1 gates).
+fn slot_time_features() -> [Pubkey; 4] {
+    [
+        agave_feature_set::reduce_slot_time_to_350ms::id(),
+        agave_feature_set::reduce_slot_time_to_300ms::id(),
+        agave_feature_set::reduce_slot_time_to_250ms::id(),
+        agave_feature_set::reduce_slot_time_to_200ms::id(),
+    ]
+}
+
+/// Rooted slots (as `rpc` sees them) in `[first, last]`, by leader index.
+fn rooted_by_leader(
+    rpc: &RpcClient,
+    nodes: &[Pubkey],
+    first: u64,
+    last: u64,
+) -> HashMap<usize, Vec<u64>> {
+    let mut by_node: HashMap<usize, Vec<u64>> = HashMap::new();
+    if last < first {
+        return by_node;
+    }
+    let blocks = rpc.get_blocks(first, Some(last)).unwrap();
+    let leaders = rpc.get_slot_leaders(first, last - first + 1).unwrap();
+    for slot in blocks {
+        let leader = leaders[(slot - first) as usize];
+        if let Some(n) = nodes.iter().position(|p| *p == leader) {
+            by_node.entry(n).or_default().push(slot);
+        }
+    }
+    by_node
+}
+
+/// `(last_vote, root_slot, credits)` of `vote` from `getVoteAccounts`, and
+/// whether it is listed as current (not delinquent).
+fn vote_status(rpc: &RpcClient, vote: &Pubkey) -> Option<(u64, u64, u64, bool)> {
+    let accounts = rpc.get_vote_accounts().ok()?;
+    let find = |list: &[solana_rpc_client_api::response::RpcVoteAccountInfo], current: bool| {
+        list.iter()
+            .find(|a| a.vote_pubkey == vote.to_string())
+            .map(|a| {
+                let credits = a.epoch_credits.last().map_or(0, |c| c.1);
+                (a.last_vote, a.root_slot, credits, current)
+            })
+    };
+    find(&accounts.current, true).or_else(|| find(&accounts.delinquent, false))
+}
+
+/// What a node's blockstore holds for `slot`, led by `leader`: whether it is
+/// rooted / dead / full, its parent, and the slot signature record's public
+/// key with the result of verifying it against the slot's entry block id
+/// (Alpenglow) re-derived from this blockstore.
+struct SlotView {
+    rooted: bool,
+    dead: bool,
+    full: bool,
+    parent: Option<u64>,
+    record_key: Option<Vec<u8>>,
+    record_valid: bool,
+}
+
+fn slot_view(blockstore: &Blockstore, slot: u64, leader: &Pubkey) -> SlotView {
+    let parent = blockstore
+        .meta(slot)
+        .ok()
+        .flatten()
+        .and_then(|m| m.parent_slot);
+    let record = blockstore
+        .get_slot_component_views_with_shred_info_and_slot_signature(slot, 0, true, true)
+        .ok()
+        .and_then(|v| v.3)
+        .and_then(|(_, payload)| SlotSignatureRecord::decode(&payload).ok());
+    let record_valid = record.as_ref().is_some_and(|record| {
+        let Ok(shreds) = blockstore.get_data_shreds_for_slot(slot, 0) else {
+            return false;
+        };
+        let Ok(roots) = signed_slot_roots(&shreds, false) else {
+            return false;
+        };
+        let parent = blockstore.get_double_merkle_parent(slot).ok().flatten();
+        roots
+            .root(SlotRootKind::EntryBlockId, parent)
+            .is_some_and(|root| {
+                record
+                    .verify_signature_with_kind(SlotRootKind::EntryBlockId, slot, leader, &root)
+                    .is_ok()
+            })
+    });
+    SlotView {
+        rooted: blockstore.is_root(slot),
+        dead: blockstore.is_dead(slot),
+        full: blockstore.is_full(slot),
+        parent,
+        record_key: record.map(|r| r.public_key),
+        record_valid,
+    }
+}
+
+/// Compact sequence of the block components of `slot` as stored, e.g.
+/// `H E3 F T1 +sig` (header, entry batch of 3 entries, footer, entry batch of
+/// 1 tick, trailing ML-DSA slot signature range), for dead-slot diagnostics.
+fn components_summary(blockstore: &Blockstore, slot: u64) -> String {
+    use solana_entry::block_component::{
+        BlockMarkerV1, ParsedBlockComponent, VersionedBlockMarker,
+    };
+    let (components, full, signature) = match blockstore
+        .get_slot_component_views_with_shred_info_and_slot_signature(slot, 0, true, true)
+    {
+        Ok((components, _, full, signature)) => (components, full, signature),
+        Err(err) => return format!("unreadable: {err}"),
+    };
+    let mut out: Vec<String> = components
+        .iter()
+        .map(|c| match c {
+            ParsedBlockComponent::EntryBatch(entries) => {
+                if !entries.is_empty() && entries.iter().all(|e| e.is_tick()) {
+                    format!("T{}", entries.len())
+                } else {
+                    format!("E{}", entries.len())
+                }
+            }
+            ParsedBlockComponent::BlockMarker(VersionedBlockMarker::V1(m)) => match m {
+                BlockMarkerV1::BlockHeader(_) => "H".to_string(),
+                BlockMarkerV1::BlockFooter(_) => "F".to_string(),
+                BlockMarkerV1::UpdateParent(_) => "U".to_string(),
+                BlockMarkerV1::GenesisCertificate(_) => "G".to_string(),
+            },
+        })
+        .collect();
+    if signature.is_some() {
+        out.push("+sig".to_string());
+    }
+    if !full {
+        out.push("(not full)".to_string());
+    }
+    out.join(" ")
+}
+
+/// Dead slots of `blockstore` (node `me`) up to `last`, described.
+fn dead_slots(
+    blockstore: &Blockstore,
+    me: usize,
+    nodes: &[Pubkey],
+    leaders: &HashMap<u64, Pubkey>,
+    last: u64,
+) -> Vec<(u64, Option<usize>, String)> {
+    blockstore
+        .dead_slots_iterator(0)
+        .unwrap()
+        .filter(|s| *s <= last)
+        .map(|slot| {
+            let leader = leaders.get(&slot).copied();
+            let leader_ix = leader.and_then(|l| nodes.iter().position(|p| *p == l));
+            let v = leader.map(|l| slot_view(blockstore, slot, &l));
+            let desc = format!(
+                "slot {slot} (window index {}) dead on node {me}, led by node {}: {}, parent \
+                 {:?}, signature record {}, components [{}]",
+                slot % 4,
+                leader_ix.map_or("?".to_string(), |n| n.to_string()),
+                if v.as_ref().is_some_and(|v| v.full) {
+                    "complete block"
+                } else {
+                    "incomplete block"
+                },
+                v.as_ref().and_then(|v| v.parent),
+                match &v {
+                    Some(v) if v.record_valid => "valid",
+                    Some(v) if v.record_key.is_some() => "INVALID",
+                    _ => "absent",
+                },
+                components_summary(blockstore, slot)
+            );
+            info!("two-node dead: {desc}");
+            (slot, leader_ix, desc)
+        })
+        .collect()
+}
+
+fn short_key(key: &[u8]) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}..{}", &hex[..8], &hex[hex.len() - 8..])
+}
+
+fn run_two_nodes() {
+    agave_logger::setup_with_default(RUST_LOG_FILTER);
+    let started = Instant::now();
+    let mut checks = Checks::new();
+    let key0 = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[21; 32]).unwrap());
+    let key0_next = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[22; 32]).unwrap());
+    let key1 = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[23; 32]).unwrap());
+    // Node 1's anchor is later rotated to this key, which node 1 never has.
+    let key_x = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[24; 32]).unwrap();
+    let (mut cluster, keys, attempt) = start_two_node_cluster(&key0, &key0_next, &key1);
+    let rpc = RpcClient::new_socket_with_commitment(
+        cluster.entry_point_info.rpc().unwrap(),
+        CommitmentConfig::confirmed(),
+    );
+    let nodes: Vec<Pubkey> = keys.iter().map(|k| k.node_keypair.pubkey()).collect();
+    let votes: Vec<Pubkey> = keys.iter().map(|k| k.vote_keypair.pubkey()).collect();
+    let rpc1 = RpcClient::new_socket_with_commitment(
+        cluster.validators[&nodes[1]]
+            .info
+            .contact_info
+            .rpc()
+            .unwrap(),
+        CommitmentConfig::confirmed(),
+    );
+    checks.meta("node0", &nodes[0].to_string());
+    checks.meta("node1", &nodes[1].to_string());
+    checks.meta("cluster_attempt", &attempt.to_string());
+    let finalized = |rpc: &RpcClient| {
+        rpc.get_slot_with_commitment(CommitmentConfig::finalized())
+            .unwrap_or(0)
+    };
+
+    // G1: every X1 gate (and alpenglow) active from genesis.
+    let gates = [
+        ("enable_tx_v1", agave_feature_set::enable_tx_v1::id()),
+        (
+            "enable_x1_tx_v1_fees",
+            agave_feature_set::enable_x1_tx_v1_fees::id(),
+        ),
+        ("enable_tx_v1_8k", agave_feature_set::enable_tx_v1_8k::id()),
+        (
+            "enable_mldsa_precompile",
+            agave_feature_set::enable_mldsa_precompile::id(),
+        ),
+        (
+            "enable_mldsa_verify_syscall",
+            agave_feature_set::enable_mldsa_verify_syscall::id(),
+        ),
+        (
+            "enable_mldsa_fee_model",
+            agave_feature_set::enable_mldsa_fee_model::id(),
+        ),
+        (
+            "enable_mldsa_accounts",
+            agave_feature_set::enable_mldsa_accounts::id(),
+        ),
+        ("enable_mldsa_87", agave_feature_set::enable_mldsa_87::id()),
+        (
+            "enable_mldsa_identity_binding",
+            agave_feature_set::enable_mldsa_identity_binding::id(),
+        ),
+        (
+            "enable_mldsa_identity_anchor",
+            agave_feature_set::enable_mldsa_identity_anchor::id(),
+        ),
+        (
+            "enable_mldsa_slot_signatures",
+            enable_mldsa_slot_signatures::id(),
+        ),
+        (
+            "validate_fee_vote_transaction_instructions",
+            agave_feature_set::validate_fee_vote_transaction_instructions::id(),
+        ),
+        (
+            "enforce_minimum_transaction_fee",
+            agave_feature_set::enforce_minimum_transaction_fee::id(),
+        ),
+        (
+            "require_vote_submission_for_fee_exemption",
+            agave_feature_set::require_vote_submission_for_fee_exemption::id(),
+        ),
+        ("alpenglow", alpenglow::id()),
+    ];
+    let ids: Vec<Pubkey> = gates.iter().map(|(_, id)| *id).collect();
+    let accounts = rpc.get_multiple_accounts(&ids).unwrap();
+    let inactive: Vec<&str> = gates
+        .iter()
+        .zip(&accounts)
+        .filter(|(_, a)| !a.as_ref().is_some_and(|a| a.data.first() == Some(&1)))
+        .map(|((name, _), _)| *name)
+        .collect();
+    let slot_time_active = rpc
+        .get_multiple_accounts(&slot_time_features())
+        .unwrap()
+        .iter()
+        .filter(|a| a.is_some())
+        .count();
+    checks.check(
+        "G1",
+        "every X1 gate and alpenglow active from genesis (both nodes run the same genesis)",
+        inactive.is_empty(),
+        format!(
+            "{} gates checked via getMultipleAccounts; inactive: {}; upstream slot-time \
+             reductions (350..200 ms, not X1 gates) left off for genesis-defined slots: {} of 4 \
+             present",
+            gates.len(),
+            if inactive.is_empty() {
+                "none".to_string()
+            } else {
+                inactive.join(", ")
+            },
+            slot_time_active
+        ),
+    );
+
+    // Phase 1 (unanchored): both nodes lead rooted slots; node 1 follows.
+    let mut root = wait_for_root(&rpc, 24, Duration::from_secs(180));
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let rooted0 = loop {
+        let by = rooted_by_leader(&rpc, &nodes, 1, root);
+        if by.contains_key(&0) && by.contains_key(&1) || Instant::now() > deadline {
+            break by;
+        }
+        root = wait_for_root(&rpc, root + 8, Duration::from_secs(120));
+    };
+    let f1a = finalized(&rpc1);
+    sleep(Duration::from_secs(4));
+    let f1b = finalized(&rpc1);
+    let count = |m: &HashMap<usize, Vec<u64>>, n: usize| m.get(&n).map_or(0, Vec::len);
+    checks.check(
+        "C1",
+        "two-node cluster finalizes under Alpenglow; both nodes lead rooted slots",
+        count(&rooted0, 0) > 0 && count(&rooted0, 1) > 0 && f1b > f1a,
+        format!(
+            "cluster attempt {attempt}; finalized root {root} (node 0 RPC); rooted slots led by \
+             node 0: {}, node 1: {}; node 1's own RPC finalized {f1a} -> {f1b} in 4 s; stakes \
+             85% / 15%",
+            count(&rooted0, 0),
+            count(&rooted0, 1)
+        ),
+    );
+
+    // Anchors: node 0 -> key0, node 1 -> key1 (the keys they run with).
+    let a0 = set_anchor(
+        &rpc,
+        &keys[0].node_keypair,
+        &keys[0].vote_keypair,
+        &votes[0],
+        &key0,
+    );
+    let a1 = set_anchor(
+        &rpc,
+        &keys[1].node_keypair,
+        &keys[1].vote_keypair,
+        &votes[1],
+        &key1,
+    );
+    let rec0 =
+        AnchorRecord::for_identity(&rpc.get_account(&votes[0]).unwrap().data, &nodes[0]).unwrap();
+    let rec1 =
+        AnchorRecord::for_identity(&rpc.get_account(&votes[1]).unwrap().data, &nodes[1]).unwrap();
+    checks.check(
+        "A1",
+        "both nodes anchor the ML-DSA-87 key they run with",
+        rec0.anchored_slot == a0
+            && rec1.anchored_slot == a1
+            && rec0.sequence == 1
+            && rec1.sequence == 1,
+        format!(
+            "node 0 anchored in slot {a0} (key {}), node 1 in slot {a1} (key {}); sequence 1 each",
+            short_key(key0.public_key()),
+            short_key(key1.public_key())
+        ),
+    );
+    let anchored = a0.max(a1);
+    let votes_before = (vote_status(&rpc, &votes[0]), vote_status(&rpc, &votes[1]));
+
+    // Phase 2: both nodes lead rooted slots after both anchors (enforced).
+    let mut root = wait_for_root(&rpc, anchored + 16, Duration::from_secs(180));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let by = rooted_by_leader(&rpc, &nodes, anchored + 2, root);
+        if count(&by, 0) >= 4 && count(&by, 1) >= 2 || Instant::now() > deadline {
+            break;
+        }
+        root = wait_for_root(&rpc, root + 8, Duration::from_secs(120));
+    }
+
+    // Rotation of node 0: key0 -> key0_next (node 0 runs with both).
+    let r0 = rotate_anchor(
+        &rpc,
+        &keys[0].node_keypair,
+        &keys[0].vote_keypair,
+        &votes[0],
+        &key0,
+        &key0_next,
+    );
+    let rec0 =
+        AnchorRecord::for_identity(&rpc.get_account(&votes[0]).unwrap().data, &nodes[0]).unwrap();
+    let mut root = wait_for_root(&rpc, r0 + 24, Duration::from_secs(180));
+    let deadline = Instant::now() + Duration::from_secs(240);
+    loop {
+        let by = rooted_by_leader(&rpc, &nodes, r0 + 2, root);
+        if count(&by, 0) >= 4 && count(&by, 1) >= 1 || Instant::now() > deadline {
+            break;
+        }
+        root = wait_for_root(&rpc, root + 8, Duration::from_secs(120));
+    }
+    let votes_after = (vote_status(&rpc, &votes[0]), vote_status(&rpc, &votes[1]));
+    let advanced = |before: Option<(u64, u64, u64, bool)>, after: Option<(u64, u64, u64, bool)>| matches!((before, after), (Some(b), Some(a)) if a.0 > b.0 && a.2 > b.2 && a.3);
+    checks.check(
+        "C2",
+        "both nodes' votes recorded on chain (Alpenglow vote rewards: last vote and credits advance, \
+         listed current)",
+        advanced(votes_before.0, votes_after.0) && advanced(votes_before.1, votes_after.1),
+        format!(
+            "getVoteAccounts (last_vote, root_slot, credits, current): node 0 {:?} -> {:?}; node 1 \
+             {:?} -> {:?}",
+            votes_before.0, votes_after.0, votes_before.1, votes_after.1
+        ),
+    );
+
+    // Fault: rotate node 1's anchor to key_x, which node 1 does not have:
+    // from the next block on its leader slots carry no valid signature (the
+    // leader has no anchored key to sign with and omits the record), and
+    // node 0 must reject them.
+    let r1 = rotate_anchor(
+        &rpc,
+        &keys[1].node_keypair,
+        &keys[1].vote_keypair,
+        &votes[1],
+        &key1,
+        &key_x,
+    );
+    let rec1 =
+        AnchorRecord::for_identity(&rpc.get_account(&votes[1]).unwrap().data, &nodes[1]).unwrap();
+    checks.meta("fault_slot", &r1.to_string());
+    let f1_fault = finalized(&rpc1);
+    let mut root = wait_for_root(&rpc, r1 + 40, Duration::from_secs(240));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let node1_scheduled = loop {
+        let leaders = rpc.get_slot_leaders(r1 + 1, root - r1).unwrap();
+        let scheduled: Vec<u64> = leaders
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l == nodes[1])
+            .map(|(i, _)| r1 + 1 + i as u64)
+            .collect();
+        if scheduled.len() >= 8 || Instant::now() > deadline {
+            break scheduled;
+        }
+        root = wait_for_root(&rpc, root + 8, Duration::from_secs(120));
+    };
+    // Let the last scheduled window be replayed and judged.
+    let root = wait_for_root(&rpc, root + 12, Duration::from_secs(120));
+    let f1_end = finalized(&rpc1);
+    let rooted_all = rooted_by_leader(&rpc, &nodes, 1, root);
+    let mut leaders: HashMap<u64, Pubkey> = HashMap::new();
+    let mut first = 1;
+    while first <= root {
+        let n = (root - first + 1).min(4000);
+        for (i, leader) in rpc
+            .get_slot_leaders(first, n)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            leaders.insert(first + i as u64, leader);
+        }
+        first += n;
+    }
+    info!(
+        "two-node: final root {root}; node 1 scheduled after its fault rotation: {node1_scheduled:?}"
+    );
+    checks.meta("final_root", &root.to_string());
+
+    // Inspect both blockstores.
+    let ledger0 = cluster.ledger_path(&nodes[0]);
+    let ledger1 = cluster.ledger_path(&nodes[1]);
+    cluster.close_preserve_ledgers();
+    let bs0 = Blockstore::open(&ledger0).unwrap();
+    let bs1 = Blockstore::open(&ledger1).unwrap();
+    let node0_rooted: Vec<u64> = rooted_all.get(&0).cloned().unwrap_or_default();
+    let node1_rooted: Vec<u64> = rooted_all.get(&1).cloned().unwrap_or_default();
+
+    // Every dead slot on both nodes, described (window index, leader,
+    // signature record, component sequence).
+    let dead0 = dead_slots(&bs0, 0, &nodes, &leaders, root);
+    let dead1 = dead_slots(&bs1, 1, &nodes, &leaders, root);
+    // A complete dead block of the other node with no valid signature
+    // record is an ML-DSA rejection (missing or invalid); a complete dead
+    // block with a valid record died for another reason (H1). Incomplete
+    // dead blocks (a leader that abandoned its window after its first
+    // shreds) are listed, not judged. two-node-report.sh also counts the
+    // replay log's rejections by leader and reason.
+    let mldsa_rejected =
+        |dead: &[(u64, Option<usize>, String)], leader: usize, from: u64, to: u64| {
+            dead.iter()
+                .filter(|(s, l, d)| {
+                    *l == Some(leader)
+                        && *s > from
+                        && *s <= to
+                        && d.contains("complete block")
+                        && !d.contains("incomplete block")
+                        && !d.contains("signature record valid")
+                })
+                .map(|(s, _, _)| *s)
+                .collect::<Vec<u64>>()
+        };
+
+    // R1: node 1 replayed node 0's anchored blocks: rooted on node 1 with a
+    // valid record by the anchored key over the entry block id; no block of
+    // node 0 rejected on node 1 for its slot signature. Bounded by node 1's
+    // own finalized slot when sampled (the newest roots may not have reached
+    // it when the cluster stopped).
+    let node0_checked: Vec<u64> = node0_rooted
+        .iter()
+        .copied()
+        .filter(|s| *s > a0 && *s <= f1_end)
+        .collect();
+    let mut r1_ok = 0;
+    let mut r1_bad = vec![];
+    for slot in &node0_checked {
+        let v = slot_view(&bs1, *slot, &nodes[0]);
+        if v.rooted && !v.dead && v.record_valid {
+            r1_ok += 1;
+        } else {
+            r1_bad.push(*slot);
+        }
+    }
+    let r1_rejected = mldsa_rejected(&dead1, 0, a0, root);
+    checks.check(
+        "R1",
+        "node 1 replays node 0's anchored blocks: every one rooted with a valid ML-DSA slot \
+         signature, 0 invalid / 0 rejected for the slot signature",
+        r1_ok > 0 && r1_bad.is_empty() && r1_rejected.is_empty(),
+        format!(
+            "node 0 slots rooted after its anchor ({a0}) up to node 1's finalized {f1_end}: {}; on \
+             node 1's blockstore rooted + signature verified against the entry block id: {r1_ok}; \
+             not: {r1_bad:?}; node 0 blocks dead on node 1 without a valid signature record: \
+             {r1_rejected:?}",
+            node0_checked.len()
+        ),
+    );
+
+    // R2: node 0 replayed node 1's anchored blocks (before the fault).
+    let mut r2_ok = 0;
+    let mut r2_bad = vec![];
+    for slot in node1_rooted.iter().filter(|s| **s > a1 && **s <= r1) {
+        let v = slot_view(&bs0, *slot, &nodes[1]);
+        if v.rooted
+            && !v.dead
+            && v.record_valid
+            && v.record_key.as_deref() == Some(key1.public_key())
+        {
+            r2_ok += 1;
+        } else {
+            r2_bad.push(*slot);
+        }
+    }
+    // Blocks built on the fault rotation block (parent >= r1) are F1's; the
+    // slot after r1 may still be built on an earlier parent.
+    let r2_rejected = mldsa_rejected(&dead0, 1, a1, r1);
+    checks.check(
+        "R2",
+        "node 0 replays node 1's anchored blocks: every one rooted with a valid ML-DSA slot \
+         signature, 0 invalid / 0 rejected for the slot signature",
+        r2_ok > 0 && r2_bad.is_empty() && r2_rejected.is_empty(),
+        format!(
+            "node 1 slots between its anchor ({a1}) and its fault rotation ({r1}) rooted: {}; on \
+             node 0's blockstore rooted + verified with key1: {r2_ok}; not: {r2_bad:?}; node 1 \
+             blocks up to {r1} dead on node 0 without a valid signature record: {r2_rejected:?}",
+            node1_rooted
+                .iter()
+                .filter(|s| **s > a1 && **s <= r1)
+                .count()
+        ),
+    );
+
+    // H1: no honest block marked dead for any other reason either (node 1's
+    // blocks after its fault rotation excluded: F1).
+    let other_dead: Vec<&String> = dead0
+        .iter()
+        .filter(|(s, l, _)| !(*l == Some(1) && *s > r1))
+        .chain(dead1.iter())
+        .filter(|(_, _, d)| d.contains("signature record valid") && !d.contains("incomplete block"))
+        .map(|(_, _, d)| d)
+        .collect();
+    checks.check(
+        "H1",
+        "no complete, correctly signed block marked dead on its peer (cluster health)",
+        other_dead.is_empty(),
+        format!(
+            "{} complete block(s) with a valid slot signature dead on the peer{}{}",
+            other_dead.len(),
+            if other_dead.is_empty() { "" } else { ": " },
+            other_dead
+                .iter()
+                .map(|d| d.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    );
+
+    // K1: node 0's rotation key0 -> key0_next, seen from node 1: slots built
+    // on the rotation block or later (parent >= r0) signed with key0_next,
+    // earlier anchored slots with key0; all rooted and valid on node 1.
+    let (mut old_ok, mut new_ok, mut wrong) = (0, 0, vec![]);
+    let mut first_new: Option<(u64, u64)> = None;
+    for slot in &node0_checked {
+        let v = slot_view(&bs1, *slot, &nodes[0]);
+        let Some(parent) = v.parent else {
+            wrong.push(*slot);
+            continue;
+        };
+        let want: &[u8] = if parent >= r0 {
+            key0_next.public_key()
+        } else {
+            key0.public_key()
+        };
+        if v.record_valid && v.rooted && v.record_key.as_deref() == Some(want) {
+            if parent >= r0 {
+                new_ok += 1;
+                if first_new.is_none_or(|(s, _)| *slot < s) {
+                    first_new = Some((*slot, parent));
+                }
+            } else {
+                old_ok += 1;
+            }
+        } else {
+            wrong.push(*slot);
+        }
+    }
+    checks.check(
+        "K1",
+        "anchor rotation K1 -> K2 on node 0: the peer accepts its blocks signed with K2 from the \
+         block after the rotation's block (one-block switch)",
+        rec0.sequence == 2
+            && rec0.anchored_slot == a0
+            && old_ok > 0
+            && new_ok > 0
+            && wrong.is_empty(),
+        format!(
+            "rotated in slot {r0} (record sequence {}, anchored slot kept {}); node 0 rooted slots \
+             on node 1: {old_ok} signed with K1 {} (parent < {r0}), {new_ok} with K2 {} (parent >= \
+             {r0}), first K2 slot {:?} (slot, parent); wrong key / invalid / not rooted: {wrong:?}",
+            rec0.sequence,
+            rec0.anchored_slot,
+            short_key(key0.public_key()),
+            short_key(key0_next.public_key()),
+            first_new
+        ),
+    );
+
+    // F1: node 1's slots built on its fault rotation block or later carry no
+    // valid signature and are rejected (dead) by node 0; none is rooted.
+    let mut enforced = vec![];
+    let mut not_dead = vec![];
+    let mut with_record = vec![];
+    for slot in &node1_scheduled {
+        let v0 = slot_view(&bs0, *slot, &nodes[1]);
+        let Some(parent) = v0.parent else { continue };
+        if !v0.full || parent < r1 || !bs0.is_root(parent) {
+            continue;
+        }
+        enforced.push(*slot);
+        if !v0.dead {
+            not_dead.push(*slot);
+        }
+        if slot_view(&bs1, *slot, &nodes[1]).record_key.is_some() {
+            with_record.push(*slot);
+        }
+    }
+    let node1_rooted_after: Vec<u64> = node1_rooted.iter().copied().filter(|s| *s > r1).collect();
+    checks.check(
+        "F1",
+        "anchored leader without a valid slot signature: the peer rejects its blocks (dead), none \
+         rooted",
+        rec1.sequence == 2
+            && !enforced.is_empty()
+            && not_dead.is_empty()
+            && node1_rooted_after.is_empty(),
+        format!(
+            "node 1's anchor rotated to a key it does not run with in slot {r1}; node 1 scheduled \
+             after it: {} slots; full on node 0 with parent >= {r1}: {enforced:?}; dead on node 0: \
+             {} (not dead: {not_dead:?}); node 1 slots rooted after {r1}: {node1_rooted_after:?}; \
+             those blocks as node 1 stored them carry a signature record: {with_record:?} (the \
+             leader omits it: missing signature)",
+            node1_scheduled.len(),
+            enforced.len() - not_dead.len()
+        ),
+    );
+    let node0_after: usize = node0_rooted.iter().filter(|s| **s > r1).count();
+    checks.check(
+        "F2",
+        "cluster keeps finalizing on node 0's blocks while node 1's are rejected; node 1 follows",
+        node0_after > 0 && f1_end > f1_fault,
+        format!(
+            "node 0 slots rooted after {r1}: {node0_after}; final root {root}; node 1's RPC \
+             finalized {f1_fault} -> {f1_end}"
+        ),
+    );
+    checks.row(
+        "K2",
+        "blocks signed with the OLD key after the switch rejected (live)",
+        "SKIP",
+        "cannot be produced live without a new fault switch: a leader signs only with a key \
+         anchored for the slot (select_slot_signing_key) and otherwise omits the record, which F1 \
+         shows rejected as missing; a record by another key is covered by the ledger replay unit \
+         test test_process_blockstore_mldsa_slot_signature::on_anchored_other_key \
+         (two-node-report.sh runs it as a supporting row)",
+    );
+    checks.meta("elapsed_s", &started.elapsed().as_secs().to_string());
+    drop(bs0);
+    drop(bs1);
+    for ledger in [ledger0, ledger1] {
+        let _ = std::fs::remove_dir_all(ledger);
+    }
+    assert!(checks.failed.is_empty(), "failed: {:?}", checks.failed);
+}
+
+/// Two nodes, every gate on: mutual replay of anchored signed blocks, node
+/// 0's key rotation with the one-block switch, node 1 faulted (its anchor
+/// rotated away from the key it runs with) and its blocks rejected.
+#[test]
+#[serial]
+fn test_mldsa_slot_signatures_two_nodes() {
+    run_two_nodes();
+}

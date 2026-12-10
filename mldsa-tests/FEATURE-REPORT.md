@@ -70,8 +70,45 @@ Two checks are SKIPs by design, with the reason in the report:
 * anchor rotation K1 -> K2 with the one-block key switch: rotating would re-key the running validator
   (simulated only); covered by e2e `anchor-on` A3 / A5.
 * a block without, or with a bad, slot signature from an anchored leader being rejected: needs a second
-  leader or a forged block; covered by e2e `anchor-nokey` R1 and the local-cluster test
-  `test_mldsa_slot_signatures_three_nodes`.
+  leader or a forged block; covered by e2e `anchor-nokey` R1, the local-cluster test
+  `test_mldsa_slot_signatures_three_nodes` and the two-node report below.
 
 With `--rpc` pointing at another validator and no matching `--ledger`, the identity, anchor and
 slot-signature checks are SKIPped (they need the validator's log, keypairs and ledger).
+
+## 4. Two-node cluster report
+
+`mldsa-tests/two-node-report.sh` runs a live two-validator Alpenglow cluster on this build (every X1
+gate on) and covers live what the single-node report SKIPs. It is the local-cluster test
+`test_mldsa_slot_signatures_two_nodes` (`local-cluster/tests/mldsa_slot_signatures.rs`, debug test
+build, LocalCluster ports from 2000: it does not touch the validator on 8899) plus a judge
+(`py/two_node_report.py`):
+
+```bash
+mldsa-tests/two-node-report.sh            # builds incrementally (nice -n 15, -j 4), ~6-10 min run
+mldsa-tests/two-node-report.sh --no-build # use the test binaries already built
+```
+
+The table goes to stdout and to `../reports/two-node-report-<YYYYmmdd-HHMMSS>.md`; the exit status is 0
+only if no row FAILed. Cluster ledgers go to `../ledger-2node/<stamp>-cluster` (deleted on exit); the
+raw test log and check rows of the last 3 runs stay in `../ledger-2node/runs/`. Set
+`X1_MLDSA_BUILD_ENV` to a file to source before cargo if the toolchain needs an environment.
+
+Node 0 has 85% of the stake and runs `--mldsa-identity K1 --mldsa-identity-next K2`; node 1 has 15%
+and runs `--mldsa-identity` with its own key. Every feature is active from genesis except upstream's
+slot-time reductions (not X1 gates), so the debug build runs at the genesis slot time (600 ms by
+default, `X1_TWO_NODE_TICK_US`).
+
+| id | check |
+|---|---|
+| G1 | every X1 gate and `alpenglow` active (getMultipleAccounts) |
+| C1 / C2 | the cluster finalizes; both nodes lead rooted slots; both vote accounts' last vote and credits advance (Alpenglow vote rewards) and are current |
+| A1 | each node anchors the ML-DSA key it runs with (sequence 1) |
+| R1 / R2 | each node's blockstore holds the other's anchored blocks rooted, each with a slot signature by the anchored key that verifies against the entry block id it re-derives; 0 rejected for the slot signature |
+| H1 | no complete, validly signed block marked dead on the peer (every dead slot is listed with its component sequence) |
+| K1 | node 0 rotates K1 -> K2: on node 1, its blocks built on the rotation block or later are signed with K2, earlier ones with K1, all rooted |
+| F1 / F2 | node 1's anchor is rotated to a key it does not run with: its later blocks carry no signature (the leader has no anchored key and omits it) and node 0 marks them dead (`MissingMlDsaSlotSignature`), none rooted; the cluster keeps finalizing on node 0's blocks |
+| L1 | replay log: the only slot-signature rejections are node 1's blocks after its fault, for a missing signature |
+| K2 | SKIP: a block signed with the old key after the switch cannot be produced live (a leader signs only with a key anchored for the slot); covered by U1 |
+| U1 | supporting, not live: the solana-ledger replay unit tests `*mldsa_slot_signature*` (missing, other key, bad signature, wrong parent, ...) |
+
