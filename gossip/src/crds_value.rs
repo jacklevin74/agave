@@ -5,7 +5,7 @@ use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::{
         contact_info::ContactInfo,
-        crds_data::{CrdsData, EpochSlotsIndex, VoteIndex},
+        crds_data::{CrdsData, EpochSlotsIndex, MlDsaIdentityBindingChunk, VoteIndex},
         duplicate_shred::DuplicateShredIndex,
         epoch_slots::EpochSlots,
         sigverify_cache::SigVerifyCache,
@@ -94,6 +94,7 @@ pub enum CrdsValueLabel {
     ContactInfo(Pubkey),
     RestartLastVotedForkSlots(Pubkey),
     RestartHeaviestFork(Pubkey),
+    MlDsaIdentityBindingChunk(u8, Pubkey),
 }
 
 impl CrdsValueLabel {
@@ -107,6 +108,7 @@ impl CrdsValueLabel {
             CrdsValueLabel::ContactInfo(pubkey) => *pubkey,
             CrdsValueLabel::RestartLastVotedForkSlots(p) => *p,
             CrdsValueLabel::RestartHeaviestFork(p) => *p,
+            CrdsValueLabel::MlDsaIdentityBindingChunk(_, p) => *p,
         }
     }
 }
@@ -222,6 +224,9 @@ impl CrdsValue {
                 CrdsValueLabel::RestartLastVotedForkSlots(pubkey)
             }
             CrdsData::RestartHeaviestFork(_) => CrdsValueLabel::RestartHeaviestFork(pubkey),
+            CrdsData::MlDsaIdentityBindingChunk(ref chunk) => {
+                CrdsValueLabel::MlDsaIdentityBindingChunk(chunk.index, pubkey)
+            }
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::LegacyContactInfo(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -237,6 +242,13 @@ impl CrdsValue {
             return None;
         };
         Some(node)
+    }
+
+    pub(crate) fn mldsa_identity_binding_chunk(&self) -> Option<&MlDsaIdentityBindingChunk> {
+        let CrdsData::MlDsaIdentityBindingChunk(chunk) = &self.data else {
+            return None;
+        };
+        Some(chunk)
     }
 
     pub(crate) fn epoch_slots(&self) -> Option<&EpochSlots> {

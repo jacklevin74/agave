@@ -255,6 +255,27 @@ impl Sanitize for PruneData {
     }
 }
 
+/// [`split_gossip_messages`] for gossip values, except that every X1 ML-DSA
+/// identity binding chunk travels in a message of its own. A node built
+/// without that value type cannot decode a packet that holds one and drops
+/// the whole packet, so a chunk never shares a packet with values such a
+/// node needs. Without chunks (the gate inactive) the output is exactly
+/// that of `split_gossip_messages`.
+pub(crate) fn split_crds_values(
+    max_chunk_size: usize,
+    values: impl IntoIterator<Item = CrdsValue>,
+) -> impl Iterator<Item = Vec<CrdsValue>> {
+    let (chunks, others): (Vec<_>, Vec<_>) = values
+        .into_iter()
+        .partition(|value| value.mldsa_identity_binding_chunk().is_some());
+    split_gossip_messages(max_chunk_size, others).chain(
+        chunks
+            .into_iter()
+            .filter(move |value| value.serialized_size() <= max_chunk_size)
+            .map(|value| vec![value]),
+    )
+}
+
 impl Signable for PruneData {
     fn pubkey(&self) -> Pubkey {
         self.pubkey
@@ -603,6 +624,15 @@ pub(crate) mod tests {
                 &mut rng, None,
             )),
             CrdsData::RestartHeaviestFork(RestartHeaviestFork::new_rand(&mut rng, None)),
+            // X1: an ML-DSA identity binding chunk (smallest: one byte).
+            CrdsData::MlDsaIdentityBindingChunk(crate::crds_data::MlDsaIdentityBindingChunk {
+                from: Pubkey::new_unique(),
+                wallclock: timestamp(),
+                binding_hash: Hash::default(),
+                index: 0,
+                num_chunks: 1,
+                bytes: vec![0],
+            }),
         ];
 
         for data in variants {

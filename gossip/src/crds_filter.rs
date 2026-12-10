@@ -60,5 +60,9 @@ pub(crate) fn should_retain_crds_value(
             }
         }
         CrdsData::Version(_) => false,
+        // X1: ML-DSA identity bindings matter for staked nodes only (leaders);
+        // ClusterInfo also drops them while enable_mldsa_identity_binding is
+        // inactive.
+        CrdsData::MlDsaIdentityBindingChunk(_) => retain_if_staked(),
     }
 }

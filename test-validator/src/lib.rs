@@ -137,6 +137,11 @@ impl TestValidatorNodeConfig {
 }
 
 pub struct TestValidatorGenesis {
+    /// X1: ML-DSA identity key (`--mldsa-identity`), see
+    /// `solana_core::mldsa_identity_service`.
+    pub mldsa_identity: Option<Arc<solana_core::mldsa_identity_service::MlDsaIdentityKeypair>>,
+    /// X1: next ML-DSA identity key during a rotation (`--mldsa-identity-next`).
+    pub mldsa_identity_next: Option<Arc<solana_core::mldsa_identity_service::MlDsaIdentityKeypair>>,
     fee_rate_governor: FeeRateGovernor,
     ledger_path: Option<PathBuf>,
     tower_storage: Option<Arc<dyn TowerStorage>>,
@@ -170,6 +175,8 @@ pub struct TestValidatorGenesis {
 impl Default for TestValidatorGenesis {
     fn default() -> Self {
         Self {
+            mldsa_identity: None,
+            mldsa_identity_next: None,
             fee_rate_governor: FeeRateGovernor::default(),
             ledger_path: Option::<PathBuf>::default(),
             tower_storage: Option::<Arc<dyn TowerStorage>>::default(),
@@ -1153,6 +1160,8 @@ impl TestValidator {
         };
 
         let mut validator_config = ValidatorConfig {
+            mldsa_identity: config.mldsa_identity.clone(),
+            mldsa_identity_next: config.mldsa_identity_next.clone(),
             on_start_geyser_plugin_config_files: config.geyser_plugin_config_files.clone(),
             rpc_addrs: Some((
                 SocketAddr::new(
