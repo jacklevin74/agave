@@ -132,7 +132,7 @@ use {
     },
     solana_cluster_type::ClusterType,
     solana_compute_budget::compute_budget::ComputeBudget,
-    solana_cost_model::cost_tracker::CostTracker,
+    solana_cost_model::{block_cost_limits::MAX_BLOCK_TX_BYTES, cost_tracker::CostTracker},
     solana_epoch_info::EpochInfo,
     solana_epoch_schedule::EpochSchedule,
     solana_feature_gate_interface as feature,
@@ -149,8 +149,6 @@ use {
     solana_message::{
         AccountKeys, SanitizedMessage, inner_instruction::InnerInstructions, v0::LoadedAddresses,
     },
-    solana_packet::PACKET_DATA_SIZE,
-    solana_perf::sigverify::verify_transaction_view_signatures,
     solana_precompile_error::PrecompileError,
     solana_program_runtime::{
         invoke_context::BuiltinFunctionRegisterer,
@@ -713,6 +711,7 @@ impl PartialEq for Bank {
             compute_budget: _,
             transaction_account_lock_limit: _,
             fee_structure: _,
+            genesis_hash: _,
             accounts_lt_hash_async_progress: _,
             block_id,
             expected_bank_hash: _,
@@ -1000,6 +999,11 @@ pub struct Bank {
     /// Fee structure to use for assessing transaction fees.
     fee_structure: FeeStructure,
 
+    /// X1: the cluster's genesis hash (not serialized: set from the genesis
+    /// config at genesis and on snapshot load, copied to child banks). Read
+    /// by the vote program's ML-DSA identity anchor rules.
+    genesis_hash: Hash,
+
     /// The lattice hash of all accounts
     ///
     /// The value is only meaningful after freezing.
@@ -1286,6 +1290,7 @@ impl Bank {
             compute_budget: None,
             transaction_account_lock_limit: None,
             fee_structure: FeeStructure::default(),
+            genesis_hash: Hash::default(),
             accounts_lt_hash: Mutex::new(AccountsLtHash(LtHash::identity())),
             accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
             block_id: RwLock::new(None),
@@ -1552,6 +1557,7 @@ impl Bank {
             compute_budget: parent.compute_budget,
             transaction_account_lock_limit: parent.transaction_account_lock_limit,
             fee_structure: parent.fee_structure.clone(),
+            genesis_hash: parent.genesis_hash,
             accounts_lt_hash: Mutex::new(parent.accounts_lt_hash.lock().unwrap().clone()),
             accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
             block_id: RwLock::new(None),
@@ -2310,6 +2316,7 @@ impl Bank {
             compute_budget: runtime_config.compute_budget,
             transaction_account_lock_limit: runtime_config.transaction_account_lock_limit,
             fee_structure: FeeStructure::default(),
+            genesis_hash: genesis_config.hash(),
             accounts_lt_hash: Mutex::new(fields.accounts_lt_hash),
             accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
             block_id: RwLock::new(fields.block_id),
@@ -3468,6 +3475,7 @@ impl Bank {
             &genesis_hash,
             genesis_config.fee_rate_governor.lamports_per_signature,
         );
+        self.genesis_hash = genesis_hash;
 
         self.hashes_per_tick = RwLock::new(genesis_config.hashes_per_tick());
         self.ticks_per_slot = genesis_config.ticks_per_slot();
@@ -3576,8 +3584,11 @@ impl Bank {
     }
 
     /// Convert Agave's active feature set into the fee crate's narrowed feature view.
+    ///
+    /// X1: the fee crate needs the X1 fee gates (vote fee exemption validation, minimum base
+    /// fee, ...), so this is `FeeFeatures::from(&FeatureSet)` again (upstream 4.5 emptied it).
     pub fn fee_features(&self) -> FeeFeatures {
-        FeeFeatures {}
+        FeeFeatures::from(self.feature_set.as_ref())
     }
 
     pub fn get_lamports_per_signature_for_blockhash(&self, hash: &Hash) -> Option<u64> {
@@ -3601,15 +3612,26 @@ impl Bank {
         Some(self.get_fee_for_message_with_configuration(message, &transaction_configuration))
     }
 
+    /// The fee the bank charges for `message` (ignoring the blockhash).
+    ///
+    /// A v1 (SIMD-0385) message carries its priority fee and compute-unit
+    /// limit in its `TransactionConfig` header, not in compute-budget
+    /// instructions: it is priced the way `check_transactions` charges it
+    /// (unset fields are 0), never from compute-budget instructions.
+    ///
+    /// X1 4.5 port: 4.5's `TransactionConfiguration` already reads the v1
+    /// header, so the configured limit is passed for every message; the fee
+    /// crate uses it only for v1 messages under the v1 fee rules.
     fn get_fee_for_message_with_configuration(
         &self,
         message: &impl SVMStaticMessage,
         transaction_configuration: &TransactionConfiguration,
     ) -> u64 {
-        solana_fee::calculate_fee(
+        solana_fee::calculate_fee_with_compute_unit_limit(
             message,
             self.fee_structure().lamports_per_signature,
             transaction_configuration.priority_fee_lamports,
+            Some(transaction_configuration.compute_unit_limit),
             self.fee_features(),
         )
     }
@@ -3763,6 +3785,7 @@ impl Bank {
         sanitized_txs: &[impl TransactionWithMeta],
         processing_results: &[TransactionProcessingResult],
     ) {
+        let enable_mldsa_accounts = self.mldsa_account_features().enable_mldsa_accounts;
         let mut status_cache = self.status_cache.write().unwrap();
         assert_eq!(sanitized_txs.len(), processing_results.len());
         for (tx, processing_result) in sanitized_txs.iter().zip(processing_results) {
@@ -3775,6 +3798,25 @@ impl Bank {
                     status_cache.insert(
                         tx.recent_blockhash(),
                         tx.message_hash(),
+                        self.slot(),
+                        processed_tx.status(),
+                    );
+                }
+                // X1 native ML-DSA accounts: the ML-DSA signature is part of
+                // the v1 message, so a re-signed copy (randomized signature,
+                // same signing payload) has a different message hash. Also
+                // key the entry on the signing payload so that copy is
+                // rejected as AlreadyProcessed (see `get_processed_slot`).
+                //
+                // X1 4.5 port: inserted whether or not the transaction is a
+                // nonce transaction. A durable-nonce re-signed copy is already
+                // rejected by the advanced nonce; for a blockhash transaction
+                // this key is the only protection against the copy.
+                if enable_mldsa_accounts && let Some(payload_hash) = tx.mldsa_signing_payload_hash()
+                {
+                    status_cache.insert(
+                        tx.recent_blockhash(),
+                        payload_hash,
                         self.slot(),
                         processed_tx.status(),
                     );
@@ -3947,15 +3989,31 @@ impl Bank {
 
         // we must fail transactions that duplicate a prior message hash
         let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
+        // X1 native ML-DSA accounts: a re-signed copy (same signing payload,
+        // new randomized ML-DSA signature) has a different message hash, so
+        // also fail a transaction that duplicates a prior signing payload in
+        // the same batch. Without this both copies would execute in one
+        // banking batch, while replay, which commits one transaction at a
+        // time, rejects the second copy through the status-cache payload key
+        // (`get_processed_slot`) and marks the block dead. Read the gate once
+        // per batch; with it off the batch check is the upstream one.
+        let dedup_mldsa_payloads = self.mldsa_account_features().enable_mldsa_accounts;
+        let mut batch_payload_hashes = AHashSet::new();
         let tx_results = tx_results
             .enumerate()
             .map(|(i, tx_result)| match tx_result {
                 Ok(()) => {
                     // `HashSet::insert()` returns `true` when the value does *not* already exist
-                    if batch_message_hashes.insert(txs[i].message_hash()) {
-                        Ok(())
-                    } else {
+                    let duplicate =
+                        !batch_message_hashes.insert(txs[i].message_hash())
+                            || (dedup_mldsa_payloads
+                                && txs[i].mldsa_signing_payload_hash().is_some_and(
+                                    |payload_hash| !batch_payload_hashes.insert(payload_hash),
+                                ));
+                    if duplicate {
                         Err(TransactionError::AlreadyProcessed)
+                    } else {
+                        Ok(())
                     }
                 }
                 Err(e) => Err(e),
@@ -5143,6 +5201,19 @@ impl Bank {
 
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
+        // enable_tx_v1 (and therefore also enable_tx_v1_8k): bound the summed
+        // wire size of a block's v1 transactions so large, cheap-per-byte v1
+        // transactions cannot overflow the slot's data shreds. Legacy and v0
+        // transactions do not count, so no block without v1 transactions is
+        // affected. Gate off: no byte budget (unchanged behaviour).
+        //
+        // X1 4.5 port: 4.5 also has the leader-only entry byte budget
+        // (`max_entry_bytes_per_slot`); this one is the consensus (replay)
+        // check of X1 and bounds only v1 bytes.
+        let features = self.feature_set.snapshot();
+        cost_tracker.set_block_tx_bytes_limit(
+            (features.enable_tx_v1 || features.enable_tx_v1_8k).then_some(MAX_BLOCK_TX_BYTES),
+        );
     }
 
     /// Recomputes this bank's effective partitioned-reward write budget.
@@ -5722,6 +5793,17 @@ impl Bank {
         }
     }
 
+    /// X1: the native ML-DSA account gates of this bank
+    /// (`enable_mldsa_accounts`, `enable_mldsa_87`), as passed to
+    /// `x1_mldsa_account` signature verification.
+    pub fn mldsa_account_features(&self) -> x1_mldsa_account::AccountFeatures {
+        x1_mldsa_account::AccountFeatures::new(
+            self.feature_set
+                .is_active(&agave_feature_set::enable_mldsa_accounts::id()),
+            self.feature_set.snapshot().enable_mldsa_87,
+        )
+    }
+
     /// Verify the transaction signatures, hash and other metadata.
     pub fn verify_transaction<D>(
         &self,
@@ -5731,10 +5813,20 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
-        let max_transaction_size = match tx.version() {
-            TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
-            _ => PACKET_DATA_SIZE,
-        };
+        let feature_snapshot = self.feature_set.snapshot();
+        let is_v1 = matches!(tx.version(), TransactionVersion::V1);
+        // Discard v1 transactions until the feature gates are activated
+        // (X1: `enable_tx_v1` and `enable_x1_tx_v1_fees`).
+        if is_v1 && !feature_snapshot.accepts_tx_v1() {
+            return Err(TransactionError::UnsupportedVersion);
+        }
+        // legacy / v0: PACKET_DATA_SIZE; v1: 4096, or 8192 once
+        // `enable_tx_v1_8k` is active (v1 that is not accepted was rejected
+        // above). X1 4.5 port: replaces the hard-coded
+        // `solana_message::v1::MAX_TRANSACTION_SIZE`; the external
+        // agave-transaction-view sanitizer does not check the v1 size.
+        let max_transaction_size =
+            agave_feature_set::max_transaction_size(is_v1, feature_snapshot.enable_tx_v1_8k);
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
@@ -5748,8 +5840,32 @@ impl Bank {
                 .sanitize()
                 .map_err(|_| TransactionError::SanitizeFailure)?;
 
+            // X1 native ML-DSA signers (`enable_mldsa_accounts`, ML-DSA-87
+            // signers also `enable_mldsa_87`): rejected outright while a
+            // needed feature is inactive, in every verification mode. Replay
+            // validates with `HashOnly` here and verifies the signatures later
+            // in `UnverifiedSignatures::verify`, which also receives the
+            // gates; rejecting early fails the block before any signature
+            // work.
+            let mldsa_account_features = self.mldsa_account_features();
+            if mldsa_account_features
+                .check_slots(sanitized_tx.signatures())
+                .is_err()
+            {
+                return Err(TransactionError::SignatureFailure);
+            }
+
+            // X1 4.5 port: `x1_mldsa_account::verify_transaction_signatures`
+            // replaces `verify_transaction_view_signatures`; it verifies the
+            // Ed25519 signatures the same way (strict, over the message bytes)
+            // and the native ML-DSA signers.
             if verification_mode == TransactionVerificationMode::FullVerification
-                && !verify_transaction_view_signatures(&sanitized_tx)
+                && !x1_mldsa_account::verify_transaction_signatures(
+                    sanitized_tx.message_data(),
+                    sanitized_tx.signatures(),
+                    sanitized_tx.static_account_keys(),
+                    mldsa_account_features,
+                )
             {
                 return Err(TransactionError::SignatureFailure);
             }
@@ -6696,6 +6812,11 @@ impl Bank {
         &self.fee_structure
     }
 
+    /// X1: the cluster's genesis hash.
+    pub fn genesis_hash(&self) -> Hash {
+        self.genesis_hash
+    }
+
     pub fn parent_block_id(&self) -> Option<BlockId> {
         self.parent().and_then(|p| p.block_id())
     }
@@ -6876,6 +6997,10 @@ impl InvokeContextCallback for Bank {
             .get(vote_address)
             .map(|(stake, _)| *stake)
             .unwrap_or(0)
+    }
+
+    fn get_genesis_hash(&self) -> [u8; 32] {
+        self.genesis_hash.to_bytes()
     }
 
     fn is_precompile(&self, program_id: &Pubkey) -> bool {

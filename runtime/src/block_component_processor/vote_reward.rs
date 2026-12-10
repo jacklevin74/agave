@@ -474,8 +474,48 @@ pub(super) fn calc_vote_rewards_update_vote_states(
         )?,
     };
 
+    // X1 (`enable_mldsa_identity_anchor`): the accounts above are rebuilt
+    // from the vote state (`serialize_padded` zero-fills the rest of the
+    // account), which would drop a vote account's ML-DSA identity anchor
+    // record (its last 128 bytes, docs/mldsa/ALPENGLOW-PORT.md 3a).
+    let mut updated_accounts = updated_accounts;
+    if bank
+        .feature_set
+        .is_active(&agave_feature_set::enable_mldsa_identity_anchor::id())
+    {
+        preserve_identity_anchor_records(&vote_accounts, &mut updated_accounts);
+    }
+
     bank.store_accounts((bank.slot(), updated_accounts.as_slice()), None);
     Ok(updated_accounts.len())
+}
+
+/// X1: copy the ML-DSA identity anchor record (active or retired) of each
+/// rewritten vote account back from the account as it was before the
+/// rewrite. The vote state never reaches the record (the vote program
+/// refuses a state that would), so this restores exactly the bytes the
+/// rebuild zeroed.
+fn preserve_identity_anchor_records(
+    vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
+    updated_accounts: &mut [(Pubkey, AccountSharedData)],
+) {
+    use x1_mldsa_program::identity_anchor::{AnchorRecord, RECORD_OFFSET};
+    for (vote_pubkey, account) in updated_accounts.iter_mut() {
+        let Some((_, old)) = vote_accounts.get(vote_pubkey) else {
+            continue;
+        };
+        let old = old.account().data();
+        if AnchorRecord::from_vote_account_data(old).is_none() {
+            continue;
+        }
+        if let (Some(dst), Some(src)) = (
+            account.data_as_mut_slice().get_mut(RECORD_OFFSET..),
+            old.get(RECORD_OFFSET..),
+        ) && dst.len() == src.len()
+        {
+            dst.copy_from_slice(src);
+        }
+    }
 }
 
 /// Computes the voting reward in Lamports.
@@ -1063,6 +1103,69 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// X1: a rebuilt vote account (vote rewards, `serialize_padded`) loses
+    /// its ML-DSA identity anchor record; `preserve_identity_anchor_records`
+    /// puts back exactly the original bytes, and leaves accounts without a
+    /// record alone.
+    #[test]
+    fn test_preserve_identity_anchor_records() {
+        use x1_mldsa_program::identity_anchor::{AnchorRecord, RECORD_OFFSET};
+        let node = Pubkey::new_unique();
+        let make = |record: Option<AnchorRecord>| {
+            let state = VoteStateV4 {
+                node_pubkey: node,
+                authorized_withdrawer: Pubkey::new_unique(),
+                ..VoteStateV4::default()
+            };
+            let mut data = vec![0; VoteStateV4::size_of()];
+            VoteStateV4::serialize(&VoteStateVersions::V4(Box::new(state)), &mut data).unwrap();
+            if let Some(record) = record {
+                data[RECORD_OFFSET..].copy_from_slice(&record.encode());
+            }
+            AccountSharedData::from(Account {
+                lamports: 1_000_000_000,
+                data,
+                owner: solana_vote_program::id(),
+                executable: false,
+                rent_epoch: RENT_EXEMPT_RENT_EPOCH,
+            })
+        };
+        let record = AnchorRecord {
+            level: 87,
+            retired: false,
+            sequence: 3,
+            anchored_slot: 9,
+            node_identity: node,
+            commitment: [7; 32],
+        };
+        let (anchored, plain) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let originals = [(anchored, make(Some(record))), (plain, make(None))];
+        let vote_accounts: HashMap<Pubkey, (u64, VoteAccount)> = originals
+            .iter()
+            .map(|(pubkey, account)| {
+                (
+                    *pubkey,
+                    (1, VoteAccount::try_from(account.clone()).unwrap()),
+                )
+            })
+            .collect();
+        let mut rebuilt: Vec<(Pubkey, AccountSharedData)> = originals
+            .iter()
+            .map(|(pubkey, _)| {
+                VoteState::try_new(&vote_accounts, *pubkey)
+                    .unwrap()
+                    .serialize()
+                    .unwrap()
+            })
+            .collect();
+        // The rebuild drops the record.
+        assert_ne!(rebuilt[0].1.data(), originals[0].1.data());
+        assert_eq!(rebuilt[1].1.data(), originals[1].1.data());
+        preserve_identity_anchor_records(&vote_accounts, &mut rebuilt);
+        assert_eq!(rebuilt[0].1.data(), originals[0].1.data());
+        assert_eq!(rebuilt[1].1.data(), originals[1].1.data());
     }
 
     pub fn split_commission_checked(commission_bps: u16, reward: u64) -> (u64, u64) {

@@ -95,6 +95,7 @@ tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 wincode = { workspace = true }
 
+x1-mldsa-identity = { workspace = true }
 [dev-dependencies]
 assert_matches = { workspace = true }
 gag = { workspace = true }

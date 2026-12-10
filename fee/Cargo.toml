@@ -19,8 +19,38 @@ rustdoc-args = ["--cfg=docsrs"]
 agave-unstable-api = []
 
 [dependencies]
+agave-feature-set = { workspace = true }
+log = { workspace = true }
+solana-borsh = { workspace = true }
+solana-builtins-default-costs = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-compute-budget-instruction = { workspace = true }
+solana-compute-budget-interface = { workspace = true }
 solana-fee-structure = { workspace = true }
+solana-packet = { workspace = true, features = ["wincode"] }
+solana-pubkey = { workspace = true }
+solana-sdk-ids = { workspace = true }
 solana-svm-transaction = { workspace = true }
+solana-transaction = { workspace = true }
+solana-vote-interface = { workspace = true, features = ["wincode"] }
+wincode = { workspace = true }
+x1-mldsa-account = { workspace = true }
+x1-mldsa-program = { workspace = true }
+
+[dev-dependencies]
+agave-logger = { workspace = true }
+agave-reserved-account-keys = { workspace = true }
+solana-hash = { workspace = true }
+solana-instruction = { workspace = true }
+solana-keypair = { workspace = true }
+solana-message = { workspace = true }
+solana-native-token = { workspace = true }
+solana-signer = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-transaction = { workspace = true, features = ["wincode"] }
+spl-memo-interface = { workspace = true }
+test-case = { workspace = true }
+x1-mldsa-account = { workspace = true, features = ["builder"] }
 
 [lints]
 workspace = true

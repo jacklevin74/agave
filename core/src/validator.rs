@@ -17,6 +17,7 @@ use {
             verify_blockstore_root_with_vote_history,
         },
         forwarding_stage::ForwardingClientConfig,
+        mldsa_identity_service::{MlDsaIdentityCache, MlDsaIdentityService},
         repair::{
             self, repair_handler::RepairHandlerType, serve_repair_service::ServeRepairService,
         },
@@ -411,6 +412,14 @@ pub struct ValidatorConfig {
     pub repair_handler_type: RepairHandlerType,
     // Thread niceness adjustment for snapshot packager service
     pub snapshot_packager_niceness_adj: i8,
+    /// X1: ML-DSA identity key (`--mldsa-identity`). Its binding to the node
+    /// identity is published in gossip once `enable_mldsa_identity_binding`
+    /// is active (`crate::mldsa_identity_service`).
+    pub mldsa_identity: Option<Arc<crate::mldsa_identity_service::MlDsaIdentityKeypair>>,
+    /// X1: the next ML-DSA identity key during a rotation
+    /// (`--mldsa-identity-next`). The broadcast stage signs each slot with
+    /// whichever of the two keys is anchored for it.
+    pub mldsa_identity_next: Option<Arc<crate::mldsa_identity_service::MlDsaIdentityKeypair>>,
 }
 
 impl ValidatorConfig {
@@ -493,6 +502,8 @@ impl ValidatorConfig {
             delay_leader_block_for_pending_fork: true,
             repair_handler_type: RepairHandlerType::default(),
             snapshot_packager_niceness_adj: 0,
+            mldsa_identity: None,
+            mldsa_identity_next: None,
         }
     }
 
@@ -643,11 +654,16 @@ impl ValidatorTpuConfig {
     /// A convenient function to build a ValidatorTpuConfig for testing with good
     /// default.
     pub fn new_for_tests() -> Self {
+        // X1: TPU and TPU-forward streams sized for 8,192-byte v1
+        // transactions, as the validator binary configures them
+        // (`validator/src/commands/run/args/tpu_config.rs`); sigverify and
+        // the bank enforce the active limit.
+        let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
         let tpu_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-                max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+                stream_receive_window_size: max_transaction_size,
+                max_stream_data_bytes: max_transaction_size,
                 ..Default::default()
             },
             qos_config: SwQosConfig::default(),
@@ -656,6 +672,8 @@ impl ValidatorTpuConfig {
         let tpu_fwd_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
+                stream_receive_window_size: max_transaction_size,
+                max_stream_data_bytes: max_transaction_size,
                 ..Default::default()
             },
             qos_config: SwQosConfig {
@@ -707,6 +725,7 @@ pub struct Validator {
     sample_performance_service: Option<SamplePerformanceService>,
     stats_reporter_service: StatsReporterService,
     gossip_service: GossipService,
+    mldsa_identity_service: MlDsaIdentityService,
     serve_repair_service: ServeRepairService,
     completed_data_sets_service: Option<CompletedDataSetsService>,
     snapshot_packager_service: SnapshotPackagerService,
@@ -794,6 +813,12 @@ impl Validator {
         #[cfg(not(debug_assertions))]
         const DEBUG_ASSERTION_STATUS: &str = "disabled";
         info!("debug-assertion status: {DEBUG_ASSERTION_STATUS}");
+
+        // X1: run the ML-DSA backend's start-up checks (AWS-LC: linked version
+        // + known-answer self-check, aborting on failure) now, at boot, rather
+        // than at the first ML-DSA verify mid-replay. AWS-LC is the only
+        // backend, on every architecture.
+        init_mldsa_backend(x1_mldsa_verify::init);
 
         let ValidatorTpuConfig {
             vote_use_quic,
@@ -1566,6 +1591,30 @@ impl Validator {
             Some(stats_reporter_sender.clone()),
             exit.clone(),
         );
+        // X1: the broadcast stage signs this node's slots with its ML-DSA
+        // identity key (or, during a rotation, with whichever of the current
+        // and next keys is anchored for the slot) once
+        // `enable_mldsa_slot_signatures` is active.
+        cluster_info.set_mldsa_slot_signer(config.mldsa_identity.clone().map(|key| {
+            solana_gossip::cluster_info::MlDsaSlotSigner {
+                keys: std::iter::once(key)
+                    .chain(config.mldsa_identity_next.clone())
+                    .collect(),
+                vote_account: *vote_account,
+            }
+        }));
+        let mldsa_identity_service = MlDsaIdentityService::new(
+            cluster_info.clone(),
+            bank_forks.clone(),
+            config
+                .mldsa_identity
+                .iter()
+                .chain(config.mldsa_identity_next.iter())
+                .cloned()
+                .collect(),
+            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+            exit.clone(),
+        );
         let serve_repair = {
             let bank_forks_r = bank_forks.read().unwrap();
             let leader_state = poh_recorder.read().unwrap().shared_leader_state();
@@ -1900,6 +1949,7 @@ impl Validator {
             exit,
             stats_reporter_service,
             gossip_service,
+            mldsa_identity_service,
             serve_repair_service,
             json_rpc_service,
             pubsub_service,
@@ -2071,6 +2121,9 @@ impl Validator {
             .expect("snapshot_packager_service");
 
         self.gossip_service.join().expect("gossip_service");
+        self.mldsa_identity_service
+            .join()
+            .expect("mldsa_identity_service");
         self.serve_repair_service
             .join()
             .expect("serve_repair_service");
@@ -3294,6 +3347,19 @@ pub fn is_snapshot_config_valid(snapshot_config: &SnapshotConfig) -> bool {
     }
 }
 
+/// X1: run the ML-DSA backend's start-up checks (`init`, i.e.
+/// `x1_mldsa_verify::init`) and log the backend it returns.
+///
+/// `init` runs unconditionally, whatever the log level: only the log line is
+/// level-gated. (Calling it inside the `info!` arguments would skip it below
+/// `info`, since `log` evaluates format arguments only for enabled levels, and
+/// a bad AWS-LC would then only be found by the first ML-DSA verify.)
+fn init_mldsa_backend(init: impl FnOnce() -> &'static str) -> &'static str {
+    let backend = init();
+    info!("ML-DSA verify backend: {backend}");
+    backend
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -3926,5 +3992,42 @@ mod tests {
         };
         let bank = Bank::new_for_tests(&genesis_config);
         check_poh_speed(&bank, Some(10_000)).unwrap();
+    }
+
+    /// The boot-time ML-DSA backend check runs even when the log level is
+    /// below `info`: only the log line is gated.
+    #[test]
+    fn test_init_mldsa_backend_runs_below_info() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let previous = log::max_level();
+        log::set_max_level(log::LevelFilter::Off);
+        let called = AtomicBool::new(false);
+        let backend = init_mldsa_backend(|| {
+            called.store(true, Ordering::SeqCst);
+            "test-backend"
+        });
+        log::set_max_level(previous);
+        assert!(called.load(Ordering::SeqCst));
+        assert_eq!(backend, "test-backend");
+        // The real init returns the compiled-in backend.
+        assert_eq!(
+            init_mldsa_backend(x1_mldsa_verify::init),
+            x1_mldsa_verify::BACKEND
+        );
+    }
+
+    /// X1: test validators / local clusters accept 8,192-byte v1 transactions
+    /// on TPU and TPU-forward (sigverify enforces the active limit).
+    #[test]
+    fn test_tpu_config_for_tests_stream_sizes() {
+        let config = ValidatorTpuConfig::new_for_tests();
+        for quic_streamer_config in [
+            &config.tpu_quic_server_config.quic_streamer_config,
+            &config.tpu_fwd_quic_server_config.quic_streamer_config,
+        ] {
+            assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
+            assert_eq!(quic_streamer_config.stream_receive_window_size, 8192);
+        }
     }
 }

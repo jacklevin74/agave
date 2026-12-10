@@ -52,6 +52,7 @@ solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-c
 solana-system-transaction = { workspace = true }
 solana-unified-scheduler-pool = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 test-case = { workspace = true }
+x1-mldsa-account = { workspace = true, features = ["builder", "dev-context-only-utils"] }
 
 [lints]
 workspace = true

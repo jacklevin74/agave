@@ -1,0 +1,32 @@
+[package]
+name = "mldsa-localnet-tool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Versions of the v4.5 workspace (root Cargo.toml).
+base64 = "0.23.1"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+serde_json = "1.0.154"
+solana-commitment-config = "3.1.1"
+solana-ed25519-program = "3.0.0"
+solana-hash = "4.7.0"
+solana-instruction = "4.0.0"
+solana-keypair = "4.0.0"
+solana-message = { version = "6.0.0", features = ["wincode"] }
+solana-pubkey = "4.4.0"
+solana-rpc-client = { path = "../../rpc-client" }
+solana-rpc-client-api = { path = "../../rpc-client-api" }
+solana-signature = "3.6.0"
+solana-signer = "4.0.0"
+solana-system-interface = { version = "3.3.0", features = ["bincode", "wincode"] }
+solana-transaction = { version = "6.0.0", features = ["wincode"] }
+wincode = "0.6.3"
+x1-mldsa-program = { path = "../../mldsa-program" }
+
+
+# The v4.1 tool's [patch.crates-io] (X1 SDK `x1-cluster-type@v4.1.0`,
+# crossbeam-epoch) is dropped on 4.5: neither is in this tool's graph.

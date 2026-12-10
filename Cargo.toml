@@ -55,6 +55,10 @@ members = [
     "memory",
     "merkle-tree",
     "metrics",
+    "mldsa-account",
+    "mldsa-identity",
+    "mldsa-program",
+    "mldsa-verify",
     "net-utils",
     "notifier",
     "perf",
@@ -108,6 +112,7 @@ members = [
     "test-validator",
     "tls-utils",
     "tokens",
+    "tools/mldsa-cli",
     "tpu-client",
     "tpu-client-next",
     "transaction-context",
@@ -133,6 +138,8 @@ members = [
 exclude = [
     "ci/xtask",
     "dev-bins",
+    "mldsa-program/verify-example",
+    "mldsa-tests/localnet-tool",
     "programs/sbf",
     "svm/tests/example-programs",
 ]
@@ -250,6 +257,7 @@ assert_cmd = "2.2.2"
 assert_matches = "1.5.0"
 async-lock = "3.4.2"
 async-trait = "0.1.92"
+aws-lc-sys = { version = "=0.47.0", default-features = false }
 atomic-wait = "1.1.0"
 aya = "0.14"
 aya-ebpf = "0.2.1"
@@ -326,6 +334,7 @@ lru = "0.19.0"
 lz4 = "1.28.1"
 memmap2 = "0.9.12"
 min-max-heap = "1.3.0"
+ml-dsa = { version = "=0.1.2", default-features = false }
 mockall = "0.15.0"
 modular-bitfield = "0.13.1"
 nix = "0.31.3"
@@ -598,6 +607,11 @@ url = "2.5.8"
 winapi = "0.3.8"
 wincode = { version = "0.6.3", features = ["derive"] }
 winreg = "0.55"
+x1-mldsa-account = { path = "mldsa-account", version = "=4.5.0", default-features = false }
+x1-mldsa-identity = { path = "mldsa-identity", version = "=4.5.0" }
+x1-mldsa-program = { path = "mldsa-program", version = "=4.5.0" }
+x1-mldsa-verify = { path = "mldsa-verify", version = "=4.5.0" }
+zeroize = { version = "1.8.2", default-features = false }
 xxhash-rust = "0.8.5"
 zstd = "0.14.3"
 

@@ -585,6 +585,25 @@ fn main() {
 
     genesis.deactivate_features(&features_to_deactivate);
 
+    if let Some(path) = matches.value_of("mldsa_identity") {
+        match solana_core::mldsa_identity_service::load_identity_key(Path::new(path)) {
+            Ok(key) => genesis.mldsa_identity = Some(key),
+            Err(e) => {
+                println!("Error: {e}");
+                exit(1);
+            }
+        }
+    }
+    if let Some(path) = matches.value_of("mldsa_identity_next") {
+        match solana_core::mldsa_identity_service::load_identity_key(Path::new(path)) {
+            Ok(key) => genesis.mldsa_identity_next = Some(key),
+            Err(e) => {
+                println!("Error: {e}");
+                exit(1);
+            }
+        }
+    }
+
     if let Some(warp_slot) = warp_slot {
         genesis.warp_slot(warp_slot);
     }

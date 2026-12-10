@@ -68,7 +68,7 @@ use {
         fs::File,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         num::NonZeroUsize,
-        path::PathBuf,
+        path::{Path, PathBuf},
         str::{self, FromStr},
         sync::{Arc, RwLock, atomic::AtomicBool},
     },
@@ -319,6 +319,15 @@ pub fn execute(
     let (xdp_transmit_setup, xdp_network_config_report) = (None, None);
 
     solana_core::validator::report_target_features();
+
+    let mldsa_identity = matches
+        .value_of("mldsa_identity")
+        .map(|path| solana_core::mldsa_identity_service::load_identity_key(Path::new(path)))
+        .transpose()?;
+    let mldsa_identity_next = matches
+        .value_of("mldsa_identity_next")
+        .map(|path| solana_core::mldsa_identity_service::load_identity_key(Path::new(path)))
+        .transpose()?;
 
     let authorized_voter_keypairs = keypairs_of(matches, "authorized_voter_keypairs")
         .map(|keypairs| keypairs.into_iter().map(Arc::new).collect())
@@ -610,6 +619,8 @@ pub fn execute(
             "snapshot_packager_niceness_adj",
             i8
         ),
+        mldsa_identity,
+        mldsa_identity_next,
     };
 
     storage::prepare(

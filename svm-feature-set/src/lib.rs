@@ -51,6 +51,10 @@ pub struct SVMFeatureSet {
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
     pub loaderv3_programdata_size_floor: bool,
+    // X1
+    pub enable_mldsa_verify_syscall: bool,
+    pub enable_mldsa_87: bool,
+    pub enable_mldsa_identity_anchor: bool,
 }
 
 impl SVMFeatureSet {
@@ -106,6 +110,9 @@ impl SVMFeatureSet {
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
             loaderv3_programdata_size_floor: true,
+            enable_mldsa_verify_syscall: true,
+            enable_mldsa_87: true,
+            enable_mldsa_identity_anchor: true,
         }
     }
 }

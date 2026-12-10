@@ -24,7 +24,6 @@ agave-unstable-api = []
 dev-context-only-utils = [
     "dep:solana-hash",
     "dep:solana-message",
-    "dep:solana-transaction",
     "solana-compute-budget-interface/dev-context-only-utils",
 ]
 
@@ -41,14 +40,16 @@ solana-runtime-transaction = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-svm-transaction = { workspace = true }
 solana-system-interface = { workspace = true, features = ["wincode"] }
-solana-transaction = { workspace = true, optional = true }
+solana-transaction = { workspace = true }
 solana-transaction-error = { workspace = true }
 solana-vote-program = { workspace = true }
 wincode = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [dev-dependencies]
 agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "../reserved-account-keys", features = ["agave-unstable-api"] }
+agave-transaction-view = { workspace = true }
 solana-compute-budget-interface = { workspace = true }
 solana-cost-model = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-hash = { workspace = true, features = ["atomic"] }
@@ -58,7 +59,10 @@ solana-pubkey = { workspace = true, features = ["rand"] }
 solana-runtime-transaction = { path = "../runtime-transaction", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signer = { workspace = true }
 solana-system-transaction = { workspace = true }
+solana-transaction = { workspace = true, features = ["wincode"] }
 solana-vote = { path = "../vote", features = ["agave-unstable-api"] }
+x1-mldsa-account = { workspace = true, features = ["builder"] }
+x1-mldsa-program = { workspace = true }
 
 [lints]
 workspace = true

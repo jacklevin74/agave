@@ -69,6 +69,7 @@ pub fn report_cost_tracker_stats(
             stats.number_of_contended_accounts,
             i64
         ),
+        ("block_tx_bytes", stats.block_tx_bytes, i64),
     );
 }
 

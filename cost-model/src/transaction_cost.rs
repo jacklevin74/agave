@@ -1,3 +1,103 @@
+use {
+    solana_svm_transaction::svm_message::SVMStaticMessage,
+    solana_transaction::versioned::TransactionVersion,
+};
+
+/// Largest `TransactionConfig` value section of a v1 message: priority fee (8)
+/// plus compute-unit limit, loaded-accounts-data limit and heap size (4 each).
+const V1_MAX_CONFIG_VALUE_BYTES: u64 = 20;
+
+/// Bytes taken by a compact-u16 ("short vec") length prefix for `len`.
+fn short_vec_len(len: usize) -> u64 {
+    match len {
+        0..=0x7f => 1,
+        0x80..=0x3fff => 2,
+        _ => 3,
+    }
+}
+
+/// Serialized (wire) size in bytes of the transaction carrying `message`,
+/// signatures included, as used by the `enable_tx_v1_8k` per-block byte
+/// budget ([`crate::block_cost_limits::MAX_BLOCK_TX_BYTES`]).
+///
+/// Exact for legacy and v0 transactions. For v1 transactions the
+/// `TransactionConfig` values are not exposed by [`SVMStaticMessage`], so the
+/// largest possible config section (20 bytes) is counted instead: an upper
+/// bound that over-counts by at most 20 bytes. The value depends only on the
+/// message, so the leader and every replaying validator compute the same size.
+pub fn transaction_wire_size(message: &impl SVMStaticMessage) -> u64 {
+    const SIGNATURE: u64 = 64;
+    const ADDRESS: u64 = 32;
+    const HEADER: u64 = 3;
+    const BLOCKHASH: u64 = 32;
+
+    let num_signatures = message.num_transaction_signatures();
+    let num_keys = message.static_account_keys().len();
+    let signatures = SIGNATURE.saturating_mul(num_signatures);
+    let keys = ADDRESS.saturating_mul(num_keys as u64);
+
+    match message.version() {
+        TransactionVersion::Legacy(_) | TransactionVersion::Number(0) => {
+            let instructions = message
+                .instructions_iter()
+                .map(|ix| {
+                    1u64 // program id index
+                        .saturating_add(short_vec_len(ix.accounts.len()))
+                        .saturating_add(ix.accounts.len() as u64)
+                        .saturating_add(short_vec_len(ix.data.len()))
+                        .saturating_add(ix.data.len() as u64)
+                })
+                .fold(0u64, u64::saturating_add);
+            let mut size = short_vec_len(num_signatures as usize)
+                .saturating_add(signatures)
+                .saturating_add(HEADER)
+                .saturating_add(short_vec_len(num_keys))
+                .saturating_add(keys)
+                .saturating_add(BLOCKHASH)
+                .saturating_add(short_vec_len(message.num_instructions()))
+                .saturating_add(instructions);
+            if message.version() == TransactionVersion::Number(0) {
+                let lookups = message
+                    .message_address_table_lookups()
+                    .map(|lookup| {
+                        ADDRESS
+                            .saturating_add(short_vec_len(lookup.writable_indexes.len()))
+                            .saturating_add(lookup.writable_indexes.len() as u64)
+                            .saturating_add(short_vec_len(lookup.readonly_indexes.len()))
+                            .saturating_add(lookup.readonly_indexes.len() as u64)
+                    })
+                    .fold(0u64, u64::saturating_add);
+                size = size
+                    .saturating_add(1) // version prefix
+                    .saturating_add(short_vec_len(message.num_lookup_tables()))
+                    .saturating_add(lookups);
+            }
+            size
+        }
+        _ => {
+            // SIMD-0385 v1: version byte, header, config mask, lifetime
+            // specifier, u8 instruction and address counts, addresses, config
+            // values, per-instruction headers (program index, u8 account count,
+            // u16 data length), instruction payloads, then the signatures.
+            const V1_FIXED: u64 = 1 + 3 + 4 + 32 + 1 + 1;
+            const V1_INSTRUCTION_HEADER: u64 = 4;
+            let instructions = message
+                .instructions_iter()
+                .map(|ix| {
+                    V1_INSTRUCTION_HEADER
+                        .saturating_add(ix.accounts.len() as u64)
+                        .saturating_add(ix.data.len() as u64)
+                })
+                .fold(0u64, u64::saturating_add);
+            V1_FIXED
+                .saturating_add(keys)
+                .saturating_add(V1_MAX_CONFIG_VALUE_BYTES)
+                .saturating_add(instructions)
+                .saturating_add(signatures)
+        }
+    }
+}
+
 // Costs are stored in compute units.
 #[derive(Debug)]
 pub struct TransactionCost {
@@ -7,6 +107,17 @@ pub struct TransactionCost {
     pub programs_execution_cost: u64,
     pub loaded_accounts_data_size_cost: u64,
     pub allocated_accounts_data_size: u64,
+    /// Bytes this transaction counts toward the per-block byte budget
+    /// (`MAX_BLOCK_TX_BYTES`, active with `enable_tx_v1`): its wire size
+    /// ([`transaction_wire_size`]) if it is a v1 transaction, 0 for legacy
+    /// and v0 transactions. Only v1 bytes count, so a block without v1
+    /// transactions (every block that was valid before `enable_tx_v1`) can
+    /// never exceed the budget.
+    ///
+    /// X1 4.5 port: v4.1 computed this from the transaction reference held
+    /// by `TransactionCost`; 4.5's `TransactionCost` holds no transaction, so
+    /// the cost model stores the value when it builds the cost.
+    pub block_tx_bytes: u64,
 }
 
 impl TransactionCost {
@@ -42,6 +153,12 @@ impl TransactionCost {
         self.write_lock_cost
     }
 
+    /// Bytes counted toward the per-block v1 byte budget, see
+    /// [`Self::block_tx_bytes`].
+    pub fn block_budget_bytes(&self) -> u64 {
+        self.block_tx_bytes
+    }
+
     /// Returns the part of the cost that [`CostTracker`] limits.
     ///
     /// The returned value sums all cost components into one compute-unit total and keeps the
@@ -53,6 +170,7 @@ impl TransactionCost {
         TrackedCost {
             cost: self.sum(),
             allocated_accounts_data_size: self.allocated_accounts_data_size,
+            block_tx_bytes: self.block_tx_bytes,
         }
     }
 }
@@ -64,6 +182,19 @@ pub struct TrackedCost {
     pub cost: u64,
     /// Allocated account data bytes.
     pub allocated_accounts_data_size: u64,
+    /// Bytes counted toward the per-block v1 byte budget (0 for legacy and v0
+    /// transactions), see [`TransactionCost::block_tx_bytes`].
+    pub block_tx_bytes: u64,
+}
+
+/// Bytes a transaction counts toward the per-block v1 byte budget: its wire
+/// size if it is a v1 transaction, 0 otherwise.
+pub fn block_budget_bytes(message: &impl SVMStaticMessage) -> u64 {
+    if message.version() == TransactionVersion::Number(1) {
+        transaction_wire_size(message)
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +284,7 @@ mod tests {
                 programs_execution_cost,
                 loaded_accounts_data_size_cost,
                 allocated_accounts_data_size: 0,
+                block_tx_bytes: 0,
             };
             let expected_cost = vote_program_cost.sum();
 

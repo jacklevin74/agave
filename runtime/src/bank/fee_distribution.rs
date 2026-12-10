@@ -5,6 +5,7 @@ use {
         inflation_rewards::{MAX_BPS, MAX_BPS_U128},
         reward_info::RewardInfo,
     },
+    agave_feature_set::reward_full_priority_fee,
     agave_reserved_account_keys::ReservedAccountKeys,
     log::debug,
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
@@ -87,7 +88,16 @@ impl Bank {
     // earning transaction fees are fairly distributed by stake. And missing the opportunity
     // (not producing a block as a leader) earns nothing. So, being online is incentivized as a
     // form of transaction fees as well.
+    //
+    // X1: while `reward_full_priority_fee` is INACTIVE (both X1 chains), X1 keeps Solana's
+    // LEGACY fee distribution: `FeeRateGovernor::burn` over the TOTAL transaction fee
+    // (base + priority), the unburned half deposited to the leader. See
+    // `distribute_transaction_fees`.
     pub(super) fn distribute_transaction_fee_details(&self) {
+        if !self.feature_set.is_active(&reward_full_priority_fee::id()) {
+            self.distribute_transaction_fees();
+            return;
+        }
         let fee_details = self.collector_fee_details.read().unwrap();
 
         let FeeDistribution { deposit, burn } =
@@ -97,22 +107,60 @@ impl Bank {
         self.capitalization.fetch_sub(total_burn, Relaxed);
     }
 
+    // Legacy fee distribution path used when reward_full_priority_fee is inactive (X1).
+    // Uses the accumulated total fee and fee_rate_governor.burn() for the deposit/burn split,
+    // depositing the unburned part to the leader.
+    //
+    // 4.5 port: X1 v4.1 accumulated a separate `collector_fees: AtomicU64`; here the total is
+    // read from `collector_fee_details`, which accumulates the same per-transaction
+    // `FeeDetails` (`total_transaction_fee()` = base + priority), so the amount is identical
+    // and no extra bank field is needed.
+    fn distribute_transaction_fees(&self) {
+        let collector_fees = self
+            .collector_fee_details
+            .read()
+            .unwrap()
+            .total_transaction_fee();
+        if collector_fees != 0 {
+            let FeeDistribution { deposit, burn } =
+                self.calculate_reward_and_burn_fees(collector_fees);
+            let leader_id = self.leader.id;
+            let burn =
+                burn.saturating_add(self.try_deposit_and_report(&leader_id, deposit, || {
+                    self.deposit_fees(&leader_id, deposit)
+                }));
+            self.capitalization.fetch_sub(burn, Relaxed);
+        }
+    }
+
     pub fn calculate_reward_for_transaction(
         &self,
         transaction: &impl TransactionWithMeta,
         transaction_configuration: &TransactionConfiguration,
     ) -> u64 {
-        let fee_details = solana_fee::calculate_fee_details(
+        let fee_details = solana_fee::calculate_fee_details_with_compute_unit_limit(
             transaction,
             self.fee_structure().lamports_per_signature,
             transaction_configuration.priority_fee_lamports,
+            Some(transaction_configuration.compute_unit_limit),
             self.fee_features(),
         );
         let FeeDistribution {
             deposit: reward,
             burn: _,
-        } = self.calculate_reward_and_burn_fee_details(&CollectorFeeDetails::from(fee_details));
+        } = if self.feature_set.is_active(&reward_full_priority_fee::id()) {
+            self.calculate_reward_and_burn_fee_details(&CollectorFeeDetails::from(fee_details))
+        } else {
+            let fee = fee_details.total_fee();
+            self.calculate_reward_and_burn_fees(fee)
+        };
         reward
+    }
+
+    fn calculate_reward_and_burn_fees(&self, fee: u64) -> FeeDistribution {
+        // `FeeRateGovernor::burn` returns `(unburned, burned)`.
+        let (deposit, burn) = self.fee_rate_governor.burn(fee);
+        FeeDistribution { deposit, burn }
     }
 
     pub fn calculate_reward_and_burn_fee_details(
@@ -382,6 +430,23 @@ pub mod tests {
         std::sync::{Arc, RwLock},
         test_case::test_case,
     };
+
+    #[test]
+    fn test_calculate_reward_and_burn_fees_tuple_order() {
+        let genesis = create_genesis_config(0);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        // Odd fee so the burned and unburned halves differ by one lamport;
+        // a swapped destructure of `FeeRateGovernor::burn` would fail this.
+        let fee = 1_001;
+        let expected_burn = fee * u64::from(bank.fee_rate_governor.burn_percent) / 100;
+        let expected_deposit = fee - expected_burn;
+        assert_ne!(expected_burn, expected_deposit);
+
+        let FeeDistribution { deposit, burn } = bank.calculate_reward_and_burn_fees(fee);
+        assert_eq!(burn, expected_burn);
+        assert_eq!(deposit, expected_deposit);
+        assert_eq!(deposit + burn, fee);
+    }
 
     #[test]
     fn test_deposit_or_burn_zero_fee() {

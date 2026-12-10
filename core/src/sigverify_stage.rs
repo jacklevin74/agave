@@ -59,6 +59,14 @@ struct ServicerState {
     stats: SigVerifierStats,
 }
 
+/// Unexpected AWS-LC failures since start-up (`x1_mldsa_verify`), for the
+/// stage datapoint: cumulative, not reset, so operators see every failure
+/// although the log line is rate-limited. Metrics only; the failures
+/// themselves are rejected verifications.
+fn mldsa_unexpected_failures_total() -> i64 {
+    i64::try_from(x1_mldsa_verify::unexpected_failure_count()).unwrap_or(i64::MAX)
+}
+
 impl SigVerifierStats {
     const REPORT_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -124,6 +132,11 @@ impl SigVerifierStats {
             (
                 "eviction_drops",
                 self.eviction_drops.swap(0, Ordering::Relaxed) as i64,
+                i64
+            ),
+            (
+                "mldsa_unexpected_failures_total",
+                mldsa_unexpected_failures_total(),
                 i64
             ),
         );
@@ -253,7 +266,24 @@ mod tests {
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::versioned::VersionedTransaction,
+        test_case::test_case,
     };
+
+    /// The datapoint field reads the AWS-LC counter (cumulative, never reset
+    /// by reporting).
+    #[test]
+    fn test_mldsa_unexpected_failures_total() {
+        let before = mldsa_unexpected_failures_total();
+        assert!(before >= 0);
+        assert_eq!(
+            u64::try_from(before).unwrap(),
+            x1_mldsa_verify::unexpected_failure_count()
+        );
+        let mut stats = SigVerifierStats::default();
+        stats.total_batches.store(1, Ordering::Relaxed);
+        stats.maybe_report_and_reset("test-sigverify-stage");
+        assert_eq!(mldsa_unexpected_failures_total(), before);
+    }
 
     fn test_tx_v1() -> VersionedTransaction {
         let payer = Keypair::new();
@@ -399,5 +429,197 @@ mod tests {
 
         drop(packet_s);
         stage.join().unwrap();
+    }
+
+    /// Run one serialized transaction through a SigVerifyStage whose working
+    /// bank has the given v1 gates (and, if `mldsa`, the native ML-DSA account
+    /// gates); returns whether it was marked valid.
+    fn sigverify_stage_verdict_with_gates(
+        enable_tx_v1: bool,
+        enable_tx_v1_8k: bool,
+        enable_x1_tx_v1_fees: bool,
+        mldsa: bool,
+        tx: Vec<u8>,
+    ) -> bool {
+        let genesis_config = create_genesis_config(1).genesis_config;
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        for (enabled, id) in [
+            (enable_tx_v1, agave_feature_set::enable_tx_v1::id()),
+            (enable_tx_v1_8k, agave_feature_set::enable_tx_v1_8k::id()),
+            (
+                enable_x1_tx_v1_fees,
+                agave_feature_set::enable_x1_tx_v1_fees::id(),
+            ),
+            (mldsa, agave_feature_set::enable_mldsa_accounts::id()),
+            (mldsa, agave_feature_set::enable_mldsa_87::id()),
+        ] {
+            if enabled {
+                bank.activate_feature(&id);
+            } else {
+                bank.deactivate_feature(&id);
+            }
+        }
+        let (_bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
+        let (packet_s, packet_r) = agave_wake_channel::bounded(1024);
+        let (verified_s, verified_r) = banking_channels::channel_for_test();
+        let (forward_stage_s, _forward_stage_r) = bounded(1024);
+        let stage = SigVerifyStage::new(
+            packet_r,
+            verified_s,
+            forward_stage_s,
+            NonZeroUsize::new(1).unwrap(),
+            false,
+            sharable_banks,
+            None,
+        );
+
+        let mut bytes_batch = BytesPacketBatch::with_capacity(1);
+        bytes_batch.push(BytesPacket::from_bytes(None, tx));
+        packet_s.send(PacketBatch::from(bytes_batch)).unwrap();
+        // Batches without a valid packet are not forwarded; the sentinel
+        // proves that the preceding packet was processed.
+        let sentinel_batch = to_packet_batches(&[test_tx()], 1).pop().unwrap();
+        let sentinel_bytes = sentinel_batch.first().unwrap().data(..).unwrap().to_vec();
+        packet_s.send(sentinel_batch).unwrap();
+
+        let verified_batch = verified_r.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(verified_batch.len(), 1);
+        let packet = verified_batch.first().unwrap();
+        let valid = if packet.data(..).unwrap() == sentinel_bytes {
+            false
+        } else {
+            assert!(!packet.meta().discard());
+            let verified_batch = verified_r.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(
+                verified_batch.first().unwrap().data(..).unwrap(),
+                sentinel_bytes
+            );
+            true
+        };
+
+        drop(packet_s);
+        stage.join().unwrap();
+        valid
+    }
+
+    fn sigverify_stage_verdict(enable_tx_v1: bool, enable_tx_v1_8k: bool, tx: Vec<u8>) -> bool {
+        sigverify_stage_verdict_with_gates(enable_tx_v1, enable_tx_v1_8k, true, false, tx)
+    }
+
+    #[test_case(false, false; "tx_v1_disabled")]
+    #[test_case(true, true; "tx_v1_enabled")]
+    fn test_sigverify_stage_tx_v1_feature_gate(enable_tx_v1: bool, expected_valid: bool) {
+        assert_eq!(
+            sigverify_stage_verdict(
+                enable_tx_v1,
+                false,
+                wincode::serialize(&test_tx_v1()).unwrap()
+            ),
+            expected_valid
+        );
+    }
+
+    /// X1: with `enable_tx_v1` active but `enable_x1_tx_v1_fees` not (yet),
+    /// sigverify discards v1 packets (`FeatureSnapshot::accepts_tx_v1`).
+    #[test_case(true, false, false; "enable_tx_v1_only")]
+    #[test_case(true, true, true; "both_on")]
+    #[test_case(false, true, false; "x1_tx_v1_fees_only")]
+    fn test_sigverify_stage_tx_v1_needs_fee_gate(
+        enable_tx_v1: bool,
+        enable_x1_tx_v1_fees: bool,
+        expected_valid: bool,
+    ) {
+        assert_eq!(
+            sigverify_stage_verdict_with_gates(
+                enable_tx_v1,
+                false,
+                enable_x1_tx_v1_fees,
+                false,
+                wincode::serialize(&test_tx_v1()).unwrap()
+            ),
+            expected_valid
+        );
+    }
+
+    /// A signed v1 transaction of exactly `size` serialized bytes.
+    fn test_tx_v1_of_size(size: usize) -> Vec<u8> {
+        let payer = Keypair::new();
+        let program_id = Pubkey::new_unique();
+        let build = |data_len: usize| {
+            let ix = solana_instruction::Instruction::new_with_bytes(
+                program_id,
+                &vec![3u8; data_len],
+                vec![],
+            );
+            let message = v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &[ix],
+                Hash::new_unique(),
+                v1::TransactionConfig::empty(),
+            )
+            .unwrap();
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+            wincode::serialize(&tx).unwrap()
+        };
+        let overhead = build(512).len() - 512;
+        let tx = build(size - overhead);
+        assert_eq!(tx.len(), size);
+        tx
+    }
+
+    // (enable_tx_v1, enable_tx_v1_8k, size, expected_valid)
+    #[test_case(true, false, 4096, true; "gate_off_4096")]
+    #[test_case(true, false, 4097, false; "gate_off_4097")]
+    #[test_case(true, false, 8192, false; "gate_off_8192")]
+    #[test_case(true, true, 4097, true; "gate_on_4097")]
+    #[test_case(true, true, 8192, true; "gate_on_8192")]
+    #[test_case(true, true, 8193, false; "gate_on_8193")]
+    #[test_case(false, true, 8192, false; "tx_v1_disabled_8192")]
+    fn test_sigverify_stage_tx_v1_8k_feature_gate(
+        enable_tx_v1: bool,
+        enable_tx_v1_8k: bool,
+        size: usize,
+        expected_valid: bool,
+    ) {
+        assert_eq!(
+            sigverify_stage_verdict(enable_tx_v1, enable_tx_v1_8k, test_tx_v1_of_size(size)),
+            expected_valid
+        );
+    }
+
+    /// X1 native ML-DSA accounts: the stage reads the gates from the working
+    /// bank; an ML-DSA-87 transfer (7,487 bytes) also needs `enable_tx_v1_8k`.
+    // (mldsa gates, enable_tx_v1_8k, parameter set, expected_valid)
+    #[test_case(true, false, 44, true; "mldsa_44_on")]
+    #[test_case(false, false, 44, false; "mldsa_44_off")]
+    #[test_case(true, true, 87, true; "mldsa_87_on_8k")]
+    #[test_case(true, false, 87, false; "mldsa_87_on_no_8k")]
+    #[test_case(false, true, 87, false; "mldsa_87_off")]
+    fn test_sigverify_stage_mldsa_signer(
+        mldsa: bool,
+        enable_tx_v1_8k: bool,
+        parameter_set: u8,
+        expected_valid: bool,
+    ) {
+        let key = x1_mldsa_account::builder::MlDsaAccountKeypair::from_seed_with_parameter_set(
+            parameter_set,
+            &[4u8; 32],
+        )
+        .unwrap();
+        let tx =
+            x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 1, Hash::default())
+                .unwrap();
+        assert_eq!(
+            sigverify_stage_verdict_with_gates(
+                true,
+                enable_tx_v1_8k,
+                true,
+                mldsa,
+                wincode::serialize(&tx).unwrap()
+            ),
+            expected_valid
+        );
     }
 }

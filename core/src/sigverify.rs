@@ -200,9 +200,11 @@ impl SigVerifyWorkerPool {
             }
         }
 
+        let features = sigverify_features(&working_bank);
         let (_, verify_time_us) = measure_us!(sigverify::ed25519_verify_serial(
             &mut batch,
             reject_non_vote,
+            features,
         ));
         let num_valid_packets = sigverify::count_valid_packets(std::iter::once(&batch));
         state
@@ -262,6 +264,21 @@ impl SigVerifyWorkerPool {
     }
 }
 
+/// X1: the feature gates sigverify enforces, read from `bank` (the working
+/// bank at packet arrival): v1 acceptance and size limit, native ML-DSA
+/// signers.
+fn sigverify_features(bank: &Bank) -> sigverify::SigverifyFeatures {
+    let snapshot = bank.feature_set.snapshot();
+    let mldsa = bank.mldsa_account_features();
+    sigverify::SigverifyFeatures {
+        // X1: v1 needs `enable_tx_v1` and `enable_x1_tx_v1_fees`.
+        enable_tx_v1: snapshot.accepts_tx_v1(),
+        enable_tx_v1_8k: snapshot.enable_tx_v1_8k,
+        enable_mldsa_accounts: mldsa.enable_mldsa_accounts,
+        enable_mldsa_87: mldsa.enable_mldsa_87,
+    }
+}
+
 /// Apply the scheduler-published priority floor to a single batch in place.
 ///
 /// Below-floor packets are marked `discard`. Returns `(dropped, all_below)`,
@@ -295,4 +312,74 @@ fn apply_priority_floor_to_batch(
         }
     }
     (dropped, !any_kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, solana_runtime::genesis_utils::create_genesis_config, test_case::test_case};
+
+    /// The v1 size limit sigverify derives from `SigverifyFeatures` matches
+    /// the feature-set's `max_transaction_size` (perf cannot depend on the
+    /// feature-set crate, so it keeps its own copy of the 8192 constant).
+    #[test_case(false, false; "v1_off")]
+    #[test_case(false, true; "v1_off_8k_on")]
+    #[test_case(true, false; "v1_4k")]
+    #[test_case(true, true; "v1_8k")]
+    fn test_sigverify_features_max_v1_size(enable_tx_v1: bool, enable_tx_v1_8k: bool) {
+        let features = sigverify::SigverifyFeatures {
+            enable_tx_v1,
+            enable_tx_v1_8k,
+            enable_mldsa_accounts: false,
+            enable_mldsa_87: false,
+        };
+        assert_eq!(
+            features.max_v1_transaction_size(),
+            enable_tx_v1.then(|| agave_feature_set::max_transaction_size(true, enable_tx_v1_8k)),
+        );
+        assert_eq!(
+            sigverify::TX_V1_8K_MAX_TRANSACTION_SIZE,
+            agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+        );
+        assert_eq!(
+            solana_message::v1::MAX_TRANSACTION_SIZE,
+            agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE
+        );
+    }
+
+    /// `sigverify_features` reads every gate from the bank.
+    #[test]
+    fn test_sigverify_features_from_bank() {
+        let ids = [
+            agave_feature_set::enable_tx_v1::id(),
+            agave_feature_set::enable_tx_v1_8k::id(),
+            agave_feature_set::enable_x1_tx_v1_fees::id(),
+            agave_feature_set::enable_mldsa_accounts::id(),
+            agave_feature_set::enable_mldsa_87::id(),
+        ];
+        let mut bank = Bank::new_for_tests(&create_genesis_config(1).genesis_config);
+        for id in &ids {
+            bank.deactivate_feature(id);
+        }
+        assert_eq!(
+            sigverify_features(&bank),
+            sigverify::SigverifyFeatures::default()
+        );
+        // enable_tx_v1 alone does not accept v1 on X1.
+        bank.activate_feature(&agave_feature_set::enable_tx_v1::id());
+        assert!(!sigverify_features(&bank).enable_tx_v1);
+        bank.activate_feature(&agave_feature_set::enable_x1_tx_v1_fees::id());
+        assert!(sigverify_features(&bank).enable_tx_v1);
+        for id in &ids {
+            bank.activate_feature(id);
+        }
+        assert_eq!(
+            sigverify_features(&bank),
+            sigverify::SigverifyFeatures {
+                enable_tx_v1: true,
+                enable_tx_v1_8k: true,
+                enable_mldsa_accounts: true,
+                enable_mldsa_87: true,
+            }
+        );
+    }
 }

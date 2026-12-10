@@ -353,6 +353,17 @@ pub struct CompletedDataSetInfo {
     pub indices: Range<u32>,
 }
 
+/// X1: a slot's block components, their completed ranges, whether the slot
+/// is full, and its ML-DSA slot signature (range, record payload) if the slot
+/// ends with one
+/// ([`Blockstore::get_slot_component_views_with_shred_info_and_slot_signature`]).
+pub type SlotComponentsWithSlotSignature = (
+    Vec<ParsedBlockComponent>,
+    Vec<Range<u32>>,
+    bool,
+    Option<(Range<u32>, Vec<u8>)>,
+);
+
 pub struct BlockstoreSignals {
     pub blockstore: Blockstore,
     pub ledger_signal_receiver: Receiver<bool>,
@@ -1202,6 +1213,19 @@ impl Blockstore {
 
         let dmr: Hash = wincode::deserialize(&double_merkle_meta_bytes[0..HASH_BYTES])?;
         Ok(Some(dmr))
+    }
+
+    /// X1: the parent (slot, block id) the double-merkle block id of `slot`
+    /// (original location) is built on: the block header's parent, or the
+    /// `UpdateParent` target under fast leader handover. Used by replay's
+    /// ML-DSA slot signature check for Alpenglow blocks
+    /// (`shred::mldsa_slot_root::entry_block_id`).
+    pub fn get_double_merkle_parent(&self, slot: Slot) -> Result<Option<(Slot, Hash)>> {
+        Ok(self
+            .get_parent_info_from_tracker_or_db(slot, BlockLocation::Original, None)?
+            .and_then(|(parent_slot, parent_block_id)| {
+                parent_slot.map(|parent_slot| (parent_slot, parent_block_id))
+            }))
     }
 
     /// Returns the parent metadata carried by SlotMeta for the specified slot and location.
@@ -5104,11 +5128,15 @@ impl Blockstore {
         start_index: u64,
         allow_dead_slots: bool,
     ) -> Result<(Vec<BlockComponent>, Vec<Range<u32>>, bool)> {
-        let Some((completed_ranges, slot_meta, _)) =
+        let Some((mut completed_ranges, slot_meta, _)) =
             self.get_slot_data_with_shred_info_common(slot, start_index, allow_dead_slots)?
         else {
             return Ok((vec![], vec![], false));
         };
+        // X1: skip a trailing ML-DSA slot signature range.
+        if slot_meta.is_full() {
+            self.take_slot_signature_range(slot, &mut completed_ranges, &slot_meta)?;
+        }
 
         let components =
             self.get_slot_components_in_block(slot, &completed_ranges, Some(&slot_meta))?;
@@ -5122,16 +5150,87 @@ impl Blockstore {
         start_index: u64,
         allow_dead_slots: bool,
     ) -> Result<(Vec<ParsedBlockComponent>, Vec<Range<u32>>, bool)> {
-        let Some((completed_ranges, slot_meta, _)) =
+        // X1: readers (RPC, ledger-tool, purge) skip a trailing ML-DSA slot
+        // signature range; replay decides with the gate.
+        self.get_slot_component_views_with_shred_info_and_slot_signature(
+            slot,
+            start_index,
+            allow_dead_slots,
+            true,
+        )
+        .map(|(components, ranges, slot_full, _)| (components, ranges, slot_full))
+    }
+
+    /// X1: [`Self::get_slot_component_views_with_shred_info`] for replay. If
+    /// `accept_slot_signature` (`enable_mldsa_slot_signatures` active), the
+    /// slot is full and its final completed range (the one that ends at
+    /// `last_index + 1`) holds an ML-DSA slot signature payload
+    /// (`shred::mldsa_slot_root`), that range is not parsed as a block
+    /// component: it is left out of the returned components and ranges and
+    /// returned separately as (range, payload). Otherwise every range is
+    /// parsed as a component, exactly as before (a slot signature payload
+    /// then fails to parse: its first 8 bytes read as a block marker of an
+    /// unknown version).
+    pub fn get_slot_component_views_with_shred_info_and_slot_signature(
+        &self,
+        slot: Slot,
+        start_index: u64,
+        allow_dead_slots: bool,
+        accept_slot_signature: bool,
+    ) -> Result<SlotComponentsWithSlotSignature> {
+        let Some((mut completed_ranges, slot_meta, _)) =
             self.get_slot_data_with_shred_info_common(slot, start_index, allow_dead_slots)?
         else {
-            return Ok((vec![], vec![], false));
+            return Ok((vec![], vec![], false, None));
+        };
+        let slot_signature = if accept_slot_signature && slot_meta.is_full() {
+            self.take_slot_signature_range(slot, &mut completed_ranges, &slot_meta)?
+        } else {
+            None
         };
 
         let components =
             self.get_slot_component_views_in_block(slot, &completed_ranges, Some(&slot_meta))?;
         debug_assert_eq!(completed_ranges.len(), components.len());
-        Ok((components, completed_ranges, slot_meta.is_full()))
+        Ok((
+            components,
+            completed_ranges,
+            slot_meta.is_full(),
+            slot_signature,
+        ))
+    }
+
+    /// X1: if the last of `completed_ranges` is the slot's final data range
+    /// and holds an ML-DSA slot signature payload, remove it from
+    /// `completed_ranges` and return it with its payload.
+    fn take_slot_signature_range(
+        &self,
+        slot: Slot,
+        completed_ranges: &mut CompletedRanges,
+        slot_meta: &SlotMeta,
+    ) -> Result<Option<(Range<u32>, Vec<u8>)>> {
+        let Some(last) = completed_ranges
+            .last()
+            .filter(|last| slot_meta.last_index == Some(u64::from(last.end).saturating_sub(1)))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let payload = self
+            .get_slot_data_in_block(
+                slot,
+                std::slice::from_ref(&last),
+                Some(slot_meta),
+                |payload| Ok(vec![payload]),
+            )?
+            .pop();
+        match payload {
+            Some(payload) if shred::mldsa_slot_root::is_slot_signature_payload(&payload) => {
+                completed_ranges.pop();
+                Ok(Some((last, payload)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Gets accounts used in transactions in the slot range [starting_slot, ending_slot].
@@ -5371,6 +5470,10 @@ impl Blockstore {
         slot_meta: Option<&SlotMeta>,
     ) -> Result<Vec<Entry>> {
         self.get_slot_data_in_block(slot, completed_ranges, slot_meta, |payload| {
+            // X1: an ML-DSA slot signature range holds no entries.
+            if shred::mldsa_slot_root::is_slot_signature_payload(&payload) {
+                return Ok(vec![]);
+            }
             wincode::deserialize(&payload)
                 .map(|component| match component {
                     BlockComponent::BlockMarker(_) => vec![],
@@ -5395,6 +5498,10 @@ impl Blockstore {
         slot_meta: Option<&SlotMeta>,
     ) -> Result<Vec<EntryView<Bytes>>> {
         self.get_slot_data_in_block(slot, completed_ranges, slot_meta, |payload| {
+            // X1: an ML-DSA slot signature range holds no entries.
+            if shred::mldsa_slot_root::is_slot_signature_payload(&payload) {
+                return Ok(vec![]);
+            }
             let is_empty_entry_batch = BlockComponent::infer_is_empty_entry_batch(&payload);
 
             block_component_parser::parse(payload)

@@ -15,16 +15,23 @@ use {
         DEFAULT_MAX_CODE_SHREDS_PER_SLOT, DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     },
     solana_entry::block_component::{BlockComponent, VersionedBlockMarker, VersionedUpdateParent},
+    solana_gossip::cluster_info::{MlDsaSlotKey, MlDsaSlotSignerHandle},
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_ledger::{
         leader_schedule_cache::LeaderScheduleCache,
-        shred::{ProcessShredsStats, Shred, ShredType, Shredder, merkle_tree::MerkleTree},
+        shred::{
+            ProcessShredsStats, Shred, ShredType, Shredder,
+            merkle_tree::MerkleTree,
+            mldsa_slot_root::{SlotSignatureRecord, entry_block_id, select_slot_signing_key},
+        },
     },
+    solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
     std::{borrow::Cow, collections::VecDeque, sync::RwLock},
+    x1_mldsa_identity::SlotRootKind,
 };
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
@@ -64,6 +71,11 @@ pub struct StandardBroadcastRun {
     max_data_shreds_per_slot: u32,
     max_code_shreds_per_slot: u32,
     broadcast_blacklist: VecDeque<Slot>,
+    /// X1: ML-DSA slot signer (`enable_mldsa_slot_signatures`).
+    mldsa_slot_signer: MlDsaSlotSignerHandle,
+    /// X1: the key (short form) and vote account of the last signed slot;
+    /// the first signed slot and every key change are logged at info level.
+    mldsa_slot_signing_key: Option<(String, Pubkey)>,
 }
 
 #[derive(Debug)]
@@ -110,7 +122,138 @@ impl StandardBroadcastRun {
             max_data_shreds_per_slot: DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
             max_code_shreds_per_slot: DEFAULT_MAX_CODE_SHREDS_PER_SLOT,
             broadcast_blacklist: VecDeque::new(),
+            mldsa_slot_signer: MlDsaSlotSignerHandle::default(),
+            mldsa_slot_signing_key: None,
         }
+    }
+
+    /// X1: sign the slots this node leads with the ML-DSA key in `signer`
+    /// once `enable_mldsa_slot_signatures` is active.
+    pub(super) fn with_mldsa_slot_signer(mut self, signer: MlDsaSlotSignerHandle) -> Self {
+        self.mldsa_slot_signer = signer;
+        self
+    }
+
+    /// X1: the configured ML-DSA key anchored for `bank`'s slot (the same
+    /// anchor replay checks: the slot's parent bank state) and the vote
+    /// account it speaks for; `None` without a configured key.
+    fn select_mldsa_slot_signer(&self, bank: &Bank) -> Option<(MlDsaSlotKey, Pubkey)> {
+        let signer = self.mldsa_slot_signer.read().unwrap().clone()?;
+        let leader = *bank.leader_id();
+        let anchors = solana_ledger::blockstore_processor::leader_identity_anchors(bank, &leader);
+        let selected =
+            select_slot_signing_key(&signer.keys, &leader, &anchors, &signer.vote_account)
+                .map(|(key, vote_account)| (key.clone(), vote_account));
+        if selected.is_none() {
+            error!(
+                "slot {}: no configured ML-DSA identity key is anchored for {leader}; the slot \
+                 will be rejected (configure the anchored key, or the next key with \
+                 --mldsa-identity-next before rotating)",
+                bank.slot()
+            );
+        }
+        selected
+    }
+
+    /// X1: the slot's trailing ML-DSA slot signature FEC set
+    /// (`solana_ledger::shred::mldsa_slot_root`), shredded as the slot's last
+    /// FEC set after every entry FEC set. What it signs depends on the block:
+    /// a TowerBFT block signs the merkle root of its last entry FEC set
+    /// (`self.chained_merkle_root`); an Alpenglow block (double-merkle block
+    /// id) signs its entry block id, the double-merkle root over the entry
+    /// FEC set roots so far and the double-merkle parent
+    /// (`self.parent_for_double_merkle`, the `UpdateParent` target if any).
+    /// The trailing set's root then joins the double-merkle leaves, so the
+    /// block id covers the record too.
+    fn mldsa_slot_signature_shreds(
+        &mut self,
+        keypair: &Keypair,
+        key: &MlDsaSlotKey,
+        vote_account: Pubkey,
+        leader: Pubkey,
+        reference_tick: u8,
+        process_stats: &mut ProcessShredsStats,
+    ) -> std::result::Result<Vec<Shred>, BroadcastError> {
+        let double_merkle = self
+            .migration_status
+            .should_use_double_merkle_block_id(self.slot);
+        let (kind, root) = if double_merkle {
+            (
+                SlotRootKind::EntryBlockId,
+                entry_block_id(
+                    &self.double_merkle_leaves,
+                    self.parent_for_double_merkle.slot,
+                    &self.parent_for_double_merkle.block_id.to_hash(),
+                ),
+            )
+        } else {
+            (SlotRootKind::LastEntryFecSet, self.chained_merkle_root)
+        };
+        let sign_start = Instant::now();
+        let record =
+            SlotSignatureRecord::sign_with_kind(key, kind, leader, self.slot, root, vote_account);
+        let sign_us = sign_start.elapsed().as_micros();
+        let shreds: Vec<Shred> =
+            Shredder::new(self.slot, self.parent, reference_tick, self.shred_version)
+                .unwrap()
+                .make_shreds_from_data_slice(
+                    keypair,
+                    &record.encode(),
+                    true, // is_last_in_slot
+                    self.chained_merkle_root,
+                    self.next_shred_index,
+                    self.next_code_index,
+                    process_stats,
+                )
+                .map_err(|_| BroadcastError::TooManyShreds)?;
+        shreds.iter().for_each(|shred| {
+            process_stats.record_shred(shred);
+            let next_index = match shred.shred_type() {
+                ShredType::Code => &mut self.next_code_index,
+                ShredType::Data => &mut self.next_shred_index,
+            };
+            *next_index = (*next_index).max(shred.index() + 1);
+        });
+        let fec_set_roots: Vec<Hash> = shreds
+            .iter()
+            .unique_by(|shred| shred.fec_set_index())
+            .sorted_unstable_by_key(|shred| shred.fec_set_index())
+            .map(|shred| shred.merkle_root().expect("no more legacy shreds"))
+            .collect();
+        if double_merkle {
+            self.double_merkle_leaves
+                .extend(fec_set_roots.iter().copied());
+        }
+        if let Some(root) = fec_set_roots.last() {
+            self.chained_merkle_root = *root;
+        }
+        let message = format!(
+            "ML-DSA slot signature for slot {} by {}: {kind:?} root, key {}, vote account {}, {} \
+             shreds, signed in {sign_us} us",
+            self.slot,
+            leader,
+            key.short(),
+            vote_account,
+            shreds.len()
+        );
+        let signing_key = Some((key.short(), vote_account));
+        if self.mldsa_slot_signing_key == signing_key {
+            debug!("{message}");
+        } else {
+            let what = if self.mldsa_slot_signing_key.is_none() {
+                "first signed slot"
+            } else {
+                "signing key changed"
+            };
+            info!("{message} ({what}; further slots with this key at debug level)");
+            self.mldsa_slot_signing_key = signing_key;
+        }
+        if self.next_shred_index > self.max_data_shreds_per_slot
+            || self.next_code_index > self.max_code_shreds_per_slot
+        {
+            return Err(BroadcastError::TooManyShreds);
+        }
+        Ok(shreds)
     }
 
     fn is_broadcast_blacklisted(&self, slot: Slot) -> bool {
@@ -438,17 +581,49 @@ impl StandardBroadcastRun {
         };
 
         if let Some(component) = component {
+            // X1: with `enable_mldsa_slot_signatures` and an ML-DSA identity
+            // key, the slot ends with a signature FEC set after the final
+            // component, which is then not last-in-slot.
+            let mldsa_slot_signer = if is_last_in_slot
+                && solana_ledger::blockstore_processor::mldsa_slot_signatures_active(&bank)
+            {
+                self.select_mldsa_slot_signer(&bank)
+            } else {
+                None
+            };
             shreds.extend(
                 self.component_to_shreds(
                     keypair,
                     &component,
                     reference_tick as u8,
-                    is_last_in_slot,
+                    is_last_in_slot && mldsa_slot_signer.is_none(),
                     process_stats,
                 )
                 .unwrap(),
             );
             self.maybe_update_parent_from_component(&component);
+            if let Some((key, vote_account)) = mldsa_slot_signer {
+                match self.mldsa_slot_signature_shreds(
+                    keypair,
+                    &key,
+                    vote_account,
+                    *bank.leader_id(),
+                    reference_tick as u8,
+                    process_stats,
+                ) {
+                    Ok(signature_shreds) => shreds.extend(signature_shreds),
+                    // The final component is already shredded without the
+                    // last-in-slot flag: the slot cannot be finished any more
+                    // (upstream panics when the entries themselves do not
+                    // fit).
+                    Err(err) => error!(
+                        "slot {}: the ML-DSA slot signature FEC set does not fit in the slot \
+                         ({err:?}); the slot ends without a last-in-slot shred and will not be \
+                         completed",
+                        self.slot
+                    ),
+                }
+            }
         }
 
         // Insert the first data shred synchronously so that blockstore stores
@@ -1276,6 +1451,181 @@ mod test {
             )
             .unwrap();
         assert!(standard_broadcast_run.completed)
+    }
+
+    /// X1 `enable_mldsa_slot_signatures`: a leader with an ML-DSA identity
+    /// key ends the slot with the signature FEC set (after the final tick,
+    /// which is then not last-in-slot); without a key the slot ends as
+    /// before. TowerBFT: the record signs the last entry FEC set root and the
+    /// block id is the root of the trailing set. Alpenglow (double-merkle
+    /// block id): the record signs the entry block id (double-merkle root
+    /// over the entry FEC sets and the parent leaf), and the block id the
+    /// broadcast stage sends to votor (over every FEC set, the trailing one
+    /// included) is the one the blockstore builds from the shreds. In both
+    /// cases the root replay computes from the stored shreds verifies.
+    #[test_case(false, true; "tower_with_key")]
+    #[test_case(false, false; "tower_without_key")]
+    #[test_case(true, true; "alpenglow_with_key")]
+    #[test_case(true, false; "alpenglow_without_key")]
+    fn test_slot_finish_with_mldsa_slot_signature(alpenglow: bool, with_key: bool) {
+        use {
+            solana_gossip::cluster_info::MlDsaSlotSigner,
+            solana_ledger::{
+                blockstore_meta::BlockLocation,
+                shred::mldsa_slot_root::{check_slot_signature_with_kind, signed_slot_roots},
+            },
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, SlotRootKind},
+        };
+        let (
+            blockstore,
+            genesis_config,
+            cluster_info,
+            parent_bank,
+            leader_keypair,
+            socket,
+            bank_forks,
+        ) = setup(2);
+        let bank = new_child_bank(&parent_bank, 1);
+        let slot = bank.slot();
+        assert!(solana_ledger::blockstore_processor::mldsa_slot_signatures_active(&bank));
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[4; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        if with_key {
+            cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+                keys: vec![key.clone()],
+                vote_account: vote,
+            }));
+        }
+        let migration_status = if alpenglow {
+            MigrationStatus::post_migration_status()
+        } else {
+            MigrationStatus::default()
+        };
+        assert_eq!(
+            migration_status.should_use_double_merkle_block_id(slot),
+            alpenglow
+        );
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run = StandardBroadcastRun::new(
+            0,
+            Arc::new(migration_status),
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+        )
+        .with_mldsa_slot_signer(cluster_info.mldsa_slot_signer());
+        if alpenglow {
+            run.test_process_receive_results(
+                &leader_keypair,
+                &cluster_info,
+                &socket,
+                &blockstore,
+                ReceiveResults {
+                    item: BroadcastItem::SlotStart,
+                    bank: bank.clone(),
+                    last_tick_height: bank.tick_height(),
+                },
+                &bank_forks,
+            )
+            .unwrap();
+        }
+        let ticks = create_ticks(genesis_config.ticks_per_slot, 0, genesis_config.hash());
+        run.test_process_receive_results(
+            &leader_keypair,
+            &cluster_info,
+            &socket,
+            &blockstore,
+            ReceiveResults {
+                item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
+                bank: bank.clone(),
+                last_tick_height: bank.tick_height() + ticks.len() as u64,
+            },
+            &bank_forks,
+        )
+        .unwrap();
+        assert!(run.completed);
+        assert!(blockstore.is_full(slot));
+        let (_, _, slot_full, signature) = blockstore
+            .get_slot_component_views_with_shred_info_and_slot_signature(slot, 0, false, true)
+            .unwrap();
+        assert!(slot_full);
+        let block_id = bank.block_id().unwrap().to_hash();
+        if alpenglow {
+            assert_eq!(
+                blockstore
+                    .get_double_merkle_root(slot, BlockLocation::Original)
+                    .unwrap(),
+                Some(block_id)
+            );
+        } else {
+            assert_eq!(
+                blockstore.get_last_shred_merkle_root(slot).unwrap(),
+                Some(block_id)
+            );
+        }
+        if !with_key {
+            assert_eq!(signature, None);
+            return;
+        }
+        let (_, signature) = signature.unwrap();
+        let roots = signed_slot_roots(
+            &blockstore.get_data_shreds_for_slot(slot, 0).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(roots.slot, slot);
+        let (kind, parent) = if alpenglow {
+            (
+                SlotRootKind::EntryBlockId,
+                blockstore.get_double_merkle_parent(slot).unwrap(),
+            )
+        } else {
+            (SlotRootKind::LastEntryFecSet, None)
+        };
+        assert_eq!(parent.is_some(), alpenglow);
+        let root = roots.root(kind, parent).unwrap();
+        let leader = *bank.leader_id();
+        let anchors = vec![(
+            vote,
+            87,
+            x1_mldsa_program::identity_anchor::commitment(87, key.public_key(), &leader, &vote),
+        )];
+        assert_eq!(
+            check_slot_signature_with_kind(
+                Some(&signature),
+                kind,
+                slot,
+                &leader,
+                Some(&root),
+                &anchors
+            ),
+            Ok(())
+        );
+        // The other kind's root does not verify.
+        let other = if alpenglow {
+            SlotRootKind::LastEntryFecSet
+        } else {
+            SlotRootKind::EntryBlockId
+        };
+        let other_root = roots
+            .root(
+                other,
+                Some((
+                    parent_bank.slot(),
+                    parent_bank.block_id().unwrap().to_hash(),
+                )),
+            )
+            .unwrap();
+        assert!(
+            check_slot_signature_with_kind(
+                Some(&signature),
+                kind,
+                slot,
+                &leader,
+                Some(&other_root),
+                &anchors
+            )
+            .is_err()
+        );
     }
 
     #[test]

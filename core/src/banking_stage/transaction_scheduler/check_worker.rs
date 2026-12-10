@@ -632,10 +632,13 @@ pub(crate) mod external {
                 return;
             };
 
-            let fee_details = solana_fee::calculate_fee_details(
+            // X1: priced as `check_transactions` charges it (the v1 fee
+            // rules use the configured compute-unit limit).
+            let fee_details = solana_fee::calculate_fee_details_with_compute_unit_limit(
                 transaction,
                 working_bank.fee_structure().lamports_per_signature,
                 configuration.priority_fee_lamports,
+                Some(configuration.compute_unit_limit),
                 working_bank.fee_features(),
             );
             response.transaction_fee = fee_details.transaction_fee();
@@ -1195,7 +1198,11 @@ pub(crate) mod external {
                 responses[0].transaction_fee,
                 2 * test_frame.bank.fee_structure().lamports_per_signature
             );
-            assert!(responses[0].prioritization_fee > 0);
+            // X1 fee model: a fee-less bank (lamports_per_signature 0, as
+            // here) charges nothing, the prioritization fee included
+            // (`solana_fee::calculate_fee_details`).
+            assert_eq!(test_frame.bank.fee_structure().lamports_per_signature, 0);
+            assert_eq!(responses[0].prioritization_fee, 0);
             assert!(responses[0].estimated_cost_units > 0);
             assert_eq!(
                 responses[0].allocated_accounts_data_size,
