@@ -2022,11 +2022,18 @@ mod tests {
             .cloned()
             .unwrap();
 
-        // the previous txn is 0 priority, so this evicts it, even with 0 priority
-        let transaction = transfer(
-            &mint_keypair,
-            &Pubkey::new_unique(),
-            1,
+        // X1 fee model: the base fee is compute units x 10, so the nonce
+        // transaction (more compute units) outranks a plain transfer at 0
+        // compute-unit price; a transfer with a compute-unit price evicts it.
+        let transaction = Transaction::new(
+            &[&mint_keypair],
+            Message::new(
+                &[
+                    ComputeBudgetInstruction::set_compute_unit_price(1_000_000),
+                    system_instruction::transfer(&mint_keypair.pubkey(), &Pubkey::new_unique(), 1),
+                ],
+                Some(&mint_keypair.pubkey()),
+            ),
             bank_forks.read().unwrap().root_bank().last_blockhash(),
         );
 

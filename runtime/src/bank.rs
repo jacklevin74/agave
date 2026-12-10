@@ -3576,8 +3576,11 @@ impl Bank {
     }
 
     /// Convert Agave's active feature set into the fee crate's narrowed feature view.
+    ///
+    /// X1: the fee crate needs the X1 fee gates (vote fee exemption validation, minimum base
+    /// fee, ...), so this is `FeeFeatures::from(&FeatureSet)` again (upstream 4.5 emptied it).
     pub fn fee_features(&self) -> FeeFeatures {
-        FeeFeatures {}
+        FeeFeatures::from(self.feature_set.as_ref())
     }
 
     pub fn get_lamports_per_signature_for_blockhash(&self, hash: &Hash) -> Option<u64> {

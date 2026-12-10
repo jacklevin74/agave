@@ -8539,8 +8539,31 @@ dependencies = [
 name = "solana-fee"
 version = "4.5.0"
 dependencies = [
+ "agave-feature-set",
+ "agave-logger",
+ "agave-reserved-account-keys",
+ "log",
+ "solana-borsh",
+ "solana-builtins-default-costs",
+ "solana-compute-budget",
+ "solana-compute-budget-instruction",
+ "solana-compute-budget-interface",
  "solana-fee-structure",
+ "solana-hash",
+ "solana-instruction 4.0.0",
+ "solana-keypair",
+ "solana-message",
+ "solana-native-token",
+ "solana-packet",
+ "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
+ "solana-signer",
  "solana-svm-transaction",
+ "solana-system-interface",
+ "solana-vote-interface",
+ "spl-memo-interface",
+ "test-case",
+ "wincode",
 ]
 
 [[package]]
