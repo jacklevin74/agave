@@ -10446,6 +10446,7 @@ dependencies = [
  "tikv-jemallocator",
  "wincode",
  "x1-mldsa-account",
+ "x1-mldsa-identity",
  "x1-mldsa-program",
 ]
 
@@ -11855,6 +11856,7 @@ dependencies = [
  "solana-vote-program",
  "test-case",
  "wincode",
+ "x1-mldsa-program",
 ]
 
 [[package]]
