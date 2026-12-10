@@ -17,6 +17,7 @@ mldsa-tests/
   stop-validator.sh     stops it (only the validator it started)
   feature-report.sh     hand-run on-chain feature report against it (FEATURE-REPORT.md)
   two-node-report.sh    live two-node cluster report (FEATURE-REPORT.md section 4)
+  three-node-report.sh  live three-node cluster report (two-node-report.sh --nodes 3; section 5)
   lib/common.sh         every setting (env overridable), gate and program ids
   localnet-tool/        precompile / syscall / register / hybrid driver (Rust)
   py/capture.py         getTransaction json/jsonParsed/base64 + account infos
@@ -35,7 +36,8 @@ The native-account driver lives with its crate:
 For a long-running local validator with every X1 gate active and a hand-run
 report of every ported feature against it (PASS / FAIL / SKIP table), see
 [FEATURE-REPORT.md](FEATURE-REPORT.md); for a live two-node cluster report
-(`two-node-report.sh`), see its section 4.
+(`two-node-report.sh`) and three-node cluster report (`three-node-report.sh`), see its
+sections 4 and 5.
 
 ## Prerequisites
 

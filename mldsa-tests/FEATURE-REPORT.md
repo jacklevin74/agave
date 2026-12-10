@@ -112,3 +112,29 @@ default, `X1_TWO_NODE_TICK_US`).
 | K2 | SKIP: a block signed with the old key after the switch cannot be produced live (a leader signs only with a key anchored for the slot); covered by U1 |
 | U1 | supporting, not live: the solana-ledger replay unit tests `*mldsa_slot_signature*` (missing, other key, bad signature, wrong parent, ...) |
 
+## 5. Three-node cluster report
+
+`mldsa-tests/three-node-report.sh` (= `two-node-report.sh --nodes 3`) runs the existing local-cluster
+test `test_mldsa_slot_signatures_three_nodes`, which writes the same kind of rows (in addition to its
+own assertions, unchanged), and judges them with the same `py/two_node_report.py`:
+
+```bash
+mldsa-tests/three-node-report.sh            # ~2 min run (+ incremental builds, unit tests)
+```
+
+Report: `../reports/three-node-report-<YYYYmmdd-HHMMSS>.md`; exit 0 only if nothing FAILed; cluster
+ledgers under `../ledger-3node/<stamp>-cluster` (deleted on exit), raw output of the last 3 runs in
+`../ledger-3node/runs/`.
+
+Three validators, stake 40% / 40% / 20%, every feature active from genesis (Alpenglow, upstream
+slot-time reductions on: 200 ms slots). Node 0 runs `--mldsa-identity K1 --mldsa-identity-next K2`,
+node 1 `--mldsa-identity`, node 2 no ML-DSA key. The rows: G1, C1 (all three lead rooted slots before
+any anchor), A2 (anchor set without the withdrawer refused), A1 (anchors: nodes 0 and 1 their own key,
+node 2 a key it does not have, mid-epoch), I1 (identity change of an anchored vote account needs the
+anchored key), C2 (all three vote accounts advance), R1 / R2 (node 0's and node 1's anchored blocks
+rooted with a verified slot signature on both peers), R3 (node 2's unsigned blocks before its anchor
+rooted on both peers), H1 (no validly signed block dead on any node), K1 (node 0's rotation K1 -> K2
+accepted by both peers), F1 / F2 (node 2's blocks after its anchor dead on both peers as missing a
+signature, none rooted, the first in the anchor's epoch; nodes 0 and 1 keep finalizing), K2 (SKIP, as
+above), L1 (replay log: only node 2's blocks after its anchor rejected, for a missing signature), U1.
+

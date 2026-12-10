@@ -6,16 +6,23 @@
 # anchored leader's blocks without a valid slot signature rejected by the
 # peer, and an anchor rotation K1 -> K2 with the one-block key switch.
 # Judged into one table (id | check | PASS/FAIL/SKIP | detail).
-# See mldsa-tests/FEATURE-REPORT.md ("Two-node cluster report").
+# With --nodes 3 (or three-node-report.sh) it runs the three-node test
+# test_mldsa_slot_signatures_three_nodes instead (40/40/20 stake; node 2
+# without an ML-DSA key, anchored to a key it does not have).
+# See mldsa-tests/FEATURE-REPORT.md (sections 4 and 5).
 #
-# Usage: mldsa-tests/two-node-report.sh [--out-dir DIR] [--no-build] [--no-unit]
+# Usage: mldsa-tests/two-node-report.sh [--nodes 2|3] [--out-dir DIR] [--no-build] [--no-unit]
+#   --nodes N      2 (default) or 3
 #   --out-dir DIR  where the report goes (default <repo>/../reports)
 #   --no-build     do not run cargo (use the test binaries already built)
 #   --no-unit      skip the supporting (non-live) ledger unit-test row
 # Environment:
-#   X1_TWO_NODE_LEDGERS  cluster ledgers root (default <repo>/../ledger-2node);
-#                        each run uses <root>/<stamp>, deleted on exit
-#   X1_TWO_NODE_TICK_US  PoH tick length in us (default 9375: 600 ms slots)
+#   X1_TWO_NODE_LEDGERS  cluster ledgers root (default <repo>/../ledger-2node,
+#                        with --nodes 3 <repo>/../ledger-3node); each run uses
+#                        <root>/<stamp>-cluster, deleted on exit
+#   X1_TWO_NODE_TICK_US  two nodes: PoH tick length in us (default 9375: 600 ms
+#                        slots); the three-node test keeps every feature on
+#                        (200 ms slots)
 #   X1_MLDSA_BUILD_ENV   optional file sourced before cargo (toolchain env)
 # Exit status: 0 only if no check FAILed (SKIPs allowed).
 #
@@ -29,19 +36,27 @@ set -uo pipefail
 OUT_DIR="$(cd "$REPO/.." && pwd)/reports"
 BUILD=1
 UNIT=1
+NODES=2
 while [ $# -gt 0 ]; do
   case $1 in
+    --nodes) NODES=$2; shift 2 ;;
     --out-dir) OUT_DIR=$2; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     --no-unit) UNIT=0; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "unknown argument $1"; exit 2 ;;
   esac
 done
-: "${X1_TWO_NODE_LEDGERS:=$(cd "$REPO/.." && pwd)/ledger-2node}"
+case $NODES in
+  2) NAME=two-node; TEST=test_mldsa_slot_signatures_two_nodes; ROWS_VAR=X1_TWO_NODE_REPORT
+     : "${X1_TWO_NODE_LEDGERS:=$(cd "$REPO/.." && pwd)/ledger-2node}" ;;
+  3) NAME=three-node; TEST=test_mldsa_slot_signatures_three_nodes; ROWS_VAR=X1_THREE_NODE_REPORT
+     : "${X1_TWO_NODE_LEDGERS:=$(cd "$REPO/.." && pwd)/ledger-3node}" ;;
+  *) echo "--nodes must be 2 or 3"; exit 2 ;;
+esac
 STAMP=$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT_DIR"
-REPORT="$OUT_DIR/two-node-report-$STAMP.md"
+REPORT="$OUT_DIR/$NAME-report-$STAMP.md"
 RUN_ROOT="$X1_TWO_NODE_LEDGERS/runs"
 S="$RUN_ROOT/$STAMP"       # raw output (test log, check rows); last 3 runs kept
 FARF="$X1_TWO_NODE_LEDGERS/$STAMP-cluster"   # cluster ledgers; deleted on exit
@@ -83,7 +98,7 @@ for l in sys.stdin:
     if m.get("reason")=="compiler-artifact" and m.get("executable"): print(m["executable"])' | tail -1 )
 }
 
-log "two-node report $STAMP; raw output in $S"
+log "$NAME report $STAMP; raw output in $S"
 log "building the local-cluster test (incremental) ..."
 LC_EXE=$(test_exe solana-local-cluster 'mldsa_slot_signatures-*' --test mldsa_slot_signatures)
 [ -x "$LC_EXE" ] || { log "cannot build/find the mldsa_slot_signatures test binary (see $S/build.log)"; exit 2; }
@@ -93,10 +108,10 @@ if [ "$UNIT" = 1 ]; then
   UNIT_EXE=$(test_exe solana-ledger 'solana_ledger-*' --lib)
 fi
 
-log "running the two-node cluster (ledgers in $FARF; ~6-10 min) ..."
+log "running the $NAME cluster test $TEST (ledgers in $FARF; ~3-10 min) ..."
 T0=$(date +%s)
-( cd "$REPO" && FARF_DIR="$FARF" X1_TWO_NODE_REPORT="$CHECKS" \
-    exec nice -n 10 "$LC_EXE" test_mldsa_slot_signatures_two_nodes --exact --nocapture \
+( cd "$REPO" && export "$ROWS_VAR=$CHECKS" && FARF_DIR="$FARF" \
+    exec nice -n 10 "$LC_EXE" "$TEST" --exact --nocapture \
     --test-threads=1 ) > "$S/test.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"; TEST_RC=$?; TEST_PID=
@@ -115,9 +130,9 @@ if [ "$UNIT" = 1 ]; then
 fi
 
 python3 "$MLDSA_TESTS_DIR/py/two_node_report.py" --dir "$S" --out "$REPORT" \
-  --meta "$(printf '{"stamp":"%s","test_rc":"%s","unit_rc":"%s","commit":"%s","tick_us":"%s"}' \
+  --meta "$(printf '{"stamp":"%s","test_rc":"%s","unit_rc":"%s","commit":"%s","tick_us":"%s","nodes":"%s"}' \
     "$STAMP" "$TEST_RC" "$UNIT_RC" "$(git -C "$REPO" rev-parse --short HEAD)" \
-    "${X1_TWO_NODE_TICK_US:-9375}")"
+    "${X1_TWO_NODE_TICK_US:-9375}" "$NODES")"
 RC=$?
 echo "report: $REPORT"
 exit $RC
