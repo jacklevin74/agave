@@ -15,7 +15,7 @@ use {
     agave_snapshots::{paths as snapshot_paths, snapshot_config::SnapshotConfig},
     agave_transaction_view::{
         resolved_transaction_view::ResolvedTransactionView, result::TransactionViewError,
-        transaction_view::SanitizedTransactionView,
+        transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
     },
     agave_votor_messages::wire::{WireBlockCertMessage, WireCertSignature},
     base64::{Engine, prelude::BASE64_STANDARD},
@@ -4225,6 +4225,14 @@ pub mod rpc_full {
                 commitment: preflight_commitment,
                 min_context_slot,
             })?;
+            // X1: checked even with `skipPreflight`, since TPU sigverify
+            // would drop such a transaction silently.
+            verify_transaction_size(
+                sanitized_transaction_view.version(),
+                sanitized_transaction_view.data().len(),
+                preflight_bank,
+            )?;
+            check_mldsa_accounts_gate(sanitized_transaction_view.signatures(), preflight_bank)?;
 
             let transaction = resolve_transaction_view(sanitized_transaction_view, preflight_bank)?;
             let blockhash = *transaction.recent_blockhash();
@@ -4248,8 +4256,11 @@ pub mod rpc_full {
             }
 
             if !skip_preflight {
-                let verification_error = (!verify_transaction_view_signatures(&transaction))
-                    .then_some(TransactionError::SignatureFailure);
+                let verification_error = (!verify_transaction_view_signatures(
+                    &transaction,
+                    preflight_bank.mldsa_account_features(),
+                ))
+                .then_some(TransactionError::SignatureFailure);
 
                 if verification_error.is_none() && !meta.config.skip_preflight_health_check {
                     match meta.health.check() {
@@ -4378,6 +4389,12 @@ pub mod rpc_full {
                 commitment,
                 min_context_slot,
             })?;
+            verify_transaction_size(
+                sanitized_transaction_view.version(),
+                sanitized_transaction_view.data().len(),
+                bank,
+            )?;
+            check_mldsa_accounts_gate(sanitized_transaction_view.signatures(), bank)?;
             let mut blockhash: Option<RpcBlockhash> = None;
             if replace_recent_blockhash {
                 if sig_verify {
@@ -4399,7 +4416,7 @@ pub mod rpc_full {
             let transaction = resolve_transaction_view(sanitized_transaction_view, bank)?;
 
             let verification_error = if sig_verify {
-                (!verify_transaction_view_signatures(&transaction))
+                (!verify_transaction_view_signatures(&transaction, bank.mldsa_account_features()))
                     .then_some(TransactionError::SignatureFailure)
             } else {
                 None
@@ -4673,6 +4690,7 @@ pub mod rpc_full {
                 .map_err(|_| Error::invalid_params("invalid transaction message"))?;
 
             let bank = &*meta.get_bank_with_config(config.unwrap_or_default())?;
+            verify_transaction_size(message_view.version(), message_view.data().len(), bank)?;
             let fee = bank.get_fee_for_message_view(&message_view);
             Ok(new_response(bank, fee))
         }
@@ -4724,8 +4742,12 @@ fn rpc_perf_sample_from_perf_sample(slot: u64, sample: PerfSample) -> RpcPerfSam
 // Base58 encoding is deprecated, not increased for v1 transactions
 const MAX_BASE58_SIZE: usize = 1683; // Golden, bump if PACKET_DATA_SIZE changes
 // Cap base64 based on the largest supported transaction version,
-// which is v1 (4096 bytes).
-const MAX_BASE64_SIZE: usize = 5464; // ceil(4096 / 3) * 4
+// which is v1: X1 8192 bytes with `enable_tx_v1_8k` (the bank's feature set,
+// checked by `verify_transaction_size` once the bank is known, decides
+// between 4096 and 8192).
+const MAX_BASE64_SIZE: usize = 10924; // ceil(8192 / 3) * 4
+// X1: the largest v1 payload any feature set accepts.
+const MAX_V1_RAW_SIZE: usize = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
 // Legacy/v0 transactions are still capped at PACKET_DATA_SIZE (1232 bytes).
 const MAX_BASE64_LEGACY_SIZE: usize = 1644; // ceil(1232 / 3) * 4
 
@@ -4759,7 +4781,7 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
                 .get(..2)
                 .is_some_and(|p| p >= V1_BASE64_PREFIX_LOWER_BOUND)
             {
-                (MAX_BASE64_SIZE, solana_message::v1::MAX_TRANSACTION_SIZE)
+                (MAX_BASE64_SIZE, MAX_V1_RAW_SIZE)
             } else {
                 (MAX_BASE64_LEGACY_SIZE, PACKET_DATA_SIZE)
             };
@@ -4786,6 +4808,34 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
     }
 
     Ok(wire_output)
+}
+
+/// X1: reject a decoded transaction or message that is larger than `bank`'s
+/// feature set allows: v1 payloads over 4096 bytes need `enable_tx_v1_8k`
+/// (`decode_wire` admits up to 8192 before the bank is known). Legacy / v0
+/// keep `PACKET_DATA_SIZE` (already enforced by `decode_wire` and
+/// sanitization).
+fn verify_transaction_size(version: TransactionVersion, size: usize, bank: &Bank) -> Result<()> {
+    let max_size = agave_feature_set::max_transaction_size(
+        matches!(version, TransactionVersion::V1),
+        bank.feature_set.snapshot().enable_tx_v1_8k,
+    );
+    if size > max_size {
+        return Err(Error::invalid_params(format!(
+            "decoded data too large: {size} bytes (max: {max_size} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+/// X1: reject a transaction with a native ML-DSA signer up front, with a
+/// clear message, while `enable_mldsa_accounts` (or, for an ML-DSA-87 signer,
+/// `enable_mldsa_87`) is inactive, even with `skipPreflight`, since
+/// sigverify would drop it silently.
+fn check_mldsa_accounts_gate(signatures: &[Signature], bank: &Bank) -> Result<()> {
+    bank.mldsa_account_features()
+        .check_slots(signatures)
+        .map_err(|err| Error::invalid_params(err.to_string()))
 }
 
 fn map_transaction_view_error(err: TransactionViewError) -> Error {
@@ -10627,8 +10677,9 @@ pub mod tests {
         let tx58 = bs58::encode(&ff_tx58_input).into_string();
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
-        // Base64 is sized for the largest supported transaction version (v1).
-        let ff_tx64_input = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        // Base64 is sized for the largest supported transaction version (v1,
+        // X1: 8192 bytes with `enable_tx_v1_8k`).
+        let ff_tx64_input = vec![0xffu8; MAX_V1_RAW_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
         assert_eq!(tx64.len(), MAX_BASE64_SIZE);
     }
@@ -10651,8 +10702,9 @@ pub mod tests {
 
     #[test]
     fn test_decode_and_deserialize_too_large_encoded_base64_v1_payload_fails() {
-        // +3 because +2 still fits in base64 encoded worst-case
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 3;
+        // +3: 8192 % 3 == 2, so 8193 bytes still encode to the 10924-char
+        // base64 worst case; 8194 and up do not.
+        let too_big = MAX_V1_RAW_SIZE + 3;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -10662,8 +10714,7 @@ pub mod tests {
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
                 "base64 encoded data too large: {tx64_len} bytes (max: encoded/raw \
-                 {MAX_BASE64_SIZE}/{})",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                 {MAX_BASE64_SIZE}/{MAX_V1_RAW_SIZE})",
             ))
         );
     }
@@ -10745,9 +10796,11 @@ pub mod tests {
 
     #[test]
     fn test_decode_and_deserialize_v1_sized_payload_passes_size_checks() {
-        // V1-prefixed payload at the V1 max size. Random bytes will fail
-        // wincode deserialization, but should pass the size gates.
-        let mut tx_ser = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        // V1-prefixed payload at the V1 max size (X1: 8192 bytes, the
+        // feature-dependent limit is applied by `verify_transaction_size`).
+        // Random bytes will fail wincode deserialization, but should pass the
+        // size gates.
+        let mut tx_ser = vec![0xffu8; MAX_V1_RAW_SIZE];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
         let tx64 = BASE64_STANDARD.encode(&tx_ser);
@@ -10767,8 +10820,8 @@ pub mod tests {
 
     #[test]
     fn test_decode_and_deserialize_v1_oversize_payload_fails() {
-        // V1-prefixed payload one byte over the V1 max.
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 1;
+        // V1-prefixed payload one byte over the V1 max (X1: 8192 bytes).
+        let too_big = MAX_V1_RAW_SIZE + 1;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -10776,10 +10829,246 @@ pub mod tests {
         assert_eq!(
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
-                "decoded data too large: {too_big} bytes (max: {} bytes)",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                "decoded data too large: {too_big} bytes (max: {MAX_V1_RAW_SIZE} bytes)",
             ))
         );
+    }
+
+    /// A v1 transaction paid by `payer` of exactly `size` serialized bytes.
+    fn v1_transaction_of_size(payer: &Keypair, size: usize, blockhash: Hash) -> Vec<u8> {
+        let program_id = Pubkey::new_unique();
+        let build = |data_len: usize| {
+            let ix = Instruction::new_with_bytes(program_id, &vec![7u8; data_len], vec![]);
+            let message = v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &[ix],
+                blockhash,
+                v1::TransactionConfig::empty(),
+            )
+            .unwrap();
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer]).unwrap();
+            wincode::serialize(&tx).unwrap()
+        };
+        let overhead = build(512).len() - 512;
+        let wire = build(size - overhead);
+        assert_eq!(wire.len(), size);
+        wire
+    }
+
+    fn mldsa_transfer(parameter_set: u8, blockhash: Hash) -> VersionedTransaction {
+        let key = x1_mldsa_account::builder::MlDsaAccountKeypair::from_seed_with_parameter_set(
+            parameter_set,
+            &[8u8; 32],
+        )
+        .unwrap();
+        x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 5, blockhash).unwrap()
+    }
+
+    /// X1 `enable_tx_v1_8k`: `decode_wire` admits v1 payloads up to 8192
+    /// bytes; the bank's feature set decides between 4096 and 8192.
+    #[test_case(false; "tx_v1_8k_off")]
+    #[test_case(true; "tx_v1_8k_on")]
+    fn test_verify_transaction_size_tx_v1_8k_gate(enable_tx_v1_8k: bool) {
+        let genesis = create_genesis_config(100);
+        let mut bank = Bank::new_for_tests(&genesis.genesis_config);
+        if enable_tx_v1_8k {
+            bank.activate_feature(&agave_feature_set::enable_tx_v1_8k::id());
+        } else {
+            bank.deactivate_feature(&agave_feature_set::enable_tx_v1_8k::id());
+        }
+        let payer = Keypair::new();
+        let check = |wire: &[u8]| {
+            let view = SanitizedTransactionView::try_new_sanitized(wire).unwrap();
+            verify_transaction_size(view.version(), view.data().len(), &bank)
+        };
+
+        // v1 at the old cap is always fine.
+        assert!(check(&v1_transaction_of_size(&payer, 4096, Hash::default())).is_ok());
+        // 4097..=8192 only with the gate.
+        for size in [4097, 8192] {
+            let wire = v1_transaction_of_size(&payer, size, Hash::default());
+            // decode itself accepts it either way ...
+            let decoded = decode_wire(
+                BASE64_STANDARD.encode(&wire),
+                TransactionBinaryEncoding::Base64,
+            )
+            .unwrap();
+            assert_eq!(decoded, wire);
+            // ... the bank's feature set decides.
+            if enable_tx_v1_8k {
+                assert!(check(&wire).is_ok());
+            } else {
+                assert_eq!(
+                    check(&wire).unwrap_err(),
+                    Error::invalid_params(format!(
+                        "decoded data too large: {size} bytes (max: 4096 bytes)"
+                    ))
+                );
+            }
+        }
+        // 8193 never decodes.
+        let wire = v1_transaction_of_size(&payer, 8193, Hash::default());
+        assert!(
+            decode_wire(
+                BASE64_STANDARD.encode(&wire),
+                TransactionBinaryEncoding::Base64
+            )
+            .is_err()
+        );
+        // Legacy keeps PACKET_DATA_SIZE.
+        assert!(
+            verify_transaction_size(
+                agave_transaction_view::transaction_version::TransactionVersion::Legacy,
+                PACKET_DATA_SIZE,
+                &bank
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_transaction_size(
+                agave_transaction_view::transaction_version::TransactionVersion::Legacy,
+                PACKET_DATA_SIZE + 1,
+                &bank
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_check_mldsa_accounts_gate() {
+        let tx = mldsa_transfer(44, Hash::default());
+        let genesis = create_genesis_config(100);
+        let mut bank = Bank::new_for_tests(&genesis.genesis_config);
+        bank.deactivate_feature(&agave_feature_set::enable_mldsa_accounts::id());
+        let err = check_mldsa_accounts_gate(&tx.signatures, &bank).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert!(
+            err.message.contains("enable_mldsa_accounts"),
+            "{}",
+            err.message
+        );
+        bank.activate_feature(&agave_feature_set::enable_mldsa_accounts::id());
+        assert!(check_mldsa_accounts_gate(&tx.signatures, &bank).is_ok());
+
+        // ML-DSA-87 also needs `enable_mldsa_87`.
+        let tx87 = mldsa_transfer(87, Hash::default());
+        bank.deactivate_feature(&agave_feature_set::enable_mldsa_87::id());
+        let err = check_mldsa_accounts_gate(&tx87.signatures, &bank).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert!(err.message.contains("enable_mldsa_87"), "{}", err.message);
+        assert!(check_mldsa_accounts_gate(&tx.signatures, &bank).is_ok());
+        bank.activate_feature(&agave_feature_set::enable_mldsa_87::id());
+        assert!(check_mldsa_accounts_gate(&tx87.signatures, &bank).is_ok());
+
+        // Ed25519-only transactions never hit the gate.
+        bank.deactivate_feature(&agave_feature_set::enable_mldsa_accounts::id());
+        let legacy = system_transaction::transfer(
+            &Keypair::new(),
+            &Pubkey::new_unique(),
+            1,
+            Hash::default(),
+        );
+        assert!(check_mldsa_accounts_gate(&legacy.signatures, &bank).is_ok());
+    }
+
+    /// End to end through `simulateTransaction` / `sendTransaction`: native
+    /// ML-DSA signers verify in preflight (`sigVerify`), and the v1 size and
+    /// ML-DSA gates of the bank are applied (with `skipPreflight` too).
+    #[test_case(true; "gates_on")]
+    #[test_case(false; "gates_off")]
+    fn test_rpc_send_and_simulate_tx_v1_8k_and_mldsa(gates_on: bool) {
+        let mut genesis_config_info = create_genesis_config(TEST_MINT_LAMPORTS);
+        if !gates_on {
+            solana_runtime::genesis_utils::deactivate_features(
+                &mut genesis_config_info.genesis_config,
+                &vec![
+                    agave_feature_set::enable_tx_v1_8k::id(),
+                    agave_feature_set::enable_mldsa_accounts::id(),
+                ],
+            );
+        }
+        let rpc = RpcHandler::start_with_config_and_genesis(
+            JsonRpcConfig::default(),
+            genesis_config_info,
+        );
+        let bank = rpc.working_bank();
+        assert_eq!(
+            bank.mldsa_account_features().enable_mldsa_accounts,
+            gates_on
+        );
+        let blockhash = bank.last_blockhash();
+        bank.freeze();
+
+        let simulate = |wire: &[u8], sig_verify: bool| {
+            rpc.handle_request_sync(create_test_request(
+                "simulateTransaction",
+                Some(json!([
+                    BASE64_STANDARD.encode(wire),
+                    { "encoding": "base64", "sigVerify": sig_verify },
+                ])),
+            ))
+        };
+        let send_skip_preflight = |wire: &[u8]| {
+            rpc.handle_request_sync(create_test_request(
+                "sendTransaction",
+                Some(json!([
+                    BASE64_STANDARD.encode(wire),
+                    { "encoding": "base64", "skipPreflight": true },
+                ])),
+            ))
+        };
+
+        // 6000-byte v1 transaction
+        let large = v1_transaction_of_size(&rpc.mint_keypair, 6000, blockhash);
+        // native ML-DSA-44 transfer and a tampered copy
+        let mldsa = mldsa_transfer(44, blockhash);
+        let mut tampered = mldsa.clone();
+        if let VersionedMessage::V1(message) = &mut tampered.message {
+            message.instructions[0].data[4] ^= 1;
+        }
+        let mldsa = wincode::serialize(&mldsa).unwrap();
+        let tampered = wincode::serialize(&tampered).unwrap();
+
+        if gates_on {
+            let result: RpcResponse<RpcSimulateTransactionResult> =
+                parse_success_result(simulate(&large, true));
+            assert_ne!(
+                result.value.err,
+                Some(TransactionError::SignatureFailure.into())
+            );
+            let result: RpcResponse<RpcSimulateTransactionResult> =
+                parse_success_result(simulate(&mldsa, true));
+            // The (unfunded) native account fails later, not in sigverify.
+            assert!(result.value.err.is_some());
+            assert_ne!(
+                result.value.err,
+                Some(TransactionError::SignatureFailure.into())
+            );
+            let result: RpcResponse<RpcSimulateTransactionResult> =
+                parse_success_result(simulate(&tampered, true));
+            assert_eq!(
+                result.value.err,
+                Some(TransactionError::SignatureFailure.into())
+            );
+            let _signature: String = parse_success_result(send_skip_preflight(&large));
+        } else {
+            let too_large = format!(
+                "decoded data too large: {} bytes (max: 4096 bytes)",
+                large.len()
+            );
+            for response in [simulate(&large, false), send_skip_preflight(&large)] {
+                assert_eq!(
+                    parse_failure_response(response),
+                    (ErrorCode::InvalidParams.code(), too_large.clone())
+                );
+            }
+            for response in [simulate(&mldsa, false), send_skip_preflight(&mldsa)] {
+                let (code, message) = parse_failure_response(response);
+                assert_eq!(code, ErrorCode::InvalidParams.code());
+                assert!(message.contains("enable_mldsa_accounts"), "{message}");
+            }
+        }
     }
 
     #[test]

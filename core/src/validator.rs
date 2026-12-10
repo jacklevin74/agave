@@ -654,11 +654,16 @@ impl ValidatorTpuConfig {
     /// A convenient function to build a ValidatorTpuConfig for testing with good
     /// default.
     pub fn new_for_tests() -> Self {
+        // X1: TPU and TPU-forward streams sized for 8,192-byte v1
+        // transactions, as the validator binary configures them
+        // (`validator/src/commands/run/args/tpu_config.rs`); sigverify and
+        // the bank enforce the active limit.
+        let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
         let tpu_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-                max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+                stream_receive_window_size: max_transaction_size,
+                max_stream_data_bytes: max_transaction_size,
                 ..Default::default()
             },
             qos_config: SwQosConfig::default(),
@@ -667,6 +672,8 @@ impl ValidatorTpuConfig {
         let tpu_fwd_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
+                stream_receive_window_size: max_transaction_size,
+                max_stream_data_bytes: max_transaction_size,
                 ..Default::default()
             },
             qos_config: SwQosConfig {
@@ -4008,5 +4015,19 @@ mod tests {
             init_mldsa_backend(x1_mldsa_verify::init),
             x1_mldsa_verify::BACKEND
         );
+    }
+
+    /// X1: test validators / local clusters accept 8,192-byte v1 transactions
+    /// on TPU and TPU-forward (sigverify enforces the active limit).
+    #[test]
+    fn test_tpu_config_for_tests_stream_sizes() {
+        let config = ValidatorTpuConfig::new_for_tests();
+        for quic_streamer_config in [
+            &config.tpu_quic_server_config.quic_streamer_config,
+            &config.tpu_fwd_quic_server_config.quic_streamer_config,
+        ] {
+            assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
+            assert_eq!(quic_streamer_config.stream_receive_window_size, 8192);
+        }
     }
 }

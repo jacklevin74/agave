@@ -167,6 +167,25 @@ pub(crate) fn translate_to_runtime_view<D: AsRef<[u8]>>(
     )
 }
 
+/// Largest v1 transaction the banking stage accepts on `bank`: 4096 bytes, or
+/// 8192 bytes once `enable_tx_v1_8k` is active. (Whether v1 is accepted at
+/// all is checked separately by sigverify and the bank.)
+pub(crate) fn max_v1_transaction_size(bank: &Bank) -> usize {
+    agave_feature_set::max_transaction_size(true, bank.feature_set.snapshot().enable_tx_v1_8k)
+}
+
+/// X1: the external transaction-view sanitizer bounds legacy / v0
+/// transactions only; v1 transactions are bounded here by the size `bank`
+/// accepts ([`max_v1_transaction_size`]). The network buffers are sized for
+/// the largest v1 transaction any feature set accepts.
+fn exceeds_max_transaction_size<D: AsRef<[u8]>>(
+    view: &SanitizedTransactionView<D>,
+    bank: &Bank,
+) -> bool {
+    matches!(view.version(), TransactionVersion::V1)
+        && view.data().len() > max_v1_transaction_size(bank)
+}
+
 /// Load runtime metadata and addresses for an already sanitized transaction.
 /// Returns the minimum ALT deactivation slot, or `Slot::MAX` if none.
 /// Preloaded addresses, when supplied, must belong to this view and bank.
@@ -177,6 +196,10 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
     preloaded_addresses: Option<(Option<LoadedAddresses>, Slot)>,
     enable_implicit_read_locks: bool,
 ) -> Result<(RuntimeTransaction<ResolvedTransactionView<D>>, Slot), PacketHandlingError> {
+    if exceeds_max_transaction_size(&view, bank) {
+        return Err(PacketHandlingError::Sanitization);
+    }
+
     let Ok(view) = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
         view,
         MessageHash::Compute,
@@ -737,6 +760,67 @@ mod tests {
                     PacketHandlingError::Sanitization
                 ))
             ));
+        }
+    }
+
+    /// A signed v1 transaction of exactly `size` serialized bytes.
+    fn v1_transaction_bytes_of_size(payer: &Keypair, size: usize) -> Vec<u8> {
+        let program_id = Pubkey::new_unique();
+        let build = |data_len: usize| {
+            let ix = Instruction::new_with_bytes(program_id, &vec![9u8; data_len], vec![]);
+            let message = solana_message::v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &[ix],
+                Hash::default(),
+                solana_message::v1::TransactionConfig::empty(),
+            )
+            .unwrap();
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer]).unwrap();
+            wincode::serialize(&tx).unwrap()
+        };
+        let overhead = build(512).len() - 512;
+        let data = build(size - overhead);
+        assert_eq!(data.len(), size);
+        data
+    }
+
+    /// X1 `enable_tx_v1_8k`: the banking stage accepts v1 transactions up to
+    /// 4096 bytes, or 8192 bytes once the gate is active on the bank used for
+    /// translation; legacy transactions keep `PACKET_DATA_SIZE`
+    /// (transaction-view sanitization).
+    // (enable_tx_v1_8k, size, expected_ok)
+    #[test_case(false, 4096, true; "gate_off_4096")]
+    #[test_case(false, 4097, false; "gate_off_4097")]
+    #[test_case(false, 8192, false; "gate_off_8192")]
+    #[test_case(true, 4097, true; "gate_on_4097")]
+    #[test_case(true, 8192, true; "gate_on_8192")]
+    #[test_case(true, 8193, false; "gate_on_8193")]
+    fn test_translate_to_runtime_view_tx_v1_size(
+        enable_tx_v1_8k: bool,
+        size: usize,
+        expected_ok: bool,
+    ) {
+        let GenesisConfigInfo { genesis_config, .. } = create_slow_genesis_config(u64::MAX);
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        if !enable_tx_v1_8k {
+            bank.deactivate_feature(&agave_feature_set::enable_tx_v1_8k::id());
+        }
+        assert_eq!(
+            max_v1_transaction_size(&bank),
+            if enable_tx_v1_8k { 8192 } else { 4096 }
+        );
+        let bytes = v1_transaction_bytes_of_size(&Keypair::new(), size);
+        let result = translate_to_runtime_view(
+            bytes.as_slice(),
+            &bank,
+            bank.get_transaction_account_lock_limits(),
+            false,
+        );
+        if expected_ok {
+            assert!(result.is_ok(), "{size}");
+        } else {
+            assert_eq!(result.err(), Some(PacketHandlingError::Sanitization));
         }
     }
 

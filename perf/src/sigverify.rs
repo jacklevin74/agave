@@ -12,10 +12,55 @@ use {
 // Empirically derived to constrain max verify latency to ~8ms at lower packet counts
 pub const VERIFY_PACKET_CHUNK_SIZE: usize = 128;
 
+/// X1: feature gates that change which packets verify. Read by the caller
+/// from the working bank at packet arrival (the network buffers are sized for
+/// the largest transaction any feature set accepts, so the limits that depend
+/// on the feature set are enforced here).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigverifyFeatures {
+    /// v1 transactions accepted: X1 `FeatureSnapshot::accepts_tx_v1`
+    /// (`enable_tx_v1` and `enable_x1_tx_v1_fees`).
+    pub enable_tx_v1: bool,
+    /// X1 `enable_tx_v1_8k`: v1 transactions up to 8192 bytes (instead of
+    /// 4096). Only meaningful while `enable_tx_v1` is active.
+    pub enable_tx_v1_8k: bool,
+    /// X1 `enable_mldsa_accounts`: native ML-DSA signers (CPU only).
+    pub enable_mldsa_accounts: bool,
+    /// X1 `enable_mldsa_87`: native ML-DSA-87 signers.
+    pub enable_mldsa_87: bool,
+}
+
+/// `agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE` (perf does not
+/// depend on the feature-set crate; checked against it in core's tests).
+pub const TX_V1_8K_MAX_TRANSACTION_SIZE: usize = 8192;
+
+impl SigverifyFeatures {
+    /// Largest v1 transaction sigverify accepts, or `None` while v1
+    /// transactions are not accepted: 4096 bytes
+    /// (`solana_message::v1::MAX_TRANSACTION_SIZE`), or 8192 bytes once
+    /// `enable_tx_v1_8k` is active.
+    pub fn max_v1_transaction_size(&self) -> Option<usize> {
+        self.enable_tx_v1.then_some(if self.enable_tx_v1_8k {
+            TX_V1_8K_MAX_TRANSACTION_SIZE
+        } else {
+            solana_message::v1::MAX_TRANSACTION_SIZE
+        })
+    }
+
+    /// The native ML-DSA account gates.
+    pub fn mldsa_account_features(&self) -> x1_mldsa_account::AccountFeatures {
+        x1_mldsa_account::AccountFeatures::new(self.enable_mldsa_accounts, self.enable_mldsa_87)
+    }
+}
+
 /// Returns true if the signature on the packet verifies.
 /// Caller must do packet.set_discard(true) if this returns false.
 #[must_use]
-fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool) -> bool {
+fn verify_packet(
+    packet: &mut BytesPacket,
+    reject_non_vote: bool,
+    features: SigverifyFeatures,
+) -> bool {
     // If this packet was already marked as discard, drop it
     if packet.meta().discard() {
         return false;
@@ -30,11 +75,26 @@ fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool) -> bool {
             return false;
         };
 
+        // X1: the external transaction-view sanitizer bounds legacy / v0
+        // transactions only ("V1 policy limits are enforced by the caller"):
+        // v1 is dropped while it is not accepted, and above 4096 bytes (8192
+        // with `enable_tx_v1_8k`).
+        if matches!(view.version(), TransactionVersion::V1)
+            && features
+                .max_v1_transaction_size()
+                .is_none_or(|max_size| data.len() > max_size)
+        {
+            return false;
+        }
+
         let is_simple_vote_tx = is_simple_vote_transaction_view(&view);
         if reject_non_vote && !is_simple_vote_tx {
             (is_simple_vote_tx, false)
         } else {
-            (is_simple_vote_tx, verify_transaction_view_signatures(&view))
+            (
+                is_simple_vote_tx,
+                verify_transaction_view_signatures(&view, features.mldsa_account_features()),
+            )
         }
     };
 
@@ -47,14 +107,22 @@ fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool) -> bool {
 
 /// Returns true if every signature on the sanitized transaction verifies
 /// against its corresponding static account key. Short circuit on first bad signature
+///
+/// X1: Ed25519 signatures are verified exactly as before; native ML-DSA
+/// signer slots (`enable_mldsa_accounts`, ML-DSA-87 also `enable_mldsa_87`,
+/// both in `mldsa_features`) are verified on the CPU against the auth
+/// instruction in the message. A transaction with an ML-DSA signer slot fails
+/// while a gate it needs is inactive.
 pub fn verify_transaction_view_signatures<D: AsRef<[u8]>>(
     view: &SanitizedTransactionView<D>,
+    mldsa_features: x1_mldsa_account::AccountFeatures,
 ) -> bool {
-    let message = view.message_data();
-    view.signatures()
-        .iter()
-        .zip(view.static_account_keys())
-        .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+    x1_mldsa_account::verify_transaction_signatures(
+        view.message_data(),
+        view.signatures(),
+        view.static_account_keys(),
+        mldsa_features,
+    )
 }
 
 pub fn count_packets_in_batches(batches: &[PacketBatch]) -> usize {
@@ -105,20 +173,25 @@ pub fn ed25519_verify(
     batches: &mut [PacketBatch],
     reject_non_vote: bool,
     packet_count: usize,
+    features: SigverifyFeatures,
 ) {
     debug!("CPU ECDSA for {packet_count}");
     thread_pool.install(|| {
         batches.par_iter_mut().flatten().for_each(|packet| {
-            if !packet.meta().discard() && !verify_packet(packet, reject_non_vote) {
+            if !packet.meta().discard() && !verify_packet(packet, reject_non_vote, features) {
                 packet.meta_mut().set_discard(true);
             }
         });
     });
 }
 
-pub fn ed25519_verify_serial(batch: &mut PacketBatch, reject_non_vote: bool) {
+pub fn ed25519_verify_serial(
+    batch: &mut PacketBatch,
+    reject_non_vote: bool,
+    features: SigverifyFeatures,
+) {
     for packet in batch.iter_mut() {
-        if !packet.meta().discard() && !verify_packet(packet, reject_non_vote) {
+        if !packet.meta().discard() && !verify_packet(packet, reject_non_vote, features) {
             packet.meta_mut().set_discard(true);
         }
     }
@@ -168,6 +241,7 @@ mod tests {
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{Transaction, versioned::VersionedTransaction},
         std::assert_matches,
+        test_case::test_case,
     };
 
     fn new_test_vote_tx_v0() -> VersionedTransaction {
@@ -224,7 +298,11 @@ mod tests {
         let actual_num_sigs = 5;
 
         let mut packet = packet_from_num_sigs(required_num_sigs, actual_num_sigs);
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     #[test]
@@ -237,7 +315,11 @@ mod tests {
         data.truncate(2);
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     #[test]
@@ -251,7 +333,11 @@ mod tests {
         tx.message.header.num_required_signatures = NUM_SIG as u8;
         let mut packet = BytesPacket::from_data(tx).unwrap();
 
-        assert!(!verify_packet(&mut packet, false));
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
 
         packet.meta_mut().set_discard(false);
         let mut batches = generate_packet_batches(&packet, 1, 1);
@@ -282,7 +368,11 @@ mod tests {
 
         let mut packet = BytesPacket::from_data(tx).unwrap();
 
-        assert!(!verify_packet(&mut packet, false));
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
 
         packet.meta_mut().set_discard(false);
         let mut batches = generate_packet_batches(&packet, 1, 1);
@@ -299,7 +389,11 @@ mod tests {
         data[0] = 0x7f;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     #[test]
@@ -314,7 +408,11 @@ mod tests {
         data[3] = 0xff;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     #[test]
@@ -328,7 +426,11 @@ mod tests {
         data[PUBKEY_OFFSET] = 0x7f;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     #[test]
@@ -346,7 +448,11 @@ mod tests {
         let mut tx = Transaction::new_unsigned(message);
         tx.signatures = vec![Signature::default()];
         let mut packet = BytesPacket::from_data(tx).unwrap();
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     #[test]
@@ -360,7 +466,11 @@ mod tests {
         data[MESSAGE_OFFSET] = MESSAGE_VERSION_PREFIX + 2;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
     }
 
     fn generate_bytes_packet_batches(
@@ -432,7 +542,13 @@ mod tests {
     fn ed25519_verify(batches: &mut [PacketBatch]) {
         let threadpool = threadpool_for_tests();
         let packet_count = sigverify::count_packets_in_batches(batches);
-        sigverify::ed25519_verify(&threadpool, batches, false, packet_count);
+        sigverify::ed25519_verify(
+            &threadpool,
+            batches,
+            false,
+            packet_count,
+            SigverifyFeatures::default(),
+        );
     }
 
     #[test]
@@ -609,7 +725,24 @@ mod tests {
         let tx = test_tx_v1();
         let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
 
-        assert!(verify_packet(&mut packet, false));
+        assert!(verify_packet(&mut packet, false, v1_features(true, false)));
+    }
+
+    /// X1: v1 transactions are dropped while v1 is not accepted
+    /// (`FeatureSnapshot::accepts_tx_v1`).
+    #[test]
+    fn test_verify_packet_tx_v1_not_accepted() {
+        let tx = test_tx_v1();
+        let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
+
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            SigverifyFeatures::default()
+        ));
+        // The 8K gate alone does not accept v1.
+        packet.meta_mut().set_discard(false);
+        assert!(!verify_packet(&mut packet, false, v1_features(false, true)));
     }
 
     #[test]
@@ -628,6 +761,246 @@ mod tests {
             Err(TransactionViewError::SanitizeError)
         );
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!verify_packet(&mut packet, false));
+        assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
+    }
+
+    /// A signed v1 transaction of exactly `size` serialized bytes.
+    fn signed_v1_tx_of_size(size: usize) -> Vec<u8> {
+        let payer = Keypair::new();
+        let program_id = Pubkey::new_unique();
+        let build = |data_len: usize| {
+            let instruction = Instruction::new_with_bytes(program_id, &vec![7u8; data_len], vec![]);
+            let message = solana_message::v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &[instruction],
+                Hash::default(),
+                solana_message::v1::TransactionConfig::empty(),
+            )
+            .unwrap();
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+            wincode::serialize(&tx).unwrap()
+        };
+        let overhead = build(512).len() - 512;
+        let data = build(size - overhead);
+        assert_eq!(data.len(), size);
+        data
+    }
+
+    fn v1_features(enable_tx_v1: bool, enable_tx_v1_8k: bool) -> SigverifyFeatures {
+        SigverifyFeatures {
+            enable_tx_v1,
+            enable_tx_v1_8k,
+            ..SigverifyFeatures::default()
+        }
+    }
+
+    #[test_case(false, false, None; "v1_disabled")]
+    #[test_case(false, true, None; "v1_disabled_8k_on")]
+    #[test_case(true, false, Some(4096); "v1_4k")]
+    #[test_case(true, true, Some(8192); "v1_8k")]
+    fn test_max_v1_transaction_size(v1: bool, v1_8k: bool, expected: Option<usize>) {
+        assert_eq!(v1_features(v1, v1_8k).max_v1_transaction_size(), expected);
+    }
+
+    // (size, enable_tx_v1, enable_tx_v1_8k, expected)
+    #[test_case(4096, false, false, false; "v1_disabled")]
+    #[test_case(4096, true, false, true; "4096_gate_off")]
+    #[test_case(4097, true, false, false; "4097_gate_off")]
+    #[test_case(4097, true, true, true; "4097_gate_on")]
+    #[test_case(8192, true, true, true; "8192_gate_on")]
+    #[test_case(8193, true, true, false; "8193_gate_on")]
+    fn test_verify_packet_tx_v1_size(size: usize, v1: bool, v1_8k: bool, expected: bool) {
+        let mut packet = BytesPacket::from_bytes(None, Bytes::from(signed_v1_tx_of_size(size)));
+        assert_eq!(
+            verify_packet(&mut packet, false, v1_features(v1, v1_8k)),
+            expected,
+        );
+    }
+
+    #[test]
+    fn test_verify_packet_legacy_size_unchanged_by_8k_gate() {
+        // A legacy transaction over PACKET_DATA_SIZE is rejected even with
+        // the 8K v1 limit in effect.
+        let payer = Keypair::new();
+        let ix = Instruction::new_with_bytes(Pubkey::new_unique(), &[7u8; 1200], vec![]);
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&payer.pubkey()),
+            &[&payer],
+            Hash::default(),
+        );
+        let data = wincode::serialize(&tx).unwrap();
+        assert!(data.len() > solana_packet::PACKET_DATA_SIZE);
+        let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
+        assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
+    }
+
+    fn mldsa_transfer_tx() -> VersionedTransaction {
+        let key = x1_mldsa_account::builder::MlDsaAccountKeypair::from_seed_44(&[5u8; 32]);
+        x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 42, Hash::default())
+            .unwrap()
+    }
+
+    fn mldsa_87_transfer_tx() -> VersionedTransaction {
+        let key = x1_mldsa_account::builder::MlDsaAccountKeypair::from_seed_87(&[6u8; 32]);
+        x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 42, Hash::default())
+            .unwrap()
+    }
+
+    fn packet_of(tx: &VersionedTransaction) -> BytesPacket {
+        BytesPacket::from_bytes(None, Bytes::from(wincode::serialize(tx).unwrap()))
+    }
+
+    /// A native ML-DSA-44 transfer verifies with `enable_tx_v1_8k` on and
+    /// off (it is under 4096 bytes).
+    #[test_case(false; "8k_off")]
+    #[test_case(true; "8k_on")]
+    fn test_verify_packet_mldsa_signer_with_8k_gate(enable_tx_v1_8k: bool) {
+        let tx = mldsa_transfer_tx();
+        assert!(wincode::serialize(&tx).unwrap().len() <= solana_message::v1::MAX_TRANSACTION_SIZE);
+        let features = SigverifyFeatures {
+            enable_tx_v1: true,
+            enable_tx_v1_8k,
+            enable_mldsa_accounts: true,
+            enable_mldsa_87: true,
+        };
+        assert!(verify_packet(&mut packet_of(&tx), false, features));
+    }
+
+    /// X1 `enable_mldsa_87`: a native ML-DSA-87 transfer (7,487 bytes)
+    /// verifies only with `enable_mldsa_87` and `enable_tx_v1_8k` both on;
+    /// a native ML-DSA-44 transfer does not depend on either.
+    // (enable_tx_v1_8k, enable_mldsa_87, expected_87)
+    #[test_case(true, true, true; "8k_on_87_on")]
+    #[test_case(true, false, false; "8k_on_87_off")]
+    #[test_case(false, true, false; "8k_off_87_on")]
+    #[test_case(false, false, false; "8k_off_87_off")]
+    fn test_verify_packet_mldsa_87_signer(
+        enable_tx_v1_8k: bool,
+        enable_mldsa_87: bool,
+        expected_87: bool,
+    ) {
+        let features = SigverifyFeatures {
+            enable_tx_v1: true,
+            enable_tx_v1_8k,
+            enable_mldsa_accounts: true,
+            enable_mldsa_87,
+        };
+        let tx87 = mldsa_87_transfer_tx();
+        assert_eq!(wincode::serialize(&tx87).unwrap().len(), 7487);
+        assert_eq!(
+            verify_packet(&mut packet_of(&tx87), false, features),
+            expected_87
+        );
+        assert!(verify_packet(
+            &mut packet_of(&mldsa_transfer_tx()),
+            false,
+            features
+        ));
+    }
+
+    #[test]
+    fn test_verify_packet_mldsa_87_signer_tampered() {
+        let features = SigverifyFeatures {
+            enable_tx_v1: true,
+            enable_tx_v1_8k: true,
+            enable_mldsa_accounts: true,
+            enable_mldsa_87: true,
+        };
+        let mut tx = mldsa_87_transfer_tx();
+        if let VersionedMessage::V1(message) = &mut tx.message {
+            message.instructions[0].data[4] ^= 1;
+        }
+        assert!(!verify_packet(&mut packet_of(&tx), false, features));
+        // the accounts gate off rejects it too
+        let off = SigverifyFeatures {
+            enable_mldsa_accounts: false,
+            ..features
+        };
+        assert!(!verify_packet(
+            &mut packet_of(&mldsa_87_transfer_tx()),
+            false,
+            off
+        ));
+    }
+
+    #[test_case(true, true, true; "mldsa_accounts_enabled")]
+    #[test_case(true, false, false; "mldsa_accounts_disabled")]
+    #[test_case(false, true, false; "tx_v1_disabled")]
+    fn test_verify_packet_mldsa_signer(
+        enable_tx_v1: bool,
+        enable_mldsa_accounts: bool,
+        expected: bool,
+    ) {
+        let features = SigverifyFeatures {
+            enable_tx_v1,
+            enable_mldsa_accounts,
+            ..SigverifyFeatures::default()
+        };
+        assert_eq!(
+            verify_packet(&mut packet_of(&mldsa_transfer_tx()), false, features),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_verify_packet_mldsa_signer_tampered() {
+        let features = SigverifyFeatures {
+            enable_tx_v1: true,
+            enable_mldsa_accounts: true,
+            ..SigverifyFeatures::default()
+        };
+        let mut tx = mldsa_transfer_tx();
+        if let VersionedMessage::V1(message) = &mut tx.message {
+            message.instructions[0].data[4] ^= 1;
+        }
+        let packet = packet_of(&tx);
+        assert!(!verify_packet(&mut packet.clone(), false, features));
+
+        // the batch API discards it too
+        let mut batch = PacketBatch::from(BytesPacketBatch::from(vec![packet]));
+        ed25519_verify_serial(&mut batch, false, features);
+        assert_eq!(count_valid_packets(std::iter::once(&batch)), 0);
+        let mut batch =
+            PacketBatch::from(BytesPacketBatch::from(vec![
+                packet_of(&mldsa_transfer_tx()),
+            ]));
+        ed25519_verify_serial(&mut batch, false, features);
+        assert_eq!(count_valid_packets(std::iter::once(&batch)), 1);
+    }
+
+    /// `verify_transaction_view_signatures` (also used by RPC) verifies
+    /// native ML-DSA signers under the given gates and Ed25519-only
+    /// transactions regardless of them.
+    #[test]
+    fn test_verify_transaction_view_signatures_mldsa() {
+        use x1_mldsa_account::AccountFeatures;
+        let data = wincode::serialize(&mldsa_transfer_tx()).unwrap();
+        let view = SanitizedTransactionView::try_new_sanitized(data.as_slice()).unwrap();
+        assert!(verify_transaction_view_signatures(
+            &view,
+            AccountFeatures::all()
+        ));
+        assert!(!verify_transaction_view_signatures(
+            &view,
+            AccountFeatures::default()
+        ));
+        let data = wincode::serialize(&mldsa_87_transfer_tx()).unwrap();
+        let view = SanitizedTransactionView::try_new_sanitized(data.as_slice()).unwrap();
+        assert!(!verify_transaction_view_signatures(
+            &view,
+            AccountFeatures::new(true, false)
+        ));
+        assert!(verify_transaction_view_signatures(
+            &view,
+            AccountFeatures::all()
+        ));
+        let data = wincode::serialize(&test_tx()).unwrap();
+        let view = SanitizedTransactionView::try_new_sanitized(data.as_slice()).unwrap();
+        assert!(verify_transaction_view_signatures(
+            &view,
+            AccountFeatures::default()
+        ));
     }
 }

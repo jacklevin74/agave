@@ -35,13 +35,25 @@ pub(crate) fn new_config(
     let tpu_max_connections_per_ipaddr_per_minute =
         value_t!(matches, "tpu_max_connections_per_ipaddr_per_minute", u64)?;
     let max_streams_per_ms = value_t!(matches, "tpu_max_streams_per_ms", u64)?;
+    let max_large_transactions_in_flight_per_connection = value_t!(
+        matches,
+        "tpu_max_large_transactions_in_flight_per_connection",
+        usize
+    )?;
+    // X1: TPU and TPU-forward streams are sized for the largest transaction
+    // any feature set accepts (8192-byte v1 transactions once
+    // `enable_tx_v1_8k` is active); the streamer cannot see the feature set,
+    // so sigverify / banking enforce the active limit (4096 bytes for v1
+    // until `enable_tx_v1_8k`).
+    let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
 
     let tpu_quic_server_config = SwQosQuicStreamerConfig {
         quic_streamer_config: QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: tpu_max_connections_per_ipaddr_per_minute,
             num_threads: num_threads.tpu_transaction_receive_threads,
-            stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-            max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+            stream_receive_window_size: max_transaction_size,
+            max_stream_data_bytes: max_transaction_size,
+            max_large_transactions_in_flight_per_connection,
             ..Default::default()
         },
         qos_config: SwQosConfig {
@@ -57,8 +69,9 @@ pub(crate) fn new_config(
         quic_streamer_config: QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: tpu_max_connections_per_ipaddr_per_minute,
             num_threads: num_threads.tpu_transaction_forward_receive_threads,
-            stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-            max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+            stream_receive_window_size: max_transaction_size,
+            max_stream_data_bytes: max_transaction_size,
+            max_large_transactions_in_flight_per_connection,
             ..Default::default()
         },
         qos_config: SwQosConfig {
@@ -149,6 +162,18 @@ pub(crate) fn args(default_args: &DefaultArgs) -> Vec<Arg<'_, '_>> {
             .validator(is_parsable::<usize>)
             .hidden(hidden_unless_forced())
             .help("Controls the max number of streams for a TPU service."),
+        Arg::with_name("tpu_max_large_transactions_in_flight_per_connection")
+            .long("tpu-max-large-transactions-in-flight-per-connection")
+            .takes_value(true)
+            .default_value(&default_args.tpu_max_large_transactions_in_flight_per_connection)
+            .validator(is_parsable::<usize>)
+            .hidden(hidden_unless_forced())
+            .help(
+                "Maximum number of transactions larger than 1232 bytes (v1 transactions) that a \
+                 single TPU / TPU-forward QUIC connection may have in flight at once. Further \
+                 large streams on that connection are stopped and dropped until earlier ones have \
+                 been processed.",
+            ),
     ]
 }
 
@@ -262,5 +287,51 @@ mod tests {
             num_threads.tpu_vote_transaction_receive_threads
         );
         assert_eq!(config.sigverify_threads, num_threads.tpu_sigverify_threads);
+    }
+
+    /// X1: TPU and TPU-forward accept 8192-byte streams (v1 transactions with
+    /// `enable_tx_v1_8k`); votes keep `PACKET_DATA_SIZE`.
+    #[test]
+    fn test_tpu_stream_sizes() {
+        let (_, config) = new_test_config(&[]);
+        for quic_streamer_config in [
+            &config.tpu_quic_server_config.quic_streamer_config,
+            &config.tpu_fwd_quic_server_config.quic_streamer_config,
+        ] {
+            assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
+            assert_eq!(quic_streamer_config.stream_receive_window_size, 8192);
+        }
+        assert_eq!(
+            config
+                .vote_quic_server_config
+                .quic_streamer_config
+                .max_stream_data_bytes,
+            solana_perf::packet::PACKET_DATA_SIZE as u32
+        );
+    }
+
+    #[test]
+    fn test_max_large_transactions_in_flight_per_connection() {
+        let (_, config) = new_test_config(&[]);
+        for quic_streamer_config in [
+            &config.tpu_quic_server_config.quic_streamer_config,
+            &config.tpu_fwd_quic_server_config.quic_streamer_config,
+        ] {
+            assert_eq!(
+                quic_streamer_config.max_large_transactions_in_flight_per_connection,
+                solana_streamer::quic::DEFAULT_MAX_LARGE_TRANSACTIONS_IN_FLIGHT_PER_CONNECTION
+            );
+        }
+        let (_, config) =
+            new_test_config(&["--tpu-max-large-transactions-in-flight-per-connection", "7"]);
+        for quic_streamer_config in [
+            &config.tpu_quic_server_config.quic_streamer_config,
+            &config.tpu_fwd_quic_server_config.quic_streamer_config,
+        ] {
+            assert_eq!(
+                quic_streamer_config.max_large_transactions_in_flight_per_connection,
+                7
+            );
+        }
     }
 }

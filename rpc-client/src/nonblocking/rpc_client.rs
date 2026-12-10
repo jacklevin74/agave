@@ -5292,6 +5292,48 @@ pub fn create_rpc_client_mocks() -> crate::mock_sender::Mocks {
 mod tests {
     use super::*;
 
+    /// A v1 (SIMD-0385) transaction over 4096 bytes (X1 `enable_tx_v1_8k`)
+    /// is sent in the v1 wire format (message first, `V1_PREFIX`), not the
+    /// serde/bincode layout.
+    #[tokio::test]
+    async fn test_send_v1_8k_transaction_wire_format() {
+        use {
+            solana_instruction::Instruction, solana_keypair::Keypair, solana_signer::Signer,
+            solana_transaction::versioned::VersionedTransaction,
+        };
+        let payer = Keypair::new();
+        let ix = Instruction::new_with_bytes(Pubkey::new_unique(), &[7u8; 7_000], vec![]);
+        let message = solana_message::v1::Message::try_compile_with_config(
+            &payer.pubkey(),
+            &[ix],
+            Hash::new_unique(),
+            solana_message::v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+        let wire = wincode::serialize(&tx).unwrap();
+        assert!(wire.len() > 4096 && wire.len() <= 8192, "{}", wire.len());
+        assert_eq!(wire[0], solana_message::v1::V1_PREFIX);
+
+        let encoded = serialize_and_encode(&tx, UiTransactionEncoding::Base64).unwrap();
+        assert_eq!(BASE64_STANDARD.decode(encoded).unwrap(), wire);
+
+        // The mock server decodes the transaction with wincode.
+        let rpc_client = RpcClient::new_mock("succeeds".to_string());
+        let signature = rpc_client
+            .send_transaction_with_config(
+                &tx,
+                RpcSendTransactionConfig {
+                    skip_preflight: true,
+                    encoding: Some(UiTransactionEncoding::Base64),
+                    ..RpcSendTransactionConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(signature, tx.signatures[0]);
+    }
+
     #[tokio::test]
     async fn test_get_token_accounts_by_delegate_uses_correct_rpc_method() {
         let delegate = Pubkey::new_unique();

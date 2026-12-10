@@ -477,6 +477,7 @@ version = "4.5.0"
 dependencies = [
  "agave-cpu-utils",
  "agave-event-system",
+ "agave-feature-set",
  "agave-fs",
  "agave-logger",
  "agave-snapshots",
@@ -8398,6 +8399,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
@@ -9581,6 +9583,7 @@ dependencies = [
  "test-case",
  "tikv-jemallocator",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
@@ -10151,6 +10154,7 @@ dependencies = [
  "tokio",
  "tokio-util 0.7.19",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]

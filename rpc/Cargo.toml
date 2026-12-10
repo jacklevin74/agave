@@ -144,6 +144,7 @@ solana-svm-log-collector = { path = "../svm-log-collector", features = ["agave-u
 solana-vote-interface = { workspace = true, features = ["wincode"] }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+x1-mldsa-account = { workspace = true, features = ["builder"] }
 
 [lints]
 workspace = true
