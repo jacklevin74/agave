@@ -137,7 +137,8 @@ def main():
 
     md = [f"# X1 ML-DSA two-node cluster report {run.get('stamp', '')}", "",
           f"* build: commit `{run.get('commit')}`, debug test build; LocalCluster, 2 validators "
-          f"(stake 85% / 15%), every feature active from genesis (Alpenglow), "
+          f"(stake 85% / 15%), every X1 gate and Alpenglow active from genesis (upstream slot-time "
+          f"reductions off), "
           f"{int(run.get('tick_us', 9375)) * 64 // 1000} ms slots",
           f"* node 0 `{meta.get('node0')}`, node 1 `{meta.get('node1')}`; final root "
           f"{meta.get('final_root')}; cluster start attempt {meta.get('cluster_attempt')}; "
