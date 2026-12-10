@@ -22,6 +22,8 @@ agave-unstable-api = []
 agave-feature-set = { workspace = true }
 solana-pubkey = { workspace = true, default-features = false }
 solana-sdk-ids = { workspace = true }
+x1-mldsa-account = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [dev-dependencies]
 solana-message = { workspace = true }
