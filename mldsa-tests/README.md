@@ -13,6 +13,9 @@ mldsa-tests/
   unit.sh               cargo test / clippy / fmt / npm test
   build.sh              release validator and drivers
   e2e.sh                gate matrix on a local solana-test-validator
+  start-validator.sh    long-running local validator, every X1 gate on (tmux agave-validator)
+  stop-validator.sh     stops it (only the validator it started)
+  feature-report.sh     hand-run on-chain feature report against it (FEATURE-REPORT.md)
   lib/common.sh         every setting (env overridable), gate and program ids
   localnet-tool/        precompile / syscall / register / hybrid driver (Rust)
   py/capture.py         getTransaction json/jsonParsed/base64 + account infos
@@ -21,10 +24,15 @@ mldsa-tests/
   py/parse_unit.py      pass/fail/ignored per crate; decides which test failures are known-OK
   py/onchain_guide.py   per-type "how to identify it on chain" guide from the captures
   py/selfcheck.py       checks that the result judges report failures (run.sh selfcheck)
+  py/feature_report.py  judges feature-report.sh's raw output into the report table
 ```
 
 The native-account driver lives with its crate:
 `mldsa-account/examples/mldsa_e2e_full.rs` (native accounts, both levels).
+
+For a long-running local validator with every X1 gate active and a hand-run
+report of every ported feature against it (PASS / FAIL / SKIP table), see
+[FEATURE-REPORT.md](FEATURE-REPORT.md).
 
 ## Prerequisites
 
