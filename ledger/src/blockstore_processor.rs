@@ -975,6 +975,10 @@ pub struct ConfirmationProgress {
     /// and erasure recovery only). Default `false`: start-up replay, ledger
     /// tool and every other caller check every shred (fail closed).
     pub mldsa_slot_root_per_fec_set: bool,
+    /// X1: the block footer was replayed (`enable_mldsa_slot_signatures`):
+    /// what follows it is replayed only once the slot is full (see
+    /// `confirm_slot`).
+    mldsa_block_footer_replayed: bool,
     async_verification: Option<AsyncVerificationProgress>,
 }
 
@@ -1520,6 +1524,21 @@ pub fn confirm_slot(
     for (ix, (completed_range, component)) in
         completed_ranges.iter().zip(slot_components).enumerate()
     {
+        // X1: with `enable_mldsa_slot_signatures` the final tick (alpentick)
+        // after the block footer is followed by the slot signature FEC set,
+        // so it is not last-in-slot: its range can complete before the slot
+        // is full, and only a full slot tells that it is the final
+        // component. Replaying it earlier would take it for an entry batch
+        // after the footer (`EntryBatchAfterBlockFooter`) and mark a valid
+        // block dead. So nothing after the footer is replayed until the slot
+        // is full (the bank is not frozen before that anyway).
+        if slot_signatures
+            && !slot_full
+            && progress.mldsa_block_footer_replayed
+            && matches!(component, ParsedBlockComponent::EntryBatch(_))
+        {
+            break;
+        }
         let num_shreds = completed_range.end - completed_range.start;
         let is_final = slot_full && ix == completed_ranges.len() - 1;
 
@@ -1556,6 +1575,9 @@ pub fn confirm_slot(
                 let block_footer = match &marker {
                     VersionedBlockMarker::V1(marker) => marker.as_block_footer().cloned(),
                 };
+                if block_footer.is_some() {
+                    progress.mldsa_block_footer_replayed = true;
+                }
                 if let Some(parent_bank) = bank.parent() {
                     let allow_initial_update_parent =
                         replay_starts_at_update_parent && marker.is_update_parent();
@@ -7018,6 +7040,9 @@ pub mod tests {
     enum X1AlpenglowEnd {
         /// Record over the entry block id, by the anchored key.
         Signed,
+        /// As `Signed`, but the signature FEC set reaches the blockstore
+        /// after replay has seen the final tick (the slot not yet full).
+        SignedArrivesLast,
         /// Record over the TowerBFT root (last entry FEC set root) instead.
         SignedLastEntryRoot,
         /// Record over another entry block id (wrong parent leaf).
@@ -7033,6 +7058,7 @@ pub mod tests {
     /// header, under `SlotRootKind::EntryBlockId`. Replay
     /// (`confirm_slot`) checks it once the slot is full.
     #[test_case(true, X1AlpenglowEnd::Signed, None; "anchored_signed")]
+    #[test_case(true, X1AlpenglowEnd::SignedArrivesLast, None; "anchored_signed_arrives_last")]
     #[test_case(true, X1AlpenglowEnd::SignedLastEntryRoot, Some(BlockError::InvalidMlDsaSlotSignature); "anchored_tower_root")]
     #[test_case(true, X1AlpenglowEnd::SignedOtherParent, Some(BlockError::InvalidMlDsaSlotSignature); "anchored_other_parent")]
     #[test_case(true, X1AlpenglowEnd::Unsigned, Some(BlockError::MissingMlDsaSlotSignature); "anchored_missing")]
@@ -7130,9 +7156,10 @@ pub mod tests {
             entry_set_roots.push(chained);
             data_shreds.extend(shreds);
         }
+        let entry_shreds = data_shreds.len();
         if signed {
             let (kind, root) = match end {
-                X1AlpenglowEnd::Signed => (
+                X1AlpenglowEnd::Signed | X1AlpenglowEnd::SignedArrivesLast => (
                     SlotRootKind::EntryBlockId,
                     entry_block_id(&entry_set_roots, parent_slot, &parent_block_id.to_hash()),
                 ),
@@ -7167,8 +7194,13 @@ pub mod tests {
                     .filter(Shred::is_data),
             );
         }
+        let late_shreds = if end == X1AlpenglowEnd::SignedArrivesLast {
+            data_shreds.split_off(entry_shreds)
+        } else {
+            vec![]
+        };
         blockstore.insert_shreds(data_shreds, true).unwrap();
-        assert!(blockstore.is_full(slot));
+        assert_eq!(blockstore.is_full(slot), late_shreds.is_empty());
         assert_eq!(
             blockstore.get_double_merkle_parent(slot).unwrap(),
             Some((parent_slot, parent_block_id.to_hash()))
@@ -7192,20 +7224,33 @@ pub mod tests {
         assert!(mldsa_slot_signatures_active(&bank1));
         let bank1 = bank_forks.write().unwrap().insert(bank1);
         let mut progress = ConfirmationProgress::new(bank0.last_blockhash());
-        let result = confirm_slot(
-            &blockstore,
-            &bank1,
-            compute_shred_version(&genesis_config.hash(), None),
-            &ReplayVerificationWorkerPool::new(NonZeroUsize::MIN),
-            &mut ConfirmationTiming::default(),
-            &mut progress,
-            true,
-            None,
-            None,
-            None,
-            false,
-            &MigrationStatus::post_migration_status(),
-        );
+        let replay = |progress: &mut ConfirmationProgress| {
+            confirm_slot(
+                &blockstore,
+                &bank1,
+                compute_shred_version(&genesis_config.hash(), None),
+                &ReplayVerificationWorkerPool::new(NonZeroUsize::MIN),
+                &mut ConfirmationTiming::default(),
+                progress,
+                true,
+                None,
+                None,
+                None,
+                false,
+                &MigrationStatus::post_migration_status(),
+            )
+        };
+        if !late_shreds.is_empty() {
+            // Header, footer and final tick are complete, the slot is not
+            // full: replay stops before the final tick (it would otherwise
+            // take it for an entry batch after the footer).
+            replay(&mut progress).unwrap();
+            assert!(!progress.mldsa_slot_signature_checked);
+            assert!(!bank1.is_complete());
+            blockstore.insert_shreds(late_shreds, true).unwrap();
+            assert!(blockstore.is_full(slot));
+        }
+        let result = replay(&mut progress);
         match expected {
             None => {
                 result.unwrap();
