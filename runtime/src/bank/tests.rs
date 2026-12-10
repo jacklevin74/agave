@@ -5547,13 +5547,40 @@ fn test_fuzz_instructions() {
     info!("results: {results:?}");
 }
 
+/// X1: the feature gates this branch adds to upstream v4.5.0 (X1 fee gates
+/// and the ML-DSA gates). With all of them inactive the bank hash must be
+/// upstream's (`test_bank_hash_consistency`,
+/// `test_bank_hash_deterministic_with_stakes_cache`).
+fn x1_feature_ids() -> Vec<Pubkey> {
+    use agave_feature_set as f;
+    vec![
+        f::validate_fee_vote_transaction_instructions::id(),
+        f::enforce_minimum_transaction_fee::id(),
+        f::require_vote_submission_for_fee_exemption::id(),
+        f::enable_tx_v1_8k::id(),
+        f::enable_x1_tx_v1_fees::id(),
+        f::enable_mldsa_precompile::id(),
+        f::enable_mldsa_accounts::id(),
+        f::enable_mldsa_fee_model::id(),
+        f::enable_mldsa_verify_syscall::id(),
+        f::enable_mldsa_87::id(),
+        f::enable_mldsa_identity_binding::id(),
+        f::enable_mldsa_identity_anchor::id(),
+        f::enable_mldsa_slot_signatures::id(),
+    ]
+}
+
 // DEVELOPERS: This test is intended to ensure that the bank hash remains
 // consistent across all changes, including feature set changes. If you add a
 // new feature that affects the bank hash, you should update this test to use a
 // test matrix that tests the bank hash calculation with and without your
 // added feature.
-#[test]
-fn test_bank_hash_consistency() {
+// X1: with every X1 gate inactive the hashes are upstream v4.5.0's; with
+// all of them active (the ML-DSA precompile and native-account precompile
+// accounts are added at genesis) they differ.
+#[test_case(false ; "upstream feature set")]
+#[test_case(true ; "with the X1 gates")]
+fn test_bank_hash_consistency(x1_gates: bool) {
     const VALIDATOR_STAKE_LAMPORTS: u64 = 100 * LAMPORTS_PER_SOL;
 
     let mut genesis_config = GenesisConfig {
@@ -5601,7 +5628,12 @@ fn test_bank_hash_consistency() {
 
     // Set the feature set to all enabled so that we detect any inconsistencies
     // in the hash computation that may arise from feature set changes
-    let feature_set = FeatureSet::all_enabled();
+    let mut feature_set = FeatureSet::all_enabled();
+    if !x1_gates {
+        for id in x1_feature_ids() {
+            feature_set.deactivate(&id);
+        }
+    }
     let (mut bank, _bank_forks) = Bank::new_from_genesis(
         &genesis_config,
         Arc::new(RuntimeConfig::default()),
@@ -5685,7 +5717,11 @@ fn test_bank_hash_consistency() {
             assert_eq!(bank.epoch(), 0);
             assert_eq!(
                 bank.hash().to_string(),
-                "Frj3kc8QfCipZJssD4Bp1m4YkhBv5Ps2u72YUQY4TjGB",
+                if x1_gates {
+                    "BRzCto2khBpCG1WZCXcjmHaH23DqM4EkyaDLa9QtyWBt"
+                } else {
+                    "Frj3kc8QfCipZJssD4Bp1m4YkhBv5Ps2u72YUQY4TjGB"
+                },
             );
         }
 
@@ -5693,14 +5729,22 @@ fn test_bank_hash_consistency() {
             assert_eq!(bank.epoch(), 1);
             assert_eq!(
                 bank.hash().to_string(),
-                "8LtbxAW7FG3s6kVBTRUNswhcqhryNLiv8qEeqeBLSPqv",
+                if x1_gates {
+                    "wuLAtLdBXPH8dBtbqxhsfJFeaujPg6JfjjezdSBym7N"
+                } else {
+                    "8LtbxAW7FG3s6kVBTRUNswhcqhryNLiv8qEeqeBLSPqv"
+                },
             );
         }
         if bank.slot == 128 {
             assert_eq!(bank.epoch(), 2);
             assert_eq!(
                 bank.hash().to_string(),
-                "52ETLNaAvEorMWrbVjt2JRyrLcxyHpEYHvZpC2iYEMU6",
+                if x1_gates {
+                    "EEHFj1SYz2ij5rGHT5Sie5xPGwHT6Qqp7yDpPmQdusM8"
+                } else {
+                    "52ETLNaAvEorMWrbVjt2JRyrLcxyHpEYHvZpC2iYEMU6"
+                },
             );
             break;
         }
@@ -5732,8 +5776,9 @@ fn pubkeys_by_owner(
 ///
 /// The genesis config includes all feature accounts, so adding or rekeying a
 /// feature requires updating the expected hash.
-#[test]
-fn test_bank_hash_deterministic_with_stakes_cache() {
+#[test_case(false ; "upstream feature set")]
+#[test_case(true ; "with the X1 gates")]
+fn test_bank_hash_deterministic_with_stakes_cache(x1_gates: bool) {
     const NUM_VALIDATORS: usize = 128;
     const SNAPSHOT_STAKES_PER_VALIDATOR: usize = 64;
     const ADDITIONAL_STAKES_PER_VALIDATOR: usize = 16;
@@ -5762,6 +5807,9 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     genesis_config.creation_time = 0;
     genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
+    if !x1_gates {
+        genesis_utils::deactivate_features(&mut genesis_config, &x1_feature_ids());
+    }
 
     let mut bank0 = Bank::new_for_tests(&genesis_config);
     let rent = bank0.rent_collector.rent.clone();
@@ -6012,7 +6060,11 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "AX81kp8UhwbRDokhJZvz2hTuVAgaMjCERoekZve2iK4U",
+        if x1_gates {
+            "9m52Le8J58WtEEs2jcDYjoZ7JZ5JFZYGLKepokFJtsho"
+        } else {
+            "AX81kp8UhwbRDokhJZvz2hTuVAgaMjCERoekZve2iK4U"
+        },
     );
 }
 
