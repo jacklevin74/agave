@@ -112,6 +112,7 @@ members = [
     "test-validator",
     "tls-utils",
     "tokens",
+    "tools/mldsa-cli",
     "tpu-client",
     "tpu-client-next",
     "transaction-context",
