@@ -9236,6 +9236,9 @@ dependencies = [
  "tokio-stream",
  "trees",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-identity",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -11666,6 +11669,8 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-program",
 ]
 
 [[package]]

@@ -6,18 +6,31 @@
 //! entry FEC set therefore commits to every shred of the slot, provided the
 //! verifier checks the chain itself (replay does:
 //! `solana_ledger::shred::mldsa_slot_root::signed_slot_root`). The leader
-//! signs that one root with its ML-DSA identity key:
+//! signs one root per slot with its ML-DSA identity key. What the root is
+//! depends on the block's consensus ([`SlotRootKind`]):
+//!
+//! * TowerBFT blocks ([`SlotRootKind::LastEntryFecSet`], payload version 1):
+//!   the merkle root of the slot's last entry FEC set (PR #71's rule);
+//! * Alpenglow blocks ([`SlotRootKind::EntryBlockId`], payload version 2):
+//!   the *entry block id*, the double-merkle root Alpenglow uses as the block
+//!   id, computed over the slot's entry FEC sets only (the trailing signature
+//!   FEC set left out) and the block's parent leaf. The block id Votor
+//!   certifies is the same tree with the trailing set's root added, so a
+//!   certified block id commits to the signed entry block id.
 //!
 //! ```text
-//! payload   = version:u8 (=1) || slot:u64 LE || leader:[u8;32] || merkle_root:[u8;32]
+//! payload   = version:u8 (1 | 2) || slot:u64 LE || leader:[u8;32] || root:[u8;32]
 //! signature = ML-DSA.Sign(identity key, payload, ctx = "x1-mldsa-slot-root-v1")
 //! encoded   = payload || level:u8 || signature            (4,701 bytes at level 87)
 //! ```
 //!
+//! The version byte is signed, so a signature over a TowerBFT root can never
+//! pass as one over an Alpenglow entry block id, or the other way round.
+//!
 //! Receivers verify it against the key bound to the slot leader
-//! ([`crate::MlDsaIdentityCache`]). Computing the root from shreds and
-//! checking the chain is in `solana-ledger` (`shred::mldsa_slot_root`).
-
+//! ([`crate::MlDsaIdentityCache`]) or anchored on chain. Computing the root
+//! from shreds and checking the chain is in `solana-ledger`
+//! (`shred::mldsa_slot_root`).
 use {
     crate::{
         IdentityError, Level, MlDsaIdentityCache, MlDsaIdentityKeypair, SLOT_ROOT_CONTEXT,
@@ -26,14 +39,47 @@ use {
     solana_pubkey::Pubkey,
 };
 
-/// Slot signature record version.
+/// Slot signature payload version of a TowerBFT block
+/// ([`SlotRootKind::LastEntryFecSet`]).
 pub const SLOT_ROOT_SIGNATURE_VERSION: u8 = 1;
+/// Slot signature payload version of an Alpenglow block
+/// ([`SlotRootKind::EntryBlockId`]).
+pub const SLOT_ROOT_SIGNATURE_VERSION_ENTRY_BLOCK_ID: u8 = 2;
+
+/// What the signed root of a slot is (the payload's version byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotRootKind {
+    /// TowerBFT block: the merkle root of the slot's last entry FEC set.
+    LastEntryFecSet,
+    /// Alpenglow block (double-merkle block id): the double-merkle root over
+    /// the slot's entry FEC sets and its parent leaf, i.e. the block id the
+    /// block would have without its trailing signature FEC set.
+    EntryBlockId,
+}
+
+impl SlotRootKind {
+    pub const fn version(self) -> u8 {
+        match self {
+            Self::LastEntryFecSet => SLOT_ROOT_SIGNATURE_VERSION,
+            Self::EntryBlockId => SLOT_ROOT_SIGNATURE_VERSION_ENTRY_BLOCK_ID,
+        }
+    }
+
+    pub const fn from_version(version: u8) -> Option<Self> {
+        match version {
+            SLOT_ROOT_SIGNATURE_VERSION => Some(Self::LastEntryFecSet),
+            SLOT_ROOT_SIGNATURE_VERSION_ENTRY_BLOCK_ID => Some(Self::EntryBlockId),
+            _ => None,
+        }
+    }
+}
 /// Payload size: version, slot, leader, merkle root.
 pub const SLOT_ROOT_PAYLOAD_SIZE: usize = 1 + 8 + 32 + 32;
 
 /// The leader's ML-DSA signature over a slot's last merkle root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotRootSignature {
+    pub kind: SlotRootKind,
     pub slot: u64,
     pub leader: Pubkey,
     pub merkle_root: [u8; 32],
@@ -41,9 +87,14 @@ pub struct SlotRootSignature {
     pub signature: Vec<u8>,
 }
 
-fn payload(slot: u64, leader: &Pubkey, merkle_root: &[u8; 32]) -> [u8; SLOT_ROOT_PAYLOAD_SIZE] {
+fn payload(
+    kind: SlotRootKind,
+    slot: u64,
+    leader: &Pubkey,
+    merkle_root: &[u8; 32],
+) -> [u8; SLOT_ROOT_PAYLOAD_SIZE] {
     let mut out = [0u8; SLOT_ROOT_PAYLOAD_SIZE];
-    out[0] = SLOT_ROOT_SIGNATURE_VERSION;
+    out[0] = kind.version();
     out[1..9].copy_from_slice(&slot.to_le_bytes());
     out[9..41].copy_from_slice(leader.as_ref());
     out[41..73].copy_from_slice(merkle_root);
@@ -51,24 +102,26 @@ fn payload(slot: u64, leader: &Pubkey, merkle_root: &[u8; 32]) -> [u8; SLOT_ROOT
 }
 
 impl SlotRootSignature {
-    /// Sign `merkle_root` (of the last FEC set of `slot`) as `leader`.
+    /// Sign `merkle_root` (of kind `kind`) of `slot` as `leader`.
     pub fn sign(
         key: &MlDsaIdentityKeypair,
+        kind: SlotRootKind,
         leader: Pubkey,
         slot: u64,
         merkle_root: [u8; 32],
     ) -> Self {
         Self {
+            kind,
             slot,
             leader,
             merkle_root,
             level: key.level(),
-            signature: key.sign_slot_root(&payload(slot, &leader, &merkle_root)),
+            signature: key.sign_slot_root(&payload(kind, slot, &leader, &merkle_root)),
         }
     }
 
     pub fn signing_payload(&self) -> [u8; SLOT_ROOT_PAYLOAD_SIZE] {
-        payload(self.slot, &self.leader, &self.merkle_root)
+        payload(self.kind, self.slot, &self.leader, &self.merkle_root)
     }
 
     /// Encoded size at `level` (4,701 bytes for ML-DSA-87, 2,494 for -44).
@@ -87,9 +140,8 @@ impl SlotRootSignature {
         if bytes.len() <= SLOT_ROOT_PAYLOAD_SIZE {
             return Err(IdentityError::Malformed("truncated"));
         }
-        if bytes[0] != SLOT_ROOT_SIGNATURE_VERSION {
-            return Err(IdentityError::UnsupportedVersion(bytes[0]));
-        }
+        let kind =
+            SlotRootKind::from_version(bytes[0]).ok_or(IdentityError::UnsupportedVersion(bytes[0]))?;
         let level_byte = bytes[SLOT_ROOT_PAYLOAD_SIZE];
         let level =
             identity_level(level_byte).ok_or(IdentityError::UnsupportedLevel(level_byte))?;
@@ -97,6 +149,7 @@ impl SlotRootSignature {
             return Err(IdentityError::Malformed("length"));
         }
         Ok(Self {
+            kind,
             slot: u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
             leader: Pubkey::new_from_array(bytes[9..41].try_into().unwrap()),
             merkle_root: bytes[41..73].try_into().unwrap(),
@@ -152,7 +205,7 @@ mod tests {
         cache
             .insert(&leader, &MlDsaIdentityBinding::new(leader, &key, 1))
             .unwrap();
-        let sig = SlotRootSignature::sign(&key, leader, 42, [7; 32]);
+        let sig = SlotRootSignature::sign(&key, SlotRootKind::LastEntryFecSet, leader, 42, [7; 32]);
         assert_eq!(sig.encode().len(), 4701);
         assert_eq!(SlotRootSignature::encoded_len(Level::MlDsa44), 2494);
         let back = SlotRootSignature::decode(&sig.encode()).unwrap();
@@ -184,7 +237,7 @@ mod tests {
         );
         // Signed by another ML-DSA key than the bound one.
         let other = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[2; 32]).unwrap();
-        let forged = SlotRootSignature::sign(&other, leader, 42, [7; 32]);
+        let forged = SlotRootSignature::sign(&other, SlotRootKind::LastEntryFecSet, leader, 42, [7; 32]);
         assert_eq!(
             forged.verify(&leader, &cache),
             Err(IdentityError::InvalidSignature)
@@ -200,6 +253,39 @@ mod tests {
         assert_eq!(
             SlotRootSignature::decode(&v),
             Err(IdentityError::Malformed("length"))
+        );
+    }
+
+    /// X1 Alpenglow port: the payload version (the root's kind) is signed.
+    /// A signature over a TowerBFT root cannot pass as one over an
+    /// Alpenglow entry block id with the same bytes, and the other way round;
+    /// an unknown version does not decode.
+    #[test]
+    fn kind_is_signed() {
+        let leader = Pubkey::new_unique();
+        let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[3; 32]).unwrap();
+        for kind in [SlotRootKind::LastEntryFecSet, SlotRootKind::EntryBlockId] {
+            let sig = SlotRootSignature::sign(&key, kind, leader, 7, [5; 32]);
+            assert_eq!(sig.encode()[0], kind.version());
+            let back = SlotRootSignature::decode(&sig.encode()).unwrap();
+            assert_eq!(back.kind, kind);
+            back.verify_with_key(Level::MlDsa44, key.public_key()).unwrap();
+            let mut swapped = back.clone();
+            swapped.kind = match kind {
+                SlotRootKind::LastEntryFecSet => SlotRootKind::EntryBlockId,
+                SlotRootKind::EntryBlockId => SlotRootKind::LastEntryFecSet,
+            };
+            assert_eq!(
+                swapped.verify_with_key(Level::MlDsa44, key.public_key()),
+                Err(IdentityError::InvalidSignature)
+            );
+        }
+        let mut enc = SlotRootSignature::sign(&key, SlotRootKind::EntryBlockId, leader, 7, [5; 32])
+            .encode();
+        enc[0] = 3;
+        assert_eq!(
+            SlotRootSignature::decode(&enc),
+            Err(IdentityError::UnsupportedVersion(3))
         );
     }
 }

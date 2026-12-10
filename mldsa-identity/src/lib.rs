@@ -44,7 +44,7 @@ pub use {
     binding::{MlDsaIdentityBinding, Rotation},
     cache::{BoundKey, CacheUpdate, MlDsaIdentityCache},
     keypair::{KeyFileError, MlDsaIdentityKeypair},
-    slot_root::SlotRootSignature,
+    slot_root::{SlotRootKind, SlotRootSignature},
     x1_mldsa_verify::Level,
 };
 use {solana_pubkey::Pubkey, std::fmt};

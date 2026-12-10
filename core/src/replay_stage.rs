@@ -4138,7 +4138,22 @@ impl ReplayStage {
             }
 
             assert_eq!(bank_slot, bank.slot());
-            if bank.is_complete() {
+            // X1: with `enable_mldsa_slot_signatures`, a replayed (not our
+            // own) bank is frozen only once its slot is full and its ML-DSA
+            // slot signature passed (the final tick is no longer the last
+            // shred of the slot).
+            let mldsa_slot_signature_pending = !Self::leader_is_me(bank.leader_id(), my_pubkey)
+                && blockstore_processor::mldsa_slot_signatures_active(bank)
+                && !progress
+                    .get(&bank.slot())
+                    .map(|p| {
+                        p.replay_progress
+                            .read()
+                            .unwrap()
+                            .mldsa_slot_signature_checked
+                    })
+                    .unwrap_or(false);
+            if bank.is_complete() && !mldsa_slot_signature_pending {
                 let mut bank_complete_time = Measure::start("bank_complete_time");
                 let bank_progress = progress
                     .get_mut(&bank.slot())

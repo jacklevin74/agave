@@ -118,6 +118,8 @@ tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true }
 trees = { workspace = true }
 wincode = { workspace = true, features = ["bytes", "smallvec"] }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [dependencies.rocksdb]
 # Avoid the vendored bzip2 within rocksdb-sys that can cause linker conflicts
@@ -145,6 +147,7 @@ solana-unified-scheduler-pool = { path = "../unified-scheduler-pool", features =
 solana-vote = { path = "../vote", features = ["agave-unstable-api", "dev-context-only-utils"] }
 spl-generic-token = { workspace = true }
 test-case = { workspace = true }
+x1-mldsa-account = { workspace = true, features = ["builder", "dev-context-only-utils"] }
 
 [[bench]]
 name = "make_shreds_from_entries"

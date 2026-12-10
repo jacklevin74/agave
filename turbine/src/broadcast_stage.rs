@@ -172,6 +172,8 @@ impl BroadcastStageType {
         votor_event_sender: VotorEventSender,
     ) -> BroadcastStage {
         let migration_status = bank_forks.read().unwrap().migration_status();
+        // X1: the ML-DSA slot signer the standard broadcast signs with.
+        let mldsa_slot_signer = cluster_info.mldsa_slot_signer();
         match self {
             BroadcastStageType::Standard => BroadcastStage::new(
                 sock,
@@ -186,7 +188,8 @@ impl BroadcastStageType {
                     migration_status,
                     votor_event_sender,
                     leader_schedule_cache,
-                ),
+                )
+                .with_mldsa_slot_signer(mldsa_slot_signer),
                 xdp_sender,
             ),
 
