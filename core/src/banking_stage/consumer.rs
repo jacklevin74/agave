@@ -560,10 +560,13 @@ impl Consumer {
     ) -> Result<(), TransactionError> {
         let fee_payer = transaction.fee_payer();
         let transaction_configuration = transaction.transaction_configuration(&bank.feature_set)?;
-        let fee = solana_fee::calculate_fee(
+        // X1: the v1 fee rules price a v1 transaction from its configured
+        // compute-unit limit (as `check_transactions` charges it).
+        let fee = solana_fee::calculate_fee_with_compute_unit_limit(
             transaction,
             bank.fee_structure().lamports_per_signature,
             transaction_configuration.priority_fee_lamports,
+            Some(transaction_configuration.compute_unit_limit),
             bank.fee_features(),
         );
         let mut fee_payer_account = bank
@@ -1229,6 +1232,121 @@ mod tests {
                 vec![RetryableIndex::new(1, true)]
             );
         }
+    }
+
+    /// X1 native ML-DSA accounts: a re-signed copy (same signing payload, new
+    /// randomized ML-DSA signature, different message hash) in the same
+    /// banking batch is AlreadyProcessed and is not recorded, so the leader
+    /// never produces a block that replay (which rejects the copy through the
+    /// status-cache payload key) would mark dead.
+    ///
+    /// X1 4.5 port: the transactions are built with
+    /// `RuntimeTransaction::try_create` (4.5's `Bank::verify_transaction`
+    /// takes a transaction view), and 4.5's `Record` holds a flat
+    /// `transactions` list.
+    #[test_case::test_case(44; "mldsa_44")]
+    #[test_case::test_case(87; "mldsa_87")]
+    fn test_bank_process_and_record_transactions_mldsa_resigned_copy(level: u8) {
+        use {
+            agave_feature_set as feature_set,
+            solana_account::ReadableAccount,
+            solana_message::SimpleAddressLoader,
+            solana_runtime::genesis_utils::activate_feature,
+            solana_runtime_transaction::transaction_meta::TransactionMeta,
+            solana_transaction::sanitized::MessageHash,
+            x1_mldsa_account::builder::{MlDsaAccountKeypair, resign_hedged, transfer},
+        };
+        agave_logger::setup();
+        let key = MlDsaAccountKeypair::from_seed_with_parameter_set(level, &[33u8; 32]).unwrap();
+        let destination = Pubkey::new_unique();
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_leader(
+            10_000,
+            &Pubkey::new_unique(),
+            bootstrap_validator_stake_lamports(),
+        );
+        for gate in [
+            feature_set::enable_tx_v1::id(),
+            feature_set::enable_tx_v1_8k::id(),
+            feature_set::enable_x1_tx_v1_fees::id(),
+            feature_set::enable_mldsa_accounts::id(),
+            feature_set::enable_mldsa_87::id(),
+        ] {
+            activate_feature(&mut genesis_config, gate);
+        }
+        genesis_config.accounts.insert(
+            key.address(),
+            solana_account::Account::new(10_000_000, 0, &system_program::id()),
+        );
+        let bank = Bank::new_for_tests(&genesis_config);
+        assert!(bank.mldsa_account_features().enable_mldsa_accounts);
+        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let (record_sender, mut record_receiver) = record_channels(false);
+        let recorder = TransactionRecorder::new(record_sender);
+        record_receiver.restart(bank.bank_id());
+        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
+        let consumer = Consumer::new(
+            Committer::new(None, replay_vote_sender, None),
+            recorder,
+            None,
+        );
+
+        let tx = transfer(&key, &destination, 1_000, bank.last_blockhash()).unwrap();
+        let resigned = resign_hedged(&tx, &key, [9u8; 32]);
+        assert_ne!(resigned.message.hash(), tx.message.hash());
+        let transactions: Vec<_> = [tx, resigned]
+            .into_iter()
+            .map(|t| {
+                RuntimeTransaction::try_create(
+                    t,
+                    MessageHash::Compute,
+                    None,
+                    SimpleAddressLoader::Disabled,
+                    &ReservedAccountKeys::empty_key_set(),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(transactions[0].mldsa_signing_payload_hash().is_some());
+        assert_eq!(
+            transactions[0].mldsa_signing_payload_hash(),
+            transactions[1].mldsa_signing_payload_hash()
+        );
+
+        let output = consumer.process_and_record_transactions(&bank, &transactions);
+        let ExecuteAndCommitTransactionsOutput {
+            transaction_counts,
+            retryable_transaction_indexes,
+            commit_transactions_result,
+            ..
+        } = output.execute_and_commit_transactions_output;
+        assert_eq!(
+            transaction_counts,
+            LeaderProcessedTransactionCounts {
+                attempted_processing_count: 2,
+                processed_count: 1,
+                processed_with_successful_result_count: 1,
+            }
+        );
+        assert_eq!(retryable_transaction_indexes, Vec::<RetryableIndex>::new());
+        assert_eq!(
+            commit_transactions_result.unwrap()[1],
+            CommitTransactionDetails::NotCommitted(TransactionError::AlreadyProcessed)
+        );
+        assert_eq!(
+            bank.get_account(&destination).map(|a| a.lamports()),
+            Some(1_000)
+        );
+
+        // Only the first copy is in the recorded entry.
+        record_receiver.shutdown();
+        let record = record_receiver.drain().next().unwrap();
+        assert_eq!(record.transactions.len(), 1);
+        assert_eq!(
+            record.transactions[0].signatures[0],
+            *transactions[0].signature()
+        );
     }
 
     #[test]

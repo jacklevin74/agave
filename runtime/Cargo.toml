@@ -182,6 +182,8 @@ strum_macros = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true, features = ["smallvec"] }
+x1-mldsa-account = { workspace = true, features = ["verify"] }
+x1-mldsa-program = { workspace = true }
 
 [dev-dependencies]
 agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
@@ -190,6 +192,7 @@ bitvec = { workspace = true }
 bytes = { workspace = true }
 criterion = { workspace = true }
 libsecp256k1 = { workspace = true }
+ml-dsa = { workspace = true }
 proptest = { workspace = true }
 solana-accounts-db = { path = "../accounts-db", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-builtins = { path = "../builtins", features = ["agave-unstable-api", "dev-context-only-utils"] }
@@ -206,6 +209,7 @@ solana-transaction-context = { path = "../transaction-context", features = ["aga
 solana-vote-program = { path = "../programs/vote", default-features = false, features = ["agave-unstable-api", "dev-context-only-utils"] }
 static_assertions = { workspace = true }
 test-case = { workspace = true }
+x1-mldsa-account = { workspace = true, features = ["builder", "dev-context-only-utils"] }
 
 [target.'cfg(not(any(target_env = "msvc", target_os = "freebsd")))'.dev-dependencies]
 jemallocator = { workspace = true }

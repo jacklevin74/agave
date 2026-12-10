@@ -31,8 +31,11 @@ solana-packet = { workspace = true, features = ["wincode"] }
 solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-svm-transaction = { workspace = true }
+solana-transaction = { workspace = true }
 solana-vote-interface = { workspace = true, features = ["wincode"] }
 wincode = { workspace = true }
+x1-mldsa-account = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [dev-dependencies]
 agave-logger = { workspace = true }
@@ -44,8 +47,10 @@ solana-message = { workspace = true }
 solana-native-token = { workspace = true }
 solana-signer = { workspace = true }
 solana-system-interface = { workspace = true }
+solana-transaction = { workspace = true, features = ["wincode"] }
 spl-memo-interface = { workspace = true }
 test-case = { workspace = true }
+x1-mldsa-account = { workspace = true, features = ["builder"] }
 
 [lints]
 workspace = true

@@ -8201,6 +8201,7 @@ dependencies = [
  "tokio-util 0.7.19",
  "trees",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
@@ -8210,6 +8211,7 @@ dependencies = [
  "agave-feature-set",
  "agave-logger",
  "agave-reserved-account-keys",
+ "agave-transaction-view",
  "ahash 0.8.12",
  "log",
  "solana-compute-budget",
@@ -8232,6 +8234,8 @@ dependencies = [
  "solana-vote",
  "solana-vote-program",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -8560,10 +8564,13 @@ dependencies = [
  "solana-signer",
  "solana-svm-transaction",
  "solana-system-interface",
+ "solana-transaction",
  "solana-vote-interface",
  "spl-memo-interface",
  "test-case",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -10329,6 +10336,7 @@ dependencies = [
  "libc",
  "libsecp256k1",
  "log",
+ "ml-dsa",
  "mockall",
  "num-derive 0.5.1",
  "num-traits",
@@ -10437,6 +10445,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -10463,6 +10473,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-runtime-transaction",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-signature",
  "solana-signer",
  "solana-svm-transaction",
@@ -10473,6 +10484,8 @@ dependencies = [
  "solana-transaction-error",
  "test-case",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -11716,6 +11729,7 @@ dependencies = [
  "static_assertions",
  "test-case",
  "tikv-jemallocator",
+ "x1-mldsa-account",
 ]
 
 [[package]]

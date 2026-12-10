@@ -40,10 +40,13 @@ pub(crate) fn calculate_priority_and_cost<Tx: TransactionMeta + SVMStaticMessage
         &bank.feature_set,
     )
     .sum();
-    let fee_details = solana_fee::calculate_fee_details(
+    // X1: priced as `check_transactions` charges it (the v1 fee rules use
+    // the configured compute-unit limit).
+    let fee_details = solana_fee::calculate_fee_details_with_compute_unit_limit(
         transaction,
         bank.fee_structure().lamports_per_signature,
         transaction_configuration.priority_fee_lamports,
+        Some(transaction_configuration.compute_unit_limit),
         bank.fee_features(),
     );
     let reward = bank
