@@ -107,6 +107,14 @@ fn schedule_large_transaction_resend(
     });
 }
 
+/// Resends that have reserved a place in the resend queue and not been taken
+/// by the worker yet: waiting out their back-off, or queued.
+fn pending_resends(resend_sender: &mpsc::Sender<Resend>) -> usize {
+    resend_sender
+        .max_capacity()
+        .saturating_sub(resend_sender.capacity())
+}
+
 /// [`ConnectionState`] represents the current state of a quic connection.
 ///
 /// It tracks the lifecycle of connection from initial setup to closing phase.
@@ -159,6 +167,19 @@ pub(crate) struct ConnectionWorker {
     /// once their back-off has passed.
     resend_sender: mpsc::Sender<Resend>,
     resend_receiver: mpsc::Receiver<Resend>,
+}
+
+impl Drop for ConnectionWorker {
+    /// Resends still pending when the worker goes away are lost with it;
+    /// count them as dropped.
+    fn drop(&mut self) {
+        let pending = pending_resends(&self.resend_sender);
+        if pending > 0 {
+            self.send_transaction_stats
+                .large_transaction_limit_dropped
+                .fetch_add(pending as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ConnectionWorker {
@@ -516,6 +537,7 @@ mod tests {
         for _ in 0..3 {
             schedule_large_transaction_resend(transaction.clone(), 0, &sender, &stats);
         }
+        assert_eq!(pending_resends(&sender), 2);
         assert_eq!(
             stats
                 .large_transaction_limit_stopped
@@ -540,12 +562,16 @@ mod tests {
         assert!(receiver.try_recv().is_err());
 
         // Places free up once the queued resends are taken.
+        assert_eq!(pending_resends(&sender), 0);
         schedule_large_transaction_resend(transaction.clone(), 1, &sender, &stats);
+        // Reserved during the back-off: pending, and lost if the worker ends.
+        assert_eq!(pending_resends(&sender), 1);
         let resend = timeout(Duration::from_secs(5), receiver.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(resend.attempt, 2);
+        assert_eq!(pending_resends(&sender), 0);
         assert_eq!(
             stats
                 .large_transaction_limit_dropped
