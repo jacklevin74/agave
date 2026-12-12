@@ -98,12 +98,19 @@ pub struct FeeFeatures {
     /// transactions only while both are active
     /// (`FeatureSnapshot::accepts_tx_v1`).
     pub enable_x1_tx_v1_fees: bool,
-    /// `alpenglow`: when active, vote-program transactions get no fee
-    /// exemption. Alpenglow votes are BLS consensus messages, not
-    /// transactions, so a vote-program transaction (Vote, TowerSync, ...) is
-    /// priced like any other transaction, whatever its message version
-    /// (legacy, v0 or v1). See [`is_vote_fee_exempt`].
+    /// `alpenglow` feature. Together with
+    /// [`alpenglow_genesis_reached`](Self::alpenglow_genesis_reached) it ends
+    /// the vote fee exemption; on its own it changes nothing. See
+    /// [`is_vote_fee_exempt`].
     pub alpenglow: bool,
+    /// Not a feature: whether the Alpenglow genesis certificate was reached
+    /// before the bank was created (`Bank::fee_features` fills it from bank
+    /// state fixed at bank creation; `From<&FeatureSet>` leaves it `false`).
+    /// Until then the TowerBFT to Alpenglow migration still depends on
+    /// landed vote transactions, so they keep the exemption; after it,
+    /// Alpenglow votes are BLS consensus messages, not transactions, and a
+    /// vote-program transaction pays the normal fee.
+    pub alpenglow_genesis_reached: bool,
 }
 
 impl FeeFeatures {
@@ -163,6 +170,7 @@ impl From<&FeatureSet> for FeeFeatures {
             enable_tx_v1_8k: feature_set.is_active(&enable_tx_v1_8k::ID),
             enable_x1_tx_v1_fees: feature_set.is_active(&enable_x1_tx_v1_fees::ID),
             alpenglow: feature_set.is_active(&alpenglow::ID),
+            alpenglow_genesis_reached: false,
         }
     }
 }
@@ -389,11 +397,15 @@ fn is_vote_transaction(
 /// unchanged.) It is exposed so the banking stage can tell whether a
 /// transaction is riding the vote fee exemption versus paying a normal fee.
 ///
-/// While `alpenglow` is active nothing is exempt: Alpenglow votes are BLS
-/// consensus messages, so a vote-program transaction (legacy, v0 or v1) pays
-/// the normal fee.
+/// The exemption ends once `alpenglow` is active and the Alpenglow genesis
+/// certificate was reached before the bank was created
+/// ([`FeeFeatures::alpenglow_genesis_reached`]): from then on Alpenglow votes
+/// are BLS consensus messages, so a vote-program transaction (legacy, v0 or
+/// v1) pays the normal fee. During the migration (`alpenglow` active, genesis
+/// not reached) votes keep the exemption, because the migration needs them to
+/// land, including in vote-only blocks where an identity cannot be refilled.
 pub fn is_vote_fee_exempt(message: &impl SVMStaticMessage, fee_features: FeeFeatures) -> bool {
-    !fee_features.alpenglow
+    !(fee_features.alpenglow && fee_features.alpenglow_genesis_reached)
         && is_vote_transaction(
             message,
             fee_features.validate_fee_vote_transaction_instructions,
@@ -545,8 +557,9 @@ pub fn calculate_fee_with_compute_unit_limit(
 /// Returns `FeeDetails` containing the base fee and prioritization fee.
 /// Vote transactions pay no compute-unit or prioritization fee; they only pay
 /// the `enable_tx_v1_8k` size surcharge, which is 0 for every transaction of
-/// 4096 bytes or less (so for every honest vote). While `alpenglow` is active
-/// vote transactions are not exempt (see [`is_vote_fee_exempt`]).
+/// 4096 bytes or less (so for every honest vote). Once `alpenglow` is active
+/// and its genesis certificate was reached, vote transactions are not exempt
+/// (see [`is_vote_fee_exempt`]).
 pub fn calculate_fee_details(
     message: &impl SVMStaticMessage,
     lamports_per_signature: u64,
@@ -813,6 +826,7 @@ mod tests {
             enable_tx_v1_8k: false,
             enable_x1_tx_v1_fees: false,
             alpenglow: false,
+            alpenglow_genesis_reached: false,
         }
     }
 
@@ -1053,6 +1067,7 @@ mod tests {
             enable_tx_v1_8k: false,
             enable_x1_tx_v1_fees: false,
             alpenglow: false,
+            alpenglow_genesis_reached: false,
         }
     }
 
@@ -2329,7 +2344,7 @@ mod tests {
         );
     }
 
-    // ---- `alpenglow`: vote-program transactions pay the normal fee ----
+    // ---- `alpenglow`: votes exempt until the genesis certificate, then paid ----
 
     fn v0_message(payer: &Pubkey, ixs: &[solana_instruction::Instruction]) -> SanitizedMessage {
         SanitizedMessage::try_new(
@@ -2382,7 +2397,7 @@ mod tests {
 
     #[test_case(true; "tower_sync")]
     #[test_case(false; "vote")]
-    fn test_alpenglow_ends_vote_fee_exemption(tower_sync: bool) {
+    fn test_alpenglow_vote_fee_exemption_until_genesis(tower_sync: bool) {
         // The vote builtin's fee-model price (2,100 CU x BASE_FEE_MULTIPLIER).
         const VOTE_FEE: u64 = 2_100 * BASE_FEE_MULTIPLIER;
         const PRIORITY: u64 = 7;
@@ -2391,31 +2406,54 @@ mod tests {
             fee_features(true, false, false),
             fee_features_v1(true),
         ] {
-            let pre_alpenglow = FeeFeatures {
-                alpenglow: false,
+            let features = |alpenglow, alpenglow_genesis_reached| FeeFeatures {
+                alpenglow,
+                alpenglow_genesis_reached,
                 ..base
             };
-            let with_alpenglow = FeeFeatures {
-                alpenglow: true,
-                ..base
-            };
+            // `alpenglow` inactive (the genesis flag cannot be set then, but
+            // it must not matter either), and the migration (`alpenglow`
+            // active, genesis certificate not reached yet): exempt as before.
+            let exempt = [
+                ("pre_alpenglow", features(false, false)),
+                ("pre_alpenglow_flag_only", features(false, true)),
+                ("migration", features(true, false)),
+            ];
+            let after_genesis = features(true, true);
             for (version, message) in vote_messages(tower_sync) {
-                // Without `alpenglow`: unchanged, the vote is exempt.
-                assert!(is_vote_fee_exempt(&message, pre_alpenglow), "{version}");
-                assert_eq!(
-                    calculate_fee_details(&message, 5000, PRIORITY, pre_alpenglow),
-                    FeeDetails::default(),
-                    "{version}"
-                );
+                for (state, exempt_features) in exempt {
+                    assert!(
+                        is_vote_fee_exempt(&message, exempt_features),
+                        "{version} {state}"
+                    );
+                    assert_eq!(
+                        calculate_fee_details(&message, 5000, PRIORITY, exempt_features),
+                        FeeDetails::default(),
+                        "{version} {state}"
+                    );
+                    for limit in [None, Some(0), Some(200_000)] {
+                        assert_eq!(
+                            calculate_fee_with_compute_unit_limit(
+                                &message,
+                                5000,
+                                PRIORITY,
+                                limit,
+                                exempt_features
+                            ),
+                            0,
+                            "{version} {state} {limit:?}"
+                        );
+                    }
+                }
 
-                // With `alpenglow`: no exemption, the full fee is charged,
-                // prioritization fee included.
-                assert!(!is_vote_fee_exempt(&message, with_alpenglow), "{version}");
-                let details = calculate_fee_details(&message, 5000, PRIORITY, with_alpenglow);
+                // After the genesis certificate: no exemption, the full fee is
+                // charged, prioritization fee included.
+                assert!(!is_vote_fee_exempt(&message, after_genesis), "{version}");
+                let details = calculate_fee_details(&message, 5000, PRIORITY, after_genesis);
                 assert_eq!(details.transaction_fee(), VOTE_FEE, "{version}");
                 assert_eq!(details.prioritization_fee(), PRIORITY, "{version}");
                 assert_eq!(
-                    calculate_fee(&message, 5000, PRIORITY, with_alpenglow),
+                    calculate_fee(&message, 5000, PRIORITY, after_genesis),
                     VOTE_FEE + PRIORITY,
                     "{version}"
                 );
@@ -2428,20 +2466,22 @@ mod tests {
                             5000,
                             PRIORITY,
                             limit,
-                            with_alpenglow
+                            after_genesis
                         ),
                         VOTE_FEE + PRIORITY,
                         "{version} {limit:?}"
                     );
                 }
                 // Fee-less banks stay fee-less.
-                assert_eq!(calculate_fee(&message, 0, PRIORITY, with_alpenglow), 0);
+                assert_eq!(calculate_fee(&message, 0, PRIORITY, after_genesis), 0);
             }
         }
     }
 
-    /// `FeeFeatures::from(&FeatureSet)`, which the bank (`Bank::fee_features`)
-    /// and therefore every fee path uses, reads the `alpenglow` gate.
+    /// `FeeFeatures::from(&FeatureSet)` reads the `alpenglow` gate and leaves
+    /// `alpenglow_genesis_reached` false: from a feature set alone votes stay
+    /// exempt. Only `Bank::fee_features`, which every fee path uses, sets the
+    /// genesis flag from bank state.
     #[test]
     fn test_alpenglow_fee_feature_from_feature_set() {
         let mut feature_set = FeatureSet::default();
@@ -2454,10 +2494,16 @@ mod tests {
         }
         let pre_alpenglow = FeeFeatures::from(&feature_set);
         assert!(!pre_alpenglow.alpenglow);
+        assert!(!pre_alpenglow.alpenglow_genesis_reached);
         feature_set.activate(&alpenglow::id(), 0);
         let with_alpenglow = FeeFeatures::from(&feature_set);
         assert!(with_alpenglow.alpenglow);
+        assert!(!with_alpenglow.alpenglow_genesis_reached);
         assert!(FeeFeatures::from(&FeatureSet::all_enabled()).alpenglow);
+        let after_genesis = FeeFeatures {
+            alpenglow_genesis_reached: true,
+            ..with_alpenglow
+        };
 
         for (version, message) in vote_messages(true) {
             assert_eq!(
@@ -2467,6 +2513,11 @@ mod tests {
             );
             assert_eq!(
                 calculate_fee(&message, 5000, 0, with_alpenglow),
+                0,
+                "{version}"
+            );
+            assert_eq!(
+                calculate_fee(&message, 5000, 0, after_genesis),
                 2_100 * BASE_FEE_MULTIPLIER,
                 "{version}"
             );

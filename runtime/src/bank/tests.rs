@@ -4194,11 +4194,12 @@ fn test_get_fee_for_message_view() {
     assert_eq!(bank.get_fee_for_message_view(&view), None);
 }
 
-/// `alpenglow` ends the vote fee exemption. A junk legacy TowerSync (no vote
-/// account behind it) from a funded payer fails in the vote program and is
-/// committed with the full fee once `alpenglow` is active; before that it is
-/// committed for free (unchanged). The RPC fee estimate agrees with the fee
-/// the bank charges.
+/// A junk legacy TowerSync (no vote account behind it) from a funded payer
+/// fails in the vote program. On a TowerBFT bank it is committed for free
+/// (unchanged). On a cluster that starts in Alpenglow (its genesis carries the
+/// genesis certificate, so the certificate is reached from bank 0) it is
+/// committed with the full fee. The RPC fee estimate agrees with the fee the
+/// bank charges.
 #[test_case(false; "tower")]
 #[test_case(true; "alpenglow")]
 fn test_alpenglow_vote_transaction_pays_fee(alpenglow: bool) {
@@ -4221,6 +4222,7 @@ fn test_alpenglow_vote_transaction_pays_fee(alpenglow: bool) {
             .is_active(&feature_set::require_vote_submission_for_fee_exemption::id())
     );
     assert_eq!(bank.fee_features().alpenglow, alpenglow);
+    assert_eq!(bank.fee_features().alpenglow_genesis_reached, alpenglow);
 
     let payer = Keypair::new();
     let payer_balance = LAMPORTS_PER_SOL;
@@ -4257,14 +4259,28 @@ fn test_alpenglow_vote_transaction_pays_fee(alpenglow: bool) {
     );
 }
 
-/// After `alpenglow` activates, with a non-zero fee rate, a real TowerSync
-/// vote paid by a funded node identity lands and pays the fee, while the
-/// same vote from an identity that cannot cover the fee fails fee payment and
-/// is not committed. This is why every staked identity must be funded before
-/// the feature activates (docs/mldsa/rollout.md).
+/// The vote fee exemption across the TowerBFT to Alpenglow migration, with a
+/// non-zero fee rate, for an identity that is funded and one that holds less
+/// than a vote fee:
+/// - bank 1: `alpenglow` active, genesis certificate not reached (migration).
+///   A real TowerSync from the identity lands and pays nothing.
+/// - bank 2: the first Alpenglow block; it writes the genesis certificate.
+///   The exemption is fixed when the bank is created, so a vote processed
+///   after the certificate was written is still free.
+/// - bank 3: the child of the first Alpenglow block. Votes pay the normal
+///   fee; an identity that cannot pay fails with `InsufficientFundsForFee`.
 #[test_case(true; "funded_identity")]
 #[test_case(false; "under_funded_identity")]
-fn test_alpenglow_vote_from_identity_needs_fee_funds(funded: bool) {
+fn test_alpenglow_vote_fee_exemption_until_genesis_certificate(funded: bool) {
+    use {
+        agave_votor_messages::{
+            certificate::{CertSignature, GenesisCert},
+            consensus_message::Block,
+        },
+        solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
+    };
+
+    const VOTE_FEE: u64 = 2_100 * solana_fee::BASE_FEE_MULTIPLIER;
     let keypairs = ValidatorVoteKeypairs::new_rand();
     let GenesisConfigInfo {
         mut genesis_config, ..
@@ -4274,44 +4290,95 @@ fn test_alpenglow_vote_from_identity_needs_fee_funds(funded: bool) {
         vec![LAMPORTS_PER_SOL],
     );
     genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
+    let identity = &keypairs.node_keypair;
+    let vote_keypair = &keypairs.vote_keypair;
+    let identity_balance = if funded {
+        LAMPORTS_PER_SOL
+    } else {
+        VOTE_FEE - 1
+    };
+
+    let vote = |bank: &Bank, voted_slot: Slot, voted_hash: Hash| {
+        let mut tower_sync = solana_vote_interface::state::TowerSync::from(vec![(voted_slot, 1)]);
+        tower_sync.hash = voted_hash;
+        let ix = vote_instruction::tower_sync(
+            &vote_keypair.pubkey(),
+            &vote_keypair.pubkey(),
+            tower_sync,
+        );
+        let message = Message::new(&[ix], Some(&identity.pubkey()));
+        let estimate = bank.get_fee_for_message(&new_sanitized_message(message.clone()));
+        let tx = Transaction::new(&[identity, vote_keypair], message, bank.last_blockhash());
+        (estimate, bank.process_transaction(&tx))
+    };
+
     let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
     assert!(!bank0.feature_set.is_active(&feature_set::alpenglow::id()));
+    assert!(!bank0.fee_features().alpenglow_genesis_reached);
     bank0.freeze();
-    // The feature is active but the migration has not succeeded yet, so the
-    // vote program still accepts TowerSync: the migration window.
+
+    // Migration: `alpenglow` active, genesis certificate not reached.
     let mut bank1 = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 1);
     bank1.activate_feature(&feature_set::alpenglow::id());
     assert!(bank1.fee_features().alpenglow);
-    assert!(!bank1.is_alpenglow());
-
-    let identity = &keypairs.node_keypair;
-    let vote_keypair = &keypairs.vote_keypair;
-    let mut tower_sync = solana_vote_interface::state::TowerSync::from(vec![(0, 1)]);
-    tower_sync.hash = bank0.hash();
-    let ix =
-        vote_instruction::tower_sync(&vote_keypair.pubkey(), &vote_keypair.pubkey(), tower_sync);
-    let message = Message::new(&[ix], Some(&identity.pubkey()));
-    let fee = bank1
-        .get_fee_for_message(&new_sanitized_message(message.clone()))
-        .unwrap();
-    assert_eq!(fee, 2_100 * solana_fee::BASE_FEE_MULTIPLIER);
-
-    let identity_balance = if funded { LAMPORTS_PER_SOL } else { fee - 1 };
+    assert!(!bank1.fee_features().alpenglow_genesis_reached);
     bank1.store_account(
         &identity.pubkey(),
         &AccountSharedData::new(identity_balance, 0, &system_program::id()),
     );
-    let tx = Transaction::new(&[identity, vote_keypair], message, bank1.last_blockhash());
-    let result = bank1.process_transaction(&tx);
+    assert_eq!(vote(&bank1, 0, bank0.hash()), (Some(0), Ok(())));
+    assert_eq!(bank1.get_balance(&identity.pubkey()), identity_balance);
+    let bank1 = Arc::new(bank1);
+    bank1.freeze();
+
+    // First Alpenglow block: writes the certificate for its parent (slot 1).
+    let bank2 = Arc::new(Bank::new_from_parent(
+        bank1.clone(),
+        SlotLeader::default(),
+        2,
+    ));
+    assert!(!bank2.fee_features().alpenglow_genesis_reached);
+    bank2.set_alpenglow_genesis_certificate(&GenesisCert {
+        block: Block {
+            slot: bank1.slot(),
+            block_id: agave_votor_messages::consensus_message::BlockId::new_unique(),
+        },
+        signature: CertSignature {
+            signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
+            bitmap: vec![],
+        },
+    });
+    assert!(bank2.is_alpenglow());
+    // Fixed at creation: still exempt after the certificate was written, and
+    // the value recomputed from the bank's own state (what a snapshot restore
+    // does) agrees.
+    assert!(!bank2.fee_features().alpenglow_genesis_reached);
+    assert!(!bank2.compute_alpenglow_genesis_reached());
+    let (estimate, _) = vote(&bank2, 1, bank1.hash());
+    assert_eq!(estimate, Some(0));
+    assert_eq!(bank2.get_balance(&identity.pubkey()), identity_balance);
+    bank2.freeze();
+
+    // After the genesis certificate: votes pay the normal fee. (The vote
+    // program rejects TowerSync once the migration succeeded; the fee is
+    // charged all the same.)
+    let bank3 = Bank::new_from_parent(bank2.clone(), SlotLeader::default(), 3);
+    assert!(bank3.fee_features().alpenglow_genesis_reached);
+    assert!(bank3.compute_alpenglow_genesis_reached());
+    let (estimate, result) = vote(&bank3, 2, bank2.hash());
+    assert_eq!(estimate, Some(VOTE_FEE));
     if funded {
-        assert_eq!(result, Ok(()));
+        assert!(matches!(
+            result,
+            Err(TransactionError::InstructionError(0, _))
+        ));
         assert_eq!(
-            bank1.get_balance(&identity.pubkey()),
-            identity_balance - fee
+            bank3.get_balance(&identity.pubkey()),
+            identity_balance - VOTE_FEE
         );
     } else {
         assert_eq!(result, Err(TransactionError::InsufficientFundsForFee));
-        assert_eq!(bank1.get_balance(&identity.pubkey()), identity_balance);
+        assert_eq!(bank3.get_balance(&identity.pubkey()), identity_balance);
     }
 }
 
@@ -10180,6 +10247,7 @@ fn calculate_test_fee(message: &impl SVMMessage, fee_structure: &FeeStructure) -
             enable_tx_v1_8k: false,
             enable_x1_tx_v1_fees: false,
             alpenglow: false,
+            alpenglow_genesis_reached: false,
         },
     )
 }

@@ -78,17 +78,16 @@ Before the first gate is activated on any public cluster:
 3. Re-check that `enable_tx_v1` is inactive on the cluster (command below).
 4. Activate in the order above, one epoch or more apart.
 
-## Alpenglow: fund every node identity first
+## Alpenglow: vote fees during and after the migration
 
-From the first bank in which `alpenglow` is active, vote transactions pay the normal fee (2,100 CU x 10 = 21,000 lamports each); the vote fee exemption ends there. The fee payer is the node identity. The TowerBFT to Alpenglow migration still needs those votes to land until the Alpenglow genesis block is found, and from the migration slot on blocks are vote-only, so a system transfer cannot land: **an identity that runs out of lamports during the migration cannot be refilled on chain**. Its votes are dropped by the leader (`InsufficientFundsForFee`); if identities holding more than 18% of stake run dry, no block reaches the 82% super-OC threshold, the genesis block is never found, and recovery needs a coordinated restart.
+Vote-program transactions keep the vote fee exemption while `alpenglow` is active **until the Alpenglow genesis certificate is reached**; after that they pay the normal fee (2,100 CU x 10 = 21,000 lamports plus any priority fee). With `alpenglow` inactive nothing changes. The rule (`solana_fee::is_vote_fee_exempt`, `FeeFeatures::alpenglow_genesis_reached`) is fixed per bank when the bank is created, from its parent's frozen state: the first Alpenglow block, which writes the certificate, still has free votes, and its children do not.
 
-Precondition, before `alpenglow` is activated on a cluster where votes have been free:
+What an identity pays for voting under this rule:
 
-- **Every staked node identity holds at least 1 SOL (1,000,000,000 lamports) plus the rent-exempt minimum of a system account.** The validator checks this (`ALPENGLOW_MIN_IDENTITY_BALANCE` in `core/src/alpenglow_identity_funding.rs`).
-- 0.105 SOL (5,000 votes x 21,000 lamports) is only a **lower bound**, not a budget: votes are paid from activation until the genesis certificate exists, vote-only mode has no fixed length, and failed or refreshed votes pay too. 1 SOL leaves a margin of about 9x.
-- Check balances (`solana balance <IDENTITY>`) for every staked identity before scheduling the activation, and do not activate while any meaningful share of stake is below the minimum.
+- **TowerBFT, the pending epoch, and the migration (including vote-only mode):** nothing, as before. An exempt vote pays no compute-unit, signature or priority fee (only the `enable_tx_v1_8k` size surcharge, 0 for every honest vote), so an identity cannot run dry by voting and the migration does not depend on identity balances.
+- **After the genesis certificate:** nothing in practice. Alpenglow votes are BLS consensus messages, not transactions. A vote-program transaction sent after that point (e.g. by a node that has not switched yet) pays the normal fee, or fails `InsufficientFundsForFee` and is dropped; neither matters to consensus.
 
-The validator logs a `warn!` at startup and then at most once a minute while `alpenglow` is pending (feature account on chain) or active, the Alpenglow genesis has not been reached, and the identity holds less than that minimum. The warning is local logging only: it does not affect banking, replay or the bank hash.
+The one requirement that remains is the TowerBFT one: the identity (the vote fee payer) must exist as a system account (more than 0 lamports), or its votes fail `AccountNotFound` even when they are free. Every identity that has been voting meets it.
 
 ## Release rule (fork risk)
 
