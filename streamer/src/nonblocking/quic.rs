@@ -2671,6 +2671,39 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
+    /// The validator's TPU configuration (the audit's finding 8): an
+    /// 8,192-byte stream completes with a 4,096-byte per-stream receive
+    /// window, since the window is extended as the server reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_connection_accepts_8192_byte_stream_with_4096_window() {
+        let SpawnTestServerResult {
+            join_handle,
+            receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig {
+                stream_receive_window_size: 4096,
+                max_stream_data_bytes: 8192,
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+
+        let client_connection = make_client_endpoint(&server_address, None).await;
+        let mut send_stream = client_connection.open_uni().await.unwrap();
+        send_stream.write_all(&[42; 8192]).await.unwrap();
+        send_stream.finish().unwrap();
+
+        check_received_packets(receiver, 1, 8192).await;
+        assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
     /// Feed one complete stream of `len` bytes (in ~1200-byte chunks, as QUIC
     /// delivers them) through `handle_chunks`.
     fn feed_stream(
