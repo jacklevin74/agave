@@ -9,10 +9,11 @@ use {
         quic_networking::send_data_over_stream,
         send_transaction_stats::record_error,
     },
-    quinn::{ConnectError, Connection, ConnectionError, Endpoint},
+    quinn::{ConnectError, Connection, ConnectionError, Endpoint, VarInt, WriteError},
     solana_clock::DEFAULT_MS_PER_SLOT,
     solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_measure::measure::Measure,
+    solana_streamer::nonblocking::quic::STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT,
     solana_tls_utils::socket_addr_to_quic_server_name,
     std::{
         net::SocketAddr,
@@ -34,6 +35,58 @@ pub(crate) const DEFAULT_MAX_CONNECTION_HANDSHAKE_TIMEOUT: Duration = Duration::
 /// a best-effort estimate, based on current network conditions.
 const RETRY_SLEEP_INTERVAL: Duration =
     Duration::from_millis(NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64 * DEFAULT_MS_PER_SLOT);
+
+/// How many times a transaction is resent after the server stopped its stream
+/// with [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`].
+const MAX_LARGE_TRANSACTION_LIMIT_RESENDS: usize = 5;
+
+/// Back-off before the first resend of a transaction stopped with
+/// [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`]; doubled for every further
+/// resend (10, 20, 40, 80, 160 ms). The server frees its large-transaction
+/// slots once sigverify hands the packets on, so a short wait is enough.
+const LARGE_TRANSACTION_LIMIT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// A transaction to send again on this worker's connection.
+struct Resend {
+    transaction: WireTransaction,
+    /// Number of resends already made for this transaction (1 for the first).
+    attempt: usize,
+}
+
+/// Whether a stream stop code is the server's large-transaction in-flight
+/// limit: back-pressure on a healthy connection, not a connection error.
+fn is_large_transaction_limit(code: VarInt) -> bool {
+    code == VarInt::from_u32(STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT)
+}
+
+/// Handles one [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`] stop of
+/// `transaction` after `attempt` resends: waits the back-off and queues the
+/// transaction for another send on the same connection, or drops it once
+/// [`MAX_LARGE_TRANSACTION_LIMIT_RESENDS`] resends were stopped too.
+async fn resend_after_large_transaction_limit(
+    transaction: WireTransaction,
+    attempt: usize,
+    resend_sender: mpsc::UnboundedSender<Resend>,
+    stats: Arc<SendTransactionStats>,
+) {
+    stats
+        .large_transaction_limit_stopped
+        .fetch_add(1, Ordering::Relaxed);
+    if attempt >= MAX_LARGE_TRANSACTION_LIMIT_RESENDS {
+        stats
+            .large_transaction_limit_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        debug!("Large transaction stopped {attempt} times, dropping it");
+        return;
+    }
+    let backoff = LARGE_TRANSACTION_LIMIT_BACKOFF.saturating_mul(1u32 << attempt.min(16));
+    sleep(backoff).await;
+    // The worker is gone if this fails; nothing left to do.
+    let _ = resend_sender.send(Resend {
+        transaction,
+        attempt: attempt.saturating_add(1),
+    });
+}
 
 /// [`ConnectionState`] represents the current state of a quic connection.
 ///
@@ -82,6 +135,11 @@ pub(crate) struct ConnectionWorker {
     send_transaction_stats: Arc<SendTransactionStats>,
     handshake_timeout: Duration,
     cancel: CancellationToken,
+    /// Transactions the server stopped with
+    /// [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`], queued for another send
+    /// once their back-off has passed.
+    resend_sender: mpsc::UnboundedSender<Resend>,
+    resend_receiver: mpsc::UnboundedReceiver<Resend>,
 }
 
 impl ConnectionWorker {
@@ -102,6 +160,7 @@ impl ConnectionWorker {
         handshake_timeout: Duration,
     ) -> (Self, CancellationToken) {
         let cancel = CancellationToken::new();
+        let (resend_sender, resend_receiver) = mpsc::unbounded_channel();
         let this = Self {
             endpoint,
             peer,
@@ -112,6 +171,8 @@ impl ConnectionWorker {
             send_transaction_stats,
             handshake_timeout,
             cancel: cancel.clone(),
+            resend_sender,
+            resend_receiver,
         };
 
         (this, cancel)
@@ -142,7 +203,7 @@ impl ConnectionWorker {
                                 match transaction {
                                     Some(transaction) => {
                                         self
-                                            .send_transaction(connection.clone(), transaction)
+                                            .send_transaction(connection.clone(), transaction, 0)
                                             .await;
                                     }
                                     None => {
@@ -154,6 +215,18 @@ impl ConnectionWorker {
                                         continue;
                                     }
                                 }
+                            }
+
+                            // Resend transactions the server stopped with the
+                            // large-transaction limit (back-pressure).
+                            Some(resend) = self.resend_receiver.recv() => {
+                                self
+                                    .send_transaction(
+                                        connection.clone(),
+                                        resend.transaction,
+                                        resend.attempt,
+                                    )
+                                    .await;
                             }
 
                             // Monitor connection health proactively
@@ -252,13 +325,49 @@ impl ConnectionWorker {
 
     /// Sends a transaction using the provided `connection`.
     ///
-    /// In case of error, it doesn't retry to send the same transaction again
-    /// but transitions to retry state.
-    async fn send_transaction(&mut self, connection: Connection, transaction: WireTransaction) {
+    /// `attempt` is the number of times this transaction was already resent
+    /// after a [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`] stop.
+    ///
+    /// A stream the server stops with
+    /// [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`] is back-pressure: the
+    /// connection is kept and the transaction is resent after a back-off (see
+    /// [`resend_after_large_transaction_limit`]).
+    ///
+    /// The client only learns of the stop while the write is still in
+    /// progress, i.e. for a transaction larger than the server's stream
+    /// receive window (4,096 bytes on validators). A transaction that fits in
+    /// the window is written, finished and acknowledged by the transport
+    /// before the server reads far enough to stop it; QUIC then drops the
+    /// stream's send state and the later STOP_SENDING is not reported.
+    ///
+    /// In case of any other error, it doesn't retry to send the same
+    /// transaction again but transitions to retry state.
+    async fn send_transaction(
+        &mut self,
+        connection: Connection,
+        transaction: WireTransaction,
+        attempt: usize,
+    ) {
         let mut measure_send = Measure::start("send transaction");
-        let result = send_data_over_stream(&connection, transaction).await;
+        // `WireTransaction` is `Bytes`: the clone kept for a resend is cheap.
+        let result = send_data_over_stream(&connection, transaction.clone()).await;
 
         if let Err(error) = result {
+            if let QuicError::StreamWrite(WriteError::Stopped(code)) = &error
+                && is_large_transaction_limit(*code)
+            {
+                debug!(
+                    "{} is at its large-transaction limit, resending later",
+                    self.peer
+                );
+                tokio::spawn(resend_after_large_transaction_limit(
+                    transaction,
+                    attempt,
+                    self.resend_sender.clone(),
+                    self.send_transaction_stats.clone(),
+                ));
+                return;
+            }
             trace!(
                 "Failed to send transaction to {} over stream with error: {error}",
                 self.peer

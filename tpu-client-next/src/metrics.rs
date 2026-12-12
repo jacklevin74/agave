@@ -46,6 +46,16 @@ impl SendTransactionStats {
                         ("successfully_sent", view.successfully_sent, i64),
                         ("congestion_events", view.transport_congestion_events, i64),
                         ("write_error", write_error, i64),
+                        (
+                            "large_transaction_limit_stopped",
+                            view.large_transaction_limit_stopped,
+                            i64
+                        ),
+                        (
+                            "large_transaction_limit_dropped",
+                            view.large_transaction_limit_dropped,
+                            i64
+                        ),
                     );
                 }
                 _ = cancel.cancelled() => break,
