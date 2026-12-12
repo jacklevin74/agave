@@ -1,10 +1,11 @@
 #![cfg(feature = "agave-unstable-api")]
 use {
     agave_feature_set::{
-        FeatureSet, V1_DEFAULT_MAX_TRANSACTION_SIZE, enable_mldsa_87, enable_mldsa_accounts,
-        enable_mldsa_fee_model, enable_mldsa_precompile, enable_secp256r1_precompile,
-        enable_tx_v1_8k, enable_x1_tx_v1_fees, enforce_minimum_transaction_fee,
-        require_vote_submission_for_fee_exemption, validate_fee_vote_transaction_instructions,
+        FeatureSet, V1_DEFAULT_MAX_TRANSACTION_SIZE, alpenglow, enable_mldsa_87,
+        enable_mldsa_accounts, enable_mldsa_fee_model, enable_mldsa_precompile,
+        enable_secp256r1_precompile, enable_tx_v1_8k, enable_x1_tx_v1_fees,
+        enforce_minimum_transaction_fee, require_vote_submission_for_fee_exemption,
+        validate_fee_vote_transaction_instructions,
     },
     log::{debug, trace},
     solana_borsh::v1::try_from_slice_unchecked,
@@ -97,6 +98,12 @@ pub struct FeeFeatures {
     /// transactions only while both are active
     /// (`FeatureSnapshot::accepts_tx_v1`).
     pub enable_x1_tx_v1_fees: bool,
+    /// `alpenglow`: when active, vote-program transactions get no fee
+    /// exemption. Alpenglow votes are BLS consensus messages, not
+    /// transactions, so a vote-program transaction (Vote, TowerSync, ...) is
+    /// priced like any other transaction, whatever its message version
+    /// (legacy, v0 or v1). See [`is_vote_fee_exempt`].
+    pub alpenglow: bool,
 }
 
 impl FeeFeatures {
@@ -155,6 +162,7 @@ impl From<&FeatureSet> for FeeFeatures {
             enable_mldsa_87: feature_set.is_active(&enable_mldsa_87::ID),
             enable_tx_v1_8k: feature_set.is_active(&enable_tx_v1_8k::ID),
             enable_x1_tx_v1_fees: feature_set.is_active(&enable_x1_tx_v1_fees::ID),
+            alpenglow: feature_set.is_active(&alpenglow::ID),
         }
     }
 }
@@ -373,17 +381,24 @@ fn is_vote_transaction(
 /// Returns true if `message` receives the vote fee exemption (no compute-unit or
 /// prioritization fee) under the given `fee_features`.
 ///
-/// This is the same decision `calculate_fee_details` uses to waive a vote
-/// transaction's compute-unit and prioritization fee. (An exempt v1 vote over
-/// 4096 bytes still pays the `enable_tx_v1_8k` size surcharge; its exemption
-/// status, and therefore vote admission, is unchanged.) It is exposed so the banking stage can tell whether a
+/// This is the only decision `calculate_fee_details` uses to waive a vote
+/// transaction's compute-unit and prioritization fee, so every fee path (bank
+/// fee collection, banking-stage checks, RPC fee estimates) agrees on it.
+/// (An exempt v1 vote over 4096 bytes still pays the `enable_tx_v1_8k` size
+/// surcharge; its exemption status, and therefore vote admission, is
+/// unchanged.) It is exposed so the banking stage can tell whether a
 /// transaction is riding the vote fee exemption versus paying a normal fee.
+///
+/// While `alpenglow` is active nothing is exempt: Alpenglow votes are BLS
+/// consensus messages, so a vote-program transaction (legacy, v0 or v1) pays
+/// the normal fee.
 pub fn is_vote_fee_exempt(message: &impl SVMStaticMessage, fee_features: FeeFeatures) -> bool {
-    is_vote_transaction(
-        message,
-        fee_features.validate_fee_vote_transaction_instructions,
-        fee_features.require_vote_submission_for_fee_exemption,
-    )
+    !fee_features.alpenglow
+        && is_vote_transaction(
+            message,
+            fee_features.validate_fee_vote_transaction_instructions,
+            fee_features.require_vote_submission_for_fee_exemption,
+        )
 }
 
 /// Check if an instruction sets a custom compute unit limit.
@@ -530,7 +545,8 @@ pub fn calculate_fee_with_compute_unit_limit(
 /// Returns `FeeDetails` containing the base fee and prioritization fee.
 /// Vote transactions pay no compute-unit or prioritization fee; they only pay
 /// the `enable_tx_v1_8k` size surcharge, which is 0 for every transaction of
-/// 4096 bytes or less (so for every honest vote).
+/// 4096 bytes or less (so for every honest vote). While `alpenglow` is active
+/// vote transactions are not exempt (see [`is_vote_fee_exempt`]).
 pub fn calculate_fee_details(
     message: &impl SVMStaticMessage,
     lamports_per_signature: u64,
@@ -575,11 +591,7 @@ pub fn calculate_fee_details_with_compute_unit_limit(
     // gate off the surcharge is 0, so this is a no-op until activation.
     let size_fee = large_transaction_size_fee(message, fee_features);
 
-    if is_vote_transaction(
-        message,
-        fee_features.validate_fee_vote_transaction_instructions,
-        fee_features.require_vote_submission_for_fee_exemption,
-    ) {
+    if is_vote_fee_exempt(message, fee_features) {
         debug!("Vote transaction detected, fee = size surcharge {size_fee}");
         return FeeDetails::new(size_fee, 0);
     }
@@ -800,6 +812,7 @@ mod tests {
             enable_mldsa_87: false,
             enable_tx_v1_8k: false,
             enable_x1_tx_v1_fees: false,
+            alpenglow: false,
         }
     }
 
@@ -1039,6 +1052,7 @@ mod tests {
             enable_mldsa_87: false,
             enable_tx_v1_8k: false,
             enable_x1_tx_v1_fees: false,
+            alpenglow: false,
         }
     }
 
@@ -2313,5 +2327,149 @@ mod tests {
             calculate_fee(&m87, 5000, 0, off),
             (150 + 14_400) * 10 + surcharge
         );
+    }
+
+    // ---- `alpenglow`: vote-program transactions pay the normal fee ----
+
+    fn v0_message(payer: &Pubkey, ixs: &[solana_instruction::Instruction]) -> SanitizedMessage {
+        SanitizedMessage::try_new(
+            solana_message::SanitizedVersionedMessage::try_new(
+                solana_message::VersionedMessage::V0(
+                    solana_message::v0::Message::try_compile(payer, ixs, &[], Hash::default())
+                        .unwrap(),
+                ),
+            )
+            .unwrap(),
+            solana_message::SimpleAddressLoader::Enabled(
+                solana_message::v0::LoadedAddresses::default(),
+            ),
+            &ReservedAccountKeys::empty_key_set(),
+        )
+        .unwrap()
+    }
+
+    /// One vote instruction (TowerSync or Vote) wrapped in a legacy, a v0
+    /// (no lookup tables) and a v1 message.
+    fn vote_messages(tower_sync: bool) -> [(&'static str, SanitizedMessage); 3] {
+        let vote_account = Keypair::new();
+        let authorized_voter = Keypair::new();
+        let ix = if tower_sync {
+            vote_instruction::tower_sync(
+                &vote_account.pubkey(),
+                &authorized_voter.pubkey(),
+                solana_vote_interface::state::TowerSync::default(),
+            )
+        } else {
+            vote_instruction::vote(
+                &vote_account.pubkey(),
+                &authorized_voter.pubkey(),
+                Vote::new(vec![1, 2, 3], Hash::default()),
+            )
+        };
+        let payer = authorized_voter.pubkey();
+        let legacy = new_sanitized_message(Message::new(std::slice::from_ref(&ix), Some(&payer)));
+        let v0 = v0_message(&payer, std::slice::from_ref(&ix));
+        let (v1, _, _) = signed_v1(
+            &[ix],
+            &[&authorized_voter],
+            solana_message::v1::TransactionConfig::default(),
+        );
+        assert!(matches!(legacy.version(), TransactionVersion::Legacy(_)));
+        assert_eq!(v0.version(), TransactionVersion::Number(0));
+        assert_eq!(v1.version(), TransactionVersion::Number(1));
+        [("legacy", legacy), ("v0", v0), ("v1", v1)]
+    }
+
+    #[test_case(true; "tower_sync")]
+    #[test_case(false; "vote")]
+    fn test_alpenglow_ends_vote_fee_exemption(tower_sync: bool) {
+        // The vote builtin's fee-model price (2,100 CU x BASE_FEE_MULTIPLIER).
+        const VOTE_FEE: u64 = 2_100 * BASE_FEE_MULTIPLIER;
+        const PRIORITY: u64 = 7;
+        for base in [
+            fee_features(true, true, true),
+            fee_features(true, false, false),
+            fee_features_v1(true),
+        ] {
+            let pre_alpenglow = FeeFeatures {
+                alpenglow: false,
+                ..base
+            };
+            let with_alpenglow = FeeFeatures {
+                alpenglow: true,
+                ..base
+            };
+            for (version, message) in vote_messages(tower_sync) {
+                // Without `alpenglow`: unchanged, the vote is exempt.
+                assert!(is_vote_fee_exempt(&message, pre_alpenglow), "{version}");
+                assert_eq!(
+                    calculate_fee_details(&message, 5000, PRIORITY, pre_alpenglow),
+                    FeeDetails::default(),
+                    "{version}"
+                );
+
+                // With `alpenglow`: no exemption, the full fee is charged,
+                // prioritization fee included.
+                assert!(!is_vote_fee_exempt(&message, with_alpenglow), "{version}");
+                let details = calculate_fee_details(&message, 5000, PRIORITY, with_alpenglow);
+                assert_eq!(details.transaction_fee(), VOTE_FEE, "{version}");
+                assert_eq!(details.prioritization_fee(), PRIORITY, "{version}");
+                assert_eq!(
+                    calculate_fee(&message, 5000, PRIORITY, with_alpenglow),
+                    VOTE_FEE + PRIORITY,
+                    "{version}"
+                );
+                // Same answer with the configured compute-unit limit the bank
+                // passes (v1 builtins are priced as builtins either way).
+                for limit in [None, Some(0), Some(200_000)] {
+                    assert_eq!(
+                        calculate_fee_with_compute_unit_limit(
+                            &message,
+                            5000,
+                            PRIORITY,
+                            limit,
+                            with_alpenglow
+                        ),
+                        VOTE_FEE + PRIORITY,
+                        "{version} {limit:?}"
+                    );
+                }
+                // Fee-less banks stay fee-less.
+                assert_eq!(calculate_fee(&message, 0, PRIORITY, with_alpenglow), 0);
+            }
+        }
+    }
+
+    /// `FeeFeatures::from(&FeatureSet)`, which the bank (`Bank::fee_features`)
+    /// and therefore every fee path uses, reads the `alpenglow` gate.
+    #[test]
+    fn test_alpenglow_fee_feature_from_feature_set() {
+        let mut feature_set = FeatureSet::default();
+        for id in [
+            validate_fee_vote_transaction_instructions::id(),
+            enforce_minimum_transaction_fee::id(),
+            require_vote_submission_for_fee_exemption::id(),
+        ] {
+            feature_set.activate(&id, 0);
+        }
+        let pre_alpenglow = FeeFeatures::from(&feature_set);
+        assert!(!pre_alpenglow.alpenglow);
+        feature_set.activate(&alpenglow::id(), 0);
+        let with_alpenglow = FeeFeatures::from(&feature_set);
+        assert!(with_alpenglow.alpenglow);
+        assert!(FeeFeatures::from(&FeatureSet::all_enabled()).alpenglow);
+
+        for (version, message) in vote_messages(true) {
+            assert_eq!(
+                calculate_fee(&message, 5000, 0, pre_alpenglow),
+                0,
+                "{version}"
+            );
+            assert_eq!(
+                calculate_fee(&message, 5000, 0, with_alpenglow),
+                2_100 * BASE_FEE_MULTIPLIER,
+                "{version}"
+            );
+        }
     }
 }

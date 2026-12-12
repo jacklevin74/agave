@@ -4194,6 +4194,69 @@ fn test_get_fee_for_message_view() {
     assert_eq!(bank.get_fee_for_message_view(&view), None);
 }
 
+/// `alpenglow` ends the vote fee exemption. A junk legacy TowerSync (no vote
+/// account behind it) from a funded payer fails in the vote program and is
+/// committed with the full fee once `alpenglow` is active; before that it is
+/// committed for free (unchanged). The RPC fee estimate agrees with the fee
+/// the bank charges.
+#[test_case(false; "tower")]
+#[test_case(true; "alpenglow")]
+fn test_alpenglow_vote_transaction_pays_fee(alpenglow: bool) {
+    let validator = Pubkey::new_unique();
+    let GenesisConfigInfo {
+        mut genesis_config, ..
+    } = if alpenglow {
+        create_genesis_config_with_leader(100 * LAMPORTS_PER_SOL, &validator, 0)
+    } else {
+        create_genesis_config_with_tower_leader(100 * LAMPORTS_PER_SOL, &validator, 0)
+    };
+    genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
+    let bank = Bank::new_for_tests(&genesis_config);
+    assert_eq!(
+        bank.feature_set.is_active(&feature_set::alpenglow::id()),
+        alpenglow
+    );
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::require_vote_submission_for_fee_exemption::id())
+    );
+    assert_eq!(bank.fee_features().alpenglow, alpenglow);
+
+    let payer = Keypair::new();
+    let payer_balance = LAMPORTS_PER_SOL;
+    bank.store_account(
+        &payer.pubkey(),
+        &AccountSharedData::new(payer_balance, 0, &system_program::id()),
+    );
+    let ix = vote_instruction::tower_sync(
+        &Pubkey::new_unique(),
+        &payer.pubkey(),
+        solana_vote_interface::state::TowerSync::default(),
+    );
+    let message = Message::new(&[ix], Some(&payer.pubkey()));
+    let expected_fee = if alpenglow {
+        2_100 * solana_fee::BASE_FEE_MULTIPLIER
+    } else {
+        0
+    };
+    assert_eq!(
+        bank.get_fee_for_message(&new_sanitized_message(message.clone())),
+        Some(expected_fee)
+    );
+
+    let tx = Transaction::new(&[&payer], message, bank.last_blockhash());
+    assert!(bank.process_transaction(&tx).is_err());
+    assert_eq!(
+        bank.get_signature_status(&tx.signatures[0])
+            .map(|s| s.is_err()),
+        Some(true)
+    );
+    assert_eq!(
+        bank.get_balance(&payer.pubkey()),
+        payer_balance - expected_fee
+    );
+}
+
 #[test]
 fn test_nonce_must_be_advanceable() {
     let mut bank = create_simple_test_bank(100_000_000);
@@ -10058,6 +10121,7 @@ fn calculate_test_fee(message: &impl SVMMessage, fee_structure: &FeeStructure) -
             enable_mldsa_87: false,
             enable_tx_v1_8k: false,
             enable_x1_tx_v1_fees: false,
+            alpenglow: false,
         },
     )
 }

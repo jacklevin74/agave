@@ -197,7 +197,9 @@ replay rule. The cost (one more slice per block) is the same as under Turbine.
   the X1 divergence, or follow upstream and accept v1 whenever `enable_x1_tx_v1_fees` is active?
 * **Q2 vote-buffer admission.** Not ported (section 4). Under TowerBFT (before migration) the stake floor for
   fee-exempt vote transactions still matters on X1. Port it in the release rebase as is, or replace it with VAT
-  (SIMD-0357) once Alpenglow is the plan for X1?
+  (SIMD-0357) once Alpenglow is the plan for X1? While `alpenglow` is active there is no vote fee exemption at all
+  (`FeeFeatures::alpenglow`, read by every fee path): a vote-program transaction, legacy, v0 or v1, pays the normal
+  fee, so junk TowerSync / Vote transactions are no longer free once the gate is on.
 * **Q3 block id vs signed root.** Alpenglow blocks sign the entry block id (3e). Accept that a re-wrapped trailing set
   is an equivocation (liveness only), or make the trailing set canonical (replay re-derives it from the record and
   requires its root, so the block id is a function of the signed data alone; a format rule with its own gate)?
