@@ -78,6 +78,18 @@ Before the first gate is activated on any public cluster:
 3. Re-check that `enable_tx_v1` is inactive on the cluster (command below).
 4. Activate in the order above, one epoch or more apart.
 
+## Alpenglow: fund every node identity first
+
+From the first bank in which `alpenglow` is active, vote transactions pay the normal fee (2,100 CU x 10 = 21,000 lamports each); the vote fee exemption ends there. The fee payer is the node identity. The TowerBFT to Alpenglow migration still needs those votes to land until the Alpenglow genesis block is found, and from the migration slot on blocks are vote-only, so a system transfer cannot land: **an identity that runs out of lamports during the migration cannot be refilled on chain**. Its votes are dropped by the leader (`InsufficientFundsForFee`); if identities holding more than 18% of stake run dry, no block reaches the 82% super-OC threshold, the genesis block is never found, and recovery needs a coordinated restart.
+
+Precondition, before `alpenglow` is activated on a cluster where votes have been free:
+
+- **Every staked node identity holds at least 1 SOL (1,000,000,000 lamports) plus the rent-exempt minimum of a system account.** The validator checks this (`ALPENGLOW_MIN_IDENTITY_BALANCE` in `core/src/alpenglow_identity_funding.rs`).
+- 0.105 SOL (5,000 votes x 21,000 lamports) is only a **lower bound**, not a budget: votes are paid from activation until the genesis certificate exists, vote-only mode has no fixed length, and failed or refreshed votes pay too. 1 SOL leaves a margin of about 9x.
+- Check balances (`solana balance <IDENTITY>`) for every staked identity before scheduling the activation, and do not activate while any meaningful share of stake is below the minimum.
+
+The validator logs a `warn!` at startup and then at most once a minute while `alpenglow` is pending (feature account on chain) or active, the Alpenglow genesis has not been reached, and the identity holds less than that minimum. The warning is local logging only: it does not affect banking, replay or the bank hash.
+
 ## Release rule (fork risk)
 
 Binaries with and without these fee, cost and verification rules disagree on bank hashes as soon as any of the gates above is active. Therefore none of them (and `enable_tx_v1`) may be activated on any cluster (mainnet, testnet, every long-lived devnet) until every validator runs a release that contains this work. All gate ids except `enable_tx_v1` are new in this revision, so no cluster can have activated them. `enable_tx_v1` was checked on 2026-12-07 (feature account absent on mainnet and testnet, so neither active nor pending); check again before the binary is deployed:

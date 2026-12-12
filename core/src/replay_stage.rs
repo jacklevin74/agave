@@ -1,6 +1,7 @@
 //! The `replay_stage` replays transactions broadcast by the leader.
 use {
     crate::{
+        alpenglow_identity_funding::{IdentityFundingCheck, check_identity_funding},
         banking_stage::update_bank_forks_and_poh_recorder_for_new_tpu_bank,
         block_creation_loop::ReplayHighestFrozen,
         cluster_info_vote_listener::{
@@ -977,10 +978,20 @@ impl ReplayStage {
             }
 
             info!("ReplayStage has started");
+            let mut identity_funding_check = IdentityFundingCheck::default();
             loop {
                 // Stop getting entries if we get exit signal
                 if exit.load(Ordering::Relaxed) {
                     break;
+                }
+
+                // Local warning only, at most once per minute: it reads the
+                // working bank and changes nothing.
+                if !migration_status.is_alpenglow_enabled()
+                    && identity_funding_check.is_due(Instant::now())
+                {
+                    let working_bank = bank_forks.read().unwrap().working_bank();
+                    check_identity_funding(&working_bank, &my_pubkey, &migration_status);
                 }
 
                 if matches!(

@@ -4257,6 +4257,64 @@ fn test_alpenglow_vote_transaction_pays_fee(alpenglow: bool) {
     );
 }
 
+/// After `alpenglow` activates, with a non-zero fee rate, a real TowerSync
+/// vote paid by a funded node identity lands and pays the fee, while the
+/// same vote from an identity that cannot cover the fee fails fee payment and
+/// is not committed. This is why every staked identity must be funded before
+/// the feature activates (docs/mldsa/rollout.md).
+#[test_case(true; "funded_identity")]
+#[test_case(false; "under_funded_identity")]
+fn test_alpenglow_vote_from_identity_needs_fee_funds(funded: bool) {
+    let keypairs = ValidatorVoteKeypairs::new_rand();
+    let GenesisConfigInfo {
+        mut genesis_config, ..
+    } = genesis_utils::create_genesis_config_with_tower_vote_accounts(
+        100 * LAMPORTS_PER_SOL,
+        &[&keypairs],
+        vec![LAMPORTS_PER_SOL],
+    );
+    genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
+    let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+    assert!(!bank0.feature_set.is_active(&feature_set::alpenglow::id()));
+    bank0.freeze();
+    // The feature is active but the migration has not succeeded yet, so the
+    // vote program still accepts TowerSync: the migration window.
+    let mut bank1 = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 1);
+    bank1.activate_feature(&feature_set::alpenglow::id());
+    assert!(bank1.fee_features().alpenglow);
+    assert!(!bank1.is_alpenglow());
+
+    let identity = &keypairs.node_keypair;
+    let vote_keypair = &keypairs.vote_keypair;
+    let mut tower_sync = solana_vote_interface::state::TowerSync::from(vec![(0, 1)]);
+    tower_sync.hash = bank0.hash();
+    let ix =
+        vote_instruction::tower_sync(&vote_keypair.pubkey(), &vote_keypair.pubkey(), tower_sync);
+    let message = Message::new(&[ix], Some(&identity.pubkey()));
+    let fee = bank1
+        .get_fee_for_message(&new_sanitized_message(message.clone()))
+        .unwrap();
+    assert_eq!(fee, 2_100 * solana_fee::BASE_FEE_MULTIPLIER);
+
+    let identity_balance = if funded { LAMPORTS_PER_SOL } else { fee - 1 };
+    bank1.store_account(
+        &identity.pubkey(),
+        &AccountSharedData::new(identity_balance, 0, &system_program::id()),
+    );
+    let tx = Transaction::new(&[identity, vote_keypair], message, bank1.last_blockhash());
+    let result = bank1.process_transaction(&tx);
+    if funded {
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            bank1.get_balance(&identity.pubkey()),
+            identity_balance - fee
+        );
+    } else {
+        assert_eq!(result, Err(TransactionError::InsufficientFundsForFee));
+        assert_eq!(bank1.get_balance(&identity.pubkey()), identity_balance);
+    }
+}
+
 #[test]
 fn test_nonce_must_be_advanceable() {
     let mut bank = create_simple_test_bank(100_000_000);

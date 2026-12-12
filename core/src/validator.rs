@@ -1021,6 +1021,16 @@ impl Validator {
 
         let migration_status = bank_forks.read().unwrap().migration_status();
 
+        if !migration_status.is_alpenglow_enabled() {
+            // Local warning only: votes pay fees while alpenglow is active and
+            // the identity cannot be refilled once vote-only mode starts.
+            crate::alpenglow_identity_funding::check_identity_funding(
+                &bank_forks.read().unwrap().root_bank(),
+                &identity_keypair.pubkey(),
+                &migration_status,
+            );
+        }
+
         if !config.no_poh_speed_test && !migration_status.is_alpenglow_enabled() {
             check_poh_speed(&bank_forks.read().unwrap().root_bank(), None)?;
         }
