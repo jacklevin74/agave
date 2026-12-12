@@ -8,7 +8,6 @@
 //!
 
 pub mod admin_rpc_post_init;
-pub mod alpenglow_identity_funding;
 pub mod banking_channels;
 pub mod banking_stage;
 pub(crate) mod block_creation_loop;
