@@ -87,7 +87,7 @@ What an identity pays for voting under this rule:
 - **TowerBFT, the pending epoch, and the migration (including vote-only mode):** nothing, as before. An exempt vote pays no compute-unit, signature or priority fee (only the `enable_tx_v1_8k` size surcharge, 0 for every honest vote), so an identity cannot run dry by voting and the migration does not depend on identity balances.
 - **After the genesis certificate:** nothing in practice. Alpenglow votes are BLS consensus messages, not transactions. A vote-program transaction sent after that point (e.g. by a node that has not switched yet) pays the normal fee, or fails `InsufficientFundsForFee` and is dropped; neither matters to consensus.
 
-The one requirement that remains is the TowerBFT one: the identity (the vote fee payer) must exist as a system account (more than 0 lamports), or its votes fail `AccountNotFound` even when they are free. Every identity that has been voting meets it.
+The one requirement that remains is the TowerBFT one: the identity (the vote fee payer) must exist as a system account (more than 0 lamports), or its votes fail `InvalidAccountForFee` even when they are free. Every identity that has been voting meets it.
 
 ## Release rule (fork risk)
 

@@ -2552,6 +2552,249 @@ pub mod test {
         ));
     }
 
+    /// How the node identities (the vote fee payers) are funded in
+    /// [`test_alpenglow_migration_super_oc_with_fees`].
+    #[derive(Clone, Copy, Debug)]
+    enum IdentityFunding {
+        /// Every identity holds 1 SOL.
+        AllFunded,
+        /// One of five equal-stake identities (20% of stake) holds less than
+        /// one paid vote fee.
+        TwentyPercentBelowFee,
+        /// One of five equal-stake identities (20% of stake) does not exist
+        /// (0 lamports): its votes fail `InvalidAccountForFee` even when
+        /// free.
+        TwentyPercentMissing,
+    }
+
+    /// The TowerBFT -> Alpenglow migration with a non-zero fee rate, at bank
+    /// level. Five validators with equal stake; `alpenglow` is activated in
+    /// bank 1; banks 2..=6 are vote-only, as during the migration. In every
+    /// bank each validator lands a real TowerSync for the parent slot, paid
+    /// by its node identity, through `Bank::process_transaction` (fee
+    /// payer checks included). The genesis-discovery rule that replay uses,
+    /// `Tower::collect_vote_lockouts(..).parent_is_super_oc` (82% of stake
+    /// with its last landed vote on the parent), is evaluated on every bank.
+    /// Bank 7 is the first Alpenglow block and writes the genesis
+    /// certificate for block 6; bank 8 is its child.
+    ///
+    /// Covers: votes are free from activation until the certificate, so 20%
+    /// of stake holding less than a vote fee still reaches super-OC on every
+    /// vote-only bank (the migration completes), and identity balances never
+    /// change; an identity that does not exist cannot vote, and 20% of stake
+    /// without one keeps every bank below 82%; votes pay the normal fee from
+    /// the child of the first Alpenglow block on.
+    ///
+    /// Does not cover: replay, the vote worker, gossip, MigrationStatus
+    /// state transitions and leader handover (no local cluster); stake is
+    /// read from the bank's vote accounts, as replay does.
+    #[test_case::test_case(IdentityFunding::AllFunded, true; "all_identities_funded")]
+    #[test_case::test_case(IdentityFunding::TwentyPercentBelowFee, true; "twenty_percent_of_stake_below_fee")]
+    #[test_case::test_case(IdentityFunding::TwentyPercentMissing, false; "twenty_percent_of_stake_identity_missing")]
+    fn test_alpenglow_migration_super_oc_with_fees(
+        funding: IdentityFunding,
+        expect_super_oc: bool,
+    ) {
+        use {
+            agave_votor_messages::{
+                certificate::{CertSignature, GenesisCert},
+                consensus_message::{Block, BlockId},
+            },
+            solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
+            solana_fee_calculator::FeeRateGovernor,
+            solana_leader_schedule::SlotLeader,
+            solana_native_token::LAMPORTS_PER_SOL,
+            solana_runtime::{
+                bank::NewBankOptions,
+                genesis_utils::{
+                    GenesisConfigInfo, ValidatorVoteKeypairs,
+                    create_genesis_config_with_tower_vote_accounts,
+                },
+            },
+            solana_transaction::Transaction,
+            solana_transaction_error::TransactionError,
+        };
+
+        const VOTE_FEE: u64 = 21_000;
+        const NUM_VALIDATORS: usize = 5;
+        const LAST_MIGRATION_SLOT: Slot = 6;
+
+        let validators: Vec<_> = (0..NUM_VALIDATORS)
+            .map(|_| ValidatorVoteKeypairs::new_rand())
+            .collect();
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_tower_vote_accounts(
+            1_000 * LAMPORTS_PER_SOL,
+            &validators,
+            vec![100 * LAMPORTS_PER_SOL; NUM_VALIDATORS],
+        );
+        genesis_config.fee_rate_governor = FeeRateGovernor::new(5_000, 0);
+        let identity_balance = |index: usize| match (funding, index) {
+            (IdentityFunding::TwentyPercentBelowFee, 0) => VOTE_FEE - 1,
+            (IdentityFunding::TwentyPercentMissing, 0) => 0,
+            _ => LAMPORTS_PER_SOL,
+        };
+
+        // Lands one TowerSync per validator for `bank`'s parent, as replay
+        // builds it (payer: node identity; signer: authorized voter).
+        let vote_all = |bank: &Bank| -> Vec<std::result::Result<(), TransactionError>> {
+            let parent = bank.parent().unwrap();
+            let vote_accounts = parent.vote_accounts();
+            validators
+                .iter()
+                .map(|validator| {
+                    let vote_pubkey = validator.vote_keypair.pubkey();
+                    let mut tower = TowerVoteState::from(
+                        vote_accounts.get(&vote_pubkey).unwrap().1.vote_state_view(),
+                    );
+                    tower.process_next_vote_slot(parent.slot());
+                    let tower_sync = TowerSync::new(
+                        tower.votes.clone(),
+                        tower.root_slot,
+                        parent.hash(),
+                        Hash::default(),
+                    );
+                    let ix = SwitchForkDecision::SameFork
+                        .to_vote_instruction(
+                            VoteTransaction::TowerSync(tower_sync),
+                            &vote_pubkey,
+                            &vote_pubkey,
+                        )
+                        .unwrap();
+                    let tx = Transaction::new_signed_with_payer(
+                        &[ix],
+                        Some(&validator.node_keypair.pubkey()),
+                        &[&validator.node_keypair, &validator.vote_keypair],
+                        bank.last_blockhash(),
+                    );
+                    bank.process_transaction(&tx)
+                })
+                .collect()
+        };
+        let super_oc = |bank: &Bank| -> bool {
+            let ancestors: HashMap<Slot, HashSet<Slot>> = (0..=bank.slot())
+                .map(|slot| (slot, (0..slot).collect()))
+                .collect();
+            Tower::collect_vote_lockouts(
+                &validators[0].vote_keypair.pubkey(),
+                bank.slot(),
+                bank.parent_slot(),
+                0,
+                &bank.vote_accounts(),
+                &ancestors,
+                |_| Some(Hash::default()),
+                &mut LatestValidatorVotesForFrozenBanks::default(),
+                &mut HashSet::default(),
+            )
+            .parent_is_super_oc
+        };
+
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+        bank0.freeze();
+        let mut bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+        bank1.activate_feature(&agave_feature_set::alpenglow::id());
+        for (index, validator) in validators.iter().enumerate() {
+            bank1.store_account(
+                &validator.node_keypair.pubkey(),
+                &AccountSharedData::new(
+                    identity_balance(index),
+                    0,
+                    &solana_sdk_ids::system_program::id(),
+                ),
+            );
+        }
+        let mut bank = Arc::new(bank1);
+
+        // Migration: `alpenglow` active, genesis certificate not reached.
+        for slot in 1..=LAST_MIGRATION_SLOT {
+            if slot > 1 {
+                bank.freeze();
+                bank = Arc::new(Bank::new_from_parent_with_options(
+                    bank.clone(),
+                    SlotLeader::default(),
+                    slot,
+                    NewBankOptions {
+                        vote_only_bank: true,
+                    },
+                ));
+                assert!(bank.vote_only_bank());
+            }
+            assert!(bank.fee_features().alpenglow);
+            assert!(!bank.fee_features().alpenglow_genesis_reached);
+            let results = vote_all(&bank);
+            for (index, result) in results.iter().enumerate() {
+                if matches!(funding, IdentityFunding::TwentyPercentMissing) && index == 0 {
+                    assert_eq!(
+                        result,
+                        &Err(TransactionError::InvalidAccountForFee),
+                        "slot {slot}"
+                    );
+                } else {
+                    assert_eq!(result, &Ok(()), "slot {slot} validator {index}");
+                }
+            }
+            assert_eq!(super_oc(&bank), expect_super_oc, "slot {slot}");
+            for (index, validator) in validators.iter().enumerate() {
+                assert_eq!(
+                    bank.get_balance(&validator.node_keypair.pubkey()),
+                    identity_balance(index),
+                    "slot {slot}: votes are free during the migration"
+                );
+            }
+        }
+        if !expect_super_oc {
+            return;
+        }
+
+        // First Alpenglow block: the certificate for the last migration block.
+        bank.freeze();
+        let genesis_block = Block {
+            slot: bank.slot(),
+            block_id: BlockId::new_unique(),
+        };
+        let first_alpenglow = Arc::new(Bank::new_from_parent(
+            bank,
+            SlotLeader::default(),
+            LAST_MIGRATION_SLOT + 1,
+        ));
+        first_alpenglow.set_alpenglow_genesis_certificate(&GenesisCert {
+            block: genesis_block,
+            signature: CertSignature {
+                signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
+                bitmap: vec![],
+            },
+        });
+        assert!(!first_alpenglow.fee_features().alpenglow_genesis_reached);
+        first_alpenglow.freeze();
+
+        // After the certificate, a vote-program transaction pays the normal
+        // fee (the vote program rejects TowerSync now; the fee is charged).
+        let after = Bank::new_from_parent(
+            first_alpenglow,
+            SlotLeader::default(),
+            LAST_MIGRATION_SLOT + 2,
+        );
+        assert!(after.fee_features().alpenglow_genesis_reached);
+        let results = vote_all(&after);
+        for (index, (result, validator)) in results.iter().zip(&validators).enumerate() {
+            let identity = validator.node_keypair.pubkey();
+            if identity_balance(index) < VOTE_FEE {
+                assert_eq!(result, &Err(TransactionError::InsufficientFundsForFee));
+                assert_eq!(after.get_balance(&identity), identity_balance(index));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TransactionError::InstructionError(0, _))
+                ));
+                assert_eq!(
+                    after.get_balance(&identity),
+                    identity_balance(index) - VOTE_FEE
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_collect_vote_lockouts_sums() {
         //two accounts voting for slot 0 with 1 token staked
