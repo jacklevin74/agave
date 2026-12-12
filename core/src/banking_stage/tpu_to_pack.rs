@@ -57,6 +57,20 @@ impl RegionFullWarning {
         self.last_warn = Some(now);
         Some(std::mem::take(&mut self.dropped_since_warn))
     }
+
+    /// Drops counted since the last warning, for a final warning when the
+    /// thread exits; `None` if there are none.
+    fn take_remaining(&mut self) -> Option<u64> {
+        let dropped = std::mem::take(&mut self.dropped_since_warn);
+        (dropped > 0).then_some(dropped)
+    }
+}
+
+fn warn_region_full(dropped: u64) {
+    warn!(
+        "Shared region to the external scheduler is full: dropped {dropped} packets since the \
+         last warning."
+    );
 }
 
 /// Packets handed to, or dropped on the way to, the external scheduler.
@@ -153,7 +167,14 @@ fn tpu_to_pack(
             recv(non_vote_receiver) -> msg => msg,
             recv(gossip_vote_receiver) -> msg => msg,
             recv(tpu_vote_receiver) -> msg => msg,
-            default(Duration::from_secs(1)) => continue,
+            default(Duration::from_secs(1)) => {
+                // Log drops held back by the rate limit even when no more
+                // batches arrive.
+                if let Some(dropped) = region_full_warning.record(0, Instant::now()) {
+                    warn_region_full(dropped);
+                }
+                continue;
+            }
         } {
             Ok(packet_batch) => packet_batch,
             Err(crossbeam_channel::RecvError) => {
@@ -167,15 +188,15 @@ fn tpu_to_pack(
         if let Some(dropped) =
             region_full_warning.record(batch_stats.dropped_allocation_failed, Instant::now())
         {
-            warn!(
-                "Shared region to the external scheduler is full: dropped {dropped} packets since \
-                 the last warning."
-            );
+            warn_region_full(dropped);
         }
         stats.accumulate(&batch_stats);
     }
     if stats != TpuToPackStats::default() {
         stats.report();
+    }
+    if let Some(dropped) = region_full_warning.take_remaining() {
+        warn_region_full(dropped);
     }
 }
 
@@ -330,6 +351,11 @@ mod tests {
         assert_eq!(warning.record(0, start + interval), Some(6));
         assert_eq!(warning.record(0, start + 3 * interval), None);
         assert_eq!(warning.record(1, start + 3 * interval), Some(1));
+        // Drops held back by the rate limit are returned once on exit.
+        assert_eq!(warning.take_remaining(), None);
+        assert_eq!(warning.record(5, start + 3 * interval), None);
+        assert_eq!(warning.take_remaining(), Some(5));
+        assert_eq!(warning.take_remaining(), None);
     }
 
     use {
