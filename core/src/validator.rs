@@ -1847,6 +1847,11 @@ impl Validator {
             }
         };
         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
+        if config.enable_scheduler_bindings
+            && let Some(warning) = scheduler_bindings_transaction_size_warning()
+        {
+            warn!("{warning}");
+        }
         let tpu = Tpu::new_with_client(
             &cluster_info,
             &poh_recorder,
@@ -3360,6 +3365,30 @@ fn init_mldsa_backend(init: impl FnOnce() -> &'static str) -> &'static str {
     backend
 }
 
+/// Largest transaction the external-scheduler bridge (`--enable-scheduler-bindings`)
+/// can pass on: the largest allocation of its shared-memory allocator
+/// (`rts_alloc::MAX_ALLOC_SIZE`).
+const SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE: usize = rts_alloc::MAX_ALLOC_SIZE;
+
+/// The startup warning for `--enable-scheduler-bindings`, if this binary can
+/// accept transactions the bridge cannot carry: v1 transactions of up to
+/// 8,192 bytes once `enable_tx_v1_8k` is active. The bridge drops each such
+/// packet (`tpu_to_pack` `dropped_oversize`), so they never land in blocks
+/// produced by this leader.
+fn scheduler_bindings_transaction_size_warning() -> Option<String> {
+    let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
+    (max_transaction_size > SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE).then(|| {
+        format!(
+            "WARNING: --enable-scheduler-bindings is set, but the external scheduler bridge can \
+             only carry transactions of up to {SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE} bytes \
+             while this validator accepts v1 transactions of up to {max_transaction_size} bytes \
+             once enable_tx_v1_8k is active. Larger transactions (for example ML-DSA-87 \
+             transfers) are dropped on this node's leader slots (tpu_to_pack dropped_oversize). \
+             Run without --enable-scheduler-bindings to include them."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -3380,6 +3409,16 @@ mod tests {
         solana_vote_program::vote_state::{LandedVote, Lockout, VoteStateVersions},
         std::{assert_matches, fs::remove_dir_all, num::NonZeroU64, thread, time::Duration},
     };
+
+    #[test]
+    fn test_scheduler_bindings_transaction_size_warning() {
+        assert_eq!(SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE, 4096);
+        let warning = scheduler_bindings_transaction_size_warning()
+            .expect("this binary accepts 8 KB v1 transactions");
+        assert!(warning.contains("--enable-scheduler-bindings"), "{warning}");
+        assert!(warning.contains("4096"), "{warning}");
+        assert!(warning.contains("8192"), "{warning}");
+    }
 
     #[test]
     fn test_initialize_event_system() {
