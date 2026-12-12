@@ -7,8 +7,7 @@ use {
     },
     crate::{
         banking_stage::{
-            consumer::Consumer, decision_maker::BufferedPacketsDecision, packet_bytes,
-            scheduler_messages::MaxAge,
+            consumer::Consumer, decision_maker::BufferedPacketsDecision, scheduler_messages::MaxAge,
         },
         transaction_priority::calculate_priority_and_cost,
     },
@@ -33,6 +32,7 @@ use {
     },
     solana_sdk_ids::{ed25519_program, secp256k1_program, secp256r1_program},
     solana_secp256k1_program as secp256k1, solana_secp256r1_program as secp256r1,
+    solana_streamer::nonblocking::quic::detach_large_packet_bytes,
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
     solana_transaction::sanitized::MessageHash,
@@ -529,14 +529,13 @@ impl TransactionViewReceiveAndBuffer {
 
             stats.num_received += 1;
             if !should_check {
-                // Checked before `packet_bytes`, which copies large payloads:
-                // nothing is copied just to be dropped.
+                // Checked before the payload is detached, which copies large
+                // payloads: nothing is copied just to be dropped.
                 stats.num_dropped_without_parsing += 1;
                 continue;
             }
-            let Some(work) = packet_bytes(packet) else {
-                continue;
-            };
+            // `packet_bytes` without its discard check, done above.
+            let work = detach_large_packet_bytes(packet.buffer());
 
             match self.check_work_sender.try_send(work) {
                 Ok(()) => {}
@@ -762,12 +761,6 @@ mod tests {
         (BytesPacket::new(bytes, meta), dropped)
     }
 
-    /// The inverse of `prechecked_transaction_owns_packet_bytes` for packets
-    /// over `PACKET_DATA_SIZE`: at the sigverify -> banking handoff a large
-    /// payload is copied, so the received buffer (and with it the QUIC
-    /// large-transaction slot) is released once the sigverified batch is
-    /// dropped, while the queued work keeps its own copy. Small payloads stay
-    /// zero-copy.
     /// When the node is not checking (e.g. forwarding only), packets are
     /// counted and dropped without being copied or queued; discarded packets
     /// are not counted as received.
@@ -800,6 +793,12 @@ mod tests {
         assert!(small_dropped.load(std::sync::atomic::Ordering::Acquire));
     }
 
+    /// The inverse of `prechecked_transaction_owns_packet_bytes` for packets
+    /// over `PACKET_DATA_SIZE`: at the sigverify -> banking handoff a large
+    /// payload is copied, so the received buffer (and with it the QUIC
+    /// large-transaction slot) is released once the sigverified batch is
+    /// dropped, while the queued work keeps its own copy. Small payloads stay
+    /// zero-copy.
     #[test]
     fn large_packet_bytes_are_detached_at_banking_handoff() {
         let payer = Keypair::new();
