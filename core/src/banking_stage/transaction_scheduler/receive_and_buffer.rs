@@ -523,15 +523,20 @@ impl TransactionViewReceiveAndBuffer {
         stats: &mut ReceivingStats,
     ) -> Result<(), DisconnectedError> {
         for packet in batch.iter() {
-            let Some(work) = packet_bytes(packet) else {
+            if packet.meta().discard() {
                 continue;
-            };
+            }
 
             stats.num_received += 1;
             if !should_check {
+                // Checked before `packet_bytes`, which copies large payloads:
+                // nothing is copied just to be dropped.
                 stats.num_dropped_without_parsing += 1;
                 continue;
             }
+            let Some(work) = packet_bytes(packet) else {
+                continue;
+            };
 
             match self.check_work_sender.try_send(work) {
                 Ok(()) => {}
@@ -763,6 +768,38 @@ mod tests {
     /// large-transaction slot) is released once the sigverified batch is
     /// dropped, while the queued work keeps its own copy. Small payloads stay
     /// zero-copy.
+    /// When the node is not checking (e.g. forwarding only), packets are
+    /// counted and dropped without being copied or queued; discarded packets
+    /// are not counted as received.
+    #[test]
+    fn packets_dropped_without_check_are_not_queued() {
+        let payer = Keypair::new();
+        let (large, large_dropped) = tracked_packet(v1_transaction_bytes_of_size(&payer, 4096));
+        let (small, small_dropped) = tracked_packet(
+            wincode::serialize(&transfer(&payer, &Pubkey::new_unique(), 1, Hash::default()))
+                .unwrap(),
+        );
+        let (mut discarded, _) = tracked_packet(v1_transaction_bytes_of_size(&payer, 2048));
+        discarded.meta_mut().set_discard(true);
+        let batch: BankingPacketBatch = Arc::new(PacketBatch::from(vec![large, small, discarded]));
+
+        let (_packet_sender, packet_receiver) = crossbeam_channel::unbounded();
+        let (work_sender, work_receiver) = bounded(16);
+        let (_result_sender, result_receiver) = bounded(16);
+        let receive_and_buffer =
+            TransactionViewReceiveAndBuffer::new(packet_receiver, work_sender, result_receiver);
+        let mut stats = ReceivingStats::default();
+        receive_and_buffer
+            .process_packet_batch(batch, false, &mut stats)
+            .unwrap();
+        assert_eq!(stats.num_received, 2);
+        assert_eq!(stats.num_dropped_without_parsing, 2);
+        assert_eq!(work_receiver.try_iter().count(), 0);
+        // Nothing kept a reference past the batch.
+        assert!(large_dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert!(small_dropped.load(std::sync::atomic::Ordering::Acquire));
+    }
+
     #[test]
     fn large_packet_bytes_are_detached_at_banking_handoff() {
         let payer = Keypair::new();
