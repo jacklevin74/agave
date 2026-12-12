@@ -89,6 +89,17 @@ What an identity pays for voting under this rule:
 
 The one requirement that remains is the TowerBFT one: the identity (the vote fee payer) must exist as a system account (more than 0 lamports), or its votes fail `InvalidAccountForFee` even when they are free. Every identity that has been voting meets it.
 
+Recommended check (not a liveness precondition): before activating `alpenglow`, and again during the pending epoch, list staked identities that hold less than a small operating balance:
+
+```sh
+scripts/mldsa/check-identity-funding.sh --url https://rpc.testnet.x1.xyz
+# default threshold: rent-exempt minimum of a 0-byte system account + 10,000,000 lamports
+# --margin-lamports N changes the 10,000,000; --min-lamports N sets an absolute threshold
+# exit 0: none below; exit 1: some below (listed with stake share); exit 2: RPC / usage error
+```
+
+The script prints every staked vote account whose node identity is below the threshold, its stake share, and the total stake share below it. Accounts at 0 lamports cannot vote at all (`InvalidAccountForFee`); fund them before activation. `scripts/mldsa/test-check-identity-funding.sh` tests the script against mocked RPC responses.
+
 ## Release rule (fork risk)
 
 Binaries with and without these fee, cost and verification rules disagree on bank hashes as soon as any of the gates above is active. Therefore none of them (and `enable_tx_v1`) may be activated on any cluster (mainnet, testnet, every long-lived devnet) until every validator runs a release that contains this work. All gate ids except `enable_tx_v1` are new in this revision, so no cluster can have activated them. `enable_tx_v1` was checked on 2026-12-07 (feature account absent on mainnet and testnet, so neither active nor pending); check again before the binary is deployed:
