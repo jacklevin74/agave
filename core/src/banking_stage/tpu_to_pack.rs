@@ -29,6 +29,36 @@ pub struct BankingPacketReceivers {
 /// Interval at which [`TpuToPackStats`] are reported.
 const STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Least time between two `warn!`s for a full shared region.
+const REGION_FULL_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Rate limit for the region-full `warn!`: the drops are counted in the
+/// `tpu_to_pack` metric every second, and logged at most once per
+/// [`REGION_FULL_WARN_INTERVAL`] with the number dropped since the last log.
+#[derive(Debug, Default)]
+struct RegionFullWarning {
+    last_warn: Option<Instant>,
+    dropped_since_warn: u64,
+}
+
+impl RegionFullWarning {
+    /// Records `dropped` region-full drops at `now`; returns the count to
+    /// log when a warning is due.
+    fn record(&mut self, dropped: u64, now: Instant) -> Option<u64> {
+        self.dropped_since_warn = self.dropped_since_warn.saturating_add(dropped);
+        if self.dropped_since_warn == 0 {
+            return None;
+        }
+        if let Some(last) = self.last_warn
+            && now.saturating_duration_since(last) < REGION_FULL_WARN_INTERVAL
+        {
+            return None;
+        }
+        self.last_warn = Some(now);
+        Some(std::mem::take(&mut self.dropped_since_warn))
+    }
+}
+
 /// Packets handed to, or dropped on the way to, the external scheduler.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TpuToPackStats {
@@ -110,6 +140,7 @@ fn tpu_to_pack(
 
     let mut stats = TpuToPackStats::default();
     let mut last_report = Instant::now();
+    let mut region_full_warning = RegionFullWarning::default();
     while !exit.load(Ordering::Relaxed) {
         if last_report.elapsed() >= STATS_REPORT_INTERVAL {
             if stats != TpuToPackStats::default() {
@@ -132,11 +163,19 @@ fn tpu_to_pack(
                 break;
             }
         };
-        stats.accumulate(&handle_packet_batch(
-            &allocator,
-            &mut producer,
-            packet_batch,
-        ));
+        let batch_stats = handle_packet_batch(&allocator, &mut producer, packet_batch);
+        if let Some(dropped) =
+            region_full_warning.record(batch_stats.dropped_allocation_failed, Instant::now())
+        {
+            warn!(
+                "Shared region to the external scheduler is full: dropped {dropped} packets since \
+                 the last warning."
+            );
+        }
+        stats.accumulate(&batch_stats);
+    }
+    if stats != TpuToPackStats::default() {
+        stats.report();
     }
 }
 
@@ -271,6 +310,28 @@ fn map_src_addr(addr: IpAddr) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_region_full_warning_is_rate_limited() {
+        let mut warning = super::RegionFullWarning::default();
+        let start = std::time::Instant::now();
+        let interval = super::REGION_FULL_WARN_INTERVAL;
+        // No drops, no warning.
+        assert_eq!(warning.record(0, start), None);
+        // First drop warns right away.
+        assert_eq!(warning.record(3, start), Some(3));
+        // Later drops within the interval are only counted.
+        assert_eq!(warning.record(2, start + interval / 2), None);
+        assert_eq!(warning.record(0, start + interval / 2), None);
+        assert_eq!(
+            warning.record(4, start + interval - std::time::Duration::from_millis(1)),
+            None
+        );
+        // Once the interval has passed, the next record logs the total.
+        assert_eq!(warning.record(0, start + interval), Some(6));
+        assert_eq!(warning.record(0, start + 3 * interval), None);
+        assert_eq!(warning.record(1, start + 3 * interval), Some(1));
+    }
+
     use {
         super::*,
         solana_perf::packet::{BytesPacket, PacketBatch},
