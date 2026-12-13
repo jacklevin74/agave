@@ -30,6 +30,12 @@ use {
 
 /// The packet size of Solana's UDP protocols (`PACKET_DATA_SIZE`).
 pub const PACKET_MTU: usize = 1_232;
+/// The largest fragment sent as one Votor QUIC datagram. Votor pins the
+/// QUIC path MTU to 1,280 bytes (`agave-votor-transport`), and a datagram
+/// frame carries less than that after the QUIC short header, packet number,
+/// AEAD tag and frame header; 1,200 bytes leaves room for all of them and is
+/// below [`PACKET_MTU`].
+pub const VOTOR_FRAGMENT_MTU: usize = 1_200;
 /// Fragment header size.
 pub const HEADER_SIZE: usize = 2 + 1 + 16 + 1 + 1 + 4;
 const MAGIC: [u8; 2] = *b"XF";
@@ -49,6 +55,13 @@ pub enum FragmentError {
     Inconsistent,
     /// The assembled bytes do not hash to the message id.
     HashMismatch,
+}
+
+/// Whether `packet` starts like a fragment (magic and version), so a
+/// receiver can route it before parsing anything else. Votor messages start
+/// with their wire version byte (1), never with the magic.
+pub fn is_fragment(packet: &[u8]) -> bool {
+    packet.len() >= HEADER_SIZE && packet[0..2] == MAGIC && packet[2] == VERSION
 }
 
 fn message_id(message: &[u8]) -> [u8; 16] {
@@ -170,6 +183,20 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn votor_fragments_are_recognised_and_fit() {
+        const { assert!(VOTOR_FRAGMENT_MTU < PACKET_MTU) };
+        let packets = fragment(&[7u8; 4_734], VOTOR_FRAGMENT_MTU).unwrap();
+        assert_eq!(packets.len(), 5);
+        for p in &packets {
+            assert!(p.len() <= VOTOR_FRAGMENT_MTU);
+            assert!(is_fragment(p));
+        }
+        // A Votor wire message starts with its version byte (1).
+        assert!(!is_fragment(&[1u8; 200]));
+        assert!(!is_fragment(&packets[0][..HEADER_SIZE - 1]));
+    }
 
     #[test]
     fn roundtrip_in_any_order() {

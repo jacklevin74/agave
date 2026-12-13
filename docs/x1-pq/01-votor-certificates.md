@@ -1,10 +1,14 @@
 # Gap 1: Votor BLS votes and certificates
 
-Status: **prototyped** (format, verification, aggregation, equivocation evidence and multi-packet transport, with tests).
-**Not wired into Votor yet.**
-Gate: `enable_mldsa_finality_checkpoints` (`CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5`). The gate is declared but not
-read, so activating it changes nothing.
-Code: `mldsa-pq/src/{finality,committee,fragment}.rs` (crate `x1-mldsa-pq`).
+Status: **implemented** (phase 2). Votor signs, sends, reassembles, verifies and aggregates ML-DSA checkpoint votes,
+and tracks PQ finality, behind the opt-in gate.
+Gate: `enable_mldsa_finality_checkpoints` (`CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5`). It is **opt-in**
+(`X1_OPT_IN_FEATURES`), read on the root bank by the event handler and the BLS sigverifier. While it is inactive nothing
+is signed or sent, and fragments are dropped as malformed packets, as today.
+Code:
+* `mldsa-pq/src/{finality,committee,fragment}.rs` (crate `x1-mldsa-pq`): formats and rules;
+* `votor/src/pq_checkpoint.rs`: the checkpoint service;
+* hooks in `votor/src/event_handler.rs`, `bls-sigverify/src/bls_sigverifier.rs` and `core/src/tvu.rs`.
 
 ## 1. What is broken
 
@@ -84,12 +88,12 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
    their vote account's identity anchor. Public keys come from the gossip identity binding (gap A), checked against the
    on-chain commitment, so a TOFU gossip key never counts.
 3. At ≥ 60 % of *all* epoch stake (unanchored stake counts against the threshold) the votes form a
-   `CheckpointCertificate`. The node stores it, gossips it in fragments, and the next leader can include its hash in the
-   block footer.
+   `CheckpointCertificate`. Each node builds its own from the all-to-all votes, and a small certificate is also
+   broadcast whole. Storing certificates and carrying their hash in a block footer are later work (§6).
 4. **PQ-final:** a BLS-finalized block is final against a quantum attacker once a certified checkpoint at or after it
    descends from it (`PqFinalityTracker::covers`).
    * Rooting does **not** wait for it: `BankForks::set_root`, snapshots and RPC `finalized` keep following BLS
-     finality, which stays the liveness path (see §6, item 4).
+     finality, which stays the liveness path (see §6, item 6).
    * PQ-finality is an additional, later commitment level ("PQ-finalized"). Exchanges, bridges and snapshot bootstrap
      opt into it.
    * With the gate off nothing changes.
@@ -145,23 +149,84 @@ signature list in `CheckpointCertificate` without changing votes or keys.
 * `x1-mldsa-identity`: the new `PQ_*` contexts and `sign_protocol_message`, which refuses the binding, slot and anchor
   contexts. `mldsa-cli sign` refuses the new contexts through `IDENTITY_SIGNING_CONTEXTS`.
 
-## 6. Wiring plan (next PRs)
+## 6. Implementation (phase 2)
 
-1. **votor:** in the finalization handler, when a finalized block is the first finalized block of a new interval
-   (slot ≥ `k·I` and the previous finalized block is below `k·I`) and the gate is active on the root bank, sign and
-   send the `CheckpointVote` for interval `k`.
-   * Transport: a new message type on the Votor QUIC connection. Datagrams are 1,280 B, so either use 3–4 fragments or
-     a uni-stream per vote, which is simpler since QUIC streams have no MTU limit.
-2. **Committee:** build it at each epoch boundary from `EpochStakes` (node identity → stake) and the `MlDsaIdentityCache`
-   (gap A wiring supplies anchored keys). Recompute it when anchors change.
-3. **Storage:** keep certificates in blockstore (a new column) and in snapshots (the latest one), and serve them over
-   repair to catching-up nodes.
-4. **Rooting** (as in §4, item 4): under the gate, `BankForks::set_root` beyond the last PQ checkpoint is allowed,
-   since BLS finality stays the liveness path. The "PQ-finalized" commitment level goes to RPC. Snapshot bootstrap (gap 7) verifies the
-   snapshot's bank hash against a checkpoint certificate.
-5. **Slashing:** `CheckpointEquivocation` is submitted to the (future) slashing program.
-6. **Activation:** gates 2, 4 and A first, so that ≥ 60 % of stake has protected anchors. Then
-   `enable_mldsa_finality_checkpoints`. Rollout order is in `README.md` §Activation.
+The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
+
+1. **Signing on rooting.** When Votor sets a root (`check_rootable_blocks_and_bank_hash_mismatches`) and the gate is
+   active on the new root bank, `rooted_checkpoints` finds the checkpoints it finalizes. For each interval `k` with
+   `old_root < k·I ≤ new_root`, the checkpoint is the lowest slot of the new root's chain at or after `k·I`, found
+   while the banks between the two roots are still linked.
+   * The event handler sends the `PqRooted` record to the service.
+   * The service signs each checkpoint with whichever of this node's ML-DSA identity keys
+     (`ClusterInfo::mldsa_slot_signer`) is its anchored committee key.
+   * A node without an anchored key signs nothing and still tracks PQ finality.
+2. **Transport.** A vote, with a kind byte, is 2,527 B at ML-DSA-44 and 4,734 B at ML-DSA-87. It is cut into 3 or 5
+   fragments of at most `VOTOR_FRAGMENT_MTU` = 1,200 B, each one QUIC datagram on Votor's existing connections
+   (`EgressMessage::Broadcast` to every Votor peer).
+   * 1,200 B is below the 1,232 B packet MTU and fits a datagram frame at Votor's pinned 1,280 B QUIC MTU.
+     `votor-transport` test `test_x1_pq_checkpoint_fragments_fit_votor_datagrams` sends an ML-DSA-87-sized object over
+     real loopback QUIC and reassembles it.
+   * Own votes are re-sent 3 times, 20 s apart, because datagrams are lossy.
+   * A certificate is broadcast whole only while it fits 16 fragments (7 ML-DSA-44 signers). Beyond that every node
+     builds its own from the all-to-all votes.
+3. **Routing.** The BLS sigverifier reads the gate on the root bank once per batch. While it is active, a datagram that
+   starts with the fragment magic `XF` goes to the service, and is never deserialized as a BLS message, banned or
+   counted against BLS. A Votor message starts with its wire version byte (1), so the two cannot be confused. Gate off:
+   the datagram is a malformed packet, exactly as before.
+4. **Reassembly** is per sending peer, keyed by the QUIC-authenticated identity (`PqIngress`).
+   * Each peer has 4 pending objects; there are 4,096 sources at most, and Votor admits staked peers only.
+   * A peer can evict only its own partial objects.
+5. **Verification.**
+   * Votes go through `CheckpointAggregator`. Its window runs from the interval below the root's plus 3 more, and it
+     makes cheap checks before any ML-DSA verify.
+   * Certificates received whole are verified with `CheckpointCertificate::verify` (stake threshold first, then
+     signatures). A certificate already held for its interval is not re-verified.
+   * A peer whose objects fail 8 times is ignored until the next rooted checkpoint.
+   * The **committee** of a checkpoint's epoch (`build_committee`) holds, for each node identity, its stake
+     (`EpochStakes::node_id_to_vote_accounts`, all of it counted in the total) and the ML-DSA key from the gossip
+     identity cache when the on-chain anchor commits to it. This node's own key is added from its keys against its own
+     anchor. The committee is rebuilt every 30 s.
+6. **PQ finality.** A checkpoint is **PQ-final** once a certificate certifies it **and** it is this node's own rooted
+   checkpoint of the interval. `PqFinalityStatus::pq_finalized_slot` then advances, with an `x1-pq-finality` datapoint
+   and a log line. A certificate that arrives before the node roots the block waits for it.
+   * **Halt.** Two cases mean that BLS finality was forged on one side or that ≥ 20 % of stake signed two
+     checkpoints:
+     * a certified checkpoint that differs from the rooted one;
+     * two certificates for one interval.
+     PQ finality then stops for good (`is_halted`), with an error log and an `x1-pq-finality-halted` datapoint.
+   * A single voter's two votes for one interval are counted as evidence (`evidence_count`, error log and datapoint).
+   * Rooting itself keeps following BLS: liveness is unchanged, and PQ finality is the later, stronger level.
+
+**Tests.**
+* `agave-votor`, `pq_checkpoint`:
+  * `rooted_checkpoints_follow_the_rooted_chain`: real banks; skipped boundary slots, no repeats, no block id;
+  * `objects_fit_votor_datagrams`: 3 and 5 fragments, all ≤ 1,200 B; a 7-signer certificate fits and an 8-signer one
+    does not;
+  * `validators_reach_pq_finality_over_fragments`: 4 validators exchange only fragments in reverse order; a late
+    rooter becomes final when it roots; resends are bounded;
+  * `below_threshold_is_not_final`;
+  * `forged_bls_finality_halts_pq_finality`: the node whose rooted checkpoint differs halts and does not resume;
+  * `equivocation_is_evidence`;
+  * `received_certificates_are_verified`: under-threshold, flipped-signature and other-cluster certificates are refused,
+    and a failing source is ignored;
+  * `committee_from_anchors_bindings_and_own_key`: real epoch stakes and identity cache;
+  * `service_end_to_end`: two service threads with half the stake each, egress piped into the other's datagram
+    channel, both reach PQ finality.
+* `agave-votor`, event handler: `test_x1_pq_checkpoint_root_hook`. With the gate, rooting reports to the service;
+  without it, nothing.
+* `agave-bls-sigverify`: `test_x1_pq_checkpoint_fragments_are_routed`. With the gate, fragments reach the service;
+  without it, they are dropped. Never banned, never sent to the BLS pool.
+* `agave-votor-transport`: `test_x1_pq_checkpoint_fragments_fit_votor_datagrams`.
+
+**Not done (later work).**
+* Certificates are not stored in blockstore or snapshots, and catching-up nodes get no certificate over repair. A
+  restarted node becomes PQ-final again from the next checkpoint.
+* There is no RPC commitment level yet: `PqFinalityStatus` is a node-local handle plus metrics.
+* `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
+
+**Activation.** Gates 2, 4 and A come first, so that ≥ 60 % of stake has protected anchors and gossip bindings. Then
+`enable_mldsa_finality_checkpoints`. The rollout order is in `README.md` §Activation.
 
 ## 7. Not covered here
 

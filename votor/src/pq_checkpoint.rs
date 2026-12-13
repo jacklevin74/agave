@@ -1,0 +1,1223 @@
+//! X1 gap 1 (`enable_mldsa_finality_checkpoints`): ML-DSA finality
+//! checkpoints in Votor.
+//!
+//! BLS keeps notarizing and finalizing every slot. Next to it, once the gate
+//! is active on the root bank:
+//!
+//! 1. **Signing.** When Votor roots a block, [`rooted_checkpoints`] finds the
+//!    checkpoints the new root finalizes: for every interval `k` crossed, the
+//!    first block of the rooted chain at or after slot `k * interval`. The
+//!    event handler sends them to the [`PqCheckpointService`], which signs
+//!    each with this node's anchored ML-DSA identity key
+//!    ([`CheckpointVote`]).
+//! 2. **Transport.** A vote (2,527 bytes at ML-DSA-44, 4,734 at ML-DSA-87
+//!    with its kind byte) does not fit one Votor datagram, so it travels as
+//!    3 or 5 [`fragment`]s of at most [`VOTOR_FRAGMENT_MTU`] bytes, broadcast
+//!    to every Votor peer on the same QUIC connections as BLS votes. The BLS
+//!    sigverifier recognises fragments by their magic (a Votor message starts
+//!    with its wire version byte) and routes them here; without the gate it
+//!    drops them as malformed, as before.
+//! 3. **Reassembly** is per sending peer ([`PqIngress`], one bounded
+//!    [`Reassembler`] per authenticated QUIC identity), so a peer can only
+//!    evict its own partial objects.
+//! 4. **Verification.** Votes go through [`CheckpointAggregator`] (cheap
+//!    checks before any ML-DSA verify) against the epoch's
+//!    [`Committee`] of anchored keys; certificates received whole are
+//!    verified with [`CheckpointCertificate::verify`]. A peer whose objects
+//!    keep failing is ignored until the next rooted checkpoint.
+//! 5. **PQ finality.** A checkpoint is PQ-final once a certificate (at least
+//!    60 % of all the epoch stake) certifies it **and** it is the checkpoint
+//!    of this node's own rooted chain. [`PqFinalityStatus`] then advances the
+//!    PQ-finalized slot. A certified checkpoint that differs from the rooted
+//!    one, or two certificates for one interval, mean BLS finality was
+//!    forged on one side (or 20 % of the stake equivocated): the PQ-finalized
+//!    slot stops for good and the node alerts. Rooting itself keeps
+//!    following BLS (liveness); PQ finality is the later, stronger level.
+//!
+//! See `docs/x1-pq/01-votor-certificates.md`.
+
+use {
+    agave_feature_set::enable_mldsa_finality_checkpoints,
+    agave_votor_transport::endpoint::{Datagram, EgressMessage},
+    bytes::Bytes,
+    crossbeam_channel::{Receiver, Sender},
+    solana_clock::{Epoch, Slot},
+    solana_gossip::cluster_info::ClusterInfo,
+    solana_metrics::{datapoint_error, datapoint_info},
+    solana_pubkey::Pubkey,
+    solana_runtime::{bank::Bank, bank_forks::SharableBanks},
+    std::{
+        collections::{BTreeMap, HashMap},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        thread::{self, Builder, JoinHandle},
+        time::{Duration, Instant},
+    },
+    tokio::sync::mpsc,
+    x1_mldsa_identity::{MlDsaIdentityCache, MlDsaIdentityKeypair},
+    x1_mldsa_pq::{
+        committee::Committee,
+        finality::{
+            AggregatorEvent, CHECKPOINT_THRESHOLD_BPS, Checkpoint, CheckpointAggregator,
+            CheckpointCertificate, CheckpointVote, DEFAULT_CHECKPOINT_INTERVAL, FinalityError,
+            PqFinalityTracker,
+        },
+        fragment::{self, Reassembler, VOTOR_FRAGMENT_MTU},
+    },
+};
+
+/// Slots between two checkpoints.
+pub const CHECKPOINT_INTERVAL: u64 = DEFAULT_CHECKPOINT_INTERVAL;
+/// Intervals the aggregator accepts votes for, from one below the root's.
+const AGGREGATOR_WINDOW: u64 = 4;
+/// Sending peers with a reassembler (Votor admits staked peers only).
+const MAX_SOURCES: usize = 4_096;
+/// Incomplete objects per sending peer.
+const MAX_PENDING_PER_SOURCE: usize = 4;
+/// Failed objects a peer may send before it is ignored until the next
+/// rooted checkpoint.
+const MAX_FAILURES_PER_SOURCE: u32 = 8;
+/// Times this node re-sends its own vote of an interval (datagrams are lossy).
+const RESENDS: u8 = 3;
+const RESEND_INTERVAL: Duration = Duration::from_secs(20);
+/// How long a committee is reused before it is rebuilt from the root bank
+/// and the identity cache (anchors and gossip bindings change).
+const COMMITTEE_REFRESH: Duration = Duration::from_secs(30);
+/// Capacity of the datagram channel from the BLS sigverifier.
+pub const PQ_DATAGRAM_CHANNEL_SIZE: usize = 4_096;
+
+const KIND_VOTE: u8 = 1;
+const KIND_CERTIFICATE: u8 = 2;
+
+/// Whether `enable_mldsa_finality_checkpoints` is active on `bank` (read on
+/// the root bank by every caller).
+pub fn is_active(bank: &Bank) -> bool {
+    bank.feature_set
+        .is_active(&enable_mldsa_finality_checkpoints::id())
+}
+
+/// A root advance, and the checkpoints it finalized (ascending).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqRooted {
+    pub root: Slot,
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+/// The checkpoints that rooting `new_root` on top of `old_root` finalizes:
+/// for every interval `k` with `old_root < k * interval <= new_root`, the
+/// lowest slot of `new_root`'s chain at or after `k * interval`. Call it
+/// before the root is set, while the banks between the two roots are still
+/// linked to `new_root`.
+pub fn rooted_checkpoints(old_root: Slot, new_root: &Arc<Bank>, interval: u64) -> Vec<Checkpoint> {
+    let (Some(first), Some(last)) = (
+        old_root.checked_div(interval).map(|k| k.saturating_add(1)),
+        new_root.slot().checked_div(interval),
+    ) else {
+        return Vec::new();
+    };
+    if first > last {
+        return Vec::new();
+    }
+    let mut chain = Vec::new();
+    let mut bank = Some(new_root.clone());
+    while let Some(b) = bank {
+        if b.slot() <= old_root {
+            break;
+        }
+        bank = b.parent();
+        chain.push(b);
+    }
+    chain.reverse();
+    (first..=last)
+        .filter_map(|k| {
+            let start = k.checked_mul(interval)?;
+            let bank = chain.iter().find(|b| b.slot() >= start)?;
+            Some(Checkpoint {
+                interval_index: k,
+                slot: bank.slot(),
+                block_id: *bank.block_id()?.as_bytes(),
+                bank_hash: bank.hash().to_bytes(),
+            })
+        })
+        .collect()
+}
+
+/// What travels in fragments: a kind byte and the encoded object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PqObject {
+    Vote(CheckpointVote),
+    Certificate(CheckpointCertificate),
+}
+
+impl PqObject {
+    pub fn encode(&self) -> Vec<u8> {
+        let (kind, body) = match self {
+            Self::Vote(vote) => (KIND_VOTE, vote.encode()),
+            Self::Certificate(certificate) => (KIND_CERTIFICATE, certificate.encode()),
+        };
+        let mut out = Vec::with_capacity(body.len().saturating_add(1));
+        out.push(kind);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, FinalityError> {
+        match bytes.split_first() {
+            Some((&KIND_VOTE, rest)) => CheckpointVote::decode(rest).map(Self::Vote),
+            Some((&KIND_CERTIFICATE, rest)) => {
+                CheckpointCertificate::decode(rest).map(Self::Certificate)
+            }
+            _ => Err(FinalityError::Malformed("object kind")),
+        }
+    }
+
+    /// The Votor datagrams carrying this object, or `None` if it needs more
+    /// than `fragment::MAX_FRAGMENTS` (a certificate of more than a handful
+    /// of signers: every node builds its own from the votes instead).
+    pub fn datagrams(&self) -> Option<Vec<Bytes>> {
+        fragment::fragment(&self.encode(), VOTOR_FRAGMENT_MTU)
+            .ok()
+            .map(|packets| packets.into_iter().map(Bytes::from).collect())
+    }
+}
+
+/// Per-peer reassembly of fragments.
+#[derive(Default)]
+pub struct PqIngress {
+    sources: HashMap<Pubkey, Reassembler>,
+}
+
+impl PqIngress {
+    /// Add a fragment from `source` (the authenticated QUIC peer); returns a
+    /// whole object once its last fragment is in.
+    pub fn insert(&mut self, source: Pubkey, packet: &[u8]) -> Option<Vec<u8>> {
+        if !self.sources.contains_key(&source) && self.sources.len() >= MAX_SOURCES {
+            return None;
+        }
+        self.sources
+            .entry(source)
+            .or_insert_with(|| Reassembler::new(MAX_PENDING_PER_SOURCE))
+            .insert(packet)
+            .ok()
+            .flatten()
+    }
+}
+
+/// The PQ-finalized slot and the alarms, shared with the rest of the node.
+#[derive(Debug, Default)]
+pub struct PqFinalityStatus {
+    /// 0 until the first checkpoint is PQ-final.
+    pq_finalized_slot: AtomicU64,
+    halted: AtomicBool,
+    evidence: AtomicU64,
+}
+
+impl PqFinalityStatus {
+    /// The highest slot that is final against a quantum attacker: a
+    /// certified checkpoint of this node's rooted chain.
+    pub fn pq_finalized_slot(&self) -> Option<Slot> {
+        Some(self.pq_finalized_slot.load(Ordering::Acquire)).filter(|s| *s != 0)
+    }
+
+    /// Whether a certified checkpoint conflicted with the rooted chain (or
+    /// with another certificate): PQ finality has stopped.
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
+    /// Checkpoint equivocations seen (slashable evidence).
+    pub fn evidence_count(&self) -> u64 {
+        self.evidence.load(Ordering::Relaxed)
+    }
+}
+
+/// The checkpoint logic, without threads or I/O.
+pub struct PqCheckpointState {
+    interval: u64,
+    genesis_hash: [u8; 32],
+    aggregator: CheckpointAggregator,
+    tracker: PqFinalityTracker,
+    /// This node's rooted checkpoint of each interval.
+    own: BTreeMap<u64, Checkpoint>,
+    /// Certified checkpoints, by interval.
+    certified: BTreeMap<u64, Checkpoint>,
+    /// Own votes still to be re-sent.
+    my_votes: BTreeMap<u64, (PqObject, u8)>,
+    failures: HashMap<Pubkey, u32>,
+    status: Arc<PqFinalityStatus>,
+}
+
+impl PqCheckpointState {
+    pub fn new(interval: u64, genesis_hash: [u8; 32]) -> Self {
+        Self {
+            interval,
+            genesis_hash,
+            aggregator: CheckpointAggregator::new(interval, AGGREGATOR_WINDOW),
+            tracker: PqFinalityTracker::default(),
+            own: BTreeMap::new(),
+            certified: BTreeMap::new(),
+            my_votes: BTreeMap::new(),
+            failures: HashMap::new(),
+            status: Arc::default(),
+        }
+    }
+
+    pub fn status(&self) -> &Arc<PqFinalityStatus> {
+        &self.status
+    }
+
+    /// The root advanced. Records the rooted checkpoints, signs them with
+    /// whichever of `keys` is `identity`'s anchored committee key, and
+    /// returns what to send.
+    pub fn on_rooted(
+        &mut self,
+        rooted: &PqRooted,
+        identity: &Pubkey,
+        keys: &[Arc<MlDsaIdentityKeypair>],
+        mut committee_for: impl FnMut(Slot) -> Option<Arc<Committee>>,
+    ) -> Vec<PqObject> {
+        let lowest = rooted
+            .root
+            .checked_div(self.interval)
+            .unwrap_or_default()
+            .saturating_sub(1)
+            .max(1);
+        self.aggregator.purge_below(lowest);
+        self.own.retain(|k, _| *k >= lowest);
+        self.my_votes.retain(|k, _| *k >= lowest);
+        let mut out = Vec::new();
+        for checkpoint in &rooted.checkpoints {
+            self.failures.clear();
+            let k = checkpoint.interval_index;
+            self.own.insert(k, *checkpoint);
+            if let Some(certified) = self.certified.get(&k).copied() {
+                self.check_against_own(certified);
+            }
+            let Some(committee) = committee_for(checkpoint.slot) else {
+                continue;
+            };
+            let Some(member) = committee.get(identity) else {
+                continue;
+            };
+            let Some(key) = keys.iter().find(|key| {
+                key.level() == member.level && key.public_key() == member.public_key.as_slice()
+            }) else {
+                continue;
+            };
+            let vote = CheckpointVote::sign(key, &self.genesis_hash, *checkpoint, *identity);
+            self.my_votes
+                .insert(k, (PqObject::Vote(vote.clone()), RESENDS));
+            out.push(PqObject::Vote(vote.clone()));
+            if let Ok(Some(certificate)) = self.add_vote(vote, &committee) {
+                out.push(certificate);
+            }
+        }
+        out
+    }
+
+    /// A whole object from `source`. Returns what to send on (a certificate
+    /// this vote completed).
+    pub fn on_object(
+        &mut self,
+        source: Pubkey,
+        bytes: &[u8],
+        mut committee_for: impl FnMut(Slot) -> Option<Arc<Committee>>,
+    ) -> Result<Option<PqObject>, FinalityError> {
+        if self
+            .failures
+            .get(&source)
+            .is_some_and(|f| *f >= MAX_FAILURES_PER_SOURCE)
+        {
+            return Ok(None);
+        }
+        let result = PqObject::decode(bytes).and_then(|object| match object {
+            PqObject::Vote(vote) => {
+                let committee = committee_for(vote.checkpoint.slot)
+                    .ok_or(FinalityError::UnknownSigner(vote.voter))?;
+                self.add_vote(vote, &committee)
+            }
+            PqObject::Certificate(certificate) => {
+                self.verify_certificate(&certificate, &mut committee_for)?;
+                Ok(None)
+            }
+        });
+        match &result {
+            Ok(_) | Err(FinalityError::OutOfWindow { .. }) => {}
+            Err(_) => {
+                let failures = self.failures.entry(source).or_default();
+                *failures = failures.saturating_add(1);
+            }
+        }
+        result
+    }
+
+    /// Own votes to send again (each at most [`RESENDS`] times).
+    pub fn resend(&mut self) -> Vec<PqObject> {
+        self.my_votes
+            .values_mut()
+            .filter(|(_, left)| *left > 0)
+            .map(|(object, left)| {
+                *left = left.saturating_sub(1);
+                object.clone()
+            })
+            .collect()
+    }
+
+    fn verify_certificate(
+        &mut self,
+        certificate: &CheckpointCertificate,
+        committee_for: impl FnOnce(Slot) -> Option<Arc<Committee>>,
+    ) -> Result<(), FinalityError> {
+        let checkpoint = certificate.checkpoint;
+        if !checkpoint.is_valid_for(self.interval) {
+            return Err(FinalityError::NotACheckpoint);
+        }
+        // Already certified here: no ML-DSA verify for a replay.
+        if self.certified.get(&checkpoint.interval_index) == Some(&checkpoint) {
+            return Ok(());
+        }
+        let committee = committee_for(checkpoint.slot)
+            .ok_or(FinalityError::Malformed("no committee for the checkpoint"))?;
+        certificate.verify(&self.genesis_hash, &committee, CHECKPOINT_THRESHOLD_BPS)?;
+        self.on_certified(certificate);
+        Ok(())
+    }
+
+    fn add_vote(
+        &mut self,
+        vote: CheckpointVote,
+        committee: &Committee,
+    ) -> Result<Option<PqObject>, FinalityError> {
+        match self.aggregator.add_vote(
+            vote,
+            &self.genesis_hash,
+            committee,
+            CHECKPOINT_THRESHOLD_BPS,
+        )? {
+            AggregatorEvent::Counted | AggregatorEvent::Duplicate => Ok(None),
+            AggregatorEvent::Certificate(certificate) => {
+                self.on_certified(&certificate);
+                let object = PqObject::Certificate(certificate);
+                Ok(object.datagrams().is_some().then_some(object))
+            }
+            AggregatorEvent::Equivocation(evidence) => {
+                self.status.evidence.fetch_add(1, Ordering::Relaxed);
+                error!(
+                    "X1 PQ finality: {} signed two checkpoints for interval {}: {:?} and {:?}",
+                    evidence.first.voter,
+                    evidence.first.checkpoint.interval_index,
+                    evidence.first.checkpoint,
+                    evidence.second.checkpoint,
+                );
+                datapoint_error!(
+                    "x1-pq-finality-equivocation",
+                    ("voter", evidence.first.voter.to_string(), String),
+                    (
+                        "interval_index",
+                        evidence.first.checkpoint.interval_index,
+                        i64
+                    ),
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn on_certified(&mut self, certificate: &CheckpointCertificate) {
+        let checkpoint = certificate.checkpoint;
+        if let Err(err) = self.tracker.apply(certificate) {
+            self.halt(&format!(
+                "two certificates for interval {}: {err:?}",
+                checkpoint.interval_index
+            ));
+            return;
+        }
+        self.certified.insert(checkpoint.interval_index, checkpoint);
+        self.check_against_own(checkpoint);
+    }
+
+    /// A certified checkpoint becomes PQ-final once it is this node's own
+    /// rooted checkpoint of the interval; a different one halts.
+    fn check_against_own(&mut self, certified: Checkpoint) {
+        match self.own.get(&certified.interval_index) {
+            None => {}
+            Some(own) if *own == certified => {
+                if !self.status.is_halted() {
+                    let previous = self
+                        .status
+                        .pq_finalized_slot
+                        .fetch_max(certified.slot, Ordering::AcqRel);
+                    if certified.slot > previous {
+                        info!(
+                            "X1 PQ finality: slot {} PQ-finalized (interval {})",
+                            certified.slot, certified.interval_index
+                        );
+                        datapoint_info!(
+                            "x1-pq-finality",
+                            ("pq_finalized_slot", certified.slot, i64),
+                            ("interval_index", certified.interval_index, i64),
+                        );
+                    }
+                }
+            }
+            Some(own) => {
+                let own = *own;
+                self.halt(&format!(
+                    "certified checkpoint {certified:?} is not the rooted one {own:?}"
+                ));
+            }
+        }
+    }
+
+    fn halt(&self, why: &str) {
+        if !self.status.halted.swap(true, Ordering::AcqRel) {
+            error!(
+                "X1 PQ finality HALTED: {why}. BLS finality disagrees with the ML-DSA \
+                 checkpoints: treat every slot after the last PQ-finalized one as unsafe"
+            );
+            datapoint_error!("x1-pq-finality-halted", ("reason", why, String));
+        }
+    }
+}
+
+/// The epoch's committee: the stake of every node identity, keyed by the
+/// ML-DSA keys the identity cache holds and the on-chain anchors confirm.
+/// This node's own key is added from `my_keys` when its anchor commits to it
+/// (its own binding is not in the gossip cache).
+pub fn build_committee(
+    bank: &Bank,
+    slot: Slot,
+    cache: &MlDsaIdentityCache,
+    me: &Pubkey,
+    my_keys: &[Arc<MlDsaIdentityKeypair>],
+) -> Option<Committee> {
+    let stakes = bank
+        .epoch_stakes_from_slot(slot)?
+        .node_id_to_vote_accounts();
+    let mut committee = Committee::from_identity_cache(
+        stakes.iter().map(|(id, node)| (*id, node.total_stake)),
+        cache,
+    );
+    if committee.get(me).is_none()
+        && let Some(node) = stakes.get(me)
+    {
+        'anchors: for anchor in cache.anchors(me) {
+            for key in my_keys {
+                if committee
+                    .insert_anchored(
+                        *me,
+                        node.total_stake,
+                        anchor,
+                        key.level(),
+                        Arc::new(key.public_key().to_vec()),
+                    )
+                    .is_ok()
+                {
+                    break 'anchors;
+                }
+            }
+        }
+    }
+    Some(committee)
+}
+
+pub struct PqCheckpointServiceConfig {
+    pub exit: Arc<AtomicBool>,
+    pub interval: u64,
+    pub sharable_banks: SharableBanks,
+    pub cluster_info: Arc<ClusterInfo>,
+    pub mldsa_identity_cache: Option<Arc<RwLock<MlDsaIdentityCache>>>,
+    pub egress: mpsc::Sender<EgressMessage>,
+    pub rooted_receiver: Receiver<PqRooted>,
+    pub datagram_receiver: Receiver<Datagram>,
+}
+
+/// The thread that runs [`PqCheckpointState`] on Votor's traffic.
+pub struct PqCheckpointService {
+    thread: JoinHandle<()>,
+    status: Arc<PqFinalityStatus>,
+}
+
+impl PqCheckpointService {
+    pub fn new(config: PqCheckpointServiceConfig) -> Self {
+        let genesis_hash = config.sharable_banks.root().genesis_hash().to_bytes();
+        let state = PqCheckpointState::new(config.interval, genesis_hash);
+        let status = state.status().clone();
+        let thread = Builder::new()
+            .name("solVotorPqCkpt".to_string())
+            .spawn(move || Self::run(config, state))
+            .unwrap();
+        Self { thread, status }
+    }
+
+    pub fn status(&self) -> &Arc<PqFinalityStatus> {
+        &self.status
+    }
+
+    pub fn join(self) -> thread::Result<()> {
+        self.thread.join()
+    }
+
+    fn run(config: PqCheckpointServiceConfig, mut state: PqCheckpointState) {
+        let PqCheckpointServiceConfig {
+            exit,
+            interval: _,
+            sharable_banks,
+            cluster_info,
+            mldsa_identity_cache,
+            egress,
+            rooted_receiver,
+            datagram_receiver,
+        } = config;
+        let mut ingress = PqIngress::default();
+        let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
+        let mut last_resend = Instant::now();
+        let send = |objects: Vec<PqObject>| {
+            for datagram in objects.iter().filter_map(PqObject::datagrams).flatten() {
+                if egress.try_send(EgressMessage::Broadcast(datagram)).is_err() {
+                    warn!(
+                        "X1 PQ finality: Votor egress full or closed, checkpoint fragment dropped"
+                    );
+                }
+            }
+        };
+        let my_keys = || {
+            cluster_info
+                .mldsa_slot_signer()
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|signer| signer.keys.clone())
+                .unwrap_or_default()
+        };
+        while !exit.load(Ordering::Relaxed) {
+            let root_bank = sharable_banks.root();
+            let me = cluster_info.id();
+            let keys = my_keys();
+            let mut committee_for = |slot: Slot| -> Option<Arc<Committee>> {
+                let cache = mldsa_identity_cache.as_ref()?;
+                let epoch = root_bank.epoch_schedule().get_epoch(slot);
+                if let Some((built, committee)) = committees.get(&epoch)
+                    && built.elapsed() < COMMITTEE_REFRESH
+                {
+                    return Some(committee.clone());
+                }
+                let committee = Arc::new(build_committee(
+                    &root_bank,
+                    slot,
+                    &cache.read().unwrap(),
+                    &me,
+                    &keys,
+                )?);
+                committees.retain(|e, _| e.saturating_add(1) >= root_bank.epoch());
+                committees.insert(epoch, (Instant::now(), committee.clone()));
+                Some(committee)
+            };
+            crossbeam_channel::select! {
+                recv(rooted_receiver) -> rooted => {
+                    let Ok(rooted) = rooted else { break };
+                    // The event handler only sends while the gate is active.
+                    send(state.on_rooted(&rooted, &me, &keys, &mut committee_for));
+                }
+                recv(datagram_receiver) -> datagram => {
+                    let Ok(Datagram { peer_pubkey, message, .. }) = datagram else { break };
+                    if !is_active(&root_bank) {
+                        continue;
+                    }
+                    if let Some(object) = ingress.insert(peer_pubkey, &message) {
+                        match state.on_object(peer_pubkey, &object, &mut committee_for) {
+                            Ok(Some(certificate)) => send(vec![certificate]),
+                            Ok(None) => {}
+                            Err(err) => debug!(
+                                "X1 PQ finality: object from {peer_pubkey} refused: {err:?}"
+                            ),
+                        }
+                    }
+                }
+                default(Duration::from_millis(500)) => {}
+            }
+            if last_resend.elapsed() >= RESEND_INTERVAL {
+                last_resend = Instant::now();
+                send(state.resend());
+            }
+        }
+    }
+}
+
+/// A channel's two ends.
+pub type Channel<T> = (Sender<T>, Receiver<T>);
+
+/// Channels the validator wires: the event handler sends root advances,
+/// the BLS sigverifier forwards fragments.
+pub fn channels() -> (Channel<PqRooted>, Channel<Datagram>) {
+    (
+        crossbeam_channel::bounded(1_024),
+        crossbeam_channel::bounded(PQ_DATAGRAM_CHANNEL_SIZE),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use {
+        super::*,
+        agave_votor_messages::consensus_message::BlockId,
+        solana_hash::Hash,
+        solana_keypair::Keypair,
+        solana_runtime::{
+            bank::SlotLeader,
+            bank_forks::BankForks,
+            genesis_utils::{
+                ValidatorVoteKeypairs, activate_feature, create_genesis_config,
+                create_genesis_config_with_vote_accounts,
+            },
+        },
+        solana_signer::Signer,
+        x1_mldsa_identity::{Level, MlDsaIdentityBinding, cache::AnchoredKey},
+        x1_mldsa_pq::fragment::{MAX_FRAGMENTS, PACKET_MTU},
+    };
+
+    const GENESIS: [u8; 32] = [9; 32];
+    const INTERVAL: u64 = 4;
+
+    struct Validator {
+        identity: Pubkey,
+        vote: Pubkey,
+        key: Arc<MlDsaIdentityKeypair>,
+    }
+
+    impl Validator {
+        fn new(seed: u8, level: Level) -> Self {
+            Self {
+                identity: Pubkey::new_from_array([seed; 32]),
+                vote: Pubkey::new_from_array([seed.wrapping_add(100); 32]),
+                key: Arc::new(MlDsaIdentityKeypair::from_seed(level, &[seed; 32]).unwrap()),
+            }
+        }
+
+        fn anchor(&self) -> AnchoredKey {
+            anchor_of(&self.identity, &self.vote, &self.key)
+        }
+    }
+
+    fn anchor_of(identity: &Pubkey, vote: &Pubkey, key: &MlDsaIdentityKeypair) -> AnchoredKey {
+        AnchoredKey {
+            vote_account: *vote,
+            level: key.level().as_u8(),
+            commitment: x1_mldsa_program::identity_anchor::commitment(
+                key.level().as_u8(),
+                key.public_key(),
+                identity,
+                vote,
+            ),
+        }
+    }
+
+    /// Equal stakes of 100: 3 of 4 reach 60 %.
+    fn committee(validators: &[Validator]) -> Arc<Committee> {
+        let mut committee = Committee::new(100 * validators.len() as u64);
+        for v in validators {
+            committee
+                .insert_anchored(
+                    v.identity,
+                    100,
+                    &v.anchor(),
+                    v.key.level(),
+                    Arc::new(v.key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        Arc::new(committee)
+    }
+
+    fn checkpoint(k: u64, slot: Slot, block: u8) -> Checkpoint {
+        Checkpoint {
+            interval_index: k,
+            slot,
+            block_id: [block; 32],
+            bank_hash: [block.wrapping_add(1); 32],
+        }
+    }
+
+    #[test]
+    fn rooted_checkpoints_follow_the_rooted_chain() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        let mut parent = bank_forks.read().unwrap().root_bank();
+        let mut banks = vec![parent.clone()];
+        // Slots 4, 7 and 8 are skipped; 6 has no block id.
+        for slot in [1, 2, 3, 5, 6, 9, 10] {
+            let bank = Arc::new(Bank::new_from_parent(
+                parent.clone(),
+                SlotLeader::default(),
+                slot,
+            ));
+            if slot != 6 {
+                bank.set_block_id(Some(BlockId::from(Hash::new_from_array([slot as u8; 32]))));
+            }
+            banks.push(bank.clone());
+            parent = bank;
+        }
+        let tip = parent;
+        let slots = |old_root, tip: &Arc<Bank>| -> Vec<(u64, Slot)> {
+            rooted_checkpoints(old_root, tip, INTERVAL)
+                .iter()
+                .map(|c| (c.interval_index, c.slot))
+                .collect()
+        };
+        // Interval 1 (slot 4 skipped) -> 5, interval 2 (7, 8 skipped) -> 9.
+        assert_eq!(slots(0, &tip), vec![(1, 5), (2, 9)]);
+        // An interval already rooted is not reported again.
+        assert_eq!(slots(5, &tip), vec![(2, 9)]);
+        assert_eq!(slots(6, &tip), vec![(2, 9)]);
+        assert_eq!(slots(9, &tip), vec![]);
+        assert_eq!(slots(3, &banks[4]), vec![(1, 5)]);
+        // No block id, no checkpoint (the vote could not name the block).
+        assert_eq!(slots(3, &banks[5]), vec![(1, 5)]);
+        assert_eq!(slots(0, &banks[3]), vec![]);
+        assert_eq!(rooted_checkpoints(0, &tip, 0), vec![]);
+        let c = rooted_checkpoints(0, &tip, INTERVAL)[0];
+        assert_eq!(c.block_id, [5; 32]);
+        assert_eq!(c.bank_hash, banks[4].hash().to_bytes());
+    }
+
+    #[test]
+    fn objects_fit_votor_datagrams() {
+        for (level, fragments) in [(Level::MlDsa44, 3), (Level::MlDsa87, 5)] {
+            let v = Validator::new(1, level);
+            let vote = PqObject::Vote(CheckpointVote::sign(
+                &v.key,
+                &GENESIS,
+                checkpoint(1, 900, 1),
+                v.identity,
+            ));
+            let datagrams = vote.datagrams().unwrap();
+            assert_eq!(datagrams.len(), fragments, "{level:?}");
+            for d in &datagrams {
+                assert!(d.len() <= VOTOR_FRAGMENT_MTU && d.len() < PACKET_MTU);
+                assert!(fragment::is_fragment(d));
+            }
+            assert_eq!(PqObject::decode(&vote.encode()).unwrap(), vote);
+        }
+        // A certificate travels whole only while it fits MAX_FRAGMENTS: 7
+        // ML-DSA-44 signers do, 8 do not (every node then builds its own).
+        let validators: Vec<_> = (1..=8).map(|i| Validator::new(i, Level::MlDsa44)).collect();
+        let votes: Vec<_> = validators
+            .iter()
+            .map(|v| CheckpointVote::sign(&v.key, &GENESIS, checkpoint(1, 900, 1), v.identity))
+            .collect();
+        let seven = PqObject::Certificate(
+            CheckpointCertificate::from_votes(votes[..7].iter().cloned()).unwrap(),
+        );
+        assert_eq!(seven.datagrams().unwrap().len(), MAX_FRAGMENTS - 1);
+        assert_eq!(PqObject::decode(&seven.encode()).unwrap(), seven);
+        let eight = PqObject::Certificate(CheckpointCertificate::from_votes(votes).unwrap());
+        assert!(eight.datagrams().is_none());
+        assert!(PqObject::decode(&[3, 1, 2]).is_err());
+    }
+
+    /// Several validators running [`PqCheckpointState`], exchanging every
+    /// object as Votor datagrams (fragments delivered in reverse order).
+    struct Network {
+        validators: Vec<Validator>,
+        states: Vec<PqCheckpointState>,
+        ingress: Vec<PqIngress>,
+        committee: Arc<Committee>,
+    }
+
+    impl Network {
+        fn new(n: u8) -> Self {
+            let validators: Vec<_> = (1..=n).map(|i| Validator::new(i, Level::MlDsa44)).collect();
+            Self {
+                committee: committee(&validators),
+                states: (0..n)
+                    .map(|_| PqCheckpointState::new(INTERVAL, GENESIS))
+                    .collect(),
+                ingress: (0..n).map(|_| PqIngress::default()).collect(),
+                validators,
+            }
+        }
+
+        fn root(&mut self, i: usize, root: Slot, checkpoint: Checkpoint) -> Vec<PqObject> {
+            let committee = self.committee.clone();
+            self.states[i].on_rooted(
+                &PqRooted {
+                    root,
+                    checkpoints: vec![checkpoint],
+                },
+                &self.validators[i].identity,
+                std::slice::from_ref(&self.validators[i].key),
+                |_| Some(committee.clone()),
+            )
+        }
+
+        /// Deliver `objects` from `from` to every other validator, and what
+        /// they produce in turn, until nothing is left.
+        fn deliver(&mut self, from: usize, objects: Vec<PqObject>) {
+            let mut queue: Vec<(usize, Bytes)> = objects
+                .iter()
+                .flat_map(|o| o.datagrams().unwrap().into_iter().rev())
+                .map(|d| (from, d))
+                .collect();
+            while !queue.is_empty() {
+                let (from, datagram) = queue.remove(0);
+                let source = self.validators[from].identity;
+                for to in (0..self.states.len()).filter(|to| *to != from) {
+                    let Some(object) = self.ingress[to].insert(source, &datagram) else {
+                        continue;
+                    };
+                    let committee = self.committee.clone();
+                    if let Ok(Some(out)) =
+                        self.states[to].on_object(source, &object, |_| Some(committee.clone()))
+                    {
+                        queue.extend(out.datagrams().unwrap().into_iter().map(|d| (to, d)));
+                    }
+                }
+            }
+        }
+
+        fn pq_finalized(&self, i: usize) -> Option<Slot> {
+            self.states[i].status().pq_finalized_slot()
+        }
+    }
+
+    #[test]
+    fn validators_reach_pq_finality_over_fragments() {
+        let mut net = Network::new(4);
+        let c = checkpoint(2, 9, 7);
+        // Validators 0..3 root the checkpoint and sign; 3 has not rooted it
+        // yet when the votes arrive.
+        let mut sent = vec![];
+        for i in 0..3 {
+            sent.push(net.root(i, 10, c));
+        }
+        for (i, objects) in sent.into_iter().enumerate() {
+            assert!(matches!(objects.as_slice(), [PqObject::Vote(_)]));
+            net.deliver(i, objects);
+        }
+        for i in 0..3 {
+            assert_eq!(net.pq_finalized(i), Some(9), "validator {i}");
+        }
+        // 3 holds a certificate but has not rooted the block: not final yet.
+        assert_eq!(net.pq_finalized(3), None);
+        let late = net.root(3, 12, c);
+        assert_eq!(net.pq_finalized(3), Some(9));
+        net.deliver(3, late);
+        for i in 0..4 {
+            assert!(!net.states[i].status().is_halted());
+            assert_eq!(net.states[i].status().evidence_count(), 0);
+        }
+        // Each validator re-sends its own vote a bounded number of times.
+        for _ in 0..RESENDS {
+            assert_eq!(net.states[0].resend().len(), 1);
+        }
+        assert!(net.states[0].resend().is_empty());
+    }
+
+    #[test]
+    fn below_threshold_is_not_final() {
+        let mut net = Network::new(4);
+        let c = checkpoint(1, 5, 3);
+        for i in 0..2 {
+            let objects = net.root(i, 6, c);
+            net.deliver(i, objects);
+        }
+        for i in 0..4 {
+            assert_eq!(net.pq_finalized(i), None);
+        }
+    }
+
+    /// BLS finality forged for one validator: its rooted checkpoint is not
+    /// the one 60 % of the stake signed with ML-DSA. It halts PQ finality
+    /// instead of following.
+    #[test]
+    fn forged_bls_finality_halts_pq_finality() {
+        let mut net = Network::new(4);
+        let honest = checkpoint(1, 5, 3);
+        let forged = checkpoint(1, 5, 4);
+        let objects = net.root(3, 6, forged);
+        net.deliver(3, objects);
+        for i in 0..3 {
+            let objects = net.root(i, 6, honest);
+            net.deliver(i, objects);
+        }
+        for i in 0..3 {
+            assert_eq!(net.pq_finalized(i), Some(5));
+        }
+        assert_eq!(net.pq_finalized(3), None);
+        assert!(net.states[3].status().is_halted());
+        // Later honest checkpoints do not resume it.
+        let next = checkpoint(2, 9, 5);
+        for i in 0..4 {
+            let objects = net.root(i, 10, next);
+            net.deliver(i, objects);
+        }
+        assert_eq!(net.pq_finalized(0), Some(9));
+        assert_eq!(net.pq_finalized(3), None);
+    }
+
+    #[test]
+    fn equivocation_is_evidence() {
+        let mut net = Network::new(4);
+        let v = &net.validators[1];
+        let first = PqObject::Vote(CheckpointVote::sign(
+            &v.key,
+            &GENESIS,
+            checkpoint(1, 5, 3),
+            v.identity,
+        ));
+        let second = PqObject::Vote(CheckpointVote::sign(
+            &v.key,
+            &GENESIS,
+            checkpoint(1, 6, 4),
+            v.identity,
+        ));
+        net.deliver(1, vec![first, second]);
+        assert_eq!(net.states[0].status().evidence_count(), 1);
+    }
+
+    /// A node that only receives the certificate (an observer, or one that
+    /// missed the votes) verifies it; a forged certificate is refused and
+    /// its sender ignored after repeated failures.
+    #[test]
+    fn received_certificates_are_verified() {
+        let net = Network::new(4);
+        let c = checkpoint(1, 5, 3);
+        let votes: Vec<_> = net.validators[..3]
+            .iter()
+            .map(|v| CheckpointVote::sign(&v.key, &GENESIS, c, v.identity))
+            .collect();
+        let certificate = CheckpointCertificate::from_votes(votes.clone()).unwrap();
+        let mut observer = PqCheckpointState::new(INTERVAL, GENESIS);
+        let committee = net.committee.clone();
+        let committee_for = |_| Some(committee.clone());
+        let source = Pubkey::new_unique();
+
+        // Two signers: under the threshold, refused before any verify.
+        let short = CheckpointCertificate::from_votes(votes[..2].iter().cloned()).unwrap();
+        assert!(matches!(
+            observer.on_object(
+                source,
+                &PqObject::Certificate(short).encode(),
+                committee_for
+            ),
+            Err(FinalityError::InsufficientStake { .. })
+        ));
+        // A flipped signature byte.
+        let mut forged = certificate.clone();
+        forged.signatures[0].2[10] ^= 1;
+        assert!(matches!(
+            observer.on_object(
+                source,
+                &PqObject::Certificate(forged.clone()).encode(),
+                committee_for
+            ),
+            Err(FinalityError::InvalidSignature(_))
+        ));
+        // Another cluster's certificate (other genesis hash) does not verify.
+        let mut other = PqCheckpointState::new(INTERVAL, [8; 32]);
+        assert!(
+            other
+                .on_object(
+                    source,
+                    &PqObject::Certificate(certificate.clone()).encode(),
+                    committee_for
+                )
+                .is_err()
+        );
+        // The genuine one is accepted; PQ-final once rooted here.
+        assert_eq!(
+            observer.on_object(
+                source,
+                &PqObject::Certificate(certificate.clone()).encode(),
+                committee_for
+            ),
+            Ok(None)
+        );
+        assert_eq!(observer.status().pq_finalized_slot(), None);
+        observer.on_rooted(
+            &PqRooted {
+                root: 6,
+                checkpoints: vec![c],
+            },
+            &Pubkey::new_unique(),
+            &[],
+            committee_for,
+        );
+        assert_eq!(observer.status().pq_finalized_slot(), Some(5));
+
+        // A source that keeps sending bad objects is ignored until the next
+        // rooted checkpoint.
+        let mut node = PqCheckpointState::new(INTERVAL, GENESIS);
+        for _ in 0..MAX_FAILURES_PER_SOURCE {
+            assert!(node.on_object(source, &[0xff], committee_for).is_err());
+        }
+        assert_eq!(
+            node.on_object(
+                source,
+                &PqObject::Certificate(certificate).encode(),
+                committee_for
+            ),
+            Ok(None)
+        );
+        assert!(node.certified.is_empty());
+    }
+
+    #[test]
+    fn committee_from_anchors_bindings_and_own_key() {
+        let validators: Vec<_> = (0..3)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect();
+        let genesis = create_genesis_config_with_vote_accounts(
+            1_000_000_000,
+            &validators,
+            vec![100, 200, 300],
+        );
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let id = |i: usize| validators[i].node_keypair.pubkey();
+        let vote = |i: usize| validators[i].vote_keypair.pubkey();
+        let keys: Vec<_> = (0..3u8)
+            .map(|i| Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[i; 32]).unwrap()))
+            .collect();
+        let mut cache = MlDsaIdentityCache::new();
+        // 0 (this node) and 1 are anchored; 2 only has a gossip binding.
+        cache.set_onchain_anchors(HashMap::from([
+            (id(0), vec![anchor_of(&id(0), &vote(0), &keys[0])]),
+            (id(1), vec![anchor_of(&id(1), &vote(1), &keys[1])]),
+        ]));
+        for (i, key) in keys.iter().enumerate().skip(1) {
+            cache
+                .insert(&id(i), &MlDsaIdentityBinding::new(id(i), key, 1))
+                .unwrap();
+        }
+        let committee = build_committee(&bank, 0, &cache, &id(0), &keys[..1]).unwrap();
+        assert_eq!(committee.len(), 2);
+        assert_eq!(committee.get(&id(0)).unwrap().stake, 100);
+        assert_eq!(committee.get(&id(1)).unwrap().stake, 200);
+        assert!(committee.get(&id(2)).is_none());
+        assert!(committee.total_stake() >= 600);
+        // Another node's key for this identity does not enter.
+        let committee = build_committee(&bank, 0, &cache, &id(0), &keys[2..]).unwrap();
+        assert!(committee.get(&id(0)).is_none());
+    }
+
+    /// The service end to end: two validators (half the stake each, so both
+    /// must sign), each with its own thread, channels and identity cache;
+    /// what one sends on its Votor egress is fed into the other's datagram
+    /// channel, as the transport and the BLS sigverifier do.
+    #[test]
+    fn service_end_to_end() {
+        let validators: Vec<_> = (0..2)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect();
+        let mut genesis =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validators, vec![100, 100]);
+        activate_feature(
+            &mut genesis.genesis_config,
+            enable_mldsa_finality_checkpoints::id(),
+        );
+        let keys: Vec<_> = (0..2u8)
+            .map(|i| Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[i; 32]).unwrap()))
+            .collect();
+        let id = |i: usize| validators[i].node_keypair.pubkey();
+        let anchors: HashMap<_, _> = (0..2)
+            .map(|i| {
+                (
+                    id(i),
+                    vec![anchor_of(
+                        &id(i),
+                        &validators[i].vote_keypair.pubkey(),
+                        &keys[i],
+                    )],
+                )
+            })
+            .collect();
+        let exit = Arc::new(AtomicBool::new(false));
+        let mut services = vec![];
+        let mut rooted_senders = vec![];
+        let mut datagram_senders = vec![];
+        let mut egresses = vec![];
+        for i in 0..2 {
+            let bank = Bank::new_for_tests(&genesis.genesis_config);
+            assert!(is_active(&bank));
+            let bank_forks = BankForks::new_rw_arc(bank);
+            let cluster_info =
+                crate::tests::get_cluster_info(validators[i].node_keypair.insecure_clone());
+            cluster_info.set_mldsa_slot_signer(Some(
+                solana_gossip::cluster_info::MlDsaSlotSigner {
+                    keys: vec![keys[i].clone()],
+                    vote_account: validators[i].vote_keypair.pubkey(),
+                },
+            ));
+            let mut cache = MlDsaIdentityCache::new();
+            cache.set_onchain_anchors(anchors.clone());
+            // The other validator's gossip binding.
+            let other = 1 - i;
+            cache
+                .insert(
+                    &id(other),
+                    &MlDsaIdentityBinding::new(id(other), &keys[other], 1),
+                )
+                .unwrap();
+            let ((rooted_sender, rooted_receiver), (datagram_sender, datagram_receiver)) =
+                channels();
+            let (egress, egress_receiver) = mpsc::channel(1_024);
+            services.push(PqCheckpointService::new(PqCheckpointServiceConfig {
+                exit: exit.clone(),
+                interval: INTERVAL,
+                sharable_banks: bank_forks.read().unwrap().sharable_banks(),
+                cluster_info,
+                mldsa_identity_cache: Some(Arc::new(RwLock::new(cache))),
+                egress,
+                rooted_receiver,
+                datagram_receiver,
+            }));
+            rooted_senders.push(rooted_sender);
+            datagram_senders.push(datagram_sender);
+            egresses.push(egress_receiver);
+        }
+        let c = checkpoint(1, 5, 3);
+        for sender in &rooted_senders {
+            sender
+                .send(PqRooted {
+                    root: 6,
+                    checkpoints: vec![c],
+                })
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut fragments = [0usize; 2];
+        while services
+            .iter()
+            .any(|s| s.status().pq_finalized_slot().is_none())
+        {
+            assert!(Instant::now() < deadline, "no PQ finality: {fragments:?}");
+            for i in 0..2 {
+                while let Ok(EgressMessage::Broadcast(message)) = egresses[i].try_recv() {
+                    assert!(message.len() <= VOTOR_FRAGMENT_MTU);
+                    fragments[i] += 1;
+                    datagram_senders[1 - i]
+                        .send(Datagram {
+                            peer_pubkey: id(i),
+                            peer_address: "127.0.0.1:8000".parse().unwrap(),
+                            message,
+                        })
+                        .unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        for service in &services {
+            assert_eq!(service.status().pq_finalized_slot(), Some(5));
+            assert!(!service.status().is_halted());
+        }
+        // Each sent its vote (3 fragments at ML-DSA-44).
+        assert!(fragments.iter().all(|f| *f >= 3), "{fragments:?}");
+        exit.store(true, Ordering::Relaxed);
+        for service in services {
+            service.join().unwrap();
+        }
+    }
+}

@@ -10,6 +10,7 @@ use {
             VotorEvent, VotorEventReceiver,
         },
         event_handler::stats::EventHandlerStats,
+        pq_checkpoint,
         root_utils::{self, RootContext},
         timer_manager::TimerManager,
         vote_history::{VoteHistory, VoteHistoryError},
@@ -1001,7 +1002,31 @@ impl EventHandler {
             // No rootable banks
             return;
         };
+        // X1 (gap 1): the ML-DSA checkpoints this root finalizes, found while
+        // the banks between the two roots are still linked.
+        let x1_pq_rooted = rctx.x1_pq_rooted_sender.as_ref().and_then(|sender| {
+            let bank = bank_forks_r.get(new_root.slot)?;
+            pq_checkpoint::is_active(&bank).then(|| {
+                let checkpoints = pq_checkpoint::rooted_checkpoints(
+                    old_root,
+                    &bank,
+                    pq_checkpoint::CHECKPOINT_INTERVAL,
+                );
+                (
+                    sender,
+                    pq_checkpoint::PqRooted {
+                        root: new_root.slot,
+                        checkpoints,
+                    },
+                )
+            })
+        });
         drop(bank_forks_r);
+        if let Some((sender, rooted)) = x1_pq_rooted
+            && sender.try_send(rooted).is_err()
+        {
+            warn!("{my_pubkey}: X1 PQ checkpoint channel full or closed");
+        }
         root_utils::set_root(
             my_pubkey,
             new_root,
@@ -1265,6 +1290,7 @@ mod tests {
         let root_context = RootContext {
             bank_notification_sender: None,
             bank_forks_controller,
+            x1_pq_rooted_sender: None,
         };
 
         let local_context = LocalContext {
@@ -2083,6 +2109,57 @@ mod tests {
         assert_eq!(dropped_banks[0].slot(), 0);
         // The bank forks root should be updated to 1
         assert_eq!(test_context.bank_forks.read().unwrap().root(), 1);
+    }
+
+    /// X1 (gap 1): rooting reports the root advance to the ML-DSA checkpoint
+    /// service only while `enable_mldsa_finality_checkpoints` is active on
+    /// the new root.
+    #[test_case::test_case(true ; "gate active")]
+    #[test_case::test_case(false ; "gate inactive")]
+    fn test_x1_pq_checkpoint_root_hook(gate: bool) {
+        let mut test_context = setup();
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        test_context.root_context.x1_pq_rooted_sender = Some(sender);
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let mut bank = Bank::new_from_parent(root_bank, SlotLeader::new_unique(), 1);
+        if gate {
+            bank.activate_feature(&agave_feature_set::enable_mldsa_finality_checkpoints::id());
+        }
+        bank.set_block_id(Some(BlockId::new_unique()));
+        bank.freeze();
+        let bank1 = {
+            let mut bank_forks_w = test_context.bank_forks.write().unwrap();
+            bank_forks_w.insert(bank);
+            bank_forks_w.get(1).unwrap()
+        };
+        assert_eq!(pq_checkpoint::is_active(&bank1), gate);
+        test_context.send_block_event(1, bank1.clone());
+        let block_1 = Block {
+            slot: 1,
+            block_id: bank1.block_id().unwrap(),
+        };
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.check_parent_ready_slot((1, test_context.local_context.genesis_block));
+        test_context.check_for_vote(&Vote::new_notarization_vote(block_1));
+        test_context.send_finalized_event(block_1, true);
+        assert_eq!(test_context.bank_forks.read().unwrap().root(), 1);
+        if gate {
+            // Slot 1 crosses no checkpoint interval boundary.
+            assert_eq!(
+                receiver.try_recv().unwrap(),
+                pq_checkpoint::PqRooted {
+                    root: 1,
+                    checkpoints: vec![],
+                }
+            );
+        } else {
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[test]

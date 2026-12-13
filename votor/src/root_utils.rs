@@ -30,6 +30,9 @@ use {
 pub(crate) struct RootContext {
     pub(crate) bank_notification_sender: Option<BankNotificationSenderConfig>,
     pub(crate) bank_forks_controller: Arc<dyn BankForksController>,
+    /// X1 (gap 1): root advances for the ML-DSA checkpoint service, sent
+    /// while `enable_mldsa_finality_checkpoints` is active on the new root.
+    pub(crate) x1_pq_rooted_sender: Option<Sender<crate::pq_checkpoint::PqRooted>>,
 }
 
 /// Sets the root for the votor event handling loop. Handles rooting all things

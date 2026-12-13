@@ -733,6 +733,60 @@ mod tests {
         .expect("A never received B's datagram");
     }
 
+    /// X1 (gap 1): an ML-DSA-87 finality checkpoint vote (4,734 bytes with
+    /// its kind byte) travels as 5 fragments of at most
+    /// `VOTOR_FRAGMENT_MTU` bytes, each one QUIC datagram at Votor's pinned
+    /// 1,280-byte MTU, and reassembles on the receiver.
+    #[test]
+    fn test_x1_pq_checkpoint_fragments_fit_votor_datagrams() {
+        use x1_mldsa_pq::fragment::{Reassembler, VOTOR_FRAGMENT_MTU, fragment};
+        let rt = make_runtime_for_tests();
+        let keypair_a = Keypair::new();
+        let keypair_b = Keypair::new();
+        let pubkey_a = keypair_a.pubkey();
+        let pubkey_b = keypair_b.pubkey();
+        let node_a = Node::spawn_node(&rt, keypair_a, HashMap::new(), HIGH_PPS);
+        let node_b = Node::spawn_node(&rt, keypair_b, HashMap::new(), HIGH_PPS);
+        node_a.set_peer_list(peer_list_of(pubkey_b, node_b.addr));
+        node_b.set_peer_list(peer_list_of(pubkey_a, node_a.addr));
+
+        let object: Vec<u8> = (0..4_734u32).map(|i| (i % 251) as u8).collect();
+        let fragments: Vec<Bytes> = fragment(&object, VOTOR_FRAGMENT_MTU)
+            .unwrap()
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        assert_eq!(fragments.len(), 5);
+        assert!(fragments.iter().all(|f| f.len() <= VOTOR_FRAGMENT_MTU));
+        // Wait for the connection with the first fragment, then send the rest.
+        send_until_received(&node_a, &fragments[0], &node_b.ingress_receiver, |d| {
+            (d.peer_pubkey == pubkey_a && d.message == fragments[0]).then_some(())
+        })
+        .expect("B never received the first fragment");
+        let mut reassembler = Reassembler::new(1);
+        assert_eq!(reassembler.insert(&fragments[0]).unwrap(), None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut whole = None;
+        while whole.is_none() {
+            assert!(Instant::now() < deadline, "fragments not delivered");
+            for f in &fragments[1..] {
+                node_a.send(f);
+            }
+            while let Ok(d) = node_b
+                .ingress_receiver
+                .recv_timeout(Duration::from_millis(200))
+            {
+                if d.peer_pubkey == pubkey_a
+                    && let Ok(Some(out)) = reassembler.insert(&d.message)
+                {
+                    whole = Some(out);
+                    break;
+                }
+            }
+        }
+        assert_eq!(whole.unwrap(), object);
+    }
+
     /// A peer in the server's peer_list is admitted; one that is not is rejected
     /// at admission (NOT_ADMITTED) and never reaches ingress.
     #[test]

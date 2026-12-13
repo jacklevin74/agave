@@ -250,6 +250,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     disable_classical_signature_verifiers::ID,
     enforce_mldsa_identity_binding::ID,
     require_mldsa_stake_authority::ID,
+    enable_mldsa_finality_checkpoints::ID,
 ];
 
 impl Default for FeatureSet {
@@ -1774,7 +1775,7 @@ pub mod enable_mldsa_slot_signatures {
 }
 
 pub mod enable_mldsa_finality_checkpoints {
-    //! X1 (prototype, gap 1 of `docs/x1-pq`): post-quantum finality
+    //! X1 (gap 1 of `docs/x1-pq`, opt-in): post-quantum finality
     //! checkpoints. Every `CHECKPOINT_INTERVAL` slots each staked validator
     //! signs the finalized (slot, block id, bank hash) with its anchored ML-DSA
     //! identity key; a checkpoint certificate is the list of those signatures
@@ -1782,9 +1783,15 @@ pub mod enable_mldsa_finality_checkpoints {
     //! anchors (`x1_mldsa_pq::finality`). It sits next to the BLS certificates
     //! (a hybrid): BLS keeps finalizing every slot, and a node treats a BLS
     //! finalization as irreversible against a quantum attacker only once a
-    //! checkpoint certificate covers it. This branch carries the certificate
-    //! format, verification and the multi-packet vote transport with tests; the
-    //! gate is not read yet, so nothing changes when it is activated. See
+    //! checkpoint certificate covers it. Once active (read on the root bank):
+    //! Votor signs the checkpoint of each interval when it roots it and sends
+    //! the vote in fragments over its QUIC datagrams; the BLS sigverifier
+    //! routes the fragments to the checkpoint service, which reassembles them
+    //! per peer, verifies votes and certificates against the anchored
+    //! committee and advances the PQ-finalized slot only for a certified
+    //! checkpoint on its own rooted chain (`agave_votor::pq_checkpoint`).
+    //! Inactive, nothing is signed or sent and fragments are dropped as
+    //! malformed, as today. Opt-in (`X1_OPT_IN_FEATURES`). See
     //! `docs/x1-pq/01-votor-certificates.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
@@ -3179,7 +3186,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_finality_checkpoints::id(),
-            "X1 (prototype): ML-DSA finality checkpoint certificates next to the BLS certificates",
+            "X1: ML-DSA finality checkpoint certificates next to the BLS certificates (PQ finality)",
         ),
         (
             enable_mldsa_anchor_authority::id(),

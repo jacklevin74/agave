@@ -93,6 +93,7 @@ version = "4.5.0"
 dependencies = [
  "agave-bls-cert-verify",
  "agave-bls-sigverify",
+ "agave-feature-set",
  "agave-logger",
  "agave-math-utils",
  "agave-votor-messages",
@@ -124,9 +125,11 @@ dependencies = [
  "solana-signer",
  "solana-signer-store",
  "solana-streamer",
+ "test-case",
  "thiserror 2.0.21",
  "tokio",
  "wincode",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -568,6 +571,7 @@ name = "agave-votor"
 version = "4.5.0"
 dependencies = [
  "agave-bls-sigverify",
+ "agave-feature-set",
  "agave-logger",
  "agave-math-utils",
  "agave-votor",
@@ -615,6 +619,9 @@ dependencies = [
  "tokio",
  "tokio-util 0.7.19",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -659,6 +666,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]

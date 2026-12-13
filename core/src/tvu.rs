@@ -36,6 +36,7 @@ use {
     agave_votor::{
         event::{LatestSwitchRequest, LeaderWindowInfo, VotorEventReceiver, VotorEventSender},
         peer_list_updater::PeerListService,
+        pq_checkpoint::{self, PqCheckpointService, PqCheckpointServiceConfig},
         slot_clock::SharedAlpenglowSlotClock,
         vote_history::VoteHistory,
         vote_history_storage::VoteHistoryStorage,
@@ -124,6 +125,7 @@ pub struct Tvu {
     duplicate_shred_listener: DuplicateShredListener,
     bls_sigverifier: JoinHandle<()>,
     votor: Votor,
+    x1_pq_checkpoint_service: PqCheckpointService,
     commitment_service: AggregateCommitmentService,
     votor_transport_endpoint: QuicDatagramEndpoint,
     // `None` when running on an ambient runtime.
@@ -358,6 +360,14 @@ impl Tvu {
             );
         }
         let votor_ban_sender = endpoint.ban_sender();
+        // X1 (gap 1 of `docs/x1-pq`): ML-DSA finality checkpoints. The
+        // sigverifier routes checkpoint fragments and Votor reports root
+        // advances to the checkpoint service while
+        // `enable_mldsa_finality_checkpoints` is active on the root bank.
+        let (
+            (x1_pq_rooted_sender, x1_pq_rooted_receiver),
+            (x1_pq_datagram_sender, x1_pq_datagram_receiver),
+        ) = pq_checkpoint::channels();
         let bls_sigverifier = bls_sigverifier::spawn_service(
             exit.clone(),
             SigVerifierContext {
@@ -369,6 +379,7 @@ impl Tvu {
                 leader_schedule: leader_schedule_cache.clone(),
                 num_threads: tvu_config.bls_sigverify_threads.get(),
                 generated_cert_types: generated_cert_types.clone(),
+                x1_pq_checkpoint_sender: Some(x1_pq_datagram_sender),
             },
             SigVerifierChannels::new(
                 votor_ingress_receiver,
@@ -557,6 +568,7 @@ impl Tvu {
             own_votes_receiver,
             footer_certs_receiver,
             consensus_metrics_receiver,
+            x1_pq_rooted_sender: Some(x1_pq_rooted_sender),
         };
         let votor = Votor::new(votor_config);
 
@@ -632,6 +644,17 @@ impl Tvu {
             vote_connection_cache.clone(),
         );
 
+        let x1_pq_checkpoint_service = PqCheckpointService::new(PqCheckpointServiceConfig {
+            exit: exit.clone(),
+            interval: pq_checkpoint::CHECKPOINT_INTERVAL,
+            sharable_banks: bank_forks.read().unwrap().sharable_banks(),
+            cluster_info: cluster_info.clone(),
+            mldsa_identity_cache: tvu_config.mldsa_identity_cache.clone(),
+            egress: votor_egress.clone(),
+            rooted_receiver: x1_pq_rooted_receiver,
+            datagram_receiver: x1_pq_datagram_receiver,
+        });
+
         let bls_voting_service = BLSVotingService::new(
             bls_receiver,
             cluster_info.clone(),
@@ -689,6 +712,7 @@ impl Tvu {
             duplicate_shred_listener,
             bls_sigverifier,
             votor,
+            x1_pq_checkpoint_service,
             commitment_service,
             votor_transport_endpoint: endpoint,
             votor_transport_runtime: votor_runtime,
@@ -708,6 +732,7 @@ impl Tvu {
         self.cost_update_service.join()?;
         self.voting_service.join()?;
         self.bls_voting_service.join()?;
+        self.x1_pq_checkpoint_service.join()?;
         if let Some(warmup_service) = self.warm_quic_cache_service {
             warmup_service.join()?;
         }

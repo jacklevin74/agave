@@ -159,6 +159,11 @@ pub struct VotorConfig {
     pub own_votes_receiver: Receiver<VoteMessage>,
     pub footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub consensus_metrics_receiver: ConsensusMetricsEventReceiver,
+
+    /// X1 (gap 1 of `docs/x1-pq`): root advances for the ML-DSA finality
+    /// checkpoint service (`pq_checkpoint`), sent while
+    /// `enable_mldsa_finality_checkpoints` is active on the new root.
+    pub x1_pq_rooted_sender: Option<Sender<crate::pq_checkpoint::PqRooted>>,
 }
 
 /// Context shared with block creation, replay, gossip, banking stage etc
@@ -211,6 +216,7 @@ impl Votor {
             consensus_message_receiver,
             consensus_metrics_sender,
             consensus_metrics_receiver,
+            x1_pq_rooted_sender,
             generated_cert_types,
             highest_finalized,
             bank_forks_controller,
@@ -260,6 +266,7 @@ impl Votor {
         let root_context = RootContext {
             bank_notification_sender,
             bank_forks_controller,
+            x1_pq_rooted_sender,
         };
 
         let timer_manager = Arc::new(PlRwLock::new(TimerManager::new(

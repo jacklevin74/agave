@@ -33,6 +33,7 @@ stable-abi = [
 
 [dependencies]
 agave-bls-sigverify = { workspace = true }
+agave-feature-set = { workspace = true }
 agave-logger = { workspace = true }
 agave-math-utils = { workspace = true }
 agave-votor-messages = { workspace = true }
@@ -73,6 +74,8 @@ solana-validator-exit = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 wincode = { workspace = true, features = ["alloc"] }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-pq = { workspace = true }
 
 [dev-dependencies]
 agave-votor = { path = ".", features = ["dev-context-only-utils"] }
@@ -84,6 +87,7 @@ solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-c
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio-util = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [lints]
 workspace = true

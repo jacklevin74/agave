@@ -15,7 +15,7 @@ Status key:
 
 | # | gap | status | gate | doc | code |
 |---|---|---|---|---|---|
-| 1 | Votor BLS certificates | prototyped (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `x1_mldsa_pq::{committee, finality, fragment}` |
+| 1 | Votor BLS certificates | implemented (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake; signed on rooting, fragmented over Votor QUIC datagrams, verified, PQ-finalized slot; opt-in) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `votor/src/pq_checkpoint.rs`, `x1_mldsa_pq::{committee, finality, fragment}` |
 | 2 | Vote / stake authorities not anchor-gated | implemented: vote program (anchored key); stake (program runtime: no Ed25519 stake authority, top-level or CPI) | `enable_mldsa_anchor_authority`, `require_mldsa_stake_authority` | [02](02-vote-stake-authorities.md) | `programs/vote/src/mldsa_identity_anchor.rs`, `program-runtime/src/x1_stake_authority.rs` |
 | 3 | BLS key derived from the Ed25519 voter signature | implemented (`--authorized-voter-bls-keypair`; no gate, local) | — | [03](03-bls-key-derivation.md) | `votor/src/voting_utils.rs` |
 | 4 | Optional anchoring, anchor-first lockout | implemented (opt-in gate) | `require_mldsa_identity_anchor` | [04](04-mandatory-anchoring.md) | `ledger` replay rule, vote program `OP_SET` |
@@ -34,7 +34,7 @@ The new gates. Keypairs are held off-repo by the X1 dev team.
 
 | gate | pubkey | kind |
 |---|---|---|
-| `enable_mldsa_finality_checkpoints` | `CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5` | declared (prototype) |
+| `enable_mldsa_finality_checkpoints` | `CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5` | **opt-in** (new traffic; PQ finality tracking) |
 | `enable_mldsa_anchor_authority` | `HABndsr17XaTERxUZWorQYaMUevc8mRqdzW1yyj999NC` | additive |
 | `require_mldsa_identity_anchor` | `Hot6kgo7tgx7eKVo9XCpoddXvebBgb4mcJx99bQgRuai` | **opt-in** (restrictive) |
 | `enable_mldsa_account_rekey` | `DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9` | declared (prototype) |

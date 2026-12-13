@@ -93,6 +93,11 @@ pub struct SigVerifierContext {
     pub leader_schedule: Arc<LeaderScheduleCache>,
     pub num_threads: usize,
     pub generated_cert_types: Arc<GeneratedCertTypes>,
+    /// X1 (gap 1 of `docs/x1-pq`): where ML-DSA finality checkpoint
+    /// fragments go while `enable_mldsa_finality_checkpoints` is active on
+    /// the root bank (`agave_votor::pq_checkpoint`). Otherwise they are
+    /// malformed packets, as before.
+    pub x1_pq_checkpoint_sender: Option<Sender<Datagram>>,
 }
 
 pub struct SigVerifierChannels {
@@ -157,6 +162,7 @@ struct SigVerifier {
     generated_cert_types: Arc<GeneratedCertTypes>,
     vote_pool: VotePool,
     rank_map_cache: RankMapCache,
+    x1_pq_checkpoint_sender: Option<Sender<Datagram>>,
 }
 
 impl SigVerifier {
@@ -170,6 +176,7 @@ impl SigVerifier {
             leader_schedule,
             num_threads,
             generated_cert_types,
+            x1_pq_checkpoint_sender,
         } = context;
         let thread_pool = ThreadPoolBuilder::new()
             .num_threads(num_threads)
@@ -191,6 +198,7 @@ impl SigVerifier {
             thread_pool,
             generated_cert_types,
             rank_map_cache: RankMapCache::default(),
+            x1_pq_checkpoint_sender,
         }
     }
 
@@ -339,13 +347,32 @@ impl SigVerifier {
         let mut cert_groups = HashMap::<CertificateType, Vec<CertPayload>>::new();
         let mut num_pkts = 0u64;
         let my_shred_version = self.cluster_info.my_shred_version();
+        // X1 (gap 1): the gate is read on the root bank, once per batch.
+        let x1_pq_checkpoint_sender = self.x1_pq_checkpoint_sender.clone().filter(|_| {
+            root_bank
+                .feature_set
+                .is_active(&agave_feature_set::enable_mldsa_finality_checkpoints::id())
+        });
         for Datagram {
             peer_pubkey: sender_identity_pubkey,
+            peer_address,
             message,
-            ..
         } in datagrams
         {
             num_pkts = num_pkts.saturating_add(1);
+            if let Some(sender) = &x1_pq_checkpoint_sender
+                && x1_mldsa_pq::fragment::is_fragment(message)
+            {
+                // Dropped when the checkpoint service lags: fragments are
+                // lossy anyway, and BLS consensus must not wait for them.
+                let _ = sender.try_send(Datagram {
+                    peer_pubkey: *sender_identity_pubkey,
+                    peer_address: *peer_address,
+                    message: message.clone(),
+                });
+                self.stats.num_x1_pq_fragments += 1;
+                continue;
+            }
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
                 message.as_ref(),
                 packet_config(),

@@ -27,6 +27,7 @@ dev-context-only-utils = [
 
 [dependencies]
 agave-bls-cert-verify = { workspace = true }
+agave-feature-set = { workspace = true }
 agave-math-utils = { workspace = true }
 agave-votor-messages = { workspace = true }
 agave-votor-transport = { workspace = true }
@@ -52,6 +53,7 @@ solana-signer-store = { workspace = true }
 solana-streamer = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
+x1-mldsa-pq = { workspace = true }
 
 [dev-dependencies]
 agave-bls-sigverify = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
@@ -65,6 +67,7 @@ solana-keypair = { workspace = true }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
 solana-perf = { path = "../perf", features = ["agave-unstable-api"] }
 solana-signer = { workspace = true }
+test-case = { workspace = true }
 tokio = { workspace = true }
 
 [[bench]]
