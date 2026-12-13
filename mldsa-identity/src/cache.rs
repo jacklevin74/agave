@@ -46,6 +46,25 @@ pub struct BoundKey {
     pub issued_at: u64,
 }
 
+/// Why [`MlDsaIdentityCache::check_slot_signer`] refused a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotSignerError {
+    /// The leader bound an ML-DSA key in gossip but the slot has no slot
+    /// signature.
+    Missing,
+    /// The slot signature is by another key than the bound one.
+    NotBoundKey,
+}
+
+impl std::fmt::Display for SlotSignerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("no slot signature from a leader with a gossip binding"),
+            Self::NotBoundKey => f.write_str("slot signature is not by the gossip-bound key"),
+        }
+    }
+}
+
 /// What an accepted binding did to the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheUpdate {
@@ -132,6 +151,40 @@ impl MlDsaIdentityCache {
             keep
         });
         dropped
+    }
+
+    /// X1 (`enforce_mldsa_identity_binding`, gap A of `docs/x1-pq`): check
+    /// the ML-DSA slot signer of a slot led by `leader` against the gossip
+    /// binding. `signer` is the (level, public key) of the slot's verified
+    /// slot signature record, `None` if the slot has none.
+    ///
+    /// Only an **unanchored** leader with a **pinned** binding is checked: an
+    /// anchored leader is checked by replay against its on-chain anchor
+    /// (deterministic, every node), and a leader with no binding has no key
+    /// to check against. For the checked case the slot must carry a record
+    /// by the bound key: an Ed25519 forger can make complete blocks for an
+    /// unanchored leader, with a record by its own ML-DSA key or none, but
+    /// cannot sign with the key the leader bound in gossip.
+    pub fn check_slot_signer(
+        &self,
+        leader: &Pubkey,
+        signer: Option<(Level, &[u8])>,
+    ) -> Result<(), SlotSignerError> {
+        if !self.anchors(leader).is_empty() {
+            return Ok(());
+        }
+        let Some(bound) = self.get(leader) else {
+            return Ok(());
+        };
+        match signer {
+            None => Err(SlotSignerError::Missing),
+            Some((level, public_key))
+                if level == bound.level && public_key == bound.public_key.as_slice() =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(SlotSignerError::NotBoundKey),
+        }
     }
 
     /// Verify `binding` (signed in gossip by `signer`) and apply it.
@@ -238,6 +291,53 @@ mod tests {
         assert_eq!(bound.level, Level::MlDsa87);
         assert_eq!(bound.public_key.as_slice(), k.public_key());
         assert_eq!(bound.commitment, k.commitment());
+    }
+
+    #[test]
+    fn slot_signer_is_checked_against_the_binding_of_unanchored_leaders() {
+        let id = Pubkey::new_unique();
+        let k = key(Level::MlDsa44, 1);
+        let other = key(Level::MlDsa44, 2);
+        let mut cache = MlDsaIdentityCache::new();
+        let signer = |k: &MlDsaIdentityKeypair| Some((k.level(), k.public_key().to_vec()));
+        let check = |cache: &MlDsaIdentityCache, s: &Option<(Level, Vec<u8>)>| {
+            cache.check_slot_signer(&id, s.as_ref().map(|(l, pk)| (*l, pk.as_slice())))
+        };
+        // No binding: nothing to check against.
+        assert_eq!(check(&cache, &None), Ok(()));
+        assert_eq!(check(&cache, &signer(&other)), Ok(()));
+        cache
+            .insert(&id, &MlDsaIdentityBinding::new(id, &k, 100))
+            .unwrap();
+        // Bound, unanchored: the bound key only.
+        assert_eq!(check(&cache, &signer(&k)), Ok(()));
+        assert_eq!(check(&cache, &None), Err(SlotSignerError::Missing));
+        assert_eq!(
+            check(&cache, &signer(&other)),
+            Err(SlotSignerError::NotBoundKey)
+        );
+        // Same bytes at another level.
+        assert_eq!(
+            check(&cache, &Some((Level::MlDsa87, k.public_key().to_vec()))),
+            Err(SlotSignerError::NotBoundKey)
+        );
+        // Anchored: replay's on-chain rule decides, not the cache.
+        let vote = Pubkey::new_unique();
+        cache.set_onchain_anchors(HashMap::from([(
+            id,
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: 44,
+                commitment: x1_mldsa_program::identity_anchor::commitment(
+                    44,
+                    k.public_key(),
+                    &id,
+                    &vote,
+                ),
+            }],
+        )]));
+        assert_eq!(check(&cache, &None), Ok(()));
+        assert_eq!(check(&cache, &signer(&other)), Ok(()));
     }
 
     #[test]

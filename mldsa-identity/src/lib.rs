@@ -42,7 +42,7 @@ pub mod slot_root;
 
 pub use {
     binding::{MlDsaIdentityBinding, Rotation},
-    cache::{BoundKey, CacheUpdate, MlDsaIdentityCache},
+    cache::{BoundKey, CacheUpdate, MlDsaIdentityCache, SlotSignerError},
     keypair::{KeyFileError, MlDsaIdentityKeypair},
     slot_root::{SlotRootKind, SlotRootSignature},
     x1_mldsa_verify::Level,

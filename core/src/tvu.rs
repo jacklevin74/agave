@@ -156,6 +156,11 @@ pub struct TvuConfig {
     /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files
     /// (`--authorized-voter-bls-keypair`).
     pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
+    /// X1 (correction A of `docs/x1-pq`): the gossip ML-DSA identity binding
+    /// cache that `MlDsaIdentityService` fills; replay checks unanchored
+    /// leaders' slot signatures against it (`enforce_mldsa_identity_binding`).
+    pub mldsa_identity_cache:
+        Option<Arc<RwLock<crate::mldsa_identity_service::MlDsaIdentityCache>>>,
 }
 
 impl Default for TvuConfig {
@@ -174,6 +179,7 @@ impl Default for TvuConfig {
             repair_xdp_sender: None,
             replay_arena: None,
             authorized_voter_bls_keypairs: Vec::new(),
+            mldsa_identity_cache: None,
         }
     }
 }
@@ -595,6 +601,7 @@ impl Tvu {
             vote_account: *vote_account,
             authorized_voter_keypairs,
             authorized_voter_bls_keypairs: tvu_config.authorized_voter_bls_keypairs.clone(),
+            mldsa_identity_cache: tvu_config.mldsa_identity_cache.clone(),
             exit: exit.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             block_commitment_cache,

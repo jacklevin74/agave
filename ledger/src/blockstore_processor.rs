@@ -975,6 +975,11 @@ pub struct ConfirmationProgress {
     /// and erasure recovery only). Default `false`: start-up replay, ledger
     /// tool and every other caller check every shred (fail closed).
     pub mldsa_slot_root_per_fec_set: bool,
+    /// X1: the ML-DSA key (level, public key) of the slot signature record
+    /// that passed the check (`mldsa_slot_signature_checked`), `None` if the
+    /// slot has no record. Read by the replay stage's gossip binding check
+    /// (`enforce_mldsa_identity_binding`).
+    pub mldsa_slot_signer: Option<(x1_mldsa_identity::Level, Vec<u8>)>,
     /// X1: the block footer was replayed (`enable_mldsa_slot_signatures`):
     /// what follows it is replayed only once the slot is full (see
     /// `confirm_slot`).
@@ -1644,7 +1649,7 @@ pub fn confirm_slot(
             }
         }
         drop(processor);
-        check_mldsa_slot_signature(
+        progress.mldsa_slot_signer = check_mldsa_slot_signature(
             blockstore,
             bank,
             slot_signature
@@ -1743,18 +1748,18 @@ fn check_mldsa_slot_signature(
     slot_signature: Option<&[u8]>,
     per_fec_set: bool,
     migration_status: &MigrationStatus,
-) -> result::Result<(), BlockstoreProcessorError> {
+) -> result::Result<Option<(x1_mldsa_identity::Level, Vec<u8>)>, BlockstoreProcessorError> {
     use {
         crate::shred::mldsa_slot_root::{
-            SlotSignatureError, check_leader_anchored, check_slot_signature_with_kind,
-            signed_slot_roots,
+            SlotSignatureError, SlotSignatureRecord, check_leader_anchored,
+            check_slot_signature_with_kind, signed_slot_roots,
         },
         x1_mldsa_identity::SlotRootKind,
     };
     let slot = bank.slot();
     // The genesis block (slot 0) is made by genesis, not by a leader.
     if slot == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let leader = *bank.leader_id();
     let invalid = |reason: &dyn std::fmt::Display| {
@@ -1806,7 +1811,12 @@ fn check_mldsa_slot_signature(
                 SlotSignatureError::Missing => BlockError::MissingMlDsaSlotSignature,
                 _ => BlockError::InvalidMlDsaSlotSignature,
             })
-        })
+        })?;
+    // The record passed (it decodes): its signer, for the gossip binding
+    // check of the replay stage.
+    Ok(slot_signature
+        .and_then(|payload| SlotSignatureRecord::decode(payload).ok())
+        .map(|record| (record.level, record.public_key)))
 }
 
 #[allow(clippy::too_many_arguments)]

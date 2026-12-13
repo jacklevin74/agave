@@ -246,6 +246,7 @@ pub struct FeatureSet {
 pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     require_mldsa_identity_anchor::ID,
     disable_classical_signature_verifiers::ID,
+    enforce_mldsa_identity_binding::ID,
 ];
 
 impl Default for FeatureSet {
@@ -1903,6 +1904,21 @@ pub mod disable_classical_signature_verifiers {
     solana_pubkey::declare_id!("D1dApkwM4FkcxB49h4M75f7XLnR9sXQwiGUXVA7snQnX");
 }
 
+pub mod enforce_mldsa_identity_binding {
+    //! X1 (correction A of `docs/x1-pq`): with `enable_mldsa_slot_signatures`,
+    //! replay checks the slot signature of a slot whose leader has no on-chain
+    //! identity anchor against the ML-DSA key the leader bound in gossip
+    //! (`MlDsaIdentityCache`, filled by `MlDsaIdentityService`): with a binding
+    //! pinned, the slot must carry a record by the bound key, else it is dead
+    //! (`BlockError::MlDsaBindingMismatch`). The binding is local gossip state,
+    //! so this is a local, transitional protection for unanchored leaders until
+    //! `require_mldsa_identity_anchor`; an opt-in gate (`X1_OPT_IN_FEATURES`).
+    //! See `docs/x1-pq/A-binding-in-consensus.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("FfQwGNwncEPGCZ3Pytv7y8U4T3WnmVeJboTh6AZD2HTJ");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3168,6 +3184,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             disable_classical_signature_verifiers::id(),
             "X1: turn off the ed25519, secp256k1 and secp256r1 precompiles and sol_secp256k1_recover",
+        ),
+        (
+            enforce_mldsa_identity_binding::id(),
+            "X1: replay checks unanchored leaders' slot signatures against their gossip ML-DSA binding",
         ),
         (
             define_ltds_fee_only_semantics::id(),

@@ -1612,6 +1612,9 @@ impl Validator {
                 vote_account: *vote_account,
             }
         }));
+        // X1: one binding cache, filled by the identity service and read by
+        // replay (`enforce_mldsa_identity_binding`, correction A).
+        let mldsa_identity_cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
         let mldsa_identity_service = MlDsaIdentityService::new(
             cluster_info.clone(),
             bank_forks.clone(),
@@ -1621,7 +1624,7 @@ impl Validator {
                 .chain(config.mldsa_identity_next.iter())
                 .cloned()
                 .collect(),
-            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+            mldsa_identity_cache.clone(),
             exit.clone(),
         );
         let serve_repair = {
@@ -1811,6 +1814,7 @@ impl Validator {
                 repair_xdp_sender,
                 replay_arena,
                 authorized_voter_bls_keypairs: config.authorized_voter_bls_keypairs.clone(),
+                mldsa_identity_cache: Some(mldsa_identity_cache),
             },
             &max_slots,
             block_metadata_notifier,

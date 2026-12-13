@@ -178,6 +178,7 @@ impl ProcessActiveBanksContext {
             replay_mode: ForkReplayMode::Serial,
             replay_verification_worker_pool,
             migration_status,
+            mldsa_identity_cache: None,
         }
     }
 }
@@ -7369,4 +7370,59 @@ fn test_process_duplicate_confirmed_slots(same_batch: bool) {
         &ancestor_hashes_replay_update_sender,
         &mut PurgeRepairSlotCounter::default(),
     );
+}
+
+/// X1 `enforce_mldsa_identity_binding` (correction A of `docs/x1-pq`): the
+/// replay decision for an unanchored leader's slot against the gossip
+/// binding cache.
+#[test]
+fn test_mldsa_binding_slot_signer_check() {
+    use x1_mldsa_identity::{
+        Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, SlotSignerError,
+    };
+    let leader = Pubkey::new_unique();
+    let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[5; 32]).unwrap();
+    let forged = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[6; 32]).unwrap();
+    let mut cache = MlDsaIdentityCache::new();
+    cache
+        .insert(&leader, &MlDsaIdentityBinding::new(leader, &key, 1))
+        .unwrap();
+    let signer = |k: &MlDsaIdentityKeypair| Some((k.level(), k.public_key().to_vec()));
+    let decide = |gate: bool,
+                  me: bool,
+                  anchored: bool,
+                  cache: Option<&MlDsaIdentityCache>,
+                  s: &Option<(Level, Vec<u8>)>| {
+        ReplayStage::mldsa_binding_decision(
+            gate,
+            me,
+            anchored,
+            cache,
+            &leader,
+            s.as_ref().map(|(l, pk)| (*l, pk.as_slice())),
+        )
+    };
+    // Gate active, unanchored leader with a binding: the bound key only.
+    assert_eq!(
+        decide(true, false, false, Some(&cache), &signer(&key)),
+        Ok(())
+    );
+    assert_eq!(
+        decide(true, false, false, Some(&cache), &signer(&forged)),
+        Err(SlotSignerError::NotBoundKey)
+    );
+    assert_eq!(
+        decide(true, false, false, Some(&cache), &None),
+        Err(SlotSignerError::Missing)
+    );
+    // Gate off, our own slot, an anchored leader, or no cache: no check.
+    for (gate, me, anchored, cache) in [
+        (false, false, false, Some(&cache)),
+        (true, true, false, Some(&cache)),
+        (true, false, true, Some(&cache)),
+        (true, false, false, None),
+    ] {
+        assert_eq!(decide(gate, me, anchored, cache, &signer(&forged)), Ok(()));
+        assert_eq!(decide(gate, me, anchored, cache, &None), Ok(()));
+    }
 }
