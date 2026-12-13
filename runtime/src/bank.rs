@@ -5836,13 +5836,22 @@ impl Bank {
     }
 
     /// X1: the native ML-DSA account gates of this bank
-    /// (`enable_mldsa_accounts`, `enable_mldsa_87`), as passed to
-    /// `x1_mldsa_account` signature verification.
+    /// (`enable_mldsa_accounts`, `enable_mldsa_87`; re-key auth entries for
+    /// Ed25519 signers with `enable_mldsa_account_rekey`, gap 5), as passed
+    /// to `x1_mldsa_account` signature verification.
     pub fn mldsa_account_features(&self) -> x1_mldsa_account::AccountFeatures {
+        let enable_mldsa_accounts = self
+            .feature_set
+            .is_active(&agave_feature_set::enable_mldsa_accounts::id());
         x1_mldsa_account::AccountFeatures::new(
-            self.feature_set
-                .is_active(&agave_feature_set::enable_mldsa_accounts::id()),
+            enable_mldsa_accounts,
             self.feature_set.snapshot().enable_mldsa_87,
+        )
+        .with_rekey_auth(
+            enable_mldsa_accounts
+                && self
+                    .feature_set
+                    .is_active(&agave_feature_set::enable_mldsa_account_rekey::id()),
         )
     }
 

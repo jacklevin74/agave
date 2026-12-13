@@ -95,6 +95,7 @@ pub struct FeatureSnapshot {
     pub require_mldsa_identity_anchor: bool,
     pub disable_classical_signature_verifiers: bool,
     pub require_mldsa_stake_authority: bool,
+    pub require_mldsa_rekey_signature: bool,
 }
 
 impl FeatureSnapshot {
@@ -228,6 +229,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
                 &disable_classical_signature_verifiers::ID,
             ),
             require_mldsa_stake_authority: is_active(&require_mldsa_stake_authority::ID),
+            require_mldsa_rekey_signature: is_active(&require_mldsa_rekey_signature::ID),
         }
     }
 }
@@ -251,6 +253,8 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enforce_mldsa_identity_binding::ID,
     require_mldsa_stake_authority::ID,
     enable_mldsa_finality_checkpoints::ID,
+    enable_mldsa_account_rekey::ID,
+    require_mldsa_rekey_signature::ID,
 ];
 
 impl Default for FeatureSet {
@@ -419,6 +423,7 @@ impl FeatureSet {
             require_mldsa_identity_anchor: snapshot.require_mldsa_identity_anchor,
             disable_classical_signature_verifiers: snapshot.disable_classical_signature_verifiers,
             require_mldsa_stake_authority: snapshot.require_mldsa_stake_authority,
+            require_mldsa_rekey_signature: snapshot.require_mldsa_rekey_signature,
         }
     }
 }
@@ -1839,12 +1844,15 @@ pub mod require_mldsa_identity_anchor {
 }
 
 pub mod enable_mldsa_account_rekey {
-    //! X1 (gap 5 of `docs/x1-pq`, prototype): re-key commitments. The owner of an
-    //! on-curve (Ed25519) address registers, while Ed25519 is still safe, a
-    //! commitment to an ML-DSA key; after a later sunset gate the address then
-    //! needs that key next to its Ed25519 signature. The rule is prototyped in
-    //! `x1_mldsa_pq::rekey`. Declared only: nothing reads this gate yet. See
-    //! `docs/x1-pq/05-user-transactions.md`.
+    //! X1 (gap 5 of `docs/x1-pq`, opt-in): re-key commitments. Activating it
+    //! adds the re-key builtin (`x1_mldsa_rekey_program`): the owner of an
+    //! on-curve (Ed25519) address registers, with its Ed25519 signature and a
+    //! proof of possession, a commitment to an ML-DSA key in a record account
+    //! (a PDA of the program); the committed key alone can re-point it. ML-DSA
+    //! signature verification then also accepts an auth entry for an Ed25519
+    //! signer (both signatures verified). The record is enforced by the later
+    //! sunset gate `require_mldsa_rekey_signature`. Needs
+    //! `enable_mldsa_accounts`. See `docs/x1-pq/05-user-transactions.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9");
@@ -1952,6 +1960,23 @@ pub mod require_mldsa_stake_authority {
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("HbcPN9a6xAhuzt88AfvjkwR16ycFfQBP8xQqEha28PFx");
+}
+
+pub mod require_mldsa_rekey_signature {
+    //! X1 (gap 5 of `docs/x1-pq`, opt-in): the re-key sunset. With it active:
+    //! a transaction whose on-curve (Ed25519) signer has a re-key record
+    //! (`x1_mldsa_rekey_program`, registered under `enable_mldsa_account_rekey`)
+    //! is processed only if it also carries an ML-DSA auth entry for that signer
+    //! by the key the record commits to and references the record account;
+    //! otherwise it fails `check_transactions` with `SignatureFailure` (not
+    //! processed, no fee), fee payer included. New registrations are refused
+    //! (an Ed25519 signature is no longer proof of ownership); a record can
+    //! still be re-pointed by its committed ML-DSA key. Addresses without a
+    //! record are unaffected. Opt-in (`X1_OPT_IN_FEATURES`). See
+    //! `docs/x1-pq/05-user-transactions.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("BjWf6tnYETv5X6ohbpVLFuTtL51VnntniWTZkEiXVX7X");
 }
 
 pub mod define_ltds_fee_only_semantics {
@@ -3198,7 +3223,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_account_rekey::id(),
-            "X1 (prototype): re-key commitments from Ed25519 addresses to ML-DSA keys",
+            "X1: re-key commitments from Ed25519 addresses to ML-DSA keys (re-key builtin)",
         ),
         (
             enable_mldsa_shred_equivocation_proofs::id(),
@@ -3227,6 +3252,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_stake_authority::id(),
             "X1: stake authorities must be ML-DSA (no Ed25519 stake authority signer)",
+        ),
+        (
+            require_mldsa_rekey_signature::id(),
+            "X1: re-keyed Ed25519 signers need their committed ML-DSA key (re-key sunset)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

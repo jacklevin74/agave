@@ -1,7 +1,10 @@
 # Gap 5: user transactions and fee payers on Ed25519 addresses
 
-Status: **design**, plus a **prototype of the re-key rule** (`x1_mldsa_pq::rekey`, tests).
-Gate: `enable_mldsa_account_rekey` (`DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9`). Declared, not read.
+Status: **implemented** (phase 2, §7): the re-key program, re-key auth entries in signature verification, and the
+sunset check in the bank. Both gates are opt-in.
+Gates:
+* `enable_mldsa_account_rekey` (`DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9`): registration phase;
+* `require_mldsa_rekey_signature` (`BjWf6tnYETv5X6ohbpVLFuTtL51VnntniWTZkEiXVX7X`): the sunset.
 
 ## 1. What is open
 
@@ -42,8 +45,9 @@ Gate: `enable_mldsa_account_rekey` (`DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC
 address A:
 * `RekeyRecord { address: A, level, commitment = SHA-256(domain || level || ML-DSA pk), registered_slot }`;
 * it is stored in a PDA of a new native "re-key" program;
-* registering needs A's Ed25519 signature **and** an ML-DSA signature by the committed key over (A, genesis hash), as a
-  proof of possession;
+* registering needs A's Ed25519 signature **and** an ML-DSA signature by the committed key over (domain, A,
+  parameter set, public key), as a proof of possession (implemented without the genesis hash: the record lives on one
+  chain, and the proof only binds the key to A);
 * the record is write-once. It can only be replaced by a message signed by the committed ML-DSA key.
 
 The record is registered while Ed25519 is still safe, so it is trustworthy.
@@ -72,12 +76,11 @@ The record is registered while Ed25519 is still safe, so it is trustworthy.
 stores the old address as an authority, token accounts derived from it (ATAs), and off-chain references. Re-key keeps
 the address.
 
-**Engineering cost (why this is L).**
-* Sigverify is stateless today (`perf/src/sigverify.rs`). Phase 2 needs a read-only lookup of re-key records in TPU
-  sigverify and replay: an in-memory map from the root bank, updated per slot, plus a re-check at execution (the same
-  pattern as `check_transactions.rs:421` re-checking X1 gates).
-* The auth instruction format already carries (signer index, scheme, public key, signature). Phase 2 lets the signer
-  index point at an **on-curve** signer whose record opens the key, in addition to native addresses.
+**Engineering cost.**
+* Sigverify stays stateless (`perf/src/sigverify.rs`): it verifies every auth entry's ML-DSA signature, but does not
+  know whether the key is the committed one. The bank does that check (§7), with the record read from accounts.
+* The auth instruction format already carries (signer index, scheme, public key, signature). The signer index may now
+  point at an **on-curve** signer, in addition to native addresses.
 * Size: a re-keyed Ed25519 signer pays 64 B (Ed25519) + 3,734 B (ML-DSA-44 entry). With one ML-DSA signer per
   transaction, multi-sig flows with several re-keyed signers need `MAX_AUTH_ENTRIES > 1`, which needs 8 KB
   transactions.
@@ -96,3 +99,67 @@ the address.
 * Verified in tree: ML-DSA transfer and ML-DSA fee payer (`runtime/src/bank/tests.rs:14094`).
 * Open (tests to add): native ML-DSA address as durable-nonce authority, stake authority (core-BPF stake), upgrade
   authority, SPL token owner. These programs only check the signer flag, so they should work, but this is UNVERIFIED.
+
+## 7. Implementation (phase 2)
+
+**Re-key program** (`programs/mldsa-rekey`, crate `x1-mldsa-rekey-program`, id
+`FnhkPUWq4cLw2VrXyxdjDM5p7i4WF5446rCShCyLEfQc`). A builtin added by `enable_mldsa_account_rekey` (`solana-builtins`).
+* Record: PDA `["x1-rekey", A]`, 82 bytes:
+  `version || parameter set || A || commitment || registered slot || sequence`.
+  `commitment = x1_mldsa_pq::rekey::rekey_commitment(parameter set, pk)`.
+* `register`: A signs (Ed25519). The data carries the key and a proof of possession (ML-DSA signature with FIPS 204
+  context `x1-mldsa-rekey-v1`, which no transaction signature uses). Only on-curve A. Write-once. Lamports sent to the
+  PDA beforehand do not block it. Refused (`RegistrationClosed`) under `require_mldsa_rekey_signature`.
+* `replace`: the committed key signs (new parameter set, new commitment, sequence). No Ed25519 signature: any fee
+  payer may submit it. The sequence prevents replay.
+* `prove`: references the record read-only; fails unless it is a record.
+* ML-DSA-87 keys need `enable_mldsa_87`. The program charges the ML-DSA verify compute units.
+* No close instruction: records are permanent (the sunset check relies on that).
+* No entry in `solana-builtins-default-costs` (that table must not grow). The cost model prices the program like any
+  non-builtin instruction.
+
+**Re-key auth entries** (`x1_mldsa_account::AccountFeatures::enable_rekey_auth`, set while `enable_mldsa_accounts` and
+`enable_mldsa_account_rekey` are active: `Bank::mldsa_account_features`, `SigverifyFeatures`).
+* An auth entry may name an Ed25519 signer. Its slot is verified as Ed25519 over the final message, and its ML-DSA
+  signature over the signing payload, as for native accounts.
+* An Ed25519-only transaction with an auth instruction is now verified too. The bank's old rejection of such
+  transactions (`check_mldsa_account_transaction`) is lifted under the gate.
+* Fees and cost: the entry is priced like a native ML-DSA signer (the fee and cost models count auth entries).
+* Client: `x1_mldsa_account::builder::build_v1_rekeyed_transaction`.
+
+**The sunset** (`require_mldsa_rekey_signature`, `Bank::check_rekeyed_signers` in `check_transactions`, before fees).
+For every Ed25519 signer with a record, the transaction is refused (`SignatureFailure`: not processed, **no fee**, fee
+payer included) unless:
+* it carries an auth entry for that signer index whose key opens the commitment (its signature was verified by
+  sigverify);
+* the record is among its static account keys (add `x1_mldsa_rekey_program::prove(A)`). The record is then read under
+  the transaction's account lock, so a `replace` in a parallel batch cannot race the check.
+
+Whether a signer *has* a record is read without a lock. That is deterministic because records are created only
+before the sunset and never closed. Signers without a record are unaffected (the "policy: allowed" row). Cost while the
+gate is active: one PDA derivation and one account lookup per Ed25519 signer.
+
+**Limits.**
+* One ML-DSA entry per transaction (`MAX_AUTH_ENTRIES = 1`): at most one re-keyed signer per transaction.
+* Sizes (asserted in the tests):
+  * a re-keyed ML-DSA-44 transfer and an ML-DSA-44 `register` both fit 4,096-byte v1;
+  * ML-DSA-87 needs `enable_tx_v1_8k`.
+* Stake accounts with Ed25519 authorities stay frozen under `require_mldsa_stake_authority` (gap 2, which looks at the
+  authority's key type, not at re-key records).
+* Dev clusters that activated the old (then unread) `enable_mldsa_account_rekey` at genesis get the builtin at the
+  binary upgrade. Real clusters must not have activated it (README, activation step 7).
+
+**Tests.**
+* `x1-mldsa-account`: `tests::rekey_auth::*`. Accepted only with the flag; both signatures needed; ML-DSA-87 needs its
+  gate.
+* `x1-mldsa-rekey-program`: record layout and proof context.
+* `solana-perf`: `test_rekey_auth_entries_are_verified_with_the_gate`.
+* `solana-runtime`: `test_mldsa_rekey_commitments` (before / under the sunset), end to end through full signature
+  verification and the bank:
+  * register, write-once, wrong proof;
+  * re-keyed transactions with and without the record or the right key;
+  * corrupted ML-DSA signature;
+  * fee payer not charged;
+  * bystander unaffected;
+  * `replace` by the committed key only, with the sequence;
+  * registration closed under the sunset.

@@ -16441,3 +16441,316 @@ fn test_require_mldsa_stake_authority(gate: bool) {
         Ok(())
     );
 }
+
+/// X1 gap 5: re-key commitments end to end. With `enable_mldsa_account_rekey`
+/// an Ed25519 address registers a commitment to an ML-DSA key (proof of
+/// possession) and can then add an auth entry by that key; under the sunset
+/// (`require_mldsa_rekey_signature`) a re-keyed address is refused without
+/// it (no fee charged), registration is closed and the committed key alone
+/// re-points the record. Addresses without a record are unaffected.
+#[test_case(false ; "before the sunset")]
+#[test_case(true ; "under the sunset")]
+fn test_mldsa_rekey_commitments(sunset: bool) {
+    use {
+        solana_message::{VersionedMessage, v1},
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_rekeyed_transaction},
+        x1_mldsa_pq::rekey::{RekeyRecord, rekey_commitment},
+        x1_mldsa_rekey_program::{
+            RecordAccount, RekeyError, record_address, register, register_message, replace,
+            replace_message,
+        },
+    };
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair: mint,
+        ..
+    } = create_genesis_config_with_leader(
+        1_000_000_000_000_000,
+        &Pubkey::new_from_array([61; 32]),
+        1_000_000_000_000,
+    );
+    genesis_config.rent = Rent::default();
+    let owner = Keypair::new_from_array([62; 32]);
+    let newcomer = Keypair::new_from_array([63; 32]);
+    let bystander = Keypair::new_from_array([64; 32]);
+    let key = MlDsaAccountKeypair::from_seed_44(&[65; 32]);
+    let key2 = MlDsaAccountKeypair::from_seed_44(&[66; 32]);
+    for address in [owner.pubkey(), newcomer.pubkey(), bystander.pubkey()] {
+        genesis_config.add_account(
+            address,
+            AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+        );
+    }
+    if sunset {
+        // `owner` registered before the sunset.
+        let record = RecordAccount {
+            record: RekeyRecord {
+                address: owner.pubkey(),
+                parameter_set: 44,
+                commitment: rekey_commitment(44, key.public_key()),
+                registered_slot: 0,
+            },
+            sequence: 0,
+        };
+        let mut account = AccountSharedData::new(
+            genesis_config
+                .rent
+                .minimum_balance(x1_mldsa_rekey_program::RECORD_SIZE),
+            x1_mldsa_rekey_program::RECORD_SIZE,
+            &x1_mldsa_rekey_program::id(),
+        );
+        account.set_data_from_slice(&record.encode());
+        genesis_config.add_account(record_address(&owner.pubkey()).0, account);
+    }
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    let mut activate = vec![
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+        feature_set::enable_mldsa_account_rekey::id(),
+    ];
+    if sunset {
+        activate.push(feature_set::require_mldsa_rekey_signature::id());
+    }
+    for id in &activate {
+        bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert!(bank.mldsa_account_features().enable_rekey_auth);
+    // Opt-in: never activated by "all features".
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_rekey_signature::id())
+    );
+    assert!(!FeatureSet::all_enabled().is_active(&feature_set::enable_mldsa_account_rekey::id()));
+
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(400_000),
+        loaded_accounts_data_size_limit: Some(1024 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+    let max_v1 = agave_feature_set::max_transaction_size(true, false);
+    // Sigverify (full verification, as on the TPU and replay), then process.
+    let run = |tx: VersionedTransaction| -> Result<()> {
+        assert!(wincode::serialize(&tx).unwrap().len() <= max_v1);
+        bank.verify_transaction(
+            transaction_view_from_versioned_transaction(tx.clone()).unwrap(),
+            TransactionVerificationMode::FullVerification,
+        )?;
+        process_one(&bank, tx)
+    };
+    let ed25519_v1 = |instructions: &[Instruction], signers: &[&Keypair]| {
+        VersionedTransaction::try_new(
+            VersionedMessage::V1(
+                v1::Message::try_compile_with_config(
+                    &signers[0].pubkey(),
+                    instructions,
+                    bank.last_blockhash(),
+                    config,
+                )
+                .unwrap(),
+            ),
+            signers,
+        )
+        .unwrap()
+    };
+    let register_ix = |address: &Keypair, key: &MlDsaAccountKeypair| {
+        let proof =
+            key.sign_rekey_message(&register_message(&address.pubkey(), 44, key.public_key()));
+        register(
+            &address.pubkey(),
+            &address.pubkey(),
+            44,
+            key.public_key(),
+            &proof,
+        )
+    };
+    // Distinct lamports keep identical (deterministically signed)
+    // transactions from being `AlreadyProcessed`.
+    let lamports = std::cell::Cell::new(1);
+    let rekeyed = |payer: &Keypair, key: &MlDsaAccountKeypair, prove: bool| {
+        lamports.set(lamports.get() + 1);
+        let mut instructions = vec![system_instruction::transfer(
+            &payer.pubkey(),
+            &mint.pubkey(),
+            lamports.get(),
+        )];
+        if prove {
+            instructions.push(x1_mldsa_rekey_program::prove(&payer.pubkey()));
+        }
+        build_v1_rekeyed_transaction(
+            payer,
+            key,
+            &instructions,
+            &[],
+            bank.last_blockhash(),
+            config,
+        )
+        .unwrap()
+    };
+    let refused = |result: Result<()>| {
+        if sunset {
+            assert_eq!(result, Err(TransactionError::SignatureFailure));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+    };
+
+    // 1. Registration: works before the sunset (the 1312-byte key and its
+    //    2420-byte proof fit a 4096-byte v1 transaction), closed under it.
+    let tx = ed25519_v1(&[register_ix(&newcomer, &key)], &[&newcomer]);
+    if sunset {
+        assert_eq!(
+            run(tx),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(RekeyError::RegistrationClosed as u32)
+            ))
+        );
+        assert!(
+            bank.get_account(&record_address(&newcomer.pubkey()).0)
+                .is_none()
+        );
+    } else {
+        assert_eq!(run(tx), Ok(()));
+        let record = bank
+            .get_account(&record_address(&newcomer.pubkey()).0)
+            .unwrap();
+        assert_eq!(record.owner(), &x1_mldsa_rekey_program::id());
+        let record = RecordAccount::decode(record.data()).unwrap();
+        assert_eq!(record.record.address, newcomer.pubkey());
+        assert!(record.record.opens(44, key.public_key()));
+        // Write-once.
+        let tx = ed25519_v1(&[register_ix(&newcomer, &key2)], &[&newcomer]);
+        assert_eq!(
+            run(tx),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::AccountAlreadyInitialized
+            ))
+        );
+        // A proof by another key is refused.
+        let mut bad = register_ix(&bystander, &key);
+        bad.data[2..2 + key.public_key().len()].copy_from_slice(key2.public_key());
+        assert_eq!(
+            run(ed25519_v1(&[bad], &[&bystander])),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(RekeyError::InvalidSignature as u32)
+            ))
+        );
+        // `owner` registers too (it is in genesis under the sunset).
+        assert_eq!(
+            run(ed25519_v1(&[register_ix(&owner, &key)], &[&owner])),
+            Ok(())
+        );
+    }
+
+    // 2. A plain Ed25519 transaction of the re-keyed `owner` (fee payer):
+    //    refused under the sunset, and the fee payer pays nothing.
+    let balance = bank.get_balance(&owner.pubkey());
+    refused(run(ed25519_v1(
+        &[system_instruction::transfer(
+            &owner.pubkey(),
+            &mint.pubkey(),
+            1,
+        )],
+        &[&owner],
+    )));
+    if sunset {
+        assert_eq!(bank.get_balance(&owner.pubkey()), balance);
+    }
+
+    // 3. With the committed key and the record referenced: accepted.
+    assert_eq!(run(rekeyed(&owner, &key, true)), Ok(()));
+    // Without the record among the account keys: refused under the sunset.
+    refused(run(rekeyed(&owner, &key, false)));
+    // A different (valid) ML-DSA key: refused under the sunset.
+    refused(run(rekeyed(&owner, &key2, true)));
+    // A corrupted ML-DSA signature never passes signature verification
+    // (the Ed25519 signature is redone over the corrupted message).
+    let mut tx = rekeyed(&owner, &key, true);
+    let VersionedMessage::V1(message) = &mut tx.message else {
+        unreachable!()
+    };
+    let auth = message
+        .instructions
+        .iter_mut()
+        .find(|ix| message.account_keys[usize::from(ix.program_id_index)] == x1_mldsa_account::id())
+        .unwrap();
+    let last = auth.data.len() - 1;
+    auth.data[last] ^= 1;
+    tx.signatures[0] = owner.sign_message(&tx.message.serialize());
+    assert_eq!(run(tx), Err(TransactionError::SignatureFailure));
+
+    // 4. Addresses without a record are unaffected.
+    assert_eq!(
+        run(ed25519_v1(
+            &[system_instruction::transfer(
+                &bystander.pubkey(),
+                &mint.pubkey(),
+                1
+            )],
+            &[&bystander],
+        )),
+        Ok(())
+    );
+
+    // 5. The committed key re-points the record; the old key no longer
+    //    opens it. Another key cannot.
+    let commitment2 = rekey_commitment(44, key2.public_key());
+    let replace_ix = |current: &MlDsaAccountKeypair, sequence: u64| {
+        let signature = current.sign_rekey_message(&replace_message(
+            &owner.pubkey(),
+            44,
+            &commitment2,
+            sequence,
+        ));
+        replace(
+            &owner.pubkey(),
+            44,
+            current.public_key(),
+            44,
+            &commitment2,
+            &signature,
+        )
+    };
+    assert_eq!(
+        run(ed25519_v1(&[replace_ix(&key2, 0)], &[&bystander])),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(RekeyError::NotTheCommittedKey as u32)
+        ))
+    );
+    // Signed for the wrong sequence: refused.
+    assert_eq!(
+        run(ed25519_v1(&[replace_ix(&key, 1)], &[&bystander])),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(RekeyError::InvalidSignature as u32)
+        ))
+    );
+    // Any fee payer may submit it: the ML-DSA signature authorizes it.
+    assert_eq!(
+        run(ed25519_v1(&[replace_ix(&key, 0)], &[&bystander])),
+        Ok(())
+    );
+    let record = RecordAccount::decode(
+        bank.get_account(&record_address(&owner.pubkey()).0)
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    assert_eq!(record.sequence, 1);
+    assert!(record.record.opens(44, key2.public_key()));
+    refused(run(rekeyed(&owner, &key, true)));
+    assert_eq!(run(rekeyed(&owner, &key2, true)), Ok(()));
+}

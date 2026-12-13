@@ -73,6 +73,7 @@ members = [
     "programs/compute-budget",
     "programs/compute-budget-bench",
     "programs/ed25519-tests",
+    "programs/mldsa-rekey",
     "programs/system",
     "programs/vote",
     "programs/zk-elgamal-proof",
@@ -612,6 +613,7 @@ x1-mldsa-account = { path = "mldsa-account", version = "=4.5.0", default-feature
 x1-mldsa-identity = { path = "mldsa-identity", version = "=4.5.0" }
 x1-mldsa-pq = { path = "mldsa-pq", version = "=4.5.0" }
 x1-mldsa-program = { path = "mldsa-program", version = "=4.5.0" }
+x1-mldsa-rekey-program = { path = "programs/mldsa-rekey", version = "=4.5.0" }
 x1-mldsa-verify = { path = "mldsa-verify", version = "=4.5.0" }
 zeroize = { version = "1.8.2", default-features = false }
 xxhash-rust = "0.8.5"

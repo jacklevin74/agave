@@ -123,7 +123,9 @@ impl Bank {
     //
     // X1: before the compute budget, the X1 transaction rules
     // (`check_x1_transaction_rules`): v1 acceptance (`accepts_tx_v1`), native
-    // ML-DSA account signers and the v1-only ML-DSA precompile.
+    // ML-DSA account signers and the v1-only ML-DSA precompile; with
+    // `require_mldsa_rekey_signature`, re-keyed Ed25519 signers
+    // (`check_rekeyed_signers`).
     //
     // The options collect_processed_slots and strict_nonce_checks are not part of consensus.
     // We include everything in one omnibus function to have one clear implementation.
@@ -149,6 +151,9 @@ impl Bank {
                     lock_result.clone()?;
 
                     x1_rules.check(tx)?;
+                    if x1_rules.require_rekey_signature {
+                        self.check_rekeyed_signers(tx, x1_rules.mldsa_account_features)?;
+                    }
 
                     let compute_budget_and_limits =
                         self.check_compute_budget_and_limits(tx, error_counters)?;
@@ -357,6 +362,73 @@ pub(super) struct X1TransactionRules {
     accepts_tx_v1: bool,
     mldsa_account_features: AccountFeatures,
     enable_mldsa_precompile: bool,
+    /// `require_mldsa_rekey_signature` (gap 5): `Bank::check_rekeyed_signers`.
+    require_rekey_signature: bool,
+}
+
+impl Bank {
+    /// X1 gap 5, `require_mldsa_rekey_signature` (the re-key sunset): every
+    /// Ed25519 signer of `tx` that has a re-key record
+    /// (`x1_mldsa_rekey_program`) must also be authorized by the ML-DSA key
+    /// the record commits to: the transaction carries an auth entry for that
+    /// signer whose key opens the commitment (its signature was verified by
+    /// signature verification, `AccountFeatures::enable_rekey_auth`), and
+    /// references the record account among its static account keys
+    /// (`x1_mldsa_rekey_program::prove` does that), so the record is read under the
+    /// transaction's account lock (a `replace` in a parallel batch of the
+    /// same block cannot race the read). Otherwise `SignatureFailure`: the
+    /// transaction is not processed and the fee payer pays nothing.
+    ///
+    /// Whether a signer *has* a record needs no lock: records are created
+    /// only before the sunset (registration is closed under it) and never
+    /// closed, so the set of records is fixed while this check runs.
+    /// Signers without a record are unaffected; native ML-DSA signers (marker
+    /// slots) are off-curve and never have one.
+    ///
+    /// Cost: one PDA derivation and one account lookup per Ed25519 signer
+    /// (only while the gate is active).
+    pub(super) fn check_rekeyed_signers(
+        &self,
+        tx: &impl StaticTransactionWithMeta,
+        features: AccountFeatures,
+    ) -> TransactionResult<()> {
+        let account_keys = tx.static_account_keys();
+        let mut auth_entries = None;
+        for (index, (signature, signer)) in
+            tx.signatures().iter().zip(account_keys.iter()).enumerate()
+        {
+            if x1_mldsa_account::slot_scheme(signature).is_some() {
+                continue;
+            }
+            let (record_address, _) = x1_mldsa_rekey_program::record_address(signer);
+            let Some(record) = self
+                .get_account(&record_address)
+                .filter(|account| account.owner() == &x1_mldsa_rekey_program::id())
+                .and_then(|account| x1_mldsa_rekey_program::RecordAccount::decode(account.data()))
+                .filter(|record| record.record.address == *signer)
+            else {
+                continue;
+            };
+            let auth_entries = auth_entries.get_or_insert_with(|| {
+                tx.program_instructions_iter()
+                    .filter(|(program_id, _)| x1_mldsa_account::check_id(program_id))
+                    .flat_map(|(_, ix)| x1_mldsa_account::auth_entry_keys(ix.data))
+                    .collect::<Vec<_>>()
+            });
+            let authorized = features.enable_rekey_auth
+                && account_keys.iter().any(|key| *key == record_address)
+                && auth_entries
+                    .iter()
+                    .any(|(signer_index, parameter_set, public_key)| {
+                        usize::from(*signer_index) == index
+                            && record.record.opens(*parameter_set, public_key)
+                    });
+            if !authorized {
+                return Err(TransactionError::SignatureFailure);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl X1TransactionRules {
@@ -367,6 +439,7 @@ impl X1TransactionRules {
             enable_mldsa_precompile: bank
                 .feature_set
                 .is_active(&agave_feature_set::enable_mldsa_precompile::id()),
+            require_rekey_signature: bank.feature_set.snapshot().require_mldsa_rekey_signature,
         }
     }
 
@@ -416,6 +489,11 @@ impl X1TransactionRules {
     ///   verification on every verifying path (all of them end in
     ///   `Signature::verify`, i.e. `verify_strict`).
     ///
+    ///   X1 gap 5: with `enable_mldsa_account_rekey` signature verification
+    ///   also checks the auth entries of Ed25519-only transactions (an entry
+    ///   for an Ed25519 signer, `AccountFeatures::enable_rekey_auth`), so the
+    ///   rule is not needed and such transactions are accepted.
+    ///
     /// Both are reported as `SignatureFailure`, like a failed sigverify: the
     /// transaction is not processed and pays no fee.
     fn check_mldsa_account_transaction(
@@ -429,6 +507,7 @@ impl X1TransactionRules {
             // rejected like any signer slot with the accounts gate off.
             features.check_slots(tx.signatures()).is_err()
                 || !has_mldsa_signer
+                    && !features.enable_rekey_auth
                     && !tx.signatures().iter().any(|s| *s == Signature::default())
                     && tx
                         .program_instructions_iter()

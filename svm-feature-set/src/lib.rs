@@ -59,6 +59,7 @@ pub struct SVMFeatureSet {
     pub require_mldsa_identity_anchor: bool,
     pub disable_classical_signature_verifiers: bool,
     pub require_mldsa_stake_authority: bool,
+    pub require_mldsa_rekey_signature: bool,
 }
 
 impl SVMFeatureSet {
@@ -123,6 +124,7 @@ impl SVMFeatureSet {
             require_mldsa_identity_anchor: false,
             disable_classical_signature_verifiers: false,
             require_mldsa_stake_authority: false,
+            require_mldsa_rekey_signature: false,
         }
     }
 }
