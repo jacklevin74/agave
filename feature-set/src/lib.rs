@@ -1855,6 +1855,19 @@ pub mod enable_mldsa_crds_attestation {
     solana_pubkey::declare_id!("4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt");
 }
 
+pub mod enable_mldsa_peer_attestation {
+    //! X1 (gap 8 of `docs/x1-pq`, prototype): after the TLS 1.3 handshake each
+    //! side of a QUIC connection (TPU, TPU-forward, TPU-vote, Votor transport)
+    //! sends an ML-DSA signature by its anchored identity key over the session's
+    //! TLS exporter value; stake QoS and vote-transport admission of an anchored
+    //! identity require it. Prototyped in
+    //! `x1_mldsa_pq::attestation::PeerAttestation`. Declared only: nothing reads
+    //! this gate yet. See `docs/x1-pq/08-quic-tls.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3108,6 +3121,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_crds_attestation::id(),
             "X1 (prototype): ML-DSA attestations of ContactInfo and SnapshotHashes gossip values",
+        ),
+        (
+            enable_mldsa_peer_attestation::id(),
+            "X1 (prototype): ML-DSA peer attestation over the TLS exporter of QUIC connections",
         ),
         (
             define_ltds_fee_only_semantics::id(),
