@@ -1,8 +1,8 @@
 # Gap 7: gossip CRDS values are Ed25519-signed
 
-Status: **design**, plus a **prototype** of ML-DSA CRDS attestations (`x1_mldsa_pq::attestation::CrdsAttestation`,
-tests).
-Gate: `enable_mldsa_crds_attestation` (`4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt`). Declared, not read.
+Status: **implemented** (§6). Anchored validators attest their ContactInfo and SnapshotHashes, and gossip
+inserts those values only with a matching verified attestation. Opt-in.
+Gate: `enable_mldsa_crds_attestation` (`4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt`).
 
 ## 1. What is open
 
@@ -65,3 +65,57 @@ like the binding.
    gossip version bump is gated like the binding (`mldsa_binding_gate`).
 3. Consumers, behind the gate: ContactInfo in `cluster_info` getters used by turbine/repair/votor;
    SnapshotHashes in `validator/src/bootstrap.rs`.
+
+## 6. Implementation (phase 2)
+
+**Wire.**
+* New value `CrdsData::MlDsaCrdsAttestationChunk` (tag 15), label (kind, chunk index, origin). It reuses the binding
+  chunk machinery (`x1_mldsa_identity::chunks`).
+* A full chunk value is 1,151 bytes and travels alone in a gossip packet (≤ 1,232 B). An ML-DSA-44 attestation (2,495
+  B) is 3 chunks, an ML-DSA-87 one (4,702 B) 5.
+* Chunks are produced, accepted and forwarded only while the gate is active (as the binding). Inbound they are kept for
+  staked origins only.
+* Older binaries cannot decode the variant, so the gate is activated once every node runs a binary that knows it.
+
+**Attested content.** `solana_gossip::mldsa_crds_attestation::attested_content` is the value's data with the gossip
+wallclock zeroed. Re-pushing an unchanged value with a new wallclock needs no new attestation. The attestation carries
+its own wallclock, and only a newer one replaces the held one (no rollback).
+
+**Producer** (`core/src/mldsa_identity_service.rs`, `State::run_attestations`; it needs the binding gate too). With the
+key anchored for its identity, a node signs its own ContactInfo and SnapshotHashes from its CRDS table:
+* when their content changes, and every hour;
+* with the cluster's genesis hash, so an attestation from one cluster never verifies on another.
+
+**Consumer.**
+* The service hands gossip the attested origins: identities whose gossip binding opens their on-chain anchor.
+* For those origins it assembles and verifies attestation chunks against the anchored key, and records them in
+  `ClusterInfo`. Attestations that arrived before the origin's binding are re-checked once it becomes an attested
+  origin.
+* Gossip then drops a received ContactInfo or SnapshotHashes (push or pull response) of an attested origin unless it
+  matches the newest recorded attestation (`ClusterInfo::retain_attested`, counter `num_unattested_values_dropped`).
+  The value it holds stays.
+* So every reader of the CRDS table sees only attested values of anchored origins: turbine, repair, TPU forwards, the
+  Votor peer list, snapshot peers.
+* Ordering: a node pushes a new ContactInfo immediately and its attestation within a second. A receiver may drop the
+  ContactInfo first; it gets it through pull once the attestation arrives.
+
+**Not covered.**
+* Nodes without an anchored key and binding: unchanged.
+* A node that bootstraps has no bank, hence no anchors, so its own snapshot download does not check SnapshotHashes yet.
+  That needs the anchors before the first bank, for example from the genesis config or a trusted list.
+* Values other than ContactInfo and SnapshotHashes: unchanged.
+* Gossip transport (Ed25519, DoS): unchanged.
+
+**Tests.**
+* `solana-gossip`, `cluster_info::mldsa_crds_attestation_tests`:
+  * chunk sizes, packet fit, sanitize and signature, wrong genesis, travelling alone;
+  * the gate on ingress and egress;
+  * unattested and forged values not inserted (pull path), refreshed values kept, no rollback, SnapshotHashes, other
+    origins, gate off;
+  * own content ignores the wallclock.
+* `solana-core`, `mldsa_identity_service::tests::crds_attestations_end_to_end`:
+  * A signs, B verifies and records;
+  * attestation before binding;
+  * refresh;
+  * another cluster;
+  * an attestation by another ML-DSA key under A's Ed25519 signature is not recorded.

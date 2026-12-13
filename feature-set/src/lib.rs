@@ -256,6 +256,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_account_rekey::ID,
     require_mldsa_rekey_signature::ID,
     enable_mldsa_shred_equivocation_proofs::ID,
+    enable_mldsa_crds_attestation::ID,
 ];
 
 impl Default for FeatureSet {
@@ -1876,12 +1877,15 @@ pub mod enable_mldsa_shred_equivocation_proofs {
 }
 
 pub mod enable_mldsa_crds_attestation {
-    //! X1 (gap 7 of `docs/x1-pq`, prototype): an anchored validator attests its
+    //! X1 (gap 7 of `docs/x1-pq`, opt-in): an anchored validator attests its
     //! ContactInfo and SnapshotHashes gossip values with its ML-DSA identity key
-    //! (chunked gossip values of their own); consumers use such a value of an
-    //! anchored origin only with a valid attestation. Prototyped in
-    //! `x1_mldsa_pq::attestation::CrdsAttestation`. Declared only: nothing reads
-    //! this gate yet. See `docs/x1-pq/07-gossip-crds.md`.
+    //! (`x1_mldsa_pq::attestation::CrdsAttestation`, chunked gossip values of
+    //! their own, `CrdsData::MlDsaCrdsAttestationChunk`); gossip accepts such a
+    //! value of an anchored origin (binding known) only with a matching
+    //! attestation. Read on the root bank by the ML-DSA identity service
+    //! (needs `enable_mldsa_identity_binding`). Changes the gossip wire format
+    //! (a new value type): activate once every node runs a binary that knows
+    //! it. See `docs/x1-pq/07-gossip-crds.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt");
@@ -3235,7 +3239,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_crds_attestation::id(),
-            "X1 (prototype): ML-DSA attestations of ContactInfo and SnapshotHashes gossip values",
+            "X1: ML-DSA attestations of ContactInfo and SnapshotHashes gossip values",
         ),
         (
             enable_mldsa_peer_attestation::id(),

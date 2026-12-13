@@ -5,7 +5,10 @@ use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::{
         contact_info::ContactInfo,
-        crds_data::{CrdsData, EpochSlotsIndex, MlDsaIdentityBindingChunk, VoteIndex},
+        crds_data::{
+            CrdsData, EpochSlotsIndex, MlDsaCrdsAttestationChunk, MlDsaIdentityBindingChunk,
+            VoteIndex,
+        },
         duplicate_shred::DuplicateShredIndex,
         epoch_slots::EpochSlots,
         sigverify_cache::SigVerifyCache,
@@ -95,6 +98,8 @@ pub enum CrdsValueLabel {
     RestartLastVotedForkSlots(Pubkey),
     RestartHeaviestFork(Pubkey),
     MlDsaIdentityBindingChunk(u8, Pubkey),
+    /// X1 gap 7: (kind, chunk index, origin).
+    MlDsaCrdsAttestationChunk(u8, u8, Pubkey),
 }
 
 impl CrdsValueLabel {
@@ -109,6 +114,7 @@ impl CrdsValueLabel {
             CrdsValueLabel::RestartLastVotedForkSlots(p) => *p,
             CrdsValueLabel::RestartHeaviestFork(p) => *p,
             CrdsValueLabel::MlDsaIdentityBindingChunk(_, p) => *p,
+            CrdsValueLabel::MlDsaCrdsAttestationChunk(_, _, p) => *p,
         }
     }
 }
@@ -227,6 +233,9 @@ impl CrdsValue {
             CrdsData::MlDsaIdentityBindingChunk(ref chunk) => {
                 CrdsValueLabel::MlDsaIdentityBindingChunk(chunk.index, pubkey)
             }
+            CrdsData::MlDsaCrdsAttestationChunk(ref chunk) => {
+                CrdsValueLabel::MlDsaCrdsAttestationChunk(chunk.kind, chunk.index, pubkey)
+            }
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::LegacyContactInfo(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -249,6 +258,22 @@ impl CrdsValue {
             return None;
         };
         Some(chunk)
+    }
+
+    pub(crate) fn mldsa_crds_attestation_chunk(&self) -> Option<&MlDsaCrdsAttestationChunk> {
+        let CrdsData::MlDsaCrdsAttestationChunk(chunk) = &self.data else {
+            return None;
+        };
+        Some(chunk)
+    }
+
+    /// X1: whether this is an ML-DSA chunk value (identity binding or CRDS
+    /// attestation), which travels in a gossip message of its own.
+    pub(crate) fn is_mldsa_chunk(&self) -> bool {
+        matches!(
+            self.data,
+            CrdsData::MlDsaIdentityBindingChunk(_) | CrdsData::MlDsaCrdsAttestationChunk(_)
+        )
     }
 
     pub(crate) fn epoch_slots(&self) -> Option<&EpochSlots> {

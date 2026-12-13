@@ -201,6 +201,42 @@ impl CrdsAttestation {
     }
 }
 
+impl CrdsAttestation {
+    /// Verify the signature alone against `origin`'s key (`level`,
+    /// `public_key`, already checked to be its anchored key by the caller):
+    /// the gossip consumer records the attested (kind, wallclock, value
+    /// hash) and later matches values against it.
+    pub fn verify_signature(
+        &self,
+        genesis_hash: &[u8; 32],
+        level: Level,
+        public_key: &[u8],
+    ) -> Result<(), AttestationError> {
+        if level != self.level {
+            return Err(AttestationError::LevelMismatch);
+        }
+        verify_protocol_message(
+            self.level,
+            public_key,
+            &with_genesis(
+                genesis_hash,
+                &Self::body(&self.origin, self.kind, self.wallclock, &self.value_hash),
+            ),
+            PQ_CRDS_ATTESTATION_CONTEXT,
+            &self.signature,
+        )
+        .then_some(())
+        .ok_or(AttestationError::InvalidSignature)
+    }
+}
+
+impl CrdsKind {
+    /// The kind of a wire tag.
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Self::from_u8(tag)
+    }
+}
+
 /// Role of the attesting side of a QUIC connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

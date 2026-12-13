@@ -64,5 +64,9 @@ pub(crate) fn should_retain_crds_value(
         // ClusterInfo also drops them while enable_mldsa_identity_binding is
         // inactive.
         CrdsData::MlDsaIdentityBindingChunk(_) => retain_if_staked(),
+        // X1 gap 7: attestations are checked for anchored (staked) origins
+        // only; ClusterInfo also drops them while
+        // enable_mldsa_crds_attestation is inactive.
+        CrdsData::MlDsaCrdsAttestationChunk(_) => retain_if_staked(),
     }
 }

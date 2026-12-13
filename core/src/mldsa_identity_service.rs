@@ -14,6 +14,13 @@
 //!   ([`MlDsaIdentityCache`]: first binding pinned, rotations only when signed
 //!   by the pinned key, replays ignored).
 //!
+//! X1 gap 7 (`enable_mldsa_crds_attestation`, opt-in): it also signs this
+//! node's ContactInfo and SnapshotHashes with its anchored key
+//! (`x1_mldsa_pq::attestation::CrdsAttestation`, pushed as chunk values),
+//! verifies the attestations of the other anchored nodes against their
+//! anchored keys, and hands them to gossip, which then only accepts their
+//! attested values (`solana_gossip::mldsa_crds_attestation`).
+//!
 //! Once `enable_mldsa_identity_anchor` is active, it also loads the on-chain
 //! identity anchors (commitments in the vote accounts,
 //! `x1_mldsa_program::identity_anchor`) from the root bank whenever they
@@ -34,7 +41,7 @@ use {
     solana_time_utils::timestamp,
     solana_vote::vote_account::VoteAccountsHashMap,
     std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         path::Path,
         sync::{
             Arc, RwLock,
@@ -47,8 +54,19 @@ use {
         CacheUpdate, IdentityError, MlDsaIdentityBinding, cache::AnchoredKey, short_key,
         short_pubkey,
     },
+    x1_mldsa_pq::attestation::{CrdsAttestation, CrdsKind, crds_value_hash},
     x1_mldsa_program::identity_anchor::{AnchorRecord, vote_account_node_identity},
 };
+
+/// The attested kinds of gossip values (gap 7).
+const ATTESTED_KINDS: [CrdsKind; 2] = [CrdsKind::ContactInfo, CrdsKind::SnapshotHashes];
+
+/// An attestation this node pushed (gap 7).
+struct PublishedAttestation {
+    identity: Pubkey,
+    value_hash: [u8; 32],
+    pushed_at: Instant,
+}
 
 /// The identity anchors in `vote_accounts`: node identity -> its anchored
 /// key, from the vote account anchored first for it (the same pin replay
@@ -122,6 +140,13 @@ pub(crate) struct State {
     published: Option<Published>,
     refresh_interval: Duration,
     anchors: HashMap<Pubkey, Vec<AnchoredKey>>,
+    /// Gap 7: chunks of CRDS attestations seen up to here.
+    attestation_cursor: Cursor,
+    /// Gap 7: this node's pushed attestations by kind.
+    attested: HashMap<CrdsKind, PublishedAttestation>,
+    /// Gap 7: the origins whose attestations are checked (anchored, binding
+    /// known), as last handed to gossip.
+    attested_origins: HashSet<Pubkey>,
 }
 
 impl State {
@@ -136,6 +161,9 @@ impl State {
             published: None,
             refresh_interval: BINDING_REFRESH_INTERVAL,
             anchors: HashMap::new(),
+            attestation_cursor: Cursor::default(),
+            attested: HashMap::new(),
+            attested_origins: HashSet::new(),
         }
     }
 
@@ -275,6 +303,168 @@ impl State {
         }
     }
 
+    /// Gap 7: `identity`'s anchored key, if its gossip binding (in the
+    /// cache) opens its on-chain anchor.
+    fn anchored_key(&self, identity: &Pubkey) -> Option<(x1_mldsa_identity::Level, Arc<Vec<u8>>)> {
+        let cache = self.cache.read().unwrap();
+        let bound = cache.get(identity)?;
+        self.anchors
+            .get(identity)?
+            .iter()
+            .any(|a| a.matches(identity, bound.level, &bound.public_key))
+            .then(|| (bound.level, bound.public_key.clone()))
+    }
+
+    /// Gap 7: run the CRDS attestations once (`active`:
+    /// `enable_mldsa_crds_attestation` and the binding gate on the root
+    /// bank).
+    pub(crate) fn run_attestations(
+        &mut self,
+        cluster_info: &ClusterInfo,
+        active: bool,
+        genesis_hash: &[u8; 32],
+        now: Instant,
+    ) {
+        if active != cluster_info.mldsa_crds_attestation_active() {
+            info!("enable_mldsa_crds_attestation active: {active}");
+        }
+        cluster_info.set_mldsa_crds_attestation_active(active);
+        if !active {
+            self.attested.clear();
+            self.attested_origins.clear();
+            return;
+        }
+        let origins: HashSet<Pubkey> = self
+            .anchors
+            .keys()
+            .filter(|identity| self.anchored_key(identity).is_some())
+            .copied()
+            .collect();
+        if origins != self.attested_origins {
+            cluster_info.set_mldsa_attested_origins(origins.clone());
+            // Attestations of origins that just became checkable may have
+            // arrived before their binding: look at them again.
+            for origin in origins.difference(&self.attested_origins) {
+                for kind in ATTESTED_KINDS {
+                    self.apply_attestation(cluster_info, genesis_hash, origin, kind);
+                }
+            }
+            self.attested_origins = origins;
+        }
+        self.publish_attestations(cluster_info, genesis_hash, now);
+        for (origin, kind) in
+            cluster_info.get_mldsa_crds_attestation_origins(&mut self.attestation_cursor)
+        {
+            self.apply_attestation(cluster_info, genesis_hash, &origin, kind);
+        }
+    }
+
+    /// Gap 7: sign and push this node's ContactInfo and SnapshotHashes
+    /// whenever their content changes (and every refresh interval), with
+    /// the key anchored for this identity only (peers check the anchor).
+    fn publish_attestations(
+        &mut self,
+        cluster_info: &ClusterInfo,
+        genesis_hash: &[u8; 32],
+        now: Instant,
+    ) {
+        let identity = cluster_info.id();
+        let Some(key) = self.keys.get(self.publish_index(&identity)).cloned() else {
+            return;
+        };
+        let anchored = self.anchors.get(&identity).is_some_and(|anchors| {
+            anchors
+                .iter()
+                .any(|a| a.matches(&identity, key.level(), key.public_key()))
+        });
+        if !anchored {
+            return;
+        }
+        for kind in ATTESTED_KINDS {
+            let Some(content) = cluster_info.own_mldsa_attested_content(kind) else {
+                continue;
+            };
+            let value_hash = crds_value_hash(kind, &content);
+            if let Some(p) = self.attested.get(&kind)
+                && p.identity == identity
+                && p.value_hash == value_hash
+                && now.saturating_duration_since(p.pushed_at) < self.refresh_interval
+            {
+                continue;
+            }
+            let attestation =
+                CrdsAttestation::sign(&key, genesis_hash, identity, kind, timestamp(), &content);
+            match cluster_info.push_mldsa_crds_attestation(kind, &attestation.encode()) {
+                Ok(num_chunks) => {
+                    debug!("pushed ML-DSA attestation of own {kind:?} ({num_chunks} chunks)");
+                    self.attested.insert(
+                        kind,
+                        PublishedAttestation {
+                            identity,
+                            value_hash,
+                            pushed_at: now,
+                        },
+                    );
+                }
+                Err(e) => warn!("ML-DSA attestation of own {kind:?} not pushed: {e}"),
+            }
+        }
+    }
+
+    /// Gap 7: assemble, verify against the origin's anchored key and record
+    /// the attestation chunks held for (`origin`, `kind`).
+    fn apply_attestation(
+        &self,
+        cluster_info: &ClusterInfo,
+        genesis_hash: &[u8; 32],
+        origin: &Pubkey,
+        kind: CrdsKind,
+    ) {
+        let Some((level, public_key)) = self.anchored_key(origin) else {
+            return;
+        };
+        let chunks = cluster_info.get_mldsa_crds_attestation_chunks(origin, kind);
+        let Some(encoded) = x1_mldsa_identity::chunks::assemble(&chunks) else {
+            return;
+        };
+        let attestation = match CrdsAttestation::decode(&encoded) {
+            Ok(a) if a.origin == *origin && a.kind == kind => a,
+            Ok(_) => {
+                warn!(
+                    "ML-DSA attestation relayed by {} names another origin or kind",
+                    short_pubkey(origin)
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(
+                    "malformed ML-DSA attestation of {}: {e:?}",
+                    short_pubkey(origin)
+                );
+                return;
+            }
+        };
+        match attestation.verify_signature(genesis_hash, level, &public_key) {
+            Ok(()) => {
+                if cluster_info.record_mldsa_crds_attestation(
+                    *origin,
+                    kind,
+                    attestation.wallclock,
+                    attestation.value_hash,
+                ) {
+                    debug!(
+                        "verified ML-DSA attestation of {kind:?} of {}",
+                        short_pubkey(origin)
+                    );
+                }
+            }
+            Err(e) => warn!(
+                "ML-DSA attestation of {kind:?} of {} refused: {e:?}",
+                short_pubkey(origin)
+            ),
+        }
+    }
+
     fn ingest(&mut self, cluster_info: &ClusterInfo) {
         for origin in cluster_info.get_mldsa_identity_binding_origins(&mut self.cursor) {
             let chunks = cluster_info.get_mldsa_identity_binding_chunks(&origin);
@@ -342,6 +532,18 @@ impl MlDsaIdentityService {
                         .feature_set
                         .is_active(&feature_set::enable_mldsa_identity_binding::id());
                     state.run_once(&cluster_info, active, Instant::now());
+                    // Gap 7: CRDS attestations need the binding gate too
+                    // (the anchored key comes from the binding).
+                    let attestation_active = active
+                        && root_bank
+                            .feature_set
+                            .is_active(&feature_set::enable_mldsa_crds_attestation::id());
+                    state.run_attestations(
+                        &cluster_info,
+                        attestation_active,
+                        &root_bank.genesis_hash().to_bytes(),
+                        Instant::now(),
+                    );
                     if root_bank.slot() != anchors_slot {
                         anchors_slot = root_bank.slot();
                         let anchors = if root_bank
@@ -666,5 +868,146 @@ mod tests {
                 .commitment,
             own.commitment()
         );
+    }
+
+    /// X1 gap 7: node A signs its ContactInfo with its anchored key; node B
+    /// (A's binding and anchor known) verifies the attestation chunks it
+    /// receives and hands the attested content to gossip. Attestations by
+    /// another ML-DSA key, or from another cluster, are not recorded.
+    #[test]
+    fn crds_attestations_end_to_end() {
+        use solana_gossip::{crds_value::CrdsValueLabel, mldsa_crds_attestation::attested_content};
+        let genesis = [7u8; 32];
+        let a = Arc::new(Keypair::new());
+        let ci_a = new_cluster_info(a.clone());
+        let key_a = key(Level::MlDsa44, 1);
+        let vote = Pubkey::new_unique();
+        let anchors = HashMap::from([(
+            a.pubkey(),
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: key_a.level().as_u8(),
+                commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                    &key_a,
+                    &a.pubkey(),
+                    &vote,
+                ),
+            }],
+        )]);
+        let t0 = Instant::now();
+        let mut state_a = State::new(
+            vec![key_a.clone()],
+            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+        );
+        state_a.run_once(&ci_a, true, t0);
+        state_a.update_anchors(&ci_a, anchors.clone());
+        // Gate off: nothing.
+        state_a.run_attestations(&ci_a, false, &genesis, t0);
+        ci_a.flush_push_queue();
+        assert!(
+            ci_a.get_mldsa_crds_attestation_chunks(&a.pubkey(), CrdsKind::ContactInfo)
+                .is_empty()
+        );
+        state_a.run_attestations(&ci_a, true, &genesis, t0);
+        ci_a.flush_push_queue();
+        // 2,495 bytes at ML-DSA-44: 3 chunks; no SnapshotHashes yet.
+        assert_eq!(
+            ci_a.get_mldsa_crds_attestation_chunks(&a.pubkey(), CrdsKind::ContactInfo)
+                .len(),
+            3
+        );
+        assert!(
+            ci_a.get_mldsa_crds_attestation_chunks(&a.pubkey(), CrdsKind::SnapshotHashes)
+                .is_empty()
+        );
+        // Unchanged content within the refresh interval: not signed again.
+        let pushed_at = state_a.attested[&CrdsKind::ContactInfo].pushed_at;
+        state_a.run_attestations(&ci_a, true, &genesis, t0 + Duration::from_secs(5));
+        assert_eq!(
+            state_a.attested[&CrdsKind::ContactInfo].pushed_at,
+            pushed_at
+        );
+
+        // A's values as B receives them.
+        let a_values = |labels: Vec<CrdsValueLabel>| -> Vec<CrdsValue> {
+            let crds = ci_a.gossip.crds.read();
+            labels
+                .iter()
+                .filter_map(|label| crds.get::<&CrdsValue>(label).cloned())
+                .collect()
+        };
+        let binding = a_values(
+            (0..8)
+                .map(|i| CrdsValueLabel::MlDsaIdentityBindingChunk(i, a.pubkey()))
+                .collect(),
+        );
+        let attestation = a_values(
+            (0..3)
+                .map(|i| CrdsValueLabel::MlDsaCrdsAttestationChunk(1, i, a.pubkey()))
+                .collect(),
+        );
+        assert_eq!(attestation.len(), 3);
+        let own_content = ci_a
+            .own_mldsa_attested_content(CrdsKind::ContactInfo)
+            .unwrap();
+
+        let receive = |genesis: &[u8; 32], attestation: Vec<CrdsValue>| {
+            let b = new_cluster_info(Arc::new(Keypair::new()));
+            let mut state_b = State::new(vec![], Arc::new(RwLock::new(MlDsaIdentityCache::new())));
+            insert(&b, binding.clone());
+            // The attestation arrives before the binding is processed: it
+            // is checked once A becomes an attested origin.
+            insert(&b, attestation);
+            state_b.run_attestations(&b, true, genesis, t0);
+            assert_eq!(
+                b.mldsa_crds_attestation(&a.pubkey(), CrdsKind::ContactInfo),
+                None
+            );
+            state_b.run_once(&b, true, t0);
+            state_b.update_anchors(&b, anchors.clone());
+            state_b.run_attestations(&b, true, genesis, t0);
+            assert!(state_b.attested_origins.contains(&a.pubkey()));
+            b.mldsa_crds_attestation(&a.pubkey(), CrdsKind::ContactInfo)
+        };
+        let (_, hash) = receive(&genesis, attestation.clone()).unwrap();
+        assert_eq!(hash, crds_value_hash(CrdsKind::ContactInfo, &own_content));
+        // The content of a forged ContactInfo does not match it.
+        let mut forged = ci_a.my_contact_info();
+        forged.set_shred_version(forged.shred_version().wrapping_add(1));
+        let (_, forged_content) = attested_content(&forged.into()).unwrap();
+        assert_ne!(
+            hash,
+            crds_value_hash(CrdsKind::ContactInfo, &forged_content)
+        );
+        // Another cluster's attestation: not recorded.
+        assert_eq!(receive(&[8; 32], attestation), None);
+        // An attestation signed by another ML-DSA key, relayed under A's
+        // (forgeable) Ed25519 gossip signature: not recorded.
+        let other = key(Level::MlDsa44, 9);
+        let fake = CrdsAttestation::sign(
+            &other,
+            &genesis,
+            a.pubkey(),
+            CrdsKind::ContactInfo,
+            timestamp(),
+            &forged_content,
+        );
+        let fake_values: Vec<CrdsValue> = chunks::split(&fake.encode(), timestamp())
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                CrdsValue::new(
+                    CrdsData::MlDsaCrdsAttestationChunk(
+                        solana_gossip::crds_data::MlDsaCrdsAttestationChunk::from_chunk(
+                            a.pubkey(),
+                            CrdsKind::ContactInfo,
+                            c,
+                        ),
+                    ),
+                    &a,
+                )
+            })
+            .collect();
+        assert_eq!(receive(&genesis, fake_values), None);
     }
 }

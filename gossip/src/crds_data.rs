@@ -114,6 +114,11 @@ pub enum CrdsData {
     /// Produced, accepted and forwarded only while
     /// `enable_mldsa_identity_binding` is active (see `ClusterInfo`).
     MlDsaIdentityBindingChunk(MlDsaIdentityBindingChunk),
+    /// X1 gap 7: one chunk of an ML-DSA attestation of the origin's
+    /// ContactInfo or SnapshotHashes (`x1_mldsa_pq::attestation`). Produced,
+    /// accepted and forwarded only while `enable_mldsa_crds_attestation` is
+    /// active (see `ClusterInfo`).
+    MlDsaCrdsAttestationChunk(MlDsaCrdsAttestationChunk),
 }
 
 impl Sanitize for CrdsData {
@@ -149,6 +154,7 @@ impl Sanitize for CrdsData {
             CrdsData::RestartLastVotedForkSlots(slots) => slots.sanitize(),
             CrdsData::RestartHeaviestFork(fork) => fork.sanitize(),
             CrdsData::MlDsaIdentityBindingChunk(chunk) => chunk.sanitize(),
+            CrdsData::MlDsaCrdsAttestationChunk(chunk) => chunk.sanitize(),
             // Deprecated
             CrdsData::AccountsHashes(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -200,6 +206,7 @@ impl CrdsData {
             CrdsData::RestartLastVotedForkSlots(slots) => slots.wallclock,
             CrdsData::RestartHeaviestFork(fork) => fork.wallclock,
             CrdsData::MlDsaIdentityBindingChunk(chunk) => chunk.wallclock,
+            CrdsData::MlDsaCrdsAttestationChunk(chunk) => chunk.wallclock,
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::AccountsHashes(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -221,6 +228,7 @@ impl CrdsData {
             CrdsData::RestartLastVotedForkSlots(slots) => slots.from,
             CrdsData::RestartHeaviestFork(fork) => fork.from,
             CrdsData::MlDsaIdentityBindingChunk(chunk) => chunk.from,
+            CrdsData::MlDsaCrdsAttestationChunk(chunk) => chunk.from,
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::AccountsHashes(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -251,6 +259,7 @@ impl CrdsData {
             Self::RestartLastVotedForkSlots(_) => true,
             Self::RestartHeaviestFork(_) => true,
             Self::MlDsaIdentityBindingChunk(_) => false,
+            Self::MlDsaCrdsAttestationChunk(_) => false,
         }
     }
 }
@@ -314,6 +323,72 @@ impl MlDsaIdentityBindingChunk {
     pub fn to_chunk(&self) -> x1_mldsa_identity::chunks::BindingChunk {
         x1_mldsa_identity::chunks::BindingChunk {
             binding_hash: self.binding_hash.to_bytes(),
+            index: self.index,
+            num_chunks: self.num_chunks,
+            wallclock: self.wallclock,
+            bytes: self.bytes.clone(),
+        }
+    }
+}
+
+/// X1 gap 7: one chunk of an encoded ML-DSA CRDS attestation
+/// (`x1_mldsa_pq::attestation::CrdsAttestation`, split by
+/// `x1_mldsa_identity::chunks`) of `from`'s value of `kind`
+/// (`x1_mldsa_pq::attestation::CrdsKind`: 1 ContactInfo, 2 SnapshotHashes).
+/// Signed by `from` like every gossip value; the attestation inside is
+/// signed by `from`'s anchored ML-DSA identity key. One byte larger than a
+/// binding chunk: 1,151 bytes with a full chunk, within a gossip packet.
+///
+/// Not sampled by the `CrdsData` stable-ABI sampler (as the binding chunk).
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct MlDsaCrdsAttestationChunk {
+    pub from: Pubkey,
+    pub wallclock: u64,
+    pub kind: u8,
+    /// SHA-256 of the whole encoded attestation.
+    pub attestation_hash: Hash,
+    pub index: u8,
+    pub num_chunks: u8,
+    pub bytes: Vec<u8>,
+}
+
+impl Sanitize for MlDsaCrdsAttestationChunk {
+    fn sanitize(&self) -> Result<(), SanitizeError> {
+        sanitize_wallclock(self.wallclock)?;
+        if x1_mldsa_pq::attestation::CrdsKind::from_tag(self.kind).is_none()
+            || !x1_mldsa_identity::chunks::is_well_formed(
+                self.index,
+                self.num_chunks,
+                self.bytes.len(),
+            )
+        {
+            return Err(SanitizeError::InvalidValue);
+        }
+        self.from.sanitize()
+    }
+}
+
+impl MlDsaCrdsAttestationChunk {
+    pub fn from_chunk(
+        from: Pubkey,
+        kind: x1_mldsa_pq::attestation::CrdsKind,
+        chunk: x1_mldsa_identity::chunks::BindingChunk,
+    ) -> Self {
+        Self {
+            from,
+            wallclock: chunk.wallclock,
+            kind: kind as u8,
+            attestation_hash: Hash::new_from_array(chunk.binding_hash),
+            index: chunk.index,
+            num_chunks: chunk.num_chunks,
+            bytes: chunk.bytes,
+        }
+    }
+
+    pub fn to_chunk(&self) -> x1_mldsa_identity::chunks::BindingChunk {
+        x1_mldsa_identity::chunks::BindingChunk {
+            binding_hash: self.attestation_hash.to_bytes(),
             index: self.index,
             num_chunks: self.num_chunks,
             wallclock: self.wallclock,
