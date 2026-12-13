@@ -1817,6 +1817,7 @@ pub mod require_mldsa_identity_anchor {
     //!   (off-curve, signing at transaction level, i.e. authenticated by the
     //!   ML-DSA account-auth precompile), so an Ed25519 forger cannot anchor
     //!   its own key first on an unanchored account.
+    //!
     //! Activate only once every leader of the schedule is anchored (see the
     //! activation plan in `docs/x1-pq/README.md`): an unanchored leader's slots
     //! are dead afterwards. Left off by `FeatureSet::all_enabled` and dev
