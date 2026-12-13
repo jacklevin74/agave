@@ -507,6 +507,7 @@ impl Tvu {
                 tvu_config.shred_version,
                 outstanding_repair_requests,
                 tvu_config.repair_xdp_sender,
+                leader_schedule_cache.clone(),
             )
         };
 

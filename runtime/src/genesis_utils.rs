@@ -919,8 +919,9 @@ mod tests {
         use agave_feature_set::{
             X1_OPT_IN_FEATURES, disable_classical_signature_verifiers, enable_mldsa_account_rekey,
             enable_mldsa_anchor_authority, enable_mldsa_finality_checkpoints,
-            enforce_mldsa_identity_binding, require_mldsa_identity_anchor,
-            require_mldsa_rekey_signature, require_mldsa_stake_authority,
+            enable_mldsa_shred_equivocation_proofs, enforce_mldsa_identity_binding,
+            require_mldsa_identity_anchor, require_mldsa_rekey_signature,
+            require_mldsa_stake_authority,
         };
         assert_eq!(
             X1_OPT_IN_FEATURES,
@@ -932,6 +933,7 @@ mod tests {
                 enable_mldsa_finality_checkpoints::id(),
                 enable_mldsa_account_rekey::id(),
                 require_mldsa_rekey_signature::id(),
+                enable_mldsa_shred_equivocation_proofs::id(),
             ]
         );
         let all = FeatureSet::all_enabled();

@@ -1814,9 +1814,40 @@ fn check_mldsa_slot_signature(
         })?;
     // The record passed (it decodes): its signer, for the gossip binding
     // check of the replay stage.
-    Ok(slot_signature
-        .and_then(|payload| SlotSignatureRecord::decode(payload).ok())
-        .map(|record| (record.level, record.public_key)))
+    let record = slot_signature.and_then(|payload| SlotSignatureRecord::decode(payload).ok());
+    // X1 gap 6: record the verified signature of an anchored leader; a
+    // second version of the slot signed over another root completes an
+    // ML-DSA equivocation proof (`mldsa_shred_guard`).
+    if let (Some(record), Some(root), false) = (&record, root, anchors.is_empty())
+        && crate::mldsa_shred_guard::is_active(bank)
+    {
+        let signature = x1_mldsa_identity::SlotRootSignature {
+            kind,
+            slot,
+            leader,
+            merkle_root: root.to_bytes(),
+            level: record.level,
+            signature: record.signature.clone(),
+        };
+        let anchored = x1_mldsa_pq::slot_equivocation::AnchoredLeaderKey {
+            vote_account: record.vote_account,
+            level: record.level,
+            commitment: record.commitment(&leader),
+            public_key: record.public_key.clone(),
+        };
+        if blockstore
+            .mldsa_shred_guard()
+            .observe(signature, anchored)
+            .is_some()
+        {
+            datapoint_warn!(
+                "x1_mldsa_equivocation_proof",
+                ("slot", slot, i64),
+                ("leader", leader.to_string(), String)
+            );
+        }
+    }
+    Ok(record.map(|record| (record.level, record.public_key)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3231,6 +3262,22 @@ pub mod tests {
         anchored: bool,
         end: X1SlotEnd,
     ) -> (Vec<Slot>, bool, usize, u64) {
+        let (frozen, dead, rpc_entries, ticks_per_slot, _) =
+            x1_replay_slot_signature_with(gate, anchored, end, false);
+        (frozen, dead, rpc_entries, ticks_per_slot)
+    }
+
+    /// [`x1_replay_slot_signature`], optionally with
+    /// `enable_mldsa_shred_equivocation_proofs` (gap 6); also returns
+    /// whether a second slot signature by the anchored key over another root
+    /// completes an equivocation proof in the blockstore's ML-DSA shred
+    /// guard, i.e. whether replay recorded the verified signature.
+    fn x1_replay_slot_signature_with(
+        gate: bool,
+        anchored: bool,
+        end: X1SlotEnd,
+        equivocation_gate: bool,
+    ) -> (Vec<Slot>, bool, usize, u64, bool) {
         use {
             crate::shred::mldsa_slot_root::SlotSignatureRecord,
             solana_account::ReadableAccount,
@@ -3252,6 +3299,12 @@ pub mod tests {
             genesis_utils::deactivate_features(
                 &mut genesis_config,
                 &vec![agave_feature_set::enable_mldsa_slot_signatures::id()],
+            );
+        }
+        if equivocation_gate {
+            genesis_utils::activate_feature(
+                &mut genesis_config,
+                agave_feature_set::enable_mldsa_shred_equivocation_proofs::id(),
             );
         }
         let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[5; 32]).unwrap();
@@ -3425,12 +3478,53 @@ pub mod tests {
         };
         let (bank_forks, ..) = test_process_blockstore(&genesis_config, &blockstore, &opts);
         let frozen = frozen_bank_slots(&bank_forks.read().unwrap());
+        // Gap 6: a second version of the slot signed by the anchored key.
+        let proof = blockstore
+            .mldsa_shred_guard()
+            .observe(
+                x1_mldsa_identity::SlotRootSignature::sign(
+                    &key,
+                    x1_mldsa_identity::SlotRootKind::LastEntryFecSet,
+                    leader.pubkey(),
+                    slot,
+                    [0xEE; 32],
+                ),
+                x1_mldsa_pq::slot_equivocation::AnchoredLeaderKey {
+                    vote_account: vote_pubkey,
+                    level: key.level(),
+                    commitment: commitment(87, key.public_key(), &leader.pubkey(), &vote_pubkey),
+                    public_key: key.public_key().to_vec(),
+                },
+            )
+            .is_some();
+        assert_eq!(proof, blockstore.mldsa_shred_guard().has_proof(slot));
         (
             frozen,
             blockstore.is_dead(slot),
             rpc_entries,
             ticks_per_slot,
+            proof,
         )
+    }
+
+    /// X1 gap 6: with `enable_mldsa_shred_equivocation_proofs`, replay
+    /// records the anchored leader's verified slot signature in the
+    /// blockstore's ML-DSA shred guard, so another version signed over a
+    /// different root completes an equivocation proof; without the gate, or
+    /// for an unanchored leader, nothing is recorded.
+    #[test_case(true, true, true; "gate_anchored")]
+    #[test_case(false, true, false; "gate_off")]
+    #[test_case(true, false, false; "unanchored")]
+    fn test_x1_replay_records_slot_signatures_for_equivocation_proofs(
+        equivocation_gate: bool,
+        anchored: bool,
+        recorded: bool,
+    ) {
+        let (frozen, dead, _, _, proof) =
+            x1_replay_slot_signature_with(true, anchored, X1SlotEnd::Signed, equivocation_gate);
+        assert_eq!(frozen, vec![0, 1]);
+        assert!(!dead);
+        assert_eq!(proof, recorded);
     }
 
     #[test_case(true, true, X1SlotEnd::Signed, true; "on_anchored_signed")]

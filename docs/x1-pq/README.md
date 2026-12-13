@@ -20,7 +20,7 @@ Status key:
 | 3 | BLS key derived from the Ed25519 voter signature | implemented (`--authorized-voter-bls-keypair`; no gate, local) | — | [03](03-bls-key-derivation.md) | `votor/src/voting_utils.rs` |
 | 4 | Optional anchoring, anchor-first lockout | implemented (opt-in gate) | `require_mldsa_identity_anchor` | [04](04-mandatory-anchoring.md) | `ledger` replay rule, vote program `OP_SET` |
 | 5 | User transactions / fee payers on Ed25519 | implemented: re-key program (register / replace commitments), re-key auth entries verified by sigverify, sunset check in the bank (no fee on refusal); opt-in | `enable_mldsa_account_rekey`, `require_mldsa_rekey_signature` | [05](05-user-transactions.md) | `programs/mldsa-rekey`, `x1_mldsa_account`, `Bank::check_rekeyed_signers` |
-| 6 | Shreds: Ed25519 at ingest, ML-DSA at replay | design + prototyped ML-DSA equivocation proofs and duplicate rule | `enable_mldsa_shred_equivocation_proofs` | [06](06-shreds.md) | `x1_mldsa_pq::slot_equivocation` |
+| 6 | Shreds: Ed25519 at ingest, ML-DSA at replay | step 1 implemented: no insert-time dead mark for an anchored leader's slot without an ML-DSA equivocation proof; replay builds proofs from verified slot signatures; opt-in. Step 2 (ML-DSA at ingest, retransmit filter) design only | `enable_mldsa_shred_equivocation_proofs` | [06](06-shreds.md) | `ledger/src/mldsa_shred_guard.rs`, `x1_mldsa_pq::slot_equivocation` |
 | 7 | Gossip CRDS | design + prototyped CRDS attestations | `enable_mldsa_crds_attestation` | [07](07-gossip-crds.md) | `x1_mldsa_pq::attestation` |
 | 8 | QUIC/TLS identities | design + prototyped TLS-exporter peer attestation | `enable_mldsa_peer_attestation` | [08](08-quic-tls.md) | `x1_mldsa_pq::attestation` |
 | 9 | Repair / ping-pong | design + prototyped hash-chain repair sessions | `enable_mldsa_repair_sessions` | [09](09-repair.md) | `x1_mldsa_pq::repair_session` |
@@ -39,7 +39,7 @@ The new gates. Keypairs are held off-repo by the X1 dev team.
 | `require_mldsa_identity_anchor` | `Hot6kgo7tgx7eKVo9XCpoddXvebBgb4mcJx99bQgRuai` | **opt-in** (restrictive) |
 | `enable_mldsa_account_rekey` | `DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9` | **opt-in** (adds the re-key builtin) |
 | `require_mldsa_rekey_signature` | `BjWf6tnYETv5X6ohbpVLFuTtL51VnntniWTZkEiXVX7X` | **opt-in** (restrictive: re-key sunset) |
-| `enable_mldsa_shred_equivocation_proofs` | `ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4` | declared (prototype) |
+| `enable_mldsa_shred_equivocation_proofs` | `ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4` | **opt-in** (changes when slots are marked dead) |
 | `enable_mldsa_crds_attestation` | `4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt` | declared (prototype) |
 | `enable_mldsa_peer_attestation` | `8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE` | declared (prototype) |
 | `enable_mldsa_repair_sessions` | `9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr` | declared (prototype) |

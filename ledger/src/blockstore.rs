@@ -437,6 +437,9 @@ pub struct Blockstore {
     /// in small insertion batches.
     update_parent_shred_parent_cache: Mutex<UpdateParentShredParentCache>,
     certificate_forwarder: OnceLock<CertificateForwarder>,
+    /// X1 gap 6: insert-time dead marking for anchored leaders
+    /// (`enable_mldsa_shred_equivocation_proofs`).
+    mldsa_shred_guard: crate::mldsa_shred_guard::MlDsaShredGuard,
     pub lowest_cleanup_slot: RwLock<Slot>,
     // A sender that feeds into the BlockstoreCleanupService request channel
     // to enable manual Blockstore purge requests to be issued
@@ -832,6 +835,7 @@ impl Blockstore {
                 UPDATE_PARENT_SHRED_PARENT_CACHE_CAPACITY,
             )),
             certificate_forwarder: OnceLock::new(),
+            mldsa_shred_guard: crate::mldsa_shred_guard::MlDsaShredGuard::default(),
             insert_shreds_lock: Mutex::<()>::default(),
             switch_block_lock: SwitchBlockLock(FairMutex::new(())),
             max_root,
@@ -1657,13 +1661,17 @@ impl Blockstore {
     }
 
     /// If the original block is not full, mark the slot as dead
+    ///
+    /// X1 gap 6: not for an anchored leader's slot under
+    /// `enable_mldsa_shred_equivocation_proofs` ([`Self::mldsa_shred_guard`]).
     fn mark_slot_dead_if_not_full(
         &self,
         slot: Slot,
         location: BlockLocation,
         shred_insertion_tracker: &mut ShredInsertionTracker,
     ) {
-        if !matches!(location, BlockLocation::Original) {
+        if !matches!(location, BlockLocation::Original) || self.mldsa_shred_guard.keeps_alive(slot)
+        {
             return;
         }
         let mark_slot_dead = shred_insertion_tracker
@@ -1698,6 +1706,10 @@ impl Blockstore {
         slot: Slot,
         shred_insertion_tracker: &mut ShredInsertionTracker,
     ) {
+        // X1 gap 6: see `mark_slot_dead_if_not_full`.
+        if self.mldsa_shred_guard.keeps_alive(slot) {
+            return;
+        }
         let location = BlockLocation::Original;
         let was_full = match shred_insertion_tracker
             .slot_meta_working_set
@@ -5686,9 +5698,23 @@ impl Blockstore {
         self.dead_slots_cf.put(slot, &true)
     }
 
+    /// X1 gap 6: the ML-DSA shred guard (`crate::mldsa_shred_guard`). The
+    /// window service moves it with the root; replay feeds it verified slot
+    /// signatures.
+    pub fn mldsa_shred_guard(&self) -> &crate::mldsa_shred_guard::MlDsaShredGuard {
+        &self.mldsa_shred_guard
+    }
+
     /// Marks a duplicate slot dead unless it is full, for external use.
+    ///
+    /// X1 gap 6: not for an anchored leader's slot under
+    /// `enable_mldsa_shred_equivocation_proofs` unless an ML-DSA
+    /// equivocation proof is held ([`Self::mldsa_shred_guard`]).
     pub fn set_dead_slot_if_duplicate_and_not_full(&self, slot: Slot) -> Result<()> {
         let _lock = self.insert_shreds_lock.lock().unwrap();
+        if self.mldsa_shred_guard.keeps_alive(slot) {
+            return Ok(());
+        }
         if self.has_duplicate_shreds_in_slot(slot)
             && !self.meta(slot)?.is_some_and(|meta| meta.is_full())
         {

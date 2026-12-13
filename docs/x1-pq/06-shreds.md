@@ -1,8 +1,8 @@
 # Gap 6: shreds are Ed25519 at ingest; ML-DSA only at replay
 
-Status: **design**, plus a **prototype** of ML-DSA leader-equivocation proofs and of the duplicate-shred rule that
-uses them (`x1_mldsa_pq::slot_equivocation`, tests).
-Gate: `enable_mldsa_shred_equivocation_proofs` (`ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4`). Declared, not read.
+Status: **step 1 implemented** (§6). An Ed25519-only conflict no longer kills an anchored leader's slot at shred
+insertion; ML-DSA equivocation proofs come from replay. Step 2 (ML-DSA at ingest) is design only.
+Gate: `enable_mldsa_shred_equivocation_proofs` (`ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4`), opt-in.
 
 ## 1. What is open
 
@@ -47,14 +47,14 @@ root). It is still costly: the node retransmits and executes it, and the honest 
 
 ## 4. Plan
 
-**Step 1 (prototype here, gate `enable_mldsa_shred_equivocation_proofs`):**
+**Step 1 (implemented, gate `enable_mldsa_shred_equivocation_proofs`; see §6):**
 
 * `MlDsaEquivocationProof`: two `SlotRootSignature`s by the leader for one slot over different signed payloads, both
   valid under a key that opens the leader's on-chain anchor. An honest leader signs one root per slot, and nobody else
   can sign, so this is PQ-sound evidence (9.4 KB at ML-DSA-87; gossiped in chunks or served over repair).
 * `duplicate_decision(gate, leader_anchored, mldsa_proof)`: for an anchored leader an Ed25519-only conflict no longer
   marks the slot dead (`KeepAsSuspect`). Only an ML-DSA proof does. Unanchored leaders keep the upstream rule.
-* **Wiring (next PR):**
+* **Wiring (as planned; §6 has what landed):**
   * `window_service.rs:123-128` calls `duplicate_decision` with `leader_identity_anchors(parent bank)`;
   * blockstore keeps the conflicting shred as a suspect (the existing duplicate column) instead of marking the slot
     dead;
@@ -71,3 +71,54 @@ them. This needs a wire-format change (a new shred variant or a payload type in 
 * `enable_mldsa_shred_equivocation_proofs`: step 1 (equivocation rule). Requires gap 4 (`require_mldsa_identity_anchor`)
   so every leader is anchored.
 * A later gate for step 2 (checkpointed per-FEC-set signatures).
+
+## 6. Implementation (phase 2, step 1)
+
+`solana_ledger::mldsa_shred_guard::MlDsaShredGuard`, one per blockstore (`Blockstore::mldsa_shred_guard`), in memory.
+
+* **Root.** The window service's insert thread moves it to the root bank once per batch (`set_root`):
+  * it reads the gate and the node identities with an active identity anchor (earliest anchored vote account, as
+    replay picks it);
+  * it prunes evidence below the root.
+* **Insertion.** `keeps_alive(slot)` is true under the gate for a slot past the root whose leader (`LeaderScheduleCache`,
+  root bank) is anchored, while no ML-DSA proof is held for the slot. Then none of these marks the slot dead:
+  * `Blockstore::mark_slot_dead_if_not_full` (invalid or conflicting data / coding shred, bad erasure config);
+  * `mark_slot_dead_if_not_full_before_batch` (failed recovery checks);
+  * `set_dead_slot_if_duplicate_and_not_full` (the window service's duplicate check).
+
+  Unchanged:
+  * the duplicate proof is still stored (and pushed to gossip where upstream does);
+  * the first shreds stay;
+  * replay's own `set_dead_slot` on a failed block;
+  * block-id repair;
+  * the parent-marker rule (`mark_invalid_parent_info_dead`, kept for determinism).
+* **Proofs.** `check_mldsa_slot_signature` (replay) passes every verified slot signature of an anchored leader to
+  `observe`.
+  * A second signature over another root of the same slot completes an `MlDsaEquivocationProof`. The proof is
+    re-verified against the anchored key and stored; a `x1_mldsa_equivocation_proof` datapoint is emitted.
+  * From then on `keeps_alive` is false for the slot (the upstream rule applies).
+  * A signature by another key never completes a proof. A forger cannot frame the leader.
+* **Ingest / retransmit.** Ingest stays Ed25519 (option D). A shred carries no ML-DSA signature, and the slot
+  signature covers the root of the whole block, known only at its end. So there is no per-shred ML-DSA check at ingest,
+  and nothing to stop retransmitting in this step. Dropping unverified shreds before retransmit is step 2
+  (checkpointed per-FEC-set signatures). It needs a shred wire-format change and its own gate.
+
+**Not done.**
+* Proofs are not transported. Gossip would need about 9.4 KB at ML-DSA-87, more than a CRDS value, so chunking is
+  needed; repair does not serve them either. A node builds a proof only from versions it replays itself (for example
+  after block-id repair of the certified version).
+* No slashing submission.
+
+**Liveness trade-off.** A leader that really equivocates with Ed25519-signed shreds no longer gets its slot marked dead
+at insertion. Votor's timeouts skip the slot instead, or the certified version is repaired by block id. That is slower
+than upstream's immediate dead mark, but a forger can no longer kill any slot with one shred.
+
+**Tests.**
+* `solana-ledger`, `mldsa_shred_guard::tests`:
+  * only anchored leaders, only under the gate, only past the root;
+  * proof lifecycle (same root, a forger's key, a second root, pruning);
+  * insertion of a conflicting shred: proof stored, slot alive under the gate, dead without it, dead once an ML-DSA
+    proof is held.
+* `blockstore_processor::tests::test_x1_replay_records_slot_signatures_for_equivocation_proofs`: replay records the
+  verified signature (gate on, anchored), and nothing without the gate or for an unanchored leader.
+* `solana-core` `window_service` tests pass unchanged.

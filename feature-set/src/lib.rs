@@ -255,6 +255,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_finality_checkpoints::ID,
     enable_mldsa_account_rekey::ID,
     require_mldsa_rekey_signature::ID,
+    enable_mldsa_shred_equivocation_proofs::ID,
 ];
 
 impl Default for FeatureSet {
@@ -1859,13 +1860,16 @@ pub mod enable_mldsa_account_rekey {
 }
 
 pub mod enable_mldsa_shred_equivocation_proofs {
-    //! X1 (gap 6 of `docs/x1-pq`, prototype): for an anchored leader, two
-    //! conflicting shreds that carry only Ed25519 signatures no longer mark the
-    //! slot dead (an Ed25519 forger could kill any slot with one shred); only an
-    //! ML-DSA equivocation proof (two slot signatures by the anchored key over
-    //! different roots of the slot) does. Prototyped in
-    //! `x1_mldsa_pq::slot_equivocation`. Declared only: nothing reads this gate
-    //! yet. See `docs/x1-pq/06-shreds.md`.
+    //! X1 (gap 6 of `docs/x1-pq`, opt-in): for an anchored leader, an invalid
+    //! or conflicting shred (which carries only an Ed25519 signature) no
+    //! longer marks the slot dead at shred insertion (an Ed25519 forger could
+    //! kill any slot with one shred); replay's ML-DSA slot signature check
+    //! decides, and an ML-DSA equivocation proof (two slot signatures by the
+    //! anchored key over different roots of the slot) restores the upstream
+    //! rule for the slot. Read on the root bank by the window service
+    //! (`solana_ledger::mldsa_shred_guard`). Needs
+    //! `enable_mldsa_slot_signatures`; meant with
+    //! `require_mldsa_identity_anchor`. See `docs/x1-pq/06-shreds.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4");
@@ -3227,7 +3231,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_shred_equivocation_proofs::id(),
-            "X1 (prototype): only ML-DSA equivocation proofs mark an anchored leader's slot dead",
+            "X1: only ML-DSA equivocation proofs mark an anchored leader's slot dead",
         ),
         (
             enable_mldsa_crds_attestation::id(),
