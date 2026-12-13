@@ -9,6 +9,15 @@
 //! verifies. A forged fragment can therefore only make an object fail to
 //! assemble (the same as dropping a packet), never change it.
 //!
+//! **Per-source bound (wiring requirement).** A [`Reassembler`] evicts its
+//! oldest incomplete object when full, so one shared reassembler lets any
+//! sender flood it with first fragments and evict everybody's partial
+//! objects. A receiver keeps one reassembler per source: per staked identity
+//! (the sender of a gossip value or a QUIC/UDP peer known by its contact
+//! info), and one capped pool, keyed by IP address with a global cap on
+//! addresses, for unstaked senders. A source can then only evict its own
+//! partial objects. The prototype leaves this bookkeeping to the caller.
+//!
 //! ```text
 //! magic "XF" || version (1) || message id (16) || index (u8) || count (u8)
 //! || total length (u32 LE) || payload

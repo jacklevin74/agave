@@ -10,7 +10,7 @@
 //! * [`CrdsAttestation`] (gap 7, `enable_mldsa_crds_attestation`): the origin
 //!   signs `(origin, kind, wallclock, SHA-256 of the value's data)`. It
 //!   travels as its own chunked gossip value (like the identity binding,
-//!   2,575 bytes at ML-DSA-44 → 3 chunks), keyed by (origin, kind), and is
+//!   2,495 bytes at ML-DSA-44 → 3 chunks), keyed by (origin, kind), and is
 //!   refreshed with the value. Consumers: ContactInfo (turbine, repair, TPU
 //!   forwards, the Votor peer list) and SnapshotHashes (bootstrap).
 //! * [`PeerAttestation`] (gap 8, `enable_mldsa_peer_attestation`): after the
@@ -22,7 +22,10 @@
 //!   sessions with two exporters, cannot forward one.
 //!
 //! Both verify against a [`Committee`] (anchored keys only) or, for
-//! unstaked peers, against an explicitly supplied key.
+//! unstaked peers, against an explicitly supplied key. Both sign the
+//! cluster's genesis hash in front of their message, so an attestation from
+//! one cluster (a testnet sharing keys with mainnet) never verifies on
+//! another. The genesis hash is not on the wire: each side supplies its own.
 
 use {
     crate::committee::Committee,
@@ -84,8 +87,14 @@ pub struct CrdsAttestation {
     pub signature: Vec<u8>,
 }
 
+/// `genesis hash || body`: the bytes an attestation signs.
+fn with_genesis(genesis_hash: &[u8; 32], body: &[u8]) -> Vec<u8> {
+    [genesis_hash.as_slice(), body].concat()
+}
+
 impl CrdsAttestation {
-    fn message(origin: &Pubkey, kind: CrdsKind, wallclock: u64, value_hash: &[u8; 32]) -> [u8; 74] {
+    /// The 74-byte body (also the head of the encoding).
+    fn body(origin: &Pubkey, kind: CrdsKind, wallclock: u64, value_hash: &[u8; 32]) -> [u8; 74] {
         let mut out = [0u8; 74];
         out[0] = ATTESTATION_VERSION;
         out[1] = kind as u8;
@@ -97,6 +106,7 @@ impl CrdsAttestation {
 
     pub fn sign(
         key: &MlDsaIdentityKeypair,
+        genesis_hash: &[u8; 32],
         origin: Pubkey,
         kind: CrdsKind,
         wallclock: u64,
@@ -105,7 +115,10 @@ impl CrdsAttestation {
         let value_hash = crds_value_hash(kind, serialized_data);
         let signature = key
             .sign_protocol_message(
-                &Self::message(&origin, kind, wallclock, &value_hash),
+                &with_genesis(
+                    genesis_hash,
+                    &Self::body(&origin, kind, wallclock, &value_hash),
+                ),
                 PQ_CRDS_ATTESTATION_CONTEXT,
             )
             .expect("protocol context");
@@ -119,10 +132,11 @@ impl CrdsAttestation {
         }
     }
 
-    /// `message (74) || level || signature`: 2,495 bytes at ML-DSA-44.
+    /// `body (74) || level || signature`: 2,495 bytes at ML-DSA-44 (the
+    /// signed genesis hash is not sent).
     pub fn encode(&self) -> Vec<u8> {
         let mut out =
-            Self::message(&self.origin, self.kind, self.wallclock, &self.value_hash).to_vec();
+            Self::body(&self.origin, self.kind, self.wallclock, &self.value_hash).to_vec();
         out.push(self.level.as_u8());
         out.extend_from_slice(&self.signature);
         out
@@ -152,6 +166,7 @@ impl CrdsAttestation {
     /// `wallclock`, signed by `origin`'s anchored key in `committee`.
     pub fn verify(
         &self,
+        genesis_hash: &[u8; 32],
         origin: &Pubkey,
         kind: CrdsKind,
         wallclock: u64,
@@ -174,7 +189,10 @@ impl CrdsAttestation {
         verify_protocol_message(
             self.level,
             &member.public_key,
-            &Self::message(&self.origin, self.kind, self.wallclock, &self.value_hash),
+            &with_genesis(
+                genesis_hash,
+                &Self::body(&self.origin, self.kind, self.wallclock, &self.value_hash),
+            ),
             PQ_CRDS_ATTESTATION_CONTEXT,
             &self.signature,
         )
@@ -204,7 +222,7 @@ pub struct PeerAttestation {
 }
 
 impl PeerAttestation {
-    fn message(role: PeerRole, identity: &Pubkey, peer: &Pubkey, exporter: &[u8; 32]) -> [u8; 98] {
+    fn body(role: PeerRole, identity: &Pubkey, peer: &Pubkey, exporter: &[u8; 32]) -> [u8; 98] {
         let mut out = [0u8; 98];
         out[0] = ATTESTATION_VERSION;
         out[1] = role as u8;
@@ -218,6 +236,7 @@ impl PeerAttestation {
     /// [`PEER_EXPORTER_LABEL`], no context, 32 bytes) is `exporter`.
     pub fn sign(
         key: &MlDsaIdentityKeypair,
+        genesis_hash: &[u8; 32],
         role: PeerRole,
         identity: Pubkey,
         peer: Pubkey,
@@ -225,7 +244,7 @@ impl PeerAttestation {
     ) -> Self {
         let signature = key
             .sign_protocol_message(
-                &Self::message(role, &identity, &peer, exporter),
+                &with_genesis(genesis_hash, &Self::body(role, &identity, &peer, exporter)),
                 PQ_PEER_ATTESTATION_CONTEXT,
             )
             .expect("protocol context");
@@ -243,6 +262,7 @@ impl PeerAttestation {
     /// this side's exporter value of the same session.
     pub fn verify(
         &self,
+        genesis_hash: &[u8; 32],
         role: PeerRole,
         expected_identity: &Pubkey,
         me: &Pubkey,
@@ -261,7 +281,10 @@ impl PeerAttestation {
         verify_protocol_message(
             self.level,
             &member.public_key,
-            &Self::message(self.role, &self.identity, &self.peer, exporter),
+            &with_genesis(
+                genesis_hash,
+                &Self::body(self.role, &self.identity, &self.peer, exporter),
+            ),
             PQ_PEER_ATTESTATION_CONTEXT,
             &self.signature,
         )
@@ -277,12 +300,15 @@ mod tests {
         crate::{committee::tests::make_committee, fragment},
     };
 
+    const G: [u8; 32] = [0x6e; 32];
+
     #[test]
     fn crds_attestation_binds_value_kind_and_wallclock() {
         let (committee, keys) = make_committee(Level::MlDsa44, &[10, 10]);
         let (origin, key) = &keys[0];
         let contact_info = b"contact-info bytes: tvu 1.2.3.4:8001";
-        let att = CrdsAttestation::sign(key, *origin, CrdsKind::ContactInfo, 1_000, contact_info);
+        let att =
+            CrdsAttestation::sign(key, &G, *origin, CrdsKind::ContactInfo, 1_000, contact_info);
         let bytes = att.encode();
         assert_eq!(bytes.len(), 75 + 2_420);
         assert_eq!(CrdsAttestation::decode(&bytes).unwrap(), att);
@@ -295,6 +321,7 @@ mod tests {
         );
         assert_eq!(
             att.verify(
+                &G,
                 origin,
                 CrdsKind::ContactInfo,
                 1_000,
@@ -307,6 +334,7 @@ mod tests {
         // wallclock or another origin: all refused.
         assert_eq!(
             att.verify(
+                &G,
                 origin,
                 CrdsKind::ContactInfo,
                 1_000,
@@ -317,6 +345,7 @@ mod tests {
         );
         assert_eq!(
             att.verify(
+                &G,
                 origin,
                 CrdsKind::SnapshotHashes,
                 1_000,
@@ -326,11 +355,19 @@ mod tests {
             Err(AttestationError::Mismatch)
         );
         assert_eq!(
-            att.verify(origin, CrdsKind::ContactInfo, 999, contact_info, &committee),
+            att.verify(
+                &G,
+                origin,
+                CrdsKind::ContactInfo,
+                999,
+                contact_info,
+                &committee
+            ),
             Err(AttestationError::Mismatch)
         );
         assert_eq!(
             att.verify(
+                &G,
                 &keys[1].0,
                 CrdsKind::ContactInfo,
                 1_000,
@@ -342,6 +379,7 @@ mod tests {
         // Signed by another validator's key for this origin.
         let forged = CrdsAttestation::sign(
             &keys[1].1,
+            &G,
             *origin,
             CrdsKind::ContactInfo,
             1_000,
@@ -349,6 +387,7 @@ mod tests {
         );
         assert_eq!(
             forged.verify(
+                &G,
                 origin,
                 CrdsKind::ContactInfo,
                 1_000,
@@ -359,9 +398,10 @@ mod tests {
         );
         // Unanchored origin.
         let stranger = Pubkey::new_unique();
-        let att2 = CrdsAttestation::sign(key, stranger, CrdsKind::ContactInfo, 1, contact_info);
+        let att2 = CrdsAttestation::sign(key, &G, stranger, CrdsKind::ContactInfo, 1, contact_info);
         assert_eq!(
             att2.verify(
+                &G,
                 &stranger,
                 CrdsKind::ContactInfo,
                 1,
@@ -371,6 +411,18 @@ mod tests {
             Err(AttestationError::UnknownSigner(stranger))
         );
         assert!(CrdsAttestation::decode(&bytes[..bytes.len() - 1]).is_err());
+        // Review S4: another cluster (genesis hash) refuses it.
+        assert_eq!(
+            att.verify(
+                &[0; 32],
+                origin,
+                CrdsKind::ContactInfo,
+                1_000,
+                contact_info,
+                &committee
+            ),
+            Err(AttestationError::InvalidSignature)
+        );
     }
 
     #[test]
@@ -380,31 +432,45 @@ mod tests {
         let (server, _) = &keys[1];
         let (mitm, mitm_key) = &keys[2];
         let session = [7u8; 32];
-        let att = PeerAttestation::sign(client_key, PeerRole::Client, *client, *server, &session);
+        let att =
+            PeerAttestation::sign(client_key, &G, PeerRole::Client, *client, *server, &session);
         assert_eq!(
-            att.verify(PeerRole::Client, client, server, &session, &committee),
+            att.verify(&G, PeerRole::Client, client, server, &session, &committee),
             Ok(())
         );
         // Relayed by a man in the middle: the server's session with the MITM
         // has another exporter value.
         assert_eq!(
-            att.verify(PeerRole::Client, client, server, &[8u8; 32], &committee),
+            att.verify(&G, PeerRole::Client, client, server, &[8u8; 32], &committee),
             Err(AttestationError::InvalidSignature)
         );
         // Reflected back as the server's attestation, or presented to
         // another node.
         assert_eq!(
-            att.verify(PeerRole::Server, client, server, &session, &committee),
+            att.verify(&G, PeerRole::Server, client, server, &session, &committee),
             Err(AttestationError::Mismatch)
         );
         assert_eq!(
-            att.verify(PeerRole::Client, client, mitm, &session, &committee),
+            att.verify(&G, PeerRole::Client, client, mitm, &session, &committee),
             Err(AttestationError::Mismatch)
+        );
+        // Review S4: the same session values on another cluster.
+        assert_eq!(
+            att.verify(
+                &[0; 32],
+                PeerRole::Client,
+                client,
+                server,
+                &session,
+                &committee
+            ),
+            Err(AttestationError::InvalidSignature)
         );
         // The MITM's own key cannot attest the client's identity.
-        let forged = PeerAttestation::sign(mitm_key, PeerRole::Client, *client, *server, &session);
+        let forged =
+            PeerAttestation::sign(mitm_key, &G, PeerRole::Client, *client, *server, &session);
         assert_eq!(
-            forged.verify(PeerRole::Client, client, server, &session, &committee),
+            forged.verify(&G, PeerRole::Client, client, server, &session, &committee),
             Err(AttestationError::InvalidSignature)
         );
     }

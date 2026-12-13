@@ -28,8 +28,9 @@ Gate: `enable_mldsa_peer_attestation` (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7
 * After the handshake each side derives the exporter `EXPORTER-x1-mldsa-peer-v1` (RFC 8446 §7.5, 32 bytes). Both
   sides of one session get the same value; a different session gets a different value.
 * Each side sends, on the first uni stream, `PeerAttestation { role, identity, peer, level, signature }`. The signature
-  is by its anchored ML-DSA identity key (context `x1-mldsa-pq-peer-v1`) over
-  `version || role || identity || peer || exporter`.
+  is by its anchored ML-DSA identity key (context `x1-mldsa-pq-peer-attestation-v1`) over
+  `genesis_hash || version || role || identity || peer || exporter`. The genesis hash (review S4) keeps one cluster's
+  attestations off another; it is not sent.
 * The receiver verifies against the committee that `identity` is the Ed25519 identity of the peer's certificate,
   `peer` is itself, and the role is right.
 * **What it gives:**

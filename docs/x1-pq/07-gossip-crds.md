@@ -24,7 +24,7 @@ forges any value of any origin:
 |---|---|
 | gossip packet | 1,232 B; value budget ≈ 1,188 B |
 | ML-DSA-44 / -87 signature | 2,420 / 4,627 B |
-| `CrdsAttestation` (74 B message + level + signature) | 2,495 B (-44), 4,702 B (-87) |
+| `CrdsAttestation` (74 B body + level + signature; the signed genesis hash is not sent) | 2,495 B (-44), 4,702 B (-87) |
 | chunks (1,000 B data per chunk, like the binding) | 3 (-44), 5 (-87) |
 
 Per-value ML-DSA *inside* each CRDS value does not fit a packet. Attestations travel as chunked values of their own,
@@ -33,8 +33,12 @@ like the binding.
 ## 3. Design
 
 * `CrdsAttestation { origin, kind, wallclock, value_hash, level, signature }`. The origin signs, with its anchored
-  identity key (context `x1-mldsa-pq-crds-v1`), `version || kind || origin || wallclock || SHA-256(domain || kind ||
-  serialized data)`.
+  identity key (context `x1-mldsa-pq-crds-attestation-v1`), `genesis_hash || version || kind || origin || wallclock ||
+  SHA-256(domain || kind || serialized data)`.
+  * The genesis hash (review S4) keeps an attestation from one cluster from verifying on another that shares keys
+    with it, for example a testnet. Each side supplies its own, so it costs nothing on the wire.
+* Chunks are reassembled with one `fragment::Reassembler` per origin (per staked identity, plus a capped pool for
+  unstaked origins), so one origin cannot evict the others' partial attestations (module doc of `fragment.rs`).
 * One attestation per (origin, kind). It is refreshed whenever the attested value changes. ContactInfo changes rarely;
   SnapshotHashes about every 100–25,000 slots, so roughly one attestation per few minutes per validator.
 * **Consumers** (gate active, origin anchored):

@@ -17,11 +17,18 @@
 //! buys at most one request whose content the thief chooses. That is enough
 //! for what repair signatures are for (priority and accounting by stake,
 //! not data integrity: repaired shreds are checked on their own).
+//!
+//! The grant names the cluster (genesis hash), the server and an expiry at
+//! most [`MAX_SESSION_LIFETIME_MS`] ahead. The server keeps its sessions in a
+//! [`SessionTable`], which remembers every accepted grant head until the
+//! grant expires: a replayed grant is refused, so it cannot reset a session
+//! and make its spent tokens valid again.
 
 use {
     crate::committee::Committee,
     solana_pubkey::Pubkey,
     solana_sha256_hasher::hashv,
+    std::collections::HashMap,
     x1_mldsa_identity::{
         Level, MlDsaIdentityKeypair, PQ_REPAIR_SESSION_CONTEXT, verify_protocol_message,
     },
@@ -29,6 +36,9 @@ use {
 
 /// Upper bound on the requests of one session.
 pub const MAX_SESSION_REQUESTS: u32 = 1 << 20;
+/// Upper bound on a grant's lifetime (expiry - now at acceptance): 10
+/// minutes. It bounds how long the server remembers accepted heads.
+pub const MAX_SESSION_LIFETIME_MS: u64 = 10 * 60 * 1_000;
 
 fn step(token: &[u8; 32]) -> [u8; 32] {
     hashv(&[b"x1-pq-repair-chain-v1", token]).to_bytes()
@@ -87,8 +97,11 @@ pub struct SessionGrant {
 }
 
 impl SessionGrant {
-    fn message(&self) -> Vec<u8> {
+    /// `version || genesis hash || requester || server || head || length ||
+    /// expiry`: the genesis hash binds the grant to one cluster.
+    fn message(&self, genesis_hash: &[u8; 32]) -> Vec<u8> {
         let mut out = vec![1u8];
+        out.extend_from_slice(genesis_hash);
         out.extend_from_slice(self.requester.as_ref());
         out.extend_from_slice(self.server.as_ref());
         out.extend_from_slice(&self.head);
@@ -99,6 +112,7 @@ impl SessionGrant {
 
     pub fn sign(
         key: &MlDsaIdentityKeypair,
+        genesis_hash: &[u8; 32],
         requester: Pubkey,
         server: Pubkey,
         chain: &SessionChain,
@@ -114,7 +128,7 @@ impl SessionGrant {
             signature: vec![],
         };
         grant.signature = key
-            .sign_protocol_message(&grant.message(), PQ_REPAIR_SESSION_CONTEXT)
+            .sign_protocol_message(&grant.message(genesis_hash), PQ_REPAIR_SESSION_CONTEXT)
             .expect("protocol context");
         grant
     }
@@ -130,6 +144,14 @@ pub enum SessionError {
     /// out of order beyond the window).
     BadToken,
     Spent,
+    /// The grant's head was already accepted (a replayed grant).
+    Replayed,
+    /// The expiry is further ahead than [`MAX_SESSION_LIFETIME_MS`].
+    LifetimeTooLong,
+    /// No session for this requester.
+    NoSession,
+    /// The table holds its maximum of sessions.
+    Full,
 }
 
 /// The server's state for one session.
@@ -148,9 +170,11 @@ pub const MAX_TOKEN_GAP: u32 = 64;
 
 impl ServerSession {
     /// Accept `grant` for this server (`me`) if signed by the requester's
-    /// anchored key in `committee`.
-    pub fn accept(
+    /// anchored key in `committee`. Stateless: use [`SessionTable::accept`],
+    /// which also refuses replayed grants.
+    fn accept(
         grant: &SessionGrant,
+        genesis_hash: &[u8; 32],
         me: &Pubkey,
         now_ms: u64,
         committee: &Committee,
@@ -161,6 +185,9 @@ impl ServerSession {
         if now_ms > grant.expiry_ms {
             return Err(SessionError::Expired);
         }
+        if grant.expiry_ms.saturating_sub(now_ms) > MAX_SESSION_LIFETIME_MS {
+            return Err(SessionError::LifetimeTooLong);
+        }
         let member = committee
             .get(&grant.requester)
             .ok_or(SessionError::UnknownRequester)?;
@@ -169,7 +196,7 @@ impl ServerSession {
             || !verify_protocol_message(
                 grant.level,
                 &member.public_key,
-                &grant.message(),
+                &grant.message(genesis_hash),
                 PQ_REPAIR_SESSION_CONTEXT,
                 &grant.signature,
             )
@@ -209,9 +236,83 @@ impl ServerSession {
     }
 }
 
+/// A server's repair sessions: one live session per requester, and every
+/// grant head accepted until its grant expires (so a replayed grant cannot
+/// reset a session). Bounded by `max_sessions` live sessions; remembered
+/// heads are bounded by the grants staked requesters sign within
+/// [`MAX_SESSION_LIFETIME_MS`].
+#[derive(Debug)]
+pub struct SessionTable {
+    me: Pubkey,
+    max_sessions: usize,
+    sessions: HashMap<Pubkey, ServerSession>,
+    /// head -> expiry of every grant accepted and not yet expired.
+    accepted_heads: HashMap<[u8; 32], u64>,
+}
+
+impl SessionTable {
+    pub fn new(me: Pubkey, max_sessions: usize) -> Self {
+        Self {
+            me,
+            max_sessions,
+            sessions: HashMap::new(),
+            accepted_heads: HashMap::new(),
+        }
+    }
+
+    /// Accept `grant`: a new session for its requester, replacing the
+    /// requester's previous one. A head already accepted is refused before
+    /// any signature verification.
+    pub fn accept(
+        &mut self,
+        grant: &SessionGrant,
+        genesis_hash: &[u8; 32],
+        now_ms: u64,
+        committee: &Committee,
+    ) -> Result<(), SessionError> {
+        self.purge_expired(now_ms);
+        if self.accepted_heads.contains_key(&grant.head) {
+            return Err(SessionError::Replayed);
+        }
+        if !self.sessions.contains_key(&grant.requester) && self.sessions.len() >= self.max_sessions
+        {
+            return Err(SessionError::Full);
+        }
+        let session = ServerSession::accept(grant, genesis_hash, &self.me, now_ms, committee)?;
+        self.accepted_heads.insert(grant.head, grant.expiry_ms);
+        self.sessions.insert(grant.requester, session);
+        Ok(())
+    }
+
+    /// Check and spend the token of `requester`'s request number `index`;
+    /// returns the requester's stake.
+    pub fn check(
+        &mut self,
+        requester: &Pubkey,
+        index: u32,
+        token: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, SessionError> {
+        let session = self
+            .sessions
+            .get_mut(requester)
+            .ok_or(SessionError::NoSession)?;
+        session.check(index, token, now_ms)?;
+        Ok(session.stake)
+    }
+
+    /// Drop expired sessions and the heads of expired grants.
+    pub fn purge_expired(&mut self, now_ms: u64) {
+        self.sessions.retain(|_, s| s.expiry_ms >= now_ms);
+        self.accepted_heads.retain(|_, expiry| *expiry >= now_ms);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, crate::committee::tests::make_committee};
+
+    const GENESIS: [u8; 32] = [0x6e; 32];
 
     #[test]
     fn session_tokens_authenticate_without_per_request_signatures() {
@@ -219,22 +320,28 @@ mod tests {
         let (requester, key) = &keys[0];
         let server = keys[1].0;
         let mut chain = SessionChain::new([9; 32], 100);
-        let grant = SessionGrant::sign(key, *requester, server, &chain, 1_000);
+        let grant = SessionGrant::sign(key, &GENESIS, *requester, server, &chain, 1_000);
         assert_eq!(
-            ServerSession::accept(&grant, &Pubkey::new_unique(), 0, &committee).unwrap_err(),
+            ServerSession::accept(&grant, &GENESIS, &Pubkey::new_unique(), 0, &committee)
+                .unwrap_err(),
             SessionError::NotForThisServer
         );
         assert_eq!(
-            ServerSession::accept(&grant, &server, 1_001, &committee).unwrap_err(),
+            ServerSession::accept(&grant, &GENESIS, &server, 1_001, &committee).unwrap_err(),
             SessionError::Expired
         );
         let mut forged = grant.clone();
         forged.head = [0; 32];
         assert_eq!(
-            ServerSession::accept(&forged, &server, 0, &committee).unwrap_err(),
+            ServerSession::accept(&forged, &GENESIS, &server, 0, &committee).unwrap_err(),
             SessionError::InvalidGrant
         );
-        let mut session = ServerSession::accept(&grant, &server, 0, &committee).unwrap();
+        // Another cluster's genesis hash.
+        assert_eq!(
+            ServerSession::accept(&grant, &[0; 32], &server, 0, &committee).unwrap_err(),
+            SessionError::InvalidGrant
+        );
+        let mut session = ServerSession::accept(&grant, &GENESIS, &server, 0, &committee).unwrap();
         assert_eq!(session.stake, 10);
         let (i1, t1) = chain.next_token().unwrap();
         session.check(i1, &t1, 1).unwrap();
@@ -257,5 +364,67 @@ mod tests {
         let mut short = SessionChain::new([1; 32], 1);
         assert!(short.next_token().is_some());
         assert!(short.next_token().is_none());
+    }
+
+    /// Review S3: a replayed grant cannot reset a session (its spent tokens
+    /// would become valid again), and grants cannot pin state for long.
+    #[test]
+    fn session_table_refuses_replayed_grants() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[10, 5, 5]);
+        let (requester, key) = &keys[0];
+        let server = keys[1].0;
+        let mut table = SessionTable::new(server, 1);
+        let mut chain = SessionChain::new([9; 32], 10);
+        let grant = SessionGrant::sign(key, &GENESIS, *requester, server, &chain, 1_000);
+        table.accept(&grant, &GENESIS, 0, &committee).unwrap();
+        let (i1, t1) = chain.next_token().unwrap();
+        assert_eq!(table.check(requester, i1, &t1, 1), Ok(10));
+        // Replayed grant: refused, and the spent token stays spent.
+        assert_eq!(
+            table.accept(&grant, &GENESIS, 2, &committee),
+            Err(SessionError::Replayed)
+        );
+        assert_eq!(
+            table.check(requester, i1, &t1, 2),
+            Err(SessionError::BadToken)
+        );
+        // Unknown requester; a full table.
+        assert_eq!(
+            table.check(&keys[2].0, 1, &t1, 2),
+            Err(SessionError::NoSession)
+        );
+        let other_chain = SessionChain::new([8; 32], 10);
+        let other = SessionGrant::sign(&keys[2].1, &GENESIS, keys[2].0, server, &other_chain, 900);
+        assert_eq!(
+            table.accept(&other, &GENESIS, 2, &committee),
+            Err(SessionError::Full)
+        );
+        // A fresh grant by the same requester replaces its session.
+        let mut chain2 = SessionChain::new([7; 32], 10);
+        let grant2 = SessionGrant::sign(key, &GENESIS, *requester, server, &chain2, 2_000);
+        table.accept(&grant2, &GENESIS, 3, &committee).unwrap();
+        let (j1, u1) = chain2.next_token().unwrap();
+        assert_eq!(table.check(requester, j1, &u1, 4), Ok(10));
+        // Lifetime cap.
+        let far = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([6; 32], 10),
+            MAX_SESSION_LIFETIME_MS + 10,
+        );
+        assert_eq!(
+            table.accept(&far, &GENESIS, 5, &committee),
+            Err(SessionError::LifetimeTooLong)
+        );
+        // Once a grant has expired its head is forgotten, and the grant is
+        // refused as expired.
+        table.purge_expired(1_001);
+        assert!(!table.accepted_heads.contains_key(&grant.head));
+        assert_eq!(
+            table.accept(&grant, &GENESIS, 1_001, &committee),
+            Err(SessionError::Expired)
+        );
     }
 }

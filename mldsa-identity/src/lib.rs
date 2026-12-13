@@ -65,10 +65,10 @@ pub const ANCHOR_CONTEXT: &[u8] = x1_mldsa_program::identity_anchor::ANCHOR_CONT
 /// (`x1_mldsa_pq::finality`, `enable_mldsa_finality_checkpoints`).
 pub const PQ_FINALITY_CONTEXT: &[u8] = b"x1-mldsa-pq-finality-v1";
 /// FIPS 204 context of an ML-DSA attestation of a gossip (CRDS) value
-/// (`x1_mldsa_pq::crds_attestation`, `enable_mldsa_crds_attestation`).
+/// (`x1_mldsa_pq::attestation::CrdsAttestation`, `enable_mldsa_crds_attestation`).
 pub const PQ_CRDS_ATTESTATION_CONTEXT: &[u8] = b"x1-mldsa-pq-crds-attestation-v1";
 /// FIPS 204 context of an ML-DSA attestation of a QUIC/TLS session
-/// (`x1_mldsa_pq::peer_attestation`, `enable_mldsa_peer_attestation`).
+/// (`x1_mldsa_pq::attestation::PeerAttestation`, `enable_mldsa_peer_attestation`).
 pub const PQ_PEER_ATTESTATION_CONTEXT: &[u8] = b"x1-mldsa-pq-peer-attestation-v1";
 /// FIPS 204 context of an ML-DSA repair session grant
 /// (`x1_mldsa_pq::repair_session`, `enable_mldsa_repair_sessions`).

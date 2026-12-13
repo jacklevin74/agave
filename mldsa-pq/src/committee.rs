@@ -88,6 +88,12 @@ impl Committee {
     /// epoch) whose keys `cache` holds *and* whose on-chain anchors (loaded
     /// into `cache` from the root bank) commit to them. Identities with a
     /// gossip binding but no anchor are left out.
+    ///
+    /// `stakes` must list each identity **once**, with its stake already
+    /// summed over its vote accounts (as `EpochStakes::node_id_to_stake`
+    /// does): a repeated identity is counted in the total but its second
+    /// insert is refused (`insert_anchored` errors, ignored below), so its
+    /// later stake would count against the threshold only.
     pub fn from_identity_cache(
         stakes: impl IntoIterator<Item = (Pubkey, u64)>,
         cache: &MlDsaIdentityCache,

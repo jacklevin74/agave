@@ -11,16 +11,19 @@
 //!
 //! * BLS keeps notarizing and finalizing every slot (liveness, latency and
 //!   bandwidth unchanged);
-//! * every [`DEFAULT_CHECKPOINT_INTERVAL`] slots each staked validator signs
-//!   the *finalized* block at that slot ([`Checkpoint`]: slot, block id, bank
-//!   hash) with its anchored ML-DSA identity key ([`CheckpointVote`]);
+//! * the slots are cut into intervals of [`DEFAULT_CHECKPOINT_INTERVAL`];
+//!   the checkpoint of interval `k >= 1` is the **first finalized block with
+//!   slot >= k * interval** (a skipped boundary slot moves it to the next
+//!   finalized block instead of losing the interval), and each staked
+//!   validator signs it ([`Checkpoint`]: interval, slot, block id, bank hash)
+//!   with its anchored ML-DSA identity key ([`CheckpointVote`]);
 //! * a [`CheckpointCertificate`] is the sorted list of those signatures,
 //!   valid for a [`Committee`] once the signers hold at least
 //!   [`CHECKPOINT_THRESHOLD_BPS`] of all the epoch stake;
 //! * a node treats a BLS finalization as final against a quantum attacker
 //!   only once a checkpoint certificate covers it ([`PqFinalityTracker`]),
-//!   and two certificates for different blocks at one checkpoint slot, or
-//!   two checkpoint votes by one validator for one slot
+//!   and two certificates for different checkpoints of one interval, or
+//!   two checkpoint votes by one validator for one interval
 //!   ([`CheckpointEquivocation`]), are evidence that halts it.
 //!
 //! The message every voter signs for one checkpoint is the same bytes
@@ -47,28 +50,44 @@ pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 900;
 /// BLS finalizations.
 pub const CHECKPOINT_THRESHOLD_BPS: u16 = 6_000;
 /// Size of the signed message.
-pub const MESSAGE_SIZE: usize = 1 + 32 + 8 + 32 + 32;
-/// Encoded checkpoint: slot, block id, bank hash.
-const CHECKPOINT_SIZE: usize = 8 + 32 + 32;
+pub const MESSAGE_SIZE: usize = 1 + 32 + CHECKPOINT_SIZE;
+/// Encoded checkpoint: interval index, slot, block id, bank hash.
+const CHECKPOINT_SIZE: usize = 8 + 8 + 32 + 32;
 /// Upper bound on the signers of one certificate (Votor's rank space).
 pub const MAX_SIGNERS: usize = u16::MAX as usize;
 
-/// A finalized block at a checkpoint slot.
+/// The checkpoint of one interval: the first finalized block with slot
+/// `>= interval_index * interval`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Checkpoint {
+    /// `k >= 1`: the interval this is the checkpoint of.
+    pub interval_index: u64,
     pub slot: u64,
     pub block_id: [u8; 32],
     pub bank_hash: [u8; 32],
 }
 
 impl Checkpoint {
-    /// Whether `slot` is a checkpoint slot.
-    pub fn is_checkpoint_slot(slot: u64, interval: u64) -> bool {
-        interval != 0 && slot != 0 && slot.checked_rem(interval) == Some(0)
+    /// The interval `slot` falls in (`None` for a zero interval).
+    pub fn interval_of(slot: u64, interval: u64) -> Option<u64> {
+        slot.checked_div(interval)
     }
 
-    /// The signed message: `version || genesis hash || slot || block id ||
-    /// bank hash`. The genesis hash binds it to one cluster.
+    /// Whether this is a well-formed checkpoint for `interval`: `k >= 1` and
+    /// its block at or after the interval's first slot. That it is the
+    /// *first* finalized block there is the voter's local check against its
+    /// finalized chain; two different checkpoints of one interval by one
+    /// voter are equivocation.
+    pub fn is_valid_for(&self, interval: u64) -> bool {
+        self.interval_index != 0
+            && self
+                .interval_index
+                .checked_mul(interval)
+                .is_some_and(|start| interval != 0 && self.slot >= start)
+    }
+
+    /// The signed message: `version || genesis hash || interval index ||
+    /// slot || block id || bank hash`. The genesis hash binds it to one cluster.
     pub fn message(&self, genesis_hash: &[u8; 32]) -> [u8; MESSAGE_SIZE] {
         let mut out = [0u8; MESSAGE_SIZE];
         out[0] = CHECKPOINT_VERSION;
@@ -79,18 +98,20 @@ impl Checkpoint {
 
     fn encode(&self) -> [u8; CHECKPOINT_SIZE] {
         let mut out = [0u8; CHECKPOINT_SIZE];
-        out[0..8].copy_from_slice(&self.slot.to_le_bytes());
-        out[8..40].copy_from_slice(&self.block_id);
-        out[40..72].copy_from_slice(&self.bank_hash);
+        out[0..8].copy_from_slice(&self.interval_index.to_le_bytes());
+        out[8..16].copy_from_slice(&self.slot.to_le_bytes());
+        out[16..48].copy_from_slice(&self.block_id);
+        out[48..80].copy_from_slice(&self.bank_hash);
         out
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; CHECKPOINT_SIZE] = bytes.try_into().ok()?;
         Some(Self {
-            slot: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
-            block_id: bytes[8..40].try_into().ok()?,
-            bank_hash: bytes[40..72].try_into().ok()?,
+            interval_index: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            slot: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            block_id: bytes[16..48].try_into().ok()?,
+            bank_hash: bytes[48..80].try_into().ok()?,
         })
     }
 }
@@ -110,9 +131,17 @@ pub enum FinalityError {
     },
     /// Votes for more than one checkpoint.
     MixedCheckpoints,
-    /// A certificate for another block at a slot that already has one.
+    /// A certificate for another checkpoint of an interval that already has
+    /// one.
     ConflictingCertificate {
-        slot: u64,
+        interval_index: u64,
+    },
+    /// Not a well-formed checkpoint for the aggregator's interval.
+    NotACheckpoint,
+    /// An interval outside the aggregator's window (purged, or too far
+    /// ahead).
+    OutOfWindow {
+        interval_index: u64,
     },
     /// Not evidence: same checkpoint, other voters, or invalid signatures.
     NotEquivocation,
@@ -358,11 +387,18 @@ impl CheckpointCertificate {
     }
 }
 
-/// Collects checkpoint votes into certificates.
-#[derive(Debug, Default)]
+/// Collects checkpoint votes into certificates. Bounded: it only accepts
+/// votes for well-formed checkpoints of the intervals in its window
+/// (`lowest ..= lowest + window - 1`).
+#[derive(Debug)]
 pub struct CheckpointAggregator {
+    interval: u64,
+    window: u64,
+    /// The lowest interval accepted (everything below is purged).
+    lowest: u64,
     votes: HashMap<Checkpoint, (u64, Vec<CheckpointVote>)>,
-    /// voter -> checkpoint it voted for, per slot (equivocation detection).
+    /// voter -> checkpoint it voted for, per interval (equivocation
+    /// detection).
     voted: HashMap<(u64, Pubkey), CheckpointVote>,
 }
 
@@ -380,6 +416,18 @@ pub enum AggregatorEvent {
 }
 
 impl CheckpointAggregator {
+    /// An aggregator for checkpoints every `interval` slots that accepts the
+    /// `window` intervals from interval 1 on (see [`Self::purge_below`]).
+    pub fn new(interval: u64, window: u64) -> Self {
+        Self {
+            interval,
+            window,
+            lowest: 1,
+            votes: HashMap::new(),
+            voted: HashMap::new(),
+        }
+    }
+
     pub fn add_vote(
         &mut self,
         vote: CheckpointVote,
@@ -387,18 +435,32 @@ impl CheckpointAggregator {
         committee: &Committee,
         threshold_bps: u16,
     ) -> Result<AggregatorEvent, FinalityError> {
-        let stake = vote.verify(genesis_hash, committee)?;
-        let key = (vote.checkpoint.slot, vote.voter);
+        // Cheap checks first: shape, window, then a vote already held for
+        // this interval and voter (no ML-DSA verify for a replayed vote).
+        if !vote.checkpoint.is_valid_for(self.interval) {
+            return Err(FinalityError::NotACheckpoint);
+        }
+        let interval_index = vote.checkpoint.interval_index;
+        if interval_index < self.lowest || interval_index >= self.lowest.saturating_add(self.window)
+        {
+            return Err(FinalityError::OutOfWindow { interval_index });
+        }
+        let key = (interval_index, vote.voter);
         if let Some(previous) = self.voted.get(&key) {
-            return Ok(if previous.checkpoint == vote.checkpoint {
-                AggregatorEvent::Duplicate
-            } else {
-                AggregatorEvent::Equivocation(Box::new(CheckpointEquivocation {
+            if previous.checkpoint == vote.checkpoint {
+                return Ok(AggregatorEvent::Duplicate);
+            }
+            // A second checkpoint for the interval: evidence only if it
+            // verifies (the held one did).
+            vote.verify(genesis_hash, committee)?;
+            return Ok(AggregatorEvent::Equivocation(Box::new(
+                CheckpointEquivocation {
                     first: previous.clone(),
                     second: vote,
-                }))
-            });
+                },
+            )));
         }
+        let stake = vote.verify(genesis_hash, committee)?;
         self.voted.insert(key, vote.clone());
         let entry = self.votes.entry(vote.checkpoint).or_default();
         let was_complete = committee.reaches(entry.0, threshold_bps);
@@ -411,10 +473,13 @@ impl CheckpointAggregator {
         Ok(AggregatorEvent::Counted)
     }
 
-    /// Forget checkpoints below `slot`.
-    pub fn purge_below(&mut self, slot: u64) {
-        self.votes.retain(|c, _| c.slot >= slot);
-        self.voted.retain(|(s, _), _| *s >= slot);
+    /// Forget the intervals below `interval_index` and move the window up
+    /// (call with the interval of the latest PQ-certified checkpoint).
+    pub fn purge_below(&mut self, interval_index: u64) {
+        self.lowest = self.lowest.max(interval_index);
+        let lowest = self.lowest;
+        self.votes.retain(|c, _| c.interval_index >= lowest);
+        self.voted.retain(|(k, _), _| *k >= lowest);
     }
 }
 
@@ -433,7 +498,7 @@ impl CheckpointEquivocation {
         committee: &Committee,
     ) -> Result<Pubkey, FinalityError> {
         if self.first.voter != self.second.voter
-            || self.first.checkpoint.slot != self.second.checkpoint.slot
+            || self.first.checkpoint.interval_index != self.second.checkpoint.interval_index
             || self.first.checkpoint == self.second.checkpoint
         {
             return Err(FinalityError::NotEquivocation);
@@ -447,23 +512,25 @@ impl CheckpointEquivocation {
 /// The highest checkpoint covered by a verified certificate.
 #[derive(Debug, Default)]
 pub struct PqFinalityTracker {
+    /// Interval index -> its certified checkpoint.
     certified: BTreeMap<u64, Checkpoint>,
 }
 
 impl PqFinalityTracker {
-    /// Record a verified certificate. A certificate for another block at a
-    /// slot that already has one means at least 20 % of the stake signed
-    /// two checkpoints (or ML-DSA is broken): the node must halt and alert.
+    /// Record a verified certificate. A certificate for another checkpoint
+    /// of an interval that already has one means at least 20 % of the stake
+    /// signed two checkpoints (or ML-DSA is broken): the node must halt and
+    /// alert.
     pub fn apply(&mut self, certificate: &CheckpointCertificate) -> Result<(), FinalityError> {
         let checkpoint = certificate.checkpoint;
-        match self.certified.get(&checkpoint.slot) {
+        match self.certified.get(&checkpoint.interval_index) {
             Some(existing) if *existing != checkpoint => {
                 Err(FinalityError::ConflictingCertificate {
-                    slot: checkpoint.slot,
+                    interval_index: checkpoint.interval_index,
                 })
             }
             _ => {
-                self.certified.insert(checkpoint.slot, checkpoint);
+                self.certified.insert(checkpoint.interval_index, checkpoint);
                 Ok(())
             }
         }
@@ -479,9 +546,9 @@ impl PqFinalityTracker {
     /// (the caller checks that it descends from `block_id`), or this is the
     /// certified checkpoint itself.
     pub fn covers(&self, slot: u64, block_id: &[u8; 32]) -> bool {
-        match self.certified.get(&slot) {
+        match self.certified.values().find(|c| c.slot == slot) {
             Some(c) => c.block_id == *block_id,
-            None => self.certified.range(slot..).next().is_some(),
+            None => self.certified.values().any(|c| c.slot > slot),
         }
     }
 }
@@ -497,6 +564,7 @@ mod tests {
 
     fn checkpoint(slot: u64, tag: u8) -> Checkpoint {
         Checkpoint {
+            interval_index: slot / DEFAULT_CHECKPOINT_INTERVAL,
             slot,
             block_id: [tag; 32],
             bank_hash: [tag.wrapping_add(1); 32],
@@ -504,16 +572,28 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_slots() {
-        assert!(!Checkpoint::is_checkpoint_slot(0, 900));
-        assert!(Checkpoint::is_checkpoint_slot(900, 900));
-        assert!(!Checkpoint::is_checkpoint_slot(901, 900));
-        assert!(!Checkpoint::is_checkpoint_slot(900, 0));
+    fn checkpoint_rule() {
+        let at = |interval_index, slot| Checkpoint {
+            interval_index,
+            slot,
+            block_id: [1; 32],
+            bank_hash: [2; 32],
+        };
+        assert_eq!(Checkpoint::interval_of(1_799, 900), Some(1));
+        assert_eq!(Checkpoint::interval_of(1, 0), None);
+        assert!(at(1, 900).is_valid_for(900));
+        // Boundary slot skipped: the first finalized block after it is the
+        // checkpoint of the interval (review S5).
+        assert!(at(1, 903).is_valid_for(900));
+        assert!(!at(1, 899).is_valid_for(900));
+        assert!(!at(0, 0).is_valid_for(900));
+        assert!(!at(1, 900).is_valid_for(0));
+        assert!(!at(u64::MAX, u64::MAX).is_valid_for(900));
     }
 
     #[test]
     fn vote_roundtrip_and_sizes() {
-        for (level, size) in [(Level::MlDsa44, 2_526), (Level::MlDsa87, 4_733)] {
+        for (level, size) in [(Level::MlDsa44, 2_534), (Level::MlDsa87, 4_741)] {
             let (committee, keys) = make_committee(level, &[10]);
             let (voter, key) = &keys[0];
             let vote = CheckpointVote::sign(key, &GENESIS, checkpoint(900, 1), *voter);
@@ -615,7 +695,7 @@ mod tests {
     fn aggregator_builds_certificate_and_catches_equivocation() {
         let (committee, keys) = make_committee(Level::MlDsa44, &[30, 25, 20, 15, 10]);
         let cp = checkpoint(900, 1);
-        let mut agg = CheckpointAggregator::default();
+        let mut agg = CheckpointAggregator::new(DEFAULT_CHECKPOINT_INTERVAL, 4);
         let vote =
             |i: usize, c: Checkpoint| CheckpointVote::sign(&keys[i].1, &GENESIS, c, keys[i].0);
         let add = |agg: &mut CheckpointAggregator, v| {
@@ -653,8 +733,63 @@ mod tests {
         let mut bad = vote(3, checkpoint(1_800, 3));
         bad.signature[0] ^= 1;
         assert!(add(&mut agg, bad).is_err());
-        agg.purge_below(1_000);
+        agg.purge_below(2);
         assert!(agg.votes.is_empty() && agg.voted.is_empty());
+    }
+
+    /// Review S9: the aggregator checks shape, window and held votes before
+    /// any ML-DSA verification, and stays bounded.
+    #[test]
+    fn aggregator_is_bounded_and_cheap_on_replays() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[30, 25, 20, 15, 10]);
+        let mut agg = CheckpointAggregator::new(DEFAULT_CHECKPOINT_INTERVAL, 2);
+        let vote =
+            |i: usize, c: Checkpoint| CheckpointVote::sign(&keys[i].1, &GENESIS, c, keys[i].0);
+        let add = |agg: &mut CheckpointAggregator, v| {
+            agg.add_vote(v, &GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS)
+        };
+        // Not a checkpoint: block before its interval's first slot.
+        let mut early = checkpoint(900, 1);
+        early.slot = 899;
+        assert_eq!(
+            add(&mut agg, vote(0, early)),
+            Err(FinalityError::NotACheckpoint)
+        );
+        // Window: intervals 1 and 2 only.
+        assert_eq!(
+            add(&mut agg, vote(0, checkpoint(2_700, 1))),
+            Err(FinalityError::OutOfWindow { interval_index: 3 })
+        );
+        assert_eq!(
+            add(&mut agg, vote(0, checkpoint(1_800, 1))),
+            Ok(AggregatorEvent::Counted)
+        );
+        // A replayed vote is a duplicate before any verification: even with
+        // a corrupted signature it costs a lookup, not a verify.
+        let mut replay = vote(0, checkpoint(1_800, 1));
+        replay.signature[0] ^= 1;
+        assert_eq!(add(&mut agg, replay), Ok(AggregatorEvent::Duplicate));
+        // A conflicting vote must verify to be evidence.
+        let mut forged = vote(0, checkpoint(1_800, 2));
+        forged.signature[0] ^= 1;
+        assert!(matches!(
+            add(&mut agg, forged),
+            Err(FinalityError::InvalidSignature(_))
+        ));
+        // A skipped boundary slot: the interval's checkpoint is a later block.
+        let mut late = checkpoint(900, 3);
+        late.slot = 904;
+        assert_eq!(add(&mut agg, vote(1, late)), Ok(AggregatorEvent::Counted));
+        // Purging moves the window.
+        agg.purge_below(2);
+        assert_eq!(
+            add(&mut agg, vote(2, late)),
+            Err(FinalityError::OutOfWindow { interval_index: 1 })
+        );
+        assert_eq!(
+            add(&mut agg, vote(2, checkpoint(2_700, 1))),
+            Ok(AggregatorEvent::Counted)
+        );
     }
 
     #[test]
@@ -684,7 +819,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             tracker.apply(&b),
-            Err(FinalityError::ConflictingCertificate { slot: 900 })
+            Err(FinalityError::ConflictingCertificate { interval_index: 1 })
         );
         assert_eq!(tracker.latest(), Some(&checkpoint(900, 1)));
     }
@@ -694,19 +829,19 @@ mod tests {
         // Sizes quoted in docs/x1-pq/01-votor-certificates.md.
         assert_eq!(
             CheckpointCertificate::encoded_len(Level::MlDsa44, 1),
-            75 + 2_453
+            83 + 2_453
         );
         assert_eq!(
             CheckpointCertificate::encoded_len(Level::MlDsa44, 100),
-            245_375
+            245_383
         );
         assert_eq!(
             CheckpointCertificate::encoded_len(Level::MlDsa87, 100),
-            466_075
+            466_083
         );
         assert_eq!(
             CheckpointCertificate::encoded_len(Level::MlDsa44, 400),
-            981_275
+            981_283
         );
     }
 }

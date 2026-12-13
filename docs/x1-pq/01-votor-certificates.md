@@ -33,8 +33,8 @@ validity never looks at it.
 |---|---|---|---|---|
 | public key | 48 B (compressed G1) | 1,312 B | 1,952 B | 2,592 B |
 | one signature | 96 B | 2,420 B | 3,309 B | 4,627 B |
-| one vote (`CheckpointVote`) | ~ 120 B | **2,526 B** | n/a (refused for identity keys) | **4,733 B** |
-| certificate, k signers | 96 B + bitmap | 75 + 2,453·k B | n/a | 75 + 4,660·k B |
+| one vote (`CheckpointVote`) | ~ 120 B | **2,534 B** | n/a (refused for identity keys) | **4,741 B** |
+| certificate, k signers | 96 B + bitmap | 83 + 2,453·k B | n/a | 83 + 4,660·k B |
 | k = 100 | ~ 230 B | 245 KB | n/a | 466 KB |
 | k = 400 | ~ 270 B | 981 KB | n/a | 1.86 MB |
 
@@ -47,7 +47,8 @@ Limits that matter:
 
 **One ML-DSA vote does not fit any of them.** It needs at least 3 packets at ML-DSA-44 and 4 at ML-DSA-87
 (`fragment.rs`, 25-byte header). A certificate for even 100 signers does not fit a block footer either: a full block is
-about 32k shreds × 1,228 B ≈ 40 MB, so a 245 KB footer per slot would be roughly 600 extra shreds per block.
+about 32k shreds × 1,228 B ≈ 40 MB, so a 245 KB footer per slot would be roughly 200 extra data shreds per block (about
+400 with coding shreds).
 
 Compute cost: an AWS-LC ML-DSA-44 verify takes tens of µs. 1,000 verifies cost on the order of 0.1 core-seconds.
 
@@ -64,13 +65,21 @@ Compute cost: an AWS-LC ML-DSA-44 verify takes tens of µs. 1,000 verifies cost 
 
 ## 4. Choice: E, the hybrid checkpoint
 
-**Rule.** Let `I` = `DEFAULT_CHECKPOINT_INTERVAL` (900 slots). For a slot `s` with `s % I == 0`, once a node sees `s`
-BLS-finalized:
+**Rule.** Let `I` = `DEFAULT_CHECKPOINT_INTERVAL` (900 slots). The checkpoint of interval `k ≥ 1` is the **first
+BLS-finalized block with slot ≥ k·I**. The boundary slot `k·I` itself may be skipped; the interval is then not lost, and
+the next finalized block is its checkpoint. Once a node sees that block finalized:
 
-1. It signs `Checkpoint { slot: s, block_id, bank_hash }` with its **anchored ML-DSA identity key**, using context
-   `x1-mldsa-pq-finality-v1`. The message is `1 || genesis_hash || slot || block_id || bank_hash` (105 B). It sends the
-   `CheckpointVote` (2,526 B at ML-DSA-44) to all staked peers in 3 fragments.
-2. Every node aggregates the votes (`CheckpointAggregator`). A vote counts only if its signer is in the
+1. It signs `Checkpoint { interval_index: k, slot, block_id, bank_hash }` with its **anchored ML-DSA identity key**,
+   using context `x1-mldsa-pq-finality-v1`. The message is
+   `1 || genesis_hash || k || slot || block_id || bank_hash` (113 B). It sends the `CheckpointVote` (2,534 B at
+   ML-DSA-44) to all staked peers in 3 fragments.
+   * Which block is "first finalized at or after `k·I`" is each voter's check against its own finalized chain. Honest
+     validators agree on it because they agree on finality.
+2. Every node aggregates the votes (`CheckpointAggregator`, keyed by interval).
+   * Before any ML-DSA verify it refuses a vote that is not a well-formed checkpoint (`k ≥ 1`, slot ≥ `k·I`), one for
+     an interval outside its window (purged, or too far ahead), and a vote it already holds for that interval and
+     voter.
+   * A vote counts only if its signer is in the
    **committee** (`committee.rs`): the epoch's staked node identities whose ML-DSA public key matches the commitment in
    their vote account's identity anchor. Public keys come from the gossip identity binding (gap A), checked against the
    on-chain commitment, so a TOFU gossip key never counts.
@@ -78,11 +87,15 @@ BLS-finalized:
    `CheckpointCertificate`. The node stores it, gossips it in fragments, and the next leader can include its hash in the
    block footer.
 4. **PQ-final:** a BLS-finalized block is final against a quantum attacker once a certified checkpoint at or after it
-   descends from it (`PqFinalityTracker::covers`). Rooting (snapshots, RPC `finalized`, exchange deposits) waits for
-   PQ-finality in "PQ mode". In "BLS mode" (gate off) nothing changes.
+   descends from it (`PqFinalityTracker::covers`).
+   * Rooting does **not** wait for it: `BankForks::set_root`, snapshots and RPC `finalized` keep following BLS
+     finality, which stays the liveness path (see §6, item 4).
+   * PQ-finality is an additional, later commitment level ("PQ-finalized"). Exchanges, bridges and snapshot bootstrap
+     opt into it.
+   * With the gate off nothing changes.
 5. **Evidence:**
-   * two valid checkpoint votes by one validator for one slot (`CheckpointEquivocation`), or
-   * two certificates for different blocks at one checkpoint slot (`PqFinalityTracker::apply` returns
+   * two valid checkpoint votes by one validator for one interval (`CheckpointEquivocation`), or
+   * two certificates for different checkpoints of one interval (`PqFinalityTracker::apply` returns
      `ConflictingCertificate`).
 
    Both are PQ-authenticated. The node halts and alerts, and the votes are slashable evidence that needs neither BLS nor
@@ -105,12 +118,12 @@ Shortening `I` trades bandwidth for exposure. At `I = 150` (1 minute) the cost i
 lives on the validator, and its public key is distributed by the gossip binding. A separate "PQ voter key" would need a
 new anchor record. That is possible later, since the message format does not depend on which key signs.
 
-**Aggregation later.** Every voter signs the *same* 105 bytes. A future STARK or lattice aggregate can replace the
+**Aggregation later.** Every voter signs the *same* 113 bytes. A future STARK or lattice aggregate can replace the
 signature list in `CheckpointCertificate` without changing votes or keys.
 
 ## 5. Prototype in this branch
 
-`x1-mldsa-pq`, 12 tests:
+`x1-mldsa-pq`, 20 tests:
 
 * `committee.rs`: only keys whose anchor commitment matches enter. `from_identity_cache` takes keys from the gossip
   binding cache only when they are anchored. The threshold is computed over all stake.
@@ -118,25 +131,33 @@ signature list in `CheckpointCertificate` without changing votes or keys.
   * vote and certificate encode/decode (strict, voters strictly increasing);
   * size assertions for the table above;
   * signature, membership, level and stake checks; cheap checks run before any ML-DSA verify;
-  * `CheckpointAggregator` emits a certificate exactly once at the threshold and detects equivocation;
+  * `CheckpointAggregator` emits a certificate exactly once at the threshold and detects equivocation. It is bounded to
+    a window of intervals, refuses non-checkpoints, and answers a replayed vote without verifying it
+    (`aggregator_is_bounded_and_cheap_on_replays`);
+  * the checkpoint rule: a skipped boundary slot moves the checkpoint to a later block of the same interval
+    (`checkpoint_rule`);
   * `PqFinalityTracker` detects conflicting certificates.
-* `fragment.rs`: a 4,733-byte ML-DSA-87 vote travels in 4 packets of ≤ 1,232 B and reassembles in any order. A forged
-  fragment can only make the object fail (`HashMismatch`), never change it. Pending objects are bounded.
+* `fragment.rs`: a 4,741-byte ML-DSA-87 vote travels in 4 packets of ≤ 1,232 B and reassembles in any order.
+  * A forged fragment can only make the object fail (`HashMismatch`), never change it.
+  * Pending objects are bounded per reassembler. The wiring must keep **one reassembler per source** (per staked
+    identity, plus a capped pool for unstaked addresses), so one sender cannot evict others' partial votes (module doc
+    of `fragment.rs`).
 * `x1-mldsa-identity`: the new `PQ_*` contexts and `sign_protocol_message`, which refuses the binding, slot and anchor
   contexts. `mldsa-cli sign` refuses the new contexts through `IDENTITY_SIGNING_CONTEXTS`.
 
 ## 6. Wiring plan (next PRs)
 
-1. **votor:** in the finalization handler, when a finalized slot is a checkpoint slot and the gate is active on the root
-   bank, sign and send the `CheckpointVote`.
+1. **votor:** in the finalization handler, when a finalized block is the first finalized block of a new interval
+   (slot ≥ `k·I` and the previous finalized block is below `k·I`) and the gate is active on the root bank, sign and
+   send the `CheckpointVote` for interval `k`.
    * Transport: a new message type on the Votor QUIC connection. Datagrams are 1,280 B, so either use 3–4 fragments or
      a uni-stream per vote, which is simpler since QUIC streams have no MTU limit.
 2. **Committee:** build it at each epoch boundary from `EpochStakes` (node identity → stake) and the `MlDsaIdentityCache`
    (gap A wiring supplies anchored keys). Recompute it when anchors change.
 3. **Storage:** keep certificates in blockstore (a new column) and in snapshots (the latest one), and serve them over
    repair to catching-up nodes.
-4. **Rooting:** under the gate, `BankForks::set_root` beyond the last PQ checkpoint is allowed, since BLS finality
-   stays the liveness path. The "PQ-finalized" commitment level goes to RPC. Snapshot bootstrap (gap 7) verifies the
+4. **Rooting** (as in §4, item 4): under the gate, `BankForks::set_root` beyond the last PQ checkpoint is allowed,
+   since BLS finality stays the liveness path. The "PQ-finalized" commitment level goes to RPC. Snapshot bootstrap (gap 7) verifies the
    snapshot's bank hash against a checkpoint certificate.
 5. **Slashing:** `CheckpointEquivocation` is submitted to the (future) slashing program.
 6. **Activation:** gates 2, 4 and A first, so that ≥ 60 % of stake has protected anchors. Then

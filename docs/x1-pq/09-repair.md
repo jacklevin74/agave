@@ -23,9 +23,16 @@ Gate: `enable_mldsa_repair_sessions` (`9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3
 ## 3. Design
 
 * The requester picks a random seed `s` and a session length `n` (≤ 2²⁰), and computes `head = H^n(s)`.
-* It signs once, with its anchored ML-DSA identity key (context `x1-mldsa-pq-repair-v1`),
-  `SessionGrant(requester, server, head, n, expiry)`, and sends it to the server fragmented
-  (`x1_mldsa_pq::fragment`).
+* It signs once, with its anchored ML-DSA identity key (context `x1-mldsa-pq-repair-session-v1`),
+  `SessionGrant(genesis_hash, requester, server, head, n, expiry)`, and sends it to the server fragmented
+  (`x1_mldsa_pq::fragment`; one reassembler per requester, see the module doc of `fragment.rs`). The genesis hash is
+  signed but not sent.
+* The expiry is at most `MAX_SESSION_LIFETIME_MS` (10 minutes) ahead.
+* The server keeps its sessions in a `SessionTable`: one live session per requester, plus every accepted grant head
+  until that grant expires (review S3).
+  * A replayed grant is refused (`Replayed`) before any signature check. Without this, replaying the grant would
+    reset the session and make its spent tokens valid again.
+  * A new grant from the same requester replaces its session.
 * Request *i* carries `t_i = H^(n−i)(s)` (32 B) instead of a signature. The server checks
   `H^(i − last)(t_i) = t_last`, allowing a gap of up to 64 for lost requests, then stores `t_i`. That is one SHA-256
   per request: no KEM and no shared secret.
@@ -41,7 +48,8 @@ Gate: `enable_mldsa_repair_sessions` (`9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3
 
 ## 4. Plan
 
-1. Prototype chain, grant and server session (here, tests: replay, gap, guess, expiry, wrong server, forged grant).
+1. Prototype chain, grant, server session and session table (here, tests: token replay, gap, guess, expiry, wrong
+   server, forged grant, other cluster, replayed grant, full table, lifetime cap).
 2. Wiring: a new `RepairProtocol::SessionGrant` fragment message and a `RepairProtocol::*WithToken` variant set (a
-   wire-format version bump), and the server side in `serve_repair.rs` (session table bounded by stake, LRU).
+   wire-format version bump), and the server side in `serve_repair.rs` (`SessionTable`, its size bounded by stake).
 3. Gate the stake-priority change on `enable_mldsa_repair_sessions`.
