@@ -1298,6 +1298,11 @@ impl Validator {
         };
 
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
+        // X1 gap 8: the ML-DSA peer attestation state of the TPU, TPU-forward
+        // and TPU-vote servers, the forwarding and RPC send-transaction
+        // clients and the Votor transport, kept by the identity service
+        // (`None` while `enable_mldsa_peer_attestation` is off).
+        let mldsa_peer_attestation = Arc::new(MlDsaPeerAttestation::default());
 
         // test-validator crate may start the validator in a tokio runtime
         // context which forces us to use the same runtime because a nested
@@ -1349,6 +1354,7 @@ impl Validator {
                     node.sockets.rpc_sts_client,
                     runtime_handle.clone(),
                     cancel.clone(),
+                    Some(mldsa_peer_attestation.clone()),
                 )
             };
             let rpc_svc_config = JsonRpcServiceConfig {
@@ -1616,11 +1622,6 @@ impl Validator {
         // X1: one binding cache, filled by the identity service and read by
         // replay (`enforce_mldsa_identity_binding`, correction A).
         let mldsa_identity_cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
-        // X1 gap 8: the ML-DSA peer attestation state of the TPU, TPU-forward
-        // and TPU-vote servers, the forwarding client and the Votor
-        // transport, kept by the identity service (`None` while
-        // `enable_mldsa_peer_attestation` is off).
-        let mldsa_peer_attestation = Arc::new(MlDsaPeerAttestation::default());
         // X1 gap 9: the ML-DSA repair sessions of the repair requesters and
         // the repair server, kept by the identity service (`None` while
         // `enable_mldsa_repair_sessions` is off).

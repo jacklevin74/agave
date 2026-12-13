@@ -22,6 +22,9 @@ pub use crate::{
     connection_workers_scheduler::{ConnectionWorkersScheduler, ConnectionWorkersSchedulerError},
     send_transaction_stats::SendTransactionStats,
 };
+/// X1 gap 8: the ML-DSA peer attestation state a client takes
+/// ([`ClientBuilder::mldsa_peer_attestation`]).
+pub use x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation;
 pub(crate) mod quic_networking;
 pub(crate) use crate::quic_networking::QuicError;
 pub mod leader_updater;

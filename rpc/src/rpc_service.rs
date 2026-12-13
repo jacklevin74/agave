@@ -40,6 +40,7 @@ use {
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     solana_send_transaction_service::{
+        MlDsaPeerAttestation,
         send_transaction_service::{self, SendTransactionService},
         transaction_client::{TpuClient, TpuSender, create_client, create_leader_updater},
     },
@@ -520,12 +521,15 @@ pub struct JsonRpcServiceConfig<'a> {
     pub rpc_tpu_client_args: RpcTpuClientArgs<'a>,
 }
 
-/// Arguments required to create a TPU client for the RPC service.
+/// Arguments required to create a TPU client for the RPC service. The last
+/// one: X1 gap 8, the node's ML-DSA peer attestation state (the client
+/// attests its connections under `enable_mldsa_peer_attestation`).
 pub struct RpcTpuClientArgs<'a>(
     pub &'a Keypair,
     pub UdpSocket,
     pub RuntimeHandle,
     pub CancellationToken,
+    pub Option<Arc<MlDsaPeerAttestation>>,
 );
 
 impl JsonRpcService {
@@ -541,8 +545,13 @@ impl JsonRpcService {
             config.leader_schedule_cache.clone(),
         ));
 
-        let RpcTpuClientArgs(identity_keypair, tpu_client_socket, client_runtime, cancel) =
-            config.rpc_tpu_client_args;
+        let RpcTpuClientArgs(
+            identity_keypair,
+            tpu_client_socket,
+            client_runtime,
+            cancel,
+            mldsa_peer_attestation,
+        ) = config.rpc_tpu_client_args;
         let my_tpu_address = config
             .cluster_info
             .my_contact_info()
@@ -563,6 +572,7 @@ impl JsonRpcService {
             Some(identity_keypair),
             tpu_client_socket,
             cancel,
+            mldsa_peer_attestation,
         )?;
 
         let json_rpc_service = Self::new(

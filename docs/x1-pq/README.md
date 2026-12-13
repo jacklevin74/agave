@@ -88,8 +88,10 @@ epoch boundary, after checking its precondition.
    A validator that changes its node identity keeps the old identity's already-scheduled slots: its retired record
    still anchors them, with the same ML-DSA key (review S2, doc 04 §3). The new identity needs an `OP_SET` before the
    schedule picks it up.
-8. **Network and consensus gates (gaps 1, 6, 7, 8, 9).** Each is read by code in this branch and is opt-in. Every one
-   needs `enable_mldsa_identity_binding` and anchored validators. Preconditions:
+8. **Network and consensus gates (gaps 1, 6, 7, 8, 9).** Each is read by code in this branch and is opt-in, and each
+   needs anchored validators. Gaps 1, 7, 8 and 9 take their committee from the gossip identity binding
+   (`enable_mldsa_identity_binding`). Gap 6 needs `enable_mldsa_slot_signatures` instead: its proofs are slot
+   signatures. Preconditions:
    * `enable_mldsa_finality_checkpoints` (gap 1): at least 60 % of all epoch stake is anchored and runs
      `--mldsa-identity`, the checkpoint threshold (doc 01 §4).
    * `enable_mldsa_shred_equivocation_proofs` (gap 6): anchored leaders run `--mldsa-identity` (their slot signatures
@@ -98,7 +100,8 @@ epoch boundary, after checking its precondition.
    * `enable_mldsa_crds_attestation` (gap 7), `enable_mldsa_peer_attestation` (gap 8), `enable_mldsa_repair_sessions`
      (gap 9) change wire formats: a new gossip value, a first QUIC stream, a repair envelope. **Every** validator must
      run a binary that knows them before activation. Activate gap 8 after most anchored validators upgraded, since
-     anchored clients that do not attest lose their stake QoS (doc 08 §5).
+     anchored clients that do not attest lose their stake QoS and their first stream. Also before gap 8: no anchored
+     validator runs `--vote-use-quic` (TowerBFT QUIC votes do not attest and TPU-vote refuses them, doc 08 §5).
    * The ids were declared in PR #3 as prototypes. **Do not activate any of them before this wiring release.**
      Otherwise the behaviour would switch at the binary upgrade rather than at an epoch boundary. If one was activated
      by mistake, issue a new id.

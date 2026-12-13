@@ -80,12 +80,20 @@ bytes, within 2 s). The client's other streams wait: the server grants no other 
 * Unanchored peers are unchanged.
 
 **Clients.**
-* `tpu-client-next` (`ConnectionWorker::create_connection`, via `ConnectionWorkersSchedulerConfig::mldsa_peer_attestation`,
-  set by the forwarding stage) sends it before its first transaction.
+* `tpu-client-next` (`ConnectionWorker::create_connection`, via `ConnectionWorkersSchedulerConfig::mldsa_peer_attestation`)
+  sends it before its first transaction. The forwarding stage sets it, and so does the RPC send-transaction service
+  (`ClientBuilder::mldsa_peer_attestation`, `RpcTpuClientArgs`; review 2 S1).
 * The Votor transport client (`connect`) sends it off the handshake path. A server that does not expect it grants no
   stream, and the send times out on its own.
-* Other clients (the legacy connection cache, RPC clients, wallets) do not send it. That is unchanged for unstaked
-  clients. An anchored validator that sends through them gets unstaked QoS once the gate is active.
+* Other clients (the legacy connection cache, wallets, external RPC clients) do not send it. Nothing changes for an
+  unanchored client. A client with an **anchored** identity that does not send it (review 2 S1):
+  * its first unidirectional stream is read as the attestation and refused. On TPU / TPU-forward that stream (a
+    transaction) is lost and the connection gets unstaked QoS;
+  * on TPU-vote it is refused outright.
+* **TowerBFT votes over QUIC** (`--vote-use-quic`, `VotingService` on the legacy connection cache) do not attest. With
+  the gate active an anchored validator's QUIC votes are refused by TPU-vote. The default is UDP
+  (`DEFAULT_VOTE_USE_QUIC = false`), and Alpenglow votes use the Votor transport, which attests. Activation
+  precondition: no anchored validator runs `--vote-use-quic` (README activation plan).
 
 **What it closes.** A quantum attacker that forges an anchored validator's Ed25519 certificate:
 * no longer gets its stake-weighted QoS on TPU and TPU-forward;
@@ -98,7 +106,10 @@ A man in the middle cannot forward an attestation: the two sessions have differe
 * Server attestation (client verifies the server). A forged server can still receive a client's transactions or votes
   (drop them). It cannot impersonate the client.
 * The hybrid KEM (option B, confidentiality).
-* Clients other than tpu-client-next and the Votor transport.
+* Clients other than tpu-client-next and the Votor transport (the legacy connection cache, hence `--vote-use-quic`).
+* The attestation stream is recognized by position (first stream), not by content. An unwired anchored client loses
+  its first stream, as above. A self-identifying stream that the server could hand back to the packet path when it is
+  not an attestation is later work.
 * Views can disagree for a moment (the client sees its anchor, the server has not received the binding yet). Then the
   attestation stream reaches the TPU as one invalid transaction and is dropped by sigverify.
 * A client that does not know it is expected loses its first transaction on an expecting server. That happens only
@@ -115,7 +126,8 @@ A man in the middle cannot forward an attestation: the two sessions have differe
   * attested: staked, and the following transaction is delivered alone;
   * missing: unstaked;
   * another ML-DSA key: unstaked;
-  * unanchored client: not asked.
+  * unanchored client: not asked;
+  * unwired anchored client (a transaction first): refused, unstaked, and the transaction is not delivered.
 * `agave-votor-transport` `test_x1_pq_mldsa_peer_attestation_gates_admission`: A attests and delivers; B without and
   C with another key are refused.
 * `solana-core` `mldsa_identity_service::tests::peer_attestation_config_uses_anchored_keys`.

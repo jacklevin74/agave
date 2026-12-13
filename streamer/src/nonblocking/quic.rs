@@ -3273,6 +3273,20 @@ pub mod test {
         assert_eq!(handle.num_refused.load(Ordering::Relaxed), 2);
         conn.close(0u32.into(), b"done");
 
+        // Review 2 S1: an anchored client that is not wired (sends no
+        // attestation) has its first stream, a transaction, read as the
+        // attestation: refused, unstaked, and that transaction is lost
+        // (doc 08 section 5).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&[7u8; 200]).await.unwrap();
+        stream.finish().unwrap();
+        wait_for(|| unstaked() == 4).await;
+        assert_eq!(staked(), 2);
+        assert_eq!(handle.num_refused.load(Ordering::Relaxed), 3);
+        assert!(receiver.recv_timeout(Duration::from_millis(500)).is_err());
+        conn.close(0u32.into(), b"done");
+
         cancel.cancel();
         join_handle.await.unwrap();
     }
