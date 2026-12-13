@@ -179,6 +179,7 @@ impl ProcessActiveBanksContext {
             replay_verification_worker_pool,
             migration_status,
             mldsa_identity_cache: None,
+            mldsa_binding_withheld: Mutex::default(),
         }
     }
 }
@@ -7374,11 +7375,14 @@ fn test_process_duplicate_confirmed_slots(same_batch: bool) {
 
 /// X1 `enforce_mldsa_identity_binding` (correction A of `docs/x1-pq`): the
 /// replay decision for an unanchored leader's slot against the gossip
-/// binding cache.
+/// binding cache, and the release of a pin the cluster proved wrong.
 #[test]
 fn test_mldsa_binding_slot_signer_check() {
-    use x1_mldsa_identity::{
-        Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, SlotSignerError,
+    use {
+        std::collections::BTreeMap,
+        x1_mldsa_identity::{
+            Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, SlotSignerError,
+        },
     };
     let leader = Pubkey::new_unique();
     let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[5; 32]).unwrap();
@@ -7396,7 +7400,7 @@ fn test_mldsa_binding_slot_signer_check() {
         ReplayStage::mldsa_binding_decision(
             gate,
             me,
-            anchored,
+            || anchored,
             cache,
             &leader,
             s.as_ref().map(|(l, pk)| (*l, pk.as_slice())),
@@ -7425,4 +7429,36 @@ fn test_mldsa_binding_slot_signer_check() {
         assert_eq!(decide(gate, me, anchored, cache, &signer(&forged)), Ok(()));
         assert_eq!(decide(gate, me, anchored, cache, &None), Ok(()));
     }
+
+    // Review M3: a withheld slot the cluster roots anyway drops the pin
+    // (split bindings, or a key change without rotation); a withheld slot
+    // that was skipped (not rooted) keeps it; slots above the root wait.
+    let other_leader = Pubkey::new_unique();
+    let other_key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[7; 32]).unwrap();
+    cache
+        .insert(
+            &other_leader,
+            &MlDsaIdentityBinding::new(other_leader, &other_key, 1),
+        )
+        .unwrap();
+    let mut withheld = BTreeMap::from([(10, leader), (11, other_leader), (20, leader)]);
+    let rooted = |slot| slot == 10;
+    let dropped = ReplayStage::release_mldsa_binding_pins(&mut withheld, 15, rooted, &mut cache);
+    assert_eq!(dropped, vec![leader]);
+    assert!(cache.get(&leader).is_none());
+    assert!(cache.get(&other_leader).is_some());
+    assert_eq!(withheld, BTreeMap::from([(20, leader)]));
+    // With the pin gone the leader's slots are accepted again (and its next
+    // binding is pinned afresh).
+    assert_eq!(
+        decide(true, false, false, Some(&cache), &signer(&forged)),
+        Ok(())
+    );
+    cache
+        .insert(&leader, &MlDsaIdentityBinding::new(leader, &forged, 2))
+        .unwrap();
+    assert_eq!(
+        decide(true, false, false, Some(&cache), &signer(&forged)),
+        Ok(())
+    );
 }

@@ -53,10 +53,4 @@ pub enum BlockError {
     /// identity anchor.
     #[error("slot leader has no ML-DSA identity anchor")]
     UnanchoredMlDsaLeader,
-
-    /// X1 (`enforce_mldsa_identity_binding`): the slot leader is unanchored
-    /// and bound an ML-DSA key in gossip, but the slot's slot signature is
-    /// missing or by another key. A local (gossip-state) decision.
-    #[error("ML-DSA slot signature does not match the leader's gossip binding")]
-    MlDsaBindingMismatch,
 }

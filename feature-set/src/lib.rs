@@ -1909,10 +1909,13 @@ pub mod enforce_mldsa_identity_binding {
     //! replay checks the slot signature of a slot whose leader has no on-chain
     //! identity anchor against the ML-DSA key the leader bound in gossip
     //! (`MlDsaIdentityCache`, filled by `MlDsaIdentityService`): with a binding
-    //! pinned, the slot must carry a record by the bound key, else it is dead
-    //! (`BlockError::MlDsaBindingMismatch`). The binding is local gossip state,
-    //! so this is a local, transitional protection for unanchored leaders until
-    //! `require_mldsa_identity_anchor`; an opt-in gate (`X1_OPT_IN_FEATURES`).
+    //! pinned, the slot must carry a record by the bound key, else this node
+    //! withholds its notarize vote for the block. The bank is still frozen and
+    //! followed if the cluster certifies it (nothing is marked dead), and a pin
+    //! the cluster proves wrong by rooting such a block is dropped. The binding
+    //! is local gossip state, so this is a local, transitional protection for
+    //! unanchored leaders until `require_mldsa_identity_anchor`; an opt-in gate
+    //! (`X1_OPT_IN_FEATURES`).
     //! See `docs/x1-pq/A-binding-in-consensus.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
