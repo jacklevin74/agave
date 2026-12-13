@@ -258,6 +258,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_shred_equivocation_proofs::ID,
     enable_mldsa_crds_attestation::ID,
     enable_mldsa_peer_attestation::ID,
+    enable_mldsa_repair_sessions::ID,
 ];
 
 impl Default for FeatureSet {
@@ -1909,13 +1910,16 @@ pub mod enable_mldsa_peer_attestation {
 }
 
 pub mod enable_mldsa_repair_sessions {
-    //! X1 (gap 9 of `docs/x1-pq`, prototype): a repair requester signs one
-    //! session grant (head of a SHA-256 hash chain) with its anchored ML-DSA
-    //! identity key and then authenticates each request with the next 32-byte
-    //! chain token instead of an Ed25519 signature; stake-weighted serving uses
-    //! the stake of the session's anchored requester. Prototyped in
-    //! `x1_mldsa_pq::repair_session`. Declared only: nothing reads this gate yet.
-    //! See `docs/x1-pq/09-repair.md`.
+    //! X1 (gap 9 of `docs/x1-pq`, opt-in): a repair requester with an anchored
+    //! ML-DSA identity key signs one session grant per server (a hash-chain
+    //! head, sent as fragments) and puts a 32-byte session token in front of
+    //! each signed repair request (`x1_mldsa_pq::repair_session`); a repair
+    //! server gives an anchored requester's request its stake and whitelisting
+    //! only with a valid token (otherwise it is served as unstaked). Read on
+    //! the root bank by the ML-DSA identity service (needs
+    //! `enable_mldsa_identity_binding`). Changes the repair wire format (an
+    //! envelope older servers cannot parse): activate once every node runs a
+    //! binary that knows it. See `docs/x1-pq/09-repair.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr");
@@ -3251,7 +3255,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_repair_sessions::id(),
-            "X1 (prototype): ML-DSA-granted hash-chain repair sessions",
+            "X1: ML-DSA-granted hash-chain repair sessions",
         ),
         (
             disable_classical_signature_verifiers::id(),

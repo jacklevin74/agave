@@ -318,7 +318,8 @@ impl BlockIdRepairService {
                         context.repair_info.repair_whitelist.clone(),
                         Box::new(StandardRepairHandler::new(context.blockstore.clone())),
                         migration_status,
-                    ),
+                    )
+                    .with_mldsa_repair_sessions(context.repair_info.mldsa_repair_sessions.clone()),
                     peers_cache: LruCache::new(REPAIR_PEERS_CACHE_CAPACITY),
                     outstanding_requests: OutstandingBlockIdRepairs::default(),
                     outstanding_shred_requests: context.outstanding_shred_requests.clone(),

@@ -25,10 +25,21 @@
 //! and make its spent tokens valid again.
 
 use {
-    crate::committee::Committee,
+    crate::{
+        committee::Committee,
+        fragment::{self, Reassembler},
+        peer_attestation::PeerAttestationConfig,
+    },
     solana_pubkey::Pubkey,
     solana_sha256_hasher::hashv,
-    std::collections::HashMap,
+    std::{
+        collections::HashMap,
+        net::{IpAddr, SocketAddr, UdpSocket},
+        sync::{
+            Arc, Mutex, RwLock,
+            atomic::{AtomicU64, Ordering},
+        },
+    },
     x1_mldsa_identity::{
         Level, MlDsaIdentityKeypair, PQ_REPAIR_SESSION_CONTEXT, verify_protocol_message,
     },
@@ -49,36 +60,53 @@ pub fn chain_head(seed: &[u8; 32], n: u32) -> [u8; 32] {
     (0..n).fold(*seed, |t, _| step(&t))
 }
 
-/// The requester's side of a session.
+/// The requester's side of a session. The whole chain is computed up front
+/// (`length` hashes, 32 bytes each): O(1) per token.
 pub struct SessionChain {
-    seed: [u8; 32],
+    /// `tokens[k] = H^k(seed)`, `k = 0..=length`.
+    tokens: Vec<[u8; 32]>,
     length: u32,
     used: u32,
 }
 
 impl SessionChain {
     pub fn new(seed: [u8; 32], length: u32) -> Self {
+        let length = length.min(MAX_SESSION_REQUESTS);
+        let mut tokens = Vec::with_capacity((length as usize).saturating_add(1));
+        tokens.push(seed);
+        for _ in 0..length {
+            let next = step(tokens.last().unwrap());
+            tokens.push(next);
+        }
         Self {
-            seed,
-            length: length.min(MAX_SESSION_REQUESTS),
+            tokens,
+            length,
             used: 0,
         }
     }
 
     pub fn head(&self) -> [u8; 32] {
-        chain_head(&self.seed, self.length)
+        self.tokens[self.length as usize]
+    }
+
+    pub fn length(&self) -> u32 {
+        self.length
+    }
+
+    /// Whether every token has been used.
+    pub fn is_spent(&self) -> bool {
+        self.used >= self.length
     }
 
     /// The token of the next request (`None` when the chain is spent).
-    /// O(n) per token here; a production chain keeps checkpoints.
     pub fn next_token(&mut self) -> Option<(u32, [u8; 32])> {
-        if self.used >= self.length {
+        if self.is_spent() {
             return None;
         }
         self.used = self.used.saturating_add(1);
         Some((
             self.used,
-            chain_head(&self.seed, self.length.saturating_sub(self.used)),
+            self.tokens[self.length.saturating_sub(self.used) as usize],
         ))
     }
 }
@@ -131,6 +159,45 @@ impl SessionGrant {
             .sign_protocol_message(&grant.message(genesis_hash), PQ_REPAIR_SESSION_CONTEXT)
             .expect("protocol context");
         grant
+    }
+
+    /// Wire size at `level`: `version || requester || server || head ||
+    /// length || expiry || level || signature` (2,530 bytes at ML-DSA-44,
+    /// 3 packets; the signed genesis hash is not sent).
+    pub const fn encoded_size(level: Level) -> usize {
+        110usize.saturating_add(level.signature_size())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::encoded_size(self.level));
+        out.push(1u8);
+        out.extend_from_slice(self.requester.as_ref());
+        out.extend_from_slice(self.server.as_ref());
+        out.extend_from_slice(&self.head);
+        out.extend_from_slice(&self.length.to_le_bytes());
+        out.extend_from_slice(&self.expiry_ms.to_le_bytes());
+        out.push(self.level.as_u8());
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 110 || bytes[0] != 1 {
+            return None;
+        }
+        let level = x1_mldsa_identity::identity_level(bytes[109])?;
+        if bytes.len() != Self::encoded_size(level) {
+            return None;
+        }
+        Some(Self {
+            requester: Pubkey::try_from(&bytes[1..33]).ok()?,
+            server: Pubkey::try_from(&bytes[33..65]).ok()?,
+            head: bytes[65..97].try_into().ok()?,
+            length: u32::from_le_bytes(bytes[97..101].try_into().ok()?),
+            expiry_ms: u64::from_le_bytes(bytes[101..109].try_into().ok()?),
+            level,
+            signature: bytes[110..].to_vec(),
+        })
     }
 }
 
@@ -308,6 +375,336 @@ impl SessionTable {
     }
 }
 
+/// Size of the token envelope in front of a repair request:
+/// `magic "XT" || version (1) || index (u32 LE) || token (32)`.
+pub const TOKEN_ENVELOPE_SIZE: usize = 2 + 1 + 4 + 32;
+const TOKEN_MAGIC: [u8; 2] = *b"XT";
+
+/// `request` (the signed repair request, unchanged) behind the envelope of
+/// session token `index`. A repair request starts with its 4-byte
+/// little-endian variant tag (< 256), a grant fragment with "XF": neither
+/// starts with "XT".
+pub fn wrap_request(index: u32, token: &[u8; 32], request: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TOKEN_ENVELOPE_SIZE.saturating_add(request.len()));
+    out.extend_from_slice(&TOKEN_MAGIC);
+    out.push(1u8);
+    out.extend_from_slice(&index.to_le_bytes());
+    out.extend_from_slice(token);
+    out.extend_from_slice(request);
+    out
+}
+
+/// The token and the inner request of an enveloped packet.
+pub fn unwrap_request(packet: &[u8]) -> Option<(u32, [u8; 32], &[u8])> {
+    if packet.len() <= TOKEN_ENVELOPE_SIZE || packet[0..2] != TOKEN_MAGIC || packet[2] != 1 {
+        return None;
+    }
+    Some((
+        u32::from_le_bytes(packet[3..7].try_into().ok()?),
+        packet[7..39].try_into().ok()?,
+        &packet[TOKEN_ENVELOPE_SIZE..],
+    ))
+}
+
+/// Requests per requester session: a new grant (one ML-DSA signature, three
+/// packets at ML-DSA-44) every 256 requests to one server.
+pub const REQUESTER_SESSION_LENGTH: u32 = 256;
+/// Lifetime of a requester session (half the server's cap, leaving room
+/// for clock skew).
+pub const REQUESTER_SESSION_LIFETIME_MS: u64 = MAX_SESSION_LIFETIME_MS / 2;
+/// A session is renewed this long before it expires.
+const REQUESTER_RENEW_MARGIN_MS: u64 = 30_000;
+/// The grant is sent again with this request, in case the first copy was
+/// lost (UDP). The server refuses the copy as `Replayed` if it has the
+/// first; otherwise it starts the session here, within [`MAX_TOKEN_GAP`].
+pub const GRANT_RESEND_INDEX: u32 = 32;
+const MAX_REQUESTER_SESSIONS: usize = 1_024;
+
+struct RequesterSession {
+    identity: Pubkey,
+    genesis_hash: [u8; 32],
+    chain: SessionChain,
+    grant: Vec<u8>,
+    expiry_ms: u64,
+}
+
+/// A wrapped repair request, and the encoded grant to send to the server
+/// before it (a new session, or the resend).
+#[derive(Debug, PartialEq, Eq)]
+pub struct WrappedRequest {
+    pub packet: Vec<u8>,
+    pub grant: Option<Vec<u8>>,
+}
+
+/// The requester's sessions, one per server.
+#[derive(Default)]
+pub struct RequesterSessions {
+    sessions: HashMap<Pubkey, RequesterSession>,
+}
+
+impl RequesterSessions {
+    /// Wrap `request` to `server` in the next token of this node's session
+    /// with it, starting a session (`seed` for its chain) when there is none,
+    /// it is spent, about to expire, or was made for another identity or
+    /// cluster. Unchanged without an anchored key.
+    pub fn wrap(
+        &mut self,
+        config: &PeerAttestationConfig,
+        server: &Pubkey,
+        request: Vec<u8>,
+        now_ms: u64,
+        seed: impl FnOnce() -> [u8; 32],
+    ) -> WrappedRequest {
+        let Some(key) = &config.key else {
+            return WrappedRequest {
+                packet: request,
+                grant: None,
+            };
+        };
+        let live = self.sessions.get(server).is_some_and(|s| {
+            s.identity == config.identity
+                && s.genesis_hash == config.genesis_hash
+                && !s.chain.is_spent()
+                && now_ms.saturating_add(REQUESTER_RENEW_MARGIN_MS) < s.expiry_ms
+        });
+        let mut grant = None;
+        if !live {
+            self.sessions.retain(|_, s| s.expiry_ms > now_ms);
+            if self.sessions.len() >= MAX_REQUESTER_SESSIONS
+                && let Some(evict) = self.sessions.keys().next().copied()
+            {
+                self.sessions.remove(&evict);
+            }
+            let chain = SessionChain::new(seed(), REQUESTER_SESSION_LENGTH);
+            let expiry_ms = now_ms.saturating_add(REQUESTER_SESSION_LIFETIME_MS);
+            let encoded = SessionGrant::sign(
+                key,
+                &config.genesis_hash,
+                config.identity,
+                *server,
+                &chain,
+                expiry_ms,
+            )
+            .encode();
+            grant = Some(encoded.clone());
+            self.sessions.insert(
+                *server,
+                RequesterSession {
+                    identity: config.identity,
+                    genesis_hash: config.genesis_hash,
+                    chain,
+                    grant: encoded,
+                    expiry_ms,
+                },
+            );
+        }
+        let session = self.sessions.get_mut(server).expect("just inserted");
+        let (index, token) = session.chain.next_token().expect("live session");
+        if index == GRANT_RESEND_INDEX {
+            grant = Some(session.grant.clone());
+        }
+        WrappedRequest {
+            packet: wrap_request(index, &token, &request),
+            grant,
+        }
+    }
+}
+
+/// Live sessions a server keeps (staked requesters only can make one).
+pub const MAX_SERVER_SESSIONS: usize = 8_192;
+/// Source addresses with partial grants a server keeps (one reassembler
+/// each, so a source can only evict its own partial grants).
+const MAX_GRANT_SOURCES: usize = 1_024;
+
+/// The server's sessions and the grant fragments it is assembling.
+#[derive(Default)]
+pub struct ServerSessions {
+    table: Option<SessionTable>,
+    reassemblers: HashMap<IpAddr, Reassembler>,
+}
+
+impl ServerSessions {
+    fn table(&mut self, config: &PeerAttestationConfig) -> &mut SessionTable {
+        if self.table.as_ref().is_none_or(|t| t.me != config.identity) {
+            // A new identity: sessions granted to the old one are void.
+            self.table = Some(SessionTable::new(config.identity, MAX_SERVER_SESSIONS));
+        }
+        self.table.as_mut().unwrap()
+    }
+
+    /// Feed one grant fragment from `source`; once a grant is whole, accept
+    /// it (`Some(requester)`) or refuse it.
+    pub fn on_grant_fragment(
+        &mut self,
+        config: &PeerAttestationConfig,
+        source: IpAddr,
+        packet: &[u8],
+        now_ms: u64,
+    ) -> Option<Result<Pubkey, SessionError>> {
+        if !self.reassemblers.contains_key(&source)
+            && self.reassemblers.len() >= MAX_GRANT_SOURCES
+            && let Some(evict) = self.reassemblers.keys().next().copied()
+        {
+            self.reassemblers.remove(&evict);
+        }
+        let assembled = self
+            .reassemblers
+            .entry(source)
+            .or_insert_with(|| Reassembler::new(2))
+            .insert(packet)
+            .ok()??;
+        let Some(grant) = SessionGrant::decode(&assembled) else {
+            return Some(Err(SessionError::InvalidGrant));
+        };
+        let requester = grant.requester;
+        Some(
+            self.table(config)
+                .accept(&grant, &config.genesis_hash, now_ms, &config.committee)
+                .map(|()| requester),
+        )
+    }
+
+    /// Check and spend `requester`'s token.
+    pub fn check(
+        &mut self,
+        config: &PeerAttestationConfig,
+        requester: &Pubkey,
+        index: u32,
+        token: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, SessionError> {
+        self.table(config).check(requester, index, token, now_ms)
+    }
+}
+
+/// The node's repair session state (`enable_mldsa_repair_sessions`), shared
+/// by its repair requesters and its repair server. The state is the same as
+/// the gap 8 peer attestation's ([`PeerAttestationConfig`]: genesis hash,
+/// identity, anchored key, committee of anchored peers), kept under its own
+/// gate by the ML-DSA identity service; `None` while the gate is off.
+#[derive(Default)]
+pub struct MlDsaRepairSessions {
+    config: RwLock<Option<Arc<PeerAttestationConfig>>>,
+    requester: Mutex<RequesterSessions>,
+    server: Mutex<ServerSessions>,
+    pub num_grants_sent: AtomicU64,
+    pub num_grants_accepted: AtomicU64,
+    pub num_grants_refused: AtomicU64,
+    pub num_tokens_accepted: AtomicU64,
+    /// Requests of anchored requesters without a valid token (served as
+    /// unstaked).
+    pub num_requests_unauthenticated: AtomicU64,
+}
+
+impl MlDsaRepairSessions {
+    pub fn set(&self, config: Option<PeerAttestationConfig>) {
+        *self.config.write().unwrap() = config.map(Arc::new);
+    }
+
+    pub fn config(&self) -> Option<Arc<PeerAttestationConfig>> {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.config.read().unwrap().is_some()
+    }
+
+    /// Requester side: wrap `request` to `server` (see
+    /// [`RequesterSessions::wrap`]); unchanged while the gate is off.
+    pub fn wrap_request(
+        &self,
+        server: &Pubkey,
+        request: Vec<u8>,
+        now_ms: u64,
+        seed: impl FnOnce() -> [u8; 32],
+    ) -> WrappedRequest {
+        match self.config() {
+            None => WrappedRequest {
+                packet: request,
+                grant: None,
+            },
+            Some(config) => self
+                .requester
+                .lock()
+                .unwrap()
+                .wrap(&config, server, request, now_ms, seed),
+        }
+    }
+
+    /// Requester side: send an encoded grant to the server's repair
+    /// address, in packet-sized fragments, from `socket` (any socket: the
+    /// server keys sessions by the signed requester identity, not by
+    /// address).
+    pub fn send_grant(&self, socket: &UdpSocket, addr: SocketAddr, grant: &[u8]) -> bool {
+        let Ok(fragments) = fragment::fragment(grant, fragment::PACKET_MTU) else {
+            return false;
+        };
+        let sent = fragments
+            .iter()
+            .all(|packet| socket.send_to(packet, addr).is_ok());
+        if sent {
+            self.num_grants_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    /// Server side: whether `packet` is a grant fragment; if so, take it.
+    pub fn on_packet(&self, source: IpAddr, packet: &[u8], now_ms: u64) -> bool {
+        if !fragment::is_fragment(packet) {
+            return false;
+        }
+        if let Some(config) = self.config() {
+            match self
+                .server
+                .lock()
+                .unwrap()
+                .on_grant_fragment(&config, source, packet, now_ms)
+            {
+                Some(Ok(_)) => {
+                    self.num_grants_accepted.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(_)) => {
+                    self.num_grants_refused.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+        true
+    }
+
+    /// Server side: whether a verified request from `requester` keeps the
+    /// requester's stake. Always while the gate is off or for a requester
+    /// that is not anchored; for an anchored one, only with a valid token
+    /// of its session (which is then spent).
+    pub fn authenticate(
+        &self,
+        requester: &Pubkey,
+        token: Option<(u32, [u8; 32])>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(config) = self.config() else {
+            return true;
+        };
+        if !config.expects(requester) {
+            return true;
+        }
+        let ok = token.is_some_and(|(index, token)| {
+            self.server
+                .lock()
+                .unwrap()
+                .check(&config, requester, index, &token, now_ms)
+                .is_ok()
+        });
+        if ok {
+            self.num_tokens_accepted.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.num_requests_unauthenticated
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, crate::committee::tests::make_committee};
@@ -426,5 +823,106 @@ mod tests {
             table.accept(&grant, &GENESIS, 1_001, &committee),
             Err(SessionError::Expired)
         );
+    }
+
+    /// Wiring: a requester's wrapped requests and grant, as the server sees
+    /// them: anchored requesters keep their stake only with valid tokens.
+    #[test]
+    fn requester_and_server_sessions_over_the_wire() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5, 5]);
+        let (other, other_key) = keys.pop().unwrap();
+        let (server, _) = keys.pop().unwrap();
+        let (requester, key) = keys.pop().unwrap();
+        let config = |identity, key: Option<MlDsaIdentityKeypair>| PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity,
+            key: key.map(Arc::new),
+            committee: committee.clone(),
+        };
+        let client = MlDsaRepairSessions::default();
+        let serving = MlDsaRepairSessions::default();
+        let request = vec![7u8; 180];
+        // Gate off: unchanged, and every request keeps its stake.
+        let w = client.wrap_request(&server, request.clone(), 0, || [1; 32]);
+        assert_eq!(w.packet, request);
+        assert!(serving.authenticate(&requester, None, 0));
+        client.set(Some(config(requester, Some(key))));
+        serving.set(Some(config(server, None)));
+        // Anchored requester without a token: unauthenticated.
+        assert!(!serving.authenticate(&requester, None, 0));
+        // First request: a grant (3 packets of at most 1,232 bytes) and
+        // a wrapped request (+39 bytes).
+        let w = client.wrap_request(&server, request.clone(), 0, || [1; 32]);
+        let grant = w.grant.unwrap();
+        assert_eq!(grant.len(), 2530);
+        let fragments = fragment::fragment(&grant, fragment::PACKET_MTU).unwrap();
+        assert_eq!(fragments.len(), 3);
+        assert!(fragments.iter().all(|f| f.len() <= fragment::PACKET_MTU));
+        assert_eq!(w.packet.len(), request.len() + TOKEN_ENVELOPE_SIZE);
+        let source: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        for f in &fragments {
+            assert!(serving.on_packet(source, f, 1));
+        }
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+        assert!(!serving.on_packet(source, &w.packet, 1));
+        let (index, token, inner) = unwrap_request(&w.packet).unwrap();
+        assert_eq!(inner, &request[..]);
+        assert!(serving.authenticate(&requester, Some((index, token)), 2));
+        // A replayed token is spent.
+        assert!(!serving.authenticate(&requester, Some((index, token)), 2));
+        // Unanchored requesters are not asked.
+        assert!(serving.authenticate(&Pubkey::new_unique(), None, 2));
+        // Lost grant: the resend at index 32 starts the session there.
+        let lost_server = MlDsaRepairSessions::default();
+        lost_server.set(Some(config(server, None)));
+        let mut last = None;
+        for i in 2..=GRANT_RESEND_INDEX {
+            let w = client.wrap_request(&server, request.clone(), 3, || [2; 32]);
+            if i == GRANT_RESEND_INDEX {
+                for f in fragment::fragment(&w.grant.clone().unwrap(), 1_232).unwrap() {
+                    lost_server.on_packet(source, &f, 3);
+                    serving.on_packet(source, &f, 3);
+                }
+            } else {
+                assert!(w.grant.is_none());
+            }
+            last = Some(w.packet);
+        }
+        // The server that had it refused the copy as replayed.
+        assert_eq!(serving.num_grants_refused.load(Ordering::Relaxed), 1);
+        let (index, token, _) = unwrap_request(last.as_ref().unwrap()).unwrap();
+        assert_eq!(index, GRANT_RESEND_INDEX);
+        assert!(lost_server.authenticate(&requester, Some((index, token)), 4));
+        // A grant signed by another anchored key for this requester: refused.
+        let forged = SessionGrant::sign(
+            &other_key,
+            &GENESIS,
+            requester,
+            server,
+            &SessionChain::new([3; 32], 8),
+            10_000,
+        );
+        for f in fragment::fragment(&forged.encode(), 1_232).unwrap() {
+            serving.on_packet(source, &f, 5);
+        }
+        assert_eq!(serving.num_grants_refused.load(Ordering::Relaxed), 2);
+        let _ = other;
+        // The session rolls over after REQUESTER_SESSION_LENGTH requests.
+        let mut grants = 0;
+        for _ in 0..REQUESTER_SESSION_LENGTH {
+            if client
+                .wrap_request(&server, request.clone(), 6, || [4; 32])
+                .grant
+                .is_some()
+            {
+                grants += 1;
+            }
+        }
+        assert_eq!(grants, 2); // the new grant and its resend
+        // Decode round trip and malformed envelopes.
+        assert_eq!(SessionGrant::decode(&grant).unwrap().encode(), grant);
+        assert!(SessionGrant::decode(&grant[..200]).is_none());
+        assert!(unwrap_request(&request).is_none());
+        assert!(unwrap_request(&w.packet[..TOKEN_ENVELOPE_SIZE]).is_none());
     }
 }

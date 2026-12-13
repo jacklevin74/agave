@@ -28,6 +28,11 @@
 //! by the QUIC servers and clients (TPU, TPU-forward, TPU-vote, forwarding,
 //! Votor transport).
 //!
+//! X1 gap 9 (`enable_mldsa_repair_sessions`, opt-in): it keeps the same state
+//! for the node's ML-DSA repair sessions
+//! (`x1_mldsa_pq::repair_session::MlDsaRepairSessions`), read by its repair
+//! requesters and its repair server.
+//!
 //! Once `enable_mldsa_identity_anchor` is active, it also loads the on-chain
 //! identity anchors (commitments in the vote accounts,
 //! `x1_mldsa_program::identity_anchor`) from the root bank whenever they
@@ -65,6 +70,7 @@ use {
         attestation::{CrdsAttestation, CrdsKind, crds_value_hash},
         committee::Committee,
         peer_attestation::{MlDsaPeerAttestation, PeerAttestationConfig},
+        repair_session::MlDsaRepairSessions,
     },
     x1_mldsa_program::identity_anchor::{AnchorRecord, vote_account_node_identity},
 };
@@ -552,6 +558,7 @@ impl MlDsaIdentityService {
         keys: Vec<Arc<MlDsaIdentityKeypair>>,
         cache: Arc<RwLock<MlDsaIdentityCache>>,
         peer_attestation: Arc<MlDsaPeerAttestation>,
+        repair_sessions: Arc<MlDsaRepairSessions>,
         exit: Arc<AtomicBool>,
     ) -> Self {
         let mut state = State::new(keys, cache);
@@ -602,13 +609,32 @@ impl MlDsaIdentityService {
                     if peer_active != peer_attestation.is_active() {
                         info!("enable_mldsa_peer_attestation active: {peer_active}");
                     }
+                    let staked_nodes = root_bank.current_epoch_staked_nodes();
                     peer_attestation.set(
                         state.peer_attestation_config(
                             peer_active,
                             cluster_info.id(),
                             root_bank.genesis_hash().to_bytes(),
-                            root_bank
-                                .current_epoch_staked_nodes()
+                            staked_nodes
+                                .iter()
+                                .map(|(identity, stake)| (*identity, *stake)),
+                        ),
+                    );
+                    // Gap 9: the repair sessions, the same state under their
+                    // own gate.
+                    let repair_active = active
+                        && root_bank
+                            .feature_set
+                            .is_active(&feature_set::enable_mldsa_repair_sessions::id());
+                    if repair_active != repair_sessions.is_active() {
+                        info!("enable_mldsa_repair_sessions active: {repair_active}");
+                    }
+                    repair_sessions.set(
+                        state.peer_attestation_config(
+                            repair_active,
+                            cluster_info.id(),
+                            root_bank.genesis_hash().to_bytes(),
+                            staked_nodes
                                 .iter()
                                 .map(|(identity, stake)| (*identity, *stake)),
                         ),

@@ -166,6 +166,9 @@ pub struct TvuConfig {
     /// X1 gap 8 (`enable_mldsa_peer_attestation`): the node's ML-DSA peer
     /// attestation state, for the Votor transport.
     pub mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
+    /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
+    /// sessions, for its repair requests.
+    pub mldsa_repair_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
 }
 
 impl Default for TvuConfig {
@@ -186,6 +189,7 @@ impl Default for TvuConfig {
             authorized_voter_bls_keypairs: Vec::new(),
             mldsa_identity_cache: None,
             mldsa_peer_attestation: None,
+            mldsa_repair_sessions: None,
         }
     }
 }
@@ -486,6 +490,7 @@ impl Tvu {
                 repair_whitelist: tvu_config.repair_whitelist,
                 cluster_info: cluster_info.clone(),
                 cluster_slots: cluster_slots.clone(),
+                mldsa_repair_sessions: tvu_config.mldsa_repair_sessions.clone(),
             };
             let repair_service_channels = RepairServiceChannels::new(
                 verified_voter_slots_receiver,

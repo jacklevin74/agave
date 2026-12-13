@@ -548,6 +548,9 @@ pub struct RepairInfo {
     pub repair_validators: Option<HashSet<Pubkey>>,
     // Validators which should be given priority when serving
     pub repair_whitelist: Arc<RwLock<HashSet<Pubkey>>>,
+    /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
+    /// sessions; requests carry their tokens.
+    pub mldsa_repair_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
 }
 
 pub struct RepairSlotRange {
@@ -1035,6 +1038,7 @@ impl RepairService {
                     Box::new(StandardRepairHandler::new(blockstore.clone())),
                     migration_status.clone(),
                 )
+                .with_mldsa_repair_sessions(repair_info.mldsa_repair_sessions.clone())
             },
             repair_metrics: RepairMetrics::default(),
             peers_cache: LruCache::new(REPAIR_PEERS_CACHE_CAPACITY),

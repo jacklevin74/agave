@@ -593,6 +593,7 @@ impl AncestorHashesService {
                 Box::new(StandardRepairHandler::new(blockstore)),
                 bank_forks_r.migration_status(),
             )
+            .with_mldsa_repair_sessions(repair_info.mldsa_repair_sessions.clone())
         };
         let mut repair_stats = AncestorRepairRequestsStats::default();
 
@@ -1357,6 +1358,7 @@ mod test {
                 ancestor_duplicate_slots_sender,
                 repair_validators: None,
                 repair_whitelist,
+                mldsa_repair_sessions: None,
             };
 
             let (ancestor_hashes_replay_update_sender, ancestor_hashes_replay_update_receiver) =

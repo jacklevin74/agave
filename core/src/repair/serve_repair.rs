@@ -22,6 +22,7 @@ use {
         consensus_message::{Block, BlockId},
         migration::MigrationStatus,
     },
+    bytes::Bytes,
     crossbeam_channel::{Receiver, RecvTimeoutError},
     lazy_lru::LruCache,
     rand::{
@@ -66,13 +67,14 @@ use {
         net::{SocketAddr, UdpSocket},
         ops::Range,
         sync::{
-            Arc, RwLock,
+            Arc, OnceLock, RwLock,
             atomic::{AtomicBool, Ordering},
         },
         thread::{Builder, JoinHandle},
         time::{Duration, Instant},
     },
     wincode::{SchemaRead, SchemaWrite, serialize},
+    x1_mldsa_pq::repair_session::{self, MlDsaRepairSessions},
 };
 
 /// the number of slots to respond with when responding to `Orphan` requests
@@ -437,6 +439,9 @@ struct ServeRepairStats {
     err_unsigned: usize,
     err_id_mismatch: usize,
     err_unmatched_pong: usize,
+    /// X1 gap 9: requests of anchored requesters without a valid session
+    /// token, served as unstaked.
+    x1_unauthenticated_requests: usize,
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, PartialEq))]
@@ -616,6 +621,31 @@ const MAX_PONGS_PER_ITERATION: usize = 256;
 
 const MIN_RESPONSE_SIZE: usize = PACKET_DATA_SIZE + SIZE_OF_NONCE;
 
+/// X1 gap 9: `None` for a session grant fragment (taken by `sessions`);
+/// otherwise the request, without its session token envelope, and the token.
+fn x1_intake(
+    sessions: Option<&MlDsaRepairSessions>,
+    packet: &BytesPacket,
+    now_ms: u64,
+) -> Option<(BytesPacket, Option<SessionToken>)> {
+    let Some(sessions) = sessions else {
+        return Some((packet.clone(), None));
+    };
+    let data = packet.data(..)?;
+    if sessions.on_packet(packet.meta().addr, data, now_ms) {
+        return None;
+    }
+    let Some((index, token, inner)) = repair_session::unwrap_request(data) else {
+        return Some((packet.clone(), None));
+    };
+    let mut meta = packet.meta().clone();
+    meta.size = inner.len();
+    Some((
+        BytesPacket::new(Bytes::copy_from_slice(inner), meta),
+        Some((index, token)),
+    ))
+}
+
 fn is_well_formed_repair_request(packet: &BytesPacket, stats: &mut ServeRepairStats) -> bool {
     let well_formed = packet
         .data(..)
@@ -787,7 +817,16 @@ pub struct ServeRepair {
     repair_handler: Box<dyn RepairHandler + Send + Sync>,
     leader_state: Option<SharedLeaderState>,
     migration_status: Arc<MigrationStatus>,
+    /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
+    /// sessions. Requesting, requests carry a session token; serving, an
+    /// anchored requester keeps its stake only with a valid one.
+    mldsa_repair_sessions: Option<Arc<MlDsaRepairSessions>>,
+    /// X1 gap 9: the socket session grants are sent from (bound on first use).
+    x1_grant_socket: OnceLock<Option<UdpSocket>>,
 }
+
+/// X1 gap 9: a repair session token (request index, token).
+type SessionToken = (u32, [u8; 32]);
 
 // Cache entry for repair peers for a slot.
 pub(crate) struct RepairPeers {
@@ -895,7 +934,50 @@ impl ServeRepair {
             repair_handler,
             leader_state: None,
             migration_status,
+            mldsa_repair_sessions: None,
+            x1_grant_socket: OnceLock::new(),
         }
+    }
+
+    /// X1 gap 9: use the node's ML-DSA repair sessions.
+    pub fn with_mldsa_repair_sessions(
+        mut self,
+        mldsa_repair_sessions: Option<Arc<MlDsaRepairSessions>>,
+    ) -> Self {
+        self.mldsa_repair_sessions = mldsa_repair_sessions;
+        self
+    }
+
+    /// X1 gap 9: `request` to `recipient` behind the next token of this
+    /// node's session with it (sending the session grant to the recipient's
+    /// repair address first when the session is new); unchanged while
+    /// `enable_mldsa_repair_sessions` is off or without an anchored key.
+    fn x1_wrap_request(&self, recipient: &Pubkey, request: Vec<u8>) -> Vec<u8> {
+        let Some(sessions) = &self.mldsa_repair_sessions else {
+            return request;
+        };
+        let wrapped = sessions.wrap_request(recipient, request, timestamp(), rand::random);
+        if let Some(grant) = wrapped.grant {
+            match self
+                .cluster_info
+                .lookup_contact_info(recipient, |node| node.serve_repair(Protocol::UDP))
+                .flatten()
+            {
+                Some(addr) => {
+                    let socket = self
+                        .x1_grant_socket
+                        .get_or_init(|| solana_net_utils::bind_to_unspecified().ok());
+                    if !socket
+                        .as_ref()
+                        .is_some_and(|socket| sessions.send_grant(socket, addr, &grant))
+                    {
+                        debug!("ML-DSA repair session grant to {recipient} not sent");
+                    }
+                }
+                None => debug!("no repair address for {recipient}: grant not sent"),
+            }
+        }
+        wrapped.packet
     }
 
     pub fn new_with_leader_state(
@@ -913,6 +995,8 @@ impl ServeRepair {
             repair_handler,
             leader_state: Some(leader_state),
             migration_status,
+            mldsa_repair_sessions: None,
+            x1_grant_socket: OnceLock::new(),
         }
     }
 
@@ -1280,8 +1364,39 @@ impl ServeRepair {
         }
     }
 
+    #[cfg(test)]
     fn decode_requests(
         requests: Vec<BytesPacket>,
+        epoch_staked_nodes: &Option<Arc<HashMap<Pubkey, u64>>>,
+        whitelist: &HashSet<Pubkey>,
+        my_id: &Pubkey,
+        socket_addr_space: &SocketAddrSpace,
+        remaining_budget_estimate: usize,
+        ping_cache: &mut PingCache,
+        stats: &mut ServeRepairStats,
+    ) -> Vec<RepairRequestWithMeta> {
+        let requests = requests.into_iter().map(|packet| (packet, None)).collect();
+        Self::decode_requests_with_tokens(
+            requests,
+            None,
+            epoch_staked_nodes,
+            whitelist,
+            my_id,
+            socket_addr_space,
+            remaining_budget_estimate,
+            ping_cache,
+            stats,
+        )
+    }
+
+    /// Decode and verify `requests`, each with the session token it came
+    /// with (X1 gap 9): with `x1_sessions` active, a request of an anchored
+    /// requester keeps the requester's stake (and whitelisting) only with a
+    /// valid token.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_requests_with_tokens(
+        requests: Vec<(BytesPacket, Option<SessionToken>)>,
+        x1_sessions: Option<&MlDsaRepairSessions>,
         epoch_staked_nodes: &Option<Arc<HashMap<Pubkey, u64>>>,
         whitelist: &HashSet<Pubkey>,
         my_id: &Pubkey,
@@ -1291,7 +1406,8 @@ impl ServeRepair {
         stats: &mut ServeRepairStats,
     ) -> Vec<RepairRequestWithMeta> {
         let mut remaining_pong_budget = MAX_PONGS_PER_ITERATION;
-        let decode_request = |remote_request: BytesPacket| {
+        let now_ms = timestamp();
+        let decode_request = |(remote_request, token): (BytesPacket, Option<SessionToken>)| {
             let Ok(request) = deserialize_request::<RepairProtocol>(&remote_request) else {
                 stats.err_malformed += 1;
                 return None;
@@ -1304,7 +1420,7 @@ impl ServeRepair {
                 stats.dropped_requests_load_shed_sigverify += 1;
                 return None;
             }
-            let result = Self::decode_request(
+            let mut result = Self::decode_request(
                 remote_request,
                 request,
                 epoch_staked_nodes,
@@ -1314,6 +1430,17 @@ impl ServeRepair {
                 ping_cache,
                 &mut remaining_pong_budget,
             );
+            // X1 gap 9: after the Ed25519 check, an anchored requester's
+            // stake needs its ML-DSA session token.
+            if let (Ok(req), Some(sessions)) = (&mut result, x1_sessions)
+                && !matches!(req.request, RepairProtocol::Pong(_))
+                && let Some(sender) = req.request.sender()
+                && !sessions.authenticate(sender, token, now_ms)
+            {
+                req.stake = 0;
+                req.whitelisted = false;
+                stats.x1_unauthenticated_requests += 1;
+            }
             match &result {
                 Ok(req) => {
                     if req.stake == 0 {
@@ -1364,17 +1491,29 @@ impl ServeRepair {
             2 * MAX_REQUESTS_PER_ITERATION
         };
 
-        let mut requests = Vec::<BytesPacket>::with_capacity(64);
+        // X1 gap 9: session grants are taken here, session tokens set aside.
+        let x1_sessions = self
+            .mldsa_repair_sessions
+            .as_deref()
+            .filter(|sessions| sessions.is_active());
+        let now_ms = timestamp();
+        let mut requests = Vec::<(BytesPacket, Option<SessionToken>)>::with_capacity(64);
         for packet in initial_batch.iter() {
-            if is_well_formed_repair_request(packet, stats) {
-                requests.push(packet.clone());
+            let Some((packet, token)) = x1_intake(x1_sessions, packet, now_ms) else {
+                continue;
+            };
+            if is_well_formed_repair_request(&packet, stats) {
+                requests.push((packet, token));
             }
         }
         while let Ok(batch) = requests_receiver.try_recv() {
             total_requests += batch.len();
             for packet in batch.into_iter() {
-                if is_well_formed_repair_request(packet, stats) {
-                    requests.push(packet.clone());
+                let Some((packet, token)) = x1_intake(x1_sessions, packet, now_ms) else {
+                    continue;
+                };
+                if is_well_formed_repair_request(&packet, stats) {
+                    requests.push((packet, token));
                 }
             }
 
@@ -1412,8 +1551,9 @@ impl ServeRepair {
                 (data_budget.current_tokens() as usize).saturating_mul(2) / byte_cost_multiplier;
             // staked requests (as those get filtered after sigverify)
             let whitelist = self.repair_whitelist.read().unwrap();
-            Self::decode_requests(
+            Self::decode_requests_with_tokens(
                 requests,
+                x1_sessions,
                 &epoch_staked_nodes,
                 &whitelist,
                 &my_id,
@@ -1555,6 +1695,11 @@ impl ServeRepair {
             ("err_unsigned", stats.err_unsigned, i64),
             ("err_id_mismatch", stats.err_id_mismatch, i64),
             ("err_unmatched_pong", stats.err_unmatched_pong, i64),
+            (
+                "x1_unauthenticated_requests",
+                stats.x1_unauthenticated_requests,
+                i64
+            ),
         );
 
         *stats = ServeRepairStats::default();
@@ -1825,7 +1970,8 @@ impl ServeRepair {
             header,
             slot: request_slot,
         };
-        Self::repair_proto_to_bytes(&request, keypair)
+        let bytes = Self::repair_proto_to_bytes(&request, keypair)?;
+        Ok(self.x1_wrap_request(repair_peer_id, bytes))
     }
 
     /// Finds a peer to send this repair request to and returns their address and the raw bytes to send.
@@ -2026,7 +2172,8 @@ impl ServeRepair {
                 block_id: *block_id,
             },
         };
-        Self::repair_proto_to_bytes(&request_proto, identity_keypair)
+        let bytes = Self::repair_proto_to_bytes(&request_proto, identity_keypair)?;
+        Ok(self.x1_wrap_request(repair_peer_id, bytes))
     }
 
     /// Transforms a [`BlockIdRepairType`] into a signed repair protocol message.
@@ -2064,7 +2211,8 @@ impl ServeRepair {
                 fec_set_index: *fec_set_index,
             },
         };
-        Self::repair_proto_to_bytes(&request_proto, identity_keypair)
+        let bytes = Self::repair_proto_to_bytes(&request_proto, identity_keypair)?;
+        Ok(self.x1_wrap_request(repair_peer_id, bytes))
     }
 
     pub fn repair_proto_to_bytes(request: &RepairProtocol, keypair: &Keypair) -> Result<Vec<u8>> {
@@ -2789,6 +2937,7 @@ mod tests {
             ancestor_duplicate_slots_sender,
             repair_validators,
             repair_whitelist: Arc::new(RwLock::new(HashSet::default())),
+            mldsa_repair_sessions: None,
         }
     }
 
@@ -3950,5 +4099,165 @@ mod tests {
             RepairProtocol::WindowIndex { .. }
         ));
         assert_eq!(stats.dropped_requests_load_shed_sigverify, 0);
+    }
+
+    /// X1 gap 9: a requester with an anchored ML-DSA key sends its session
+    /// grant (over UDP, fragments of at most 1,232 bytes) and wraps its
+    /// requests in session tokens; the server keeps an anchored requester's
+    /// stake and whitelisting only with a valid, unspent token.
+    #[test]
+    fn test_x1_mldsa_repair_sessions() {
+        use {
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee, fragment, peer_attestation::PeerAttestationConfig,
+                repair_session::TOKEN_ENVELOPE_SIZE,
+            },
+        };
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let cluster_info = Arc::new(new_test_cluster_info());
+        let requester = cluster_info.keypair();
+        let server_keypair = Keypair::new();
+        let server_pk = server_keypair.pubkey();
+        // The server's repair socket, as the requester knows it from gossip.
+        let server_socket = bind_to_localhost_unique().unwrap();
+        server_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut server_info = ContactInfo::new_localhost(&server_pk, timestamp());
+        server_info
+            .set_serve_repair(Protocol::UDP, server_socket.local_addr().unwrap())
+            .unwrap();
+        cluster_info.insert_info(server_info);
+
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        let mut committee = Committee::new(100);
+        committee
+            .insert_anchored(
+                requester.pubkey(),
+                100,
+                &AnchoredKey {
+                    vote_account: vote,
+                    level: key.level().as_u8(),
+                    commitment: anchor::anchor_commitment(&key, &requester.pubkey(), &vote),
+                },
+                key.level(),
+                Arc::new(key.public_key().to_vec()),
+            )
+            .unwrap();
+        let config = |identity, key| PeerAttestationConfig {
+            genesis_hash: [4; 32],
+            identity,
+            key,
+            committee: committee.clone(),
+        };
+        let client_sessions = Arc::new(MlDsaRepairSessions::default());
+        client_sessions.set(Some(config(requester.pubkey(), Some(key))));
+        let server_sessions = MlDsaRepairSessions::default();
+        server_sessions.set(Some(config(server_pk, None)));
+
+        let serve_repair = ServeRepair::new_for_test(
+            cluster_info.clone(),
+            bank_forks,
+            Arc::new(RwLock::new(HashSet::default())),
+        )
+        .with_mldsa_repair_sessions(Some(client_sessions.clone()));
+        let request = |shred_index| {
+            serve_repair
+                .map_repair_request(
+                    &ShredRepairType::ShredForBlockId {
+                        slot: 5,
+                        index: shred_index,
+                        fec_set_merkle_root: Hash::default().into(),
+                        block_id: Hash::new_unique().into(),
+                    },
+                    &server_pk,
+                    &mut RepairStats::default(),
+                    1,
+                    &requester,
+                )
+                .unwrap()
+        };
+        // The first request: a grant (3 fragments) to the server's repair
+        // socket, and an enveloped request that fits a packet.
+        let first = request(1);
+        assert!(first.len() <= PACKET_DATA_SIZE);
+        let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
+        let mut buf = [0u8; 2048];
+        for _ in 0..3 {
+            let (size, _) = server_socket.recv_from(&mut buf).unwrap();
+            assert!(size <= PACKET_DATA_SIZE);
+            assert!(fragment::is_fragment(&buf[..size]));
+            let packet = BytesPacket::from_bytes(Some(&from_addr), buf[..size].to_vec());
+            assert!(x1_intake(Some(&server_sessions), &packet, timestamp()).is_none());
+        }
+        assert_eq!(client_sessions.num_grants_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            server_sessions.num_grants_accepted.load(Ordering::Relaxed),
+            1
+        );
+
+        let stakes = Some(Arc::new(HashMap::from([(requester.pubkey(), 100)])));
+        let whitelist = HashSet::from([requester.pubkey()]);
+        let mut ping_cache = ping_cache_for_tests();
+        let mut stats = ServeRepairStats::default();
+        let mut decode = |packet: Vec<u8>, sessions: Option<&MlDsaRepairSessions>| {
+            let packet = BytesPacket::from_bytes(Some(&from_addr), packet);
+            let requests = x1_intake(sessions, &packet, timestamp())
+                .into_iter()
+                .collect();
+            ServeRepair::decode_requests_with_tokens(
+                requests,
+                sessions,
+                &stakes,
+                &whitelist,
+                &server_pk,
+                &SocketAddrSpace::Unspecified,
+                usize::MAX,
+                &mut ping_cache,
+                &mut stats,
+            )
+            .into_iter()
+            .map(|r| (r.stake, r.whitelisted))
+            .collect::<Vec<_>>()
+        };
+        // With its token: the requester's stake and whitelisting.
+        assert_eq!(
+            decode(first.clone(), Some(&server_sessions)),
+            vec![(100, true)]
+        );
+        // The same packet again: the token is spent, served as unstaked.
+        assert_eq!(
+            decode(first.clone(), Some(&server_sessions)),
+            vec![(0, false)]
+        );
+        // A request without a token (Ed25519 only, as a quantum attacker
+        // could forge): unstaked.
+        let inner = first[TOKEN_ENVELOPE_SIZE..].to_vec();
+        assert_eq!(
+            decode(inner.clone(), Some(&server_sessions)),
+            vec![(0, false)]
+        );
+        // The next request keeps the stake.
+        assert_eq!(
+            decode(request(2), Some(&server_sessions)),
+            vec![(100, true)]
+        );
+        assert_eq!(
+            server_sessions
+                .num_requests_unauthenticated
+                .load(Ordering::Relaxed),
+            2
+        );
+        // Gate off on the server: as upstream (an envelope does not parse).
+        assert_eq!(decode(inner, None), vec![(100, true)]);
+        assert_eq!(decode(request(3), None), vec![]);
+        // Gate off on the requester: plain requests.
+        client_sessions.set(None);
+        let plain = request(4);
+        assert!(!plain.starts_with(b"XT"));
+        assert_eq!(decode(plain, None), vec![(100, true)]);
     }
 }

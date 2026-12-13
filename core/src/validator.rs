@@ -180,7 +180,7 @@ use {
     thiserror::Error,
     tokio::{runtime::Runtime as TokioRuntime, sync::mpsc},
     tokio_util::sync::CancellationToken,
-    x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
+    x1_mldsa_pq::{peer_attestation::MlDsaPeerAttestation, repair_session::MlDsaRepairSessions},
 };
 
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
@@ -1621,6 +1621,10 @@ impl Validator {
         // transport, kept by the identity service (`None` while
         // `enable_mldsa_peer_attestation` is off).
         let mldsa_peer_attestation = Arc::new(MlDsaPeerAttestation::default());
+        // X1 gap 9: the ML-DSA repair sessions of the repair requesters and
+        // the repair server, kept by the identity service (`None` while
+        // `enable_mldsa_repair_sessions` is off).
+        let mldsa_repair_sessions = Arc::new(MlDsaRepairSessions::default());
         let mldsa_identity_service = MlDsaIdentityService::new(
             cluster_info.clone(),
             bank_forks.clone(),
@@ -1632,20 +1636,26 @@ impl Validator {
                 .collect(),
             mldsa_identity_cache.clone(),
             mldsa_peer_attestation.clone(),
+            mldsa_repair_sessions.clone(),
             exit.clone(),
         );
         let serve_repair = {
             let bank_forks_r = bank_forks.read().unwrap();
             let leader_state = poh_recorder.read().unwrap().shared_leader_state();
-            config.repair_handler_type.create_serve_repair(
-                blockstore.clone(),
-                cluster_info.clone(),
-                bank_forks_r.sharable_banks(),
-                config.repair_whitelist.clone(),
-                leader_state,
-                leader_schedule_cache.clone(),
-                bank_forks_r.migration_status(),
-            )
+            config
+                .repair_handler_type
+                .create_serve_repair(
+                    blockstore.clone(),
+                    cluster_info.clone(),
+                    bank_forks_r.sharable_banks(),
+                    config.repair_whitelist.clone(),
+                    leader_state,
+                    leader_schedule_cache.clone(),
+                    bank_forks_r.migration_status(),
+                )
+                // X1 gap 9: anchored requesters keep their stake only with
+                // their ML-DSA session tokens.
+                .with_mldsa_repair_sessions(Some(mldsa_repair_sessions.clone()))
         };
 
         let waited_for_supermajority = wait_for_supermajority(
@@ -1823,6 +1833,7 @@ impl Validator {
                 authorized_voter_bls_keypairs: config.authorized_voter_bls_keypairs.clone(),
                 mldsa_identity_cache: Some(mldsa_identity_cache),
                 mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
+                mldsa_repair_sessions: Some(mldsa_repair_sessions.clone()),
             },
             &max_slots,
             block_metadata_notifier,
