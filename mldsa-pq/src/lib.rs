@@ -14,6 +14,8 @@
 //!   than one 1,232-byte packet in several packets.
 //! * [`committee`]: the stake-weighted committee of anchored ML-DSA keys
 //!   that verifies certificates and attestations.
+//! * [`rekey`] (gap 5, `enable_mldsa_account_rekey`): the rule for an
+//!   Ed25519 address that committed to an ML-DSA key.
 //!
 //! Every verification goes through `x1-mldsa-verify` (AWS-LC), every
 //! signature is made by an identity key with one of the PQ protocol
@@ -22,5 +24,6 @@
 pub mod committee;
 pub mod finality;
 pub mod fragment;
+pub mod rekey;
 
 pub use x1_mldsa_identity::Level;

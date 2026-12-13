@@ -1818,6 +1818,18 @@ pub mod require_mldsa_identity_anchor {
     solana_pubkey::declare_id!("Hot6kgo7tgx7eKVo9XCpoddXvebBgb4mcJx99bQgRuai");
 }
 
+pub mod enable_mldsa_account_rekey {
+    //! X1 (gap 5 of `docs/x1-pq`, prototype): re-key commitments. The owner of an
+    //! on-curve (Ed25519) address registers, while Ed25519 is still safe, a
+    //! commitment to an ML-DSA key; after a later sunset gate the address then
+    //! needs that key next to its Ed25519 signature. The rule is prototyped in
+    //! `x1_mldsa_pq::rekey`. Declared only: nothing reads this gate yet. See
+    //! `docs/x1-pq/05-user-transactions.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3059,6 +3071,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_identity_anchor::id(),
             "X1: every leader needs an ML-DSA identity anchor; an anchor can only be set by an ML-DSA withdrawer",
+        ),
+        (
+            enable_mldsa_account_rekey::id(),
+            "X1 (prototype): re-key commitments from Ed25519 addresses to ML-DSA keys",
         ),
         (
             define_ltds_fee_only_semantics::id(),
