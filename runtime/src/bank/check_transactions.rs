@@ -416,7 +416,7 @@ impl Bank {
                     .collect::<Vec<_>>()
             });
             let authorized = features.enable_rekey_auth
-                && account_keys.iter().any(|key| *key == record_address)
+                && account_keys.contains(&record_address)
                 && auth_entries
                     .iter()
                     .any(|(signer_index, parameter_set, public_key)| {

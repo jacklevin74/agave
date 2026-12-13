@@ -25,10 +25,7 @@ use {
     },
     solana_pubkey::Pubkey,
     std::{
-        sync::{
-            Arc, RwLock,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::{Arc, RwLock, atomic::AtomicU64},
         time::Duration,
     },
     x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
@@ -136,7 +133,9 @@ impl MlDsaPeerAttestation {
         self.config.read().unwrap().is_some()
     }
 
+    #[cfg(feature = "quic")]
     fn count(&self, outcome: &PeerAttestationOutcome) {
+        use std::sync::atomic::Ordering;
         match outcome {
             PeerAttestationOutcome::NotRequired => {}
             PeerAttestationOutcome::Verified => {
@@ -156,6 +155,7 @@ pub mod quic {
         super::*,
         crate::attestation::PEER_EXPORTER_LABEL,
         quinn::{Connection, VarInt},
+        std::sync::atomic::Ordering,
         tokio::time::timeout,
     };
 
