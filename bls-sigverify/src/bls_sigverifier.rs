@@ -348,11 +348,10 @@ impl SigVerifier {
         let mut num_pkts = 0u64;
         let my_shred_version = self.cluster_info.my_shred_version();
         // X1 (gap 1): the gate is read on the root bank, once per batch.
-        let x1_pq_checkpoint_sender = self.x1_pq_checkpoint_sender.clone().filter(|_| {
-            root_bank
+        let x1_pq_checkpoints = self.x1_pq_checkpoint_sender.is_some()
+            && root_bank
                 .feature_set
-                .is_active(&agave_feature_set::enable_mldsa_finality_checkpoints::id())
-        });
+                .is_active(&agave_feature_set::enable_mldsa_finality_checkpoints::id());
         for Datagram {
             peer_pubkey: sender_identity_pubkey,
             peer_address,
@@ -360,8 +359,9 @@ impl SigVerifier {
         } in datagrams
         {
             num_pkts = num_pkts.saturating_add(1);
-            if let Some(sender) = &x1_pq_checkpoint_sender
+            if x1_pq_checkpoints
                 && x1_mldsa_pq::fragment::is_fragment(message)
+                && let Some(sender) = &self.x1_pq_checkpoint_sender
             {
                 // Dropped when the checkpoint service lags: fragments are
                 // lossy anyway, and BLS consensus must not wait for them.

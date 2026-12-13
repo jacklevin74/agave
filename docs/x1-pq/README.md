@@ -15,7 +15,7 @@ Status key:
 
 | # | gap | status | gate | doc | code |
 |---|---|---|---|---|---|
-| 1 | Votor BLS certificates | implemented (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake; signed on rooting, fragmented over Votor QUIC datagrams, verified, PQ-finalized slot; opt-in) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `votor/src/pq_checkpoint.rs`, `x1_mldsa_pq::{committee, finality, fragment}` |
+| 1 | Votor BLS certificates | signing, transport and aggregation implemented (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake; signed on rooting, fragmented over Votor QUIC datagrams, verified, PQ-finalized slot; opt-in). **Not enforced:** nothing reads the PQ-finalized slot; rooting, snapshots and RPC `finalized` follow BLS (doc 01 §6) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `votor/src/pq_checkpoint.rs`, `x1_mldsa_pq::{committee, finality, fragment}` |
 | 2 | Vote / stake authorities not anchor-gated | implemented: vote program (anchored key); stake (program runtime: no Ed25519 stake authority, top-level or CPI) | `enable_mldsa_anchor_authority`, `require_mldsa_stake_authority` | [02](02-vote-stake-authorities.md) | `programs/vote/src/mldsa_identity_anchor.rs`, `program-runtime/src/x1_stake_authority.rs` |
 | 3 | BLS key derived from the Ed25519 voter signature | implemented (`--authorized-voter-bls-keypair`; no gate, local) | — | [03](03-bls-key-derivation.md) | `votor/src/voting_utils.rs` |
 | 4 | Optional anchoring, anchor-first lockout | implemented (opt-in gate) | `require_mldsa_identity_anchor` | [04](04-mandatory-anchoring.md) | `ledger` replay rule, vote program `OP_SET` |

@@ -1799,7 +1799,10 @@ pub mod enable_mldsa_finality_checkpoints {
     //! per peer, verifies votes and certificates against the anchored
     //! committee and advances the PQ-finalized slot only for a certified
     //! checkpoint on its own rooted chain (`agave_votor::pq_checkpoint`).
-    //! Inactive, nothing is signed or sent and fragments are dropped as
+    //! **Observe-only** (review 2 M2): nothing reads the PQ-finalized slot
+    //! yet. Rooting, snapshots and RPC `finalized` keep following BLS
+    //! finality; a forged BLS finalization is reported (log, datapoint, halt
+    //! flag), not prevented. Inactive, nothing is signed or sent and fragments are dropped as
     //! malformed, as today. Opt-in (`X1_OPT_IN_FEATURES`). See
     //! `docs/x1-pq/01-votor-certificates.md`.
     //!

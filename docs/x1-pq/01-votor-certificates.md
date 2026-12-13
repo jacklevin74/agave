@@ -95,7 +95,7 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
    * Rooting does **not** wait for it: `BankForks::set_root`, snapshots and RPC `finalized` keep following BLS
      finality, which stays the liveness path (see §6, item 6).
    * PQ-finality is an additional, later commitment level ("PQ-finalized"). Exchanges, bridges and snapshot bootstrap
-     opt into it.
+     opt into it. That level is not exposed yet: the implementation is observe-only (§6).
    * With the gate off nothing changes.
 5. **Evidence:**
    * two valid checkpoint votes by one validator for one interval (`CheckpointEquivocation`), or
@@ -219,11 +219,31 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   without it, they are dropped. Never banned, never sent to the BLS pool.
 * `agave-votor-transport`: `test_x1_pq_checkpoint_fragments_fit_votor_datagrams`.
 
+**Observe-only: finality does not require a certificate yet** (review 2 M2). The gate signs, transports, verifies and
+aggregates checkpoints and tracks the PQ-finalized slot (`PqFinalityStatus`). Nothing outside the service reads it:
+* rooting, snapshots, SnapshotHashes and RPC `finalized` behave exactly as with the gate off;
+* a forged BLS finalization is detected (a conflicting certificate sets the halt flag, logs `x1-pq-finality-halted`
+  and counts evidence), not prevented.
+
+So the gate does not meet "finality requires a checkpoint certificate". Enforcing it (capping RPC `finalized` and the
+advertised snapshot slot at the PQ-finalized slot, stopping both on halt) needs, first:
+* certificate catch-up, so that a node that restarts or misses the votes can still certify an interval. Own votes are
+  re-sent only 3 times, and certificates above `MAX_FRAGMENTS` are not transported, so without catch-up such a node
+  never certifies that interval and its `finalized` would stall for good;
+* keeping or rebuilding the bank at the PQ-finalized slot, which is up to about 900 slots below the root, where
+  `BankForks` has already pruned it. RPC cannot serve a `finalized` bank there today.
+
+Until then the gate is an early-warning system. Treat this as part of gap 1 still open.
+
 **Not done (later work).**
+* Enforcement (above).
 * Certificates are not stored in blockstore or snapshots, and catching-up nodes get no certificate over repair. A
   restarted node becomes PQ-final again from the next checkpoint.
 * There is no RPC commitment level yet: `PqFinalityStatus` is a node-local handle plus metrics.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
+* **Evidence across a restart is not evidence.** After a cluster restart that rolls back past a checkpoint, honest
+  validators sign a second checkpoint for the same interval, and the aggregator logs that as equivocation. Any future
+  slashing must ignore checkpoint pairs that straddle a restart (a hard fork in the genesis or shred version).
 
 **Activation.** Gates 2, 4 and A come first, so that ≥ 60 % of stake has protected anchors and gossip bindings. Then
 `enable_mldsa_finality_checkpoints`. The rollout order is in `README.md` §Activation.
