@@ -358,7 +358,7 @@ fn run_shred_sigverify(
             stats.num_packets += packets.len();
             shred_buffer.push(packets);
         }
-        Err(RecvTimeoutError::Timeout) if x1_ingest.ingest.num_held() > 0 => {}
+        Err(RecvTimeoutError::Timeout) if x1_ingest.ingest.has_work() => {}
         Err(err) => return Err(err.into()),
     }
 
@@ -377,9 +377,10 @@ fn run_shred_sigverify(
     stats.num_batches += shred_buffer.len();
     // X1 gap 6 step 2: FEC set signature packets are not shreds (always
     // taken out, used only under the gate).
-    let x1_signature_packets = take_signature_packets(shred_buffer);
-    stats.num_discards_pre +=
-        count_discards(shred_buffer).saturating_sub(x1_signature_packets.len());
+    let x1_fec_active = mldsa_fec_roots.is_some_and(|roots| roots.is_active());
+    let x1_signature_packets = take_signature_packets(shred_buffer, x1_fec_active);
+    stats.num_discards_pre += count_discards(shred_buffer).saturating_sub(x1_signature_packets.1);
+    let x1_signature_packets = x1_signature_packets.0;
 
     let worker_stats = workers.process_batches(shred_buffer, self_pubkey);
     stats.worker_stats.accumulate(worker_stats);
@@ -478,7 +479,9 @@ fn run_shred_sigverify(
             .max(retransmit_sender.queue_len());
     }
 
-    verified_sender.send(verified_shreds)?;
+    if !verified_shreds.is_empty() {
+        verified_sender.send(verified_shreds)?;
+    }
 
     stats.elapsed_micros += now.elapsed().as_micros() as u64;
     shred_buffer.clear();
@@ -691,6 +694,12 @@ impl ShredSigVerifyStats {
                 i64
             ),
             ("num_x1_fec_hold_full", self.x1_fec.num_hold_full, i64),
+            ("num_x1_fec_hold_expired", self.x1_fec.num_hold_expired, i64),
+            (
+                "num_x1_fec_sigs_refused",
+                self.x1_fec.num_signatures_refused,
+                i64
+            ),
             ("elapsed_micros", self.elapsed_micros, i64),
             ("verify_micros", self.verify_micros, i64),
         );
@@ -743,6 +752,10 @@ impl FecIngestContext for X1IngestContext<'_> {
 
     fn genesis_hash(&self) -> [u8; 32] {
         self.root_bank.genesis_hash().to_bytes()
+    }
+
+    fn slot_duration(&self) -> Duration {
+        Duration::from_nanos(u64::try_from(self.root_bank.ns_per_slot).unwrap_or(u64::MAX))
     }
 }
 
@@ -822,6 +835,9 @@ mod tests {
             fn genesis_hash(&self) -> [u8; 32] {
                 [0; 32]
             }
+            fn slot_duration(&self) -> Duration {
+                Duration::from_millis(200)
+            }
         }
         let leader = Keypair::new();
         let shredder = Shredder::new(5, 4, 1, 0).unwrap();
@@ -869,6 +885,214 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    /// Review 4 S5: a 200-FEC-set slot through `run_shred_sigverify` (the
+    /// Ed25519 workers, the FEC signature ingest, the retransmit sender and
+    /// the window channel), with each FEC set's shreds arriving *before* its
+    /// signature (the leader sends the shreds first and signs after), and a
+    /// forged version of FEC set 100 ahead of both. Every honest shred and
+    /// every signature packet reaches retransmit, every honest shred the
+    /// window service, no forged shred either; every set after the first
+    /// is held until its signature is verified.
+    #[test]
+    fn test_x1_two_hundred_fec_sets_through_run_shred_sigverify() {
+        use {
+            crate::broadcast_stage::x1_fec_signer::signature_packets,
+            agave_worker_pool::{WorkerPool, WorkerPoolConfig},
+            solana_ledger::mldsa_fec_roots::OwnFecRoot,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::committee::Committee,
+        };
+        const NUM_SETS: usize = 200;
+        const FORGED: usize = 100;
+        const SLOT: Slot = 1;
+        let leader = Arc::new(Keypair::new());
+        let bank = Bank::new_for_tests(
+            &create_genesis_config_with_leader(100, &leader.pubkey(), 10).genesis_config,
+        );
+        let genesis_hash = bank.genesis_hash().to_bytes();
+        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let workers = new_sigverify_workers(bank_forks.clone(), leader_schedule_cache.clone(), 2);
+        // The leader's anchored ML-DSA key, published as the committee.
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[8; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        let mut committee = Committee::new(100);
+        committee
+            .insert_anchored(
+                leader.pubkey(),
+                100,
+                &AnchoredKey {
+                    vote_account: vote,
+                    level: key.level().as_u8(),
+                    commitment: anchor::anchor_commitment(&key, &leader.pubkey(), &vote),
+                },
+                key.level(),
+                Arc::new(key.public_key().to_vec()),
+            )
+            .unwrap();
+        let committee = Arc::new(committee);
+        let fec_roots = MlDsaFecRoots::default();
+        fec_roots.set_root(0, true);
+        fec_roots.set_committee(0, committee.clone());
+        // The slot: real chained merkle shreds, and a forged FEC set 100.
+        let shredder = Shredder::new(SLOT, 0, 0, 0).unwrap();
+        let make = |seed: u32, last: bool, chained: Hash, next: (u32, u32)| -> Vec<shred::Shred> {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&seed.to_le_bytes());
+            let (data, code) = shredder.entries_to_merkle_shreds_for_tests(
+                &leader,
+                &create_ticks(3, 1, Hash::new_from_array(hash)),
+                last,
+                chained,
+                next.0,
+                next.1,
+                &mut ProcessShredsStats::default(),
+            );
+            data.into_iter().chain(code).collect()
+        };
+        let mut sets = Vec::with_capacity(NUM_SETS);
+        let mut forged = Vec::new();
+        let (mut chained, mut at) = (Hash::new_from_array([0xcc; 32]), (0u32, 0u32));
+        for i in 0..NUM_SETS {
+            let set = make(i as u32, i + 1 == NUM_SETS, chained, at);
+            if i == FORGED {
+                forged = make(1_000_000, false, chained, at);
+            }
+            chained = set[0].merkle_root().unwrap();
+            let max = |code: bool| {
+                set.iter()
+                    .filter(|s| s.is_code() == code)
+                    .map(|s| s.index())
+                    .max()
+                    .unwrap()
+                    + 1
+            };
+            at = (max(false), max(true));
+            sets.push(set);
+        }
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let signature = |set: &[shred::Shred]| -> Vec<Vec<u8>> {
+            signature_packets(
+                &OwnFecRoot {
+                    slot: SLOT,
+                    fec_set_index: set[0].fec_set_index(),
+                    merkle_root: set[0].merkle_root().unwrap(),
+                    last_in_slot: false,
+                },
+                &leader.pubkey(),
+                std::slice::from_ref(&key),
+                &committee,
+                &genesis_hash,
+                |_| Some(addr),
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(packet, _)| packet)
+            .collect()
+        };
+        let batch = |payloads: Vec<Vec<u8>>| -> PacketBatch {
+            PacketBatch::from(BytesPacketBatch::from(
+                payloads
+                    .into_iter()
+                    .map(|payload| BytesPacket::from_bytes(None, payload))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let shreds = |set: &[shred::Shred]| -> Vec<Vec<u8>> {
+            set.iter().map(|s| s.payload().to_vec()).collect()
+        };
+        // The retransmit sender and the window channel.
+        let (retransmitted_sender, retransmitted) = crossbeam_channel::unbounded();
+        let mut config = WorkerPoolConfig::new("solTestX1Rt", NonZeroUsize::MIN);
+        config.job_queue_capacity = NonZeroUsize::new(1 << 16).unwrap();
+        let retransmit_sender: RetransmitSender = Arc::new(
+            WorkerPool::spawn(config, move |_| {
+                let sender = retransmitted_sender.clone();
+                move |batch: solana_ledger::shred::filter::ShredBatch| {
+                    for shred in batch {
+                        sender.send(shred.to_vec()).unwrap();
+                    }
+                }
+            })
+            .unwrap(),
+        );
+        let (verified_sender, verified_receiver) = crossbeam_channel::unbounded();
+        let (fetch_sender, fetch_receiver) = crossbeam_channel::unbounded();
+        let lookup = |_: shred::Nonce| None::<BlockLocation>;
+        let mut x1_ingest = X1Ingest {
+            ingest: FecSignatureIngest::default(),
+            bank_forks: bank_forks.clone(),
+            leader_schedule_cache: leader_schedule_cache.clone(),
+            last_root: None,
+        };
+        let mut stats = ShredSigVerifyStats::new(Instant::now());
+        let mut buffer = Vec::new();
+        let mut run = |x1_ingest: &mut X1Ingest, packets: Vec<Vec<u8>>| {
+            fetch_sender.send(batch(packets)).unwrap();
+            run_shred_sigverify(
+                &workers,
+                &Pubkey::new_unique(),
+                &fetch_receiver,
+                &retransmit_sender,
+                &verified_sender,
+                &lookup,
+                Some(&fec_roots),
+                x1_ingest,
+                &mut stats,
+                &mut buffer,
+            )
+            .unwrap_or_else(|_| panic!("run_shred_sigverify failed"));
+        };
+        let mut signature_packets_sent = Vec::new();
+        for (i, set) in sets.iter().enumerate() {
+            if i == FORGED {
+                run(&mut x1_ingest, shreds(&forged));
+            }
+            run(&mut x1_ingest, shreds(set));
+            // Held from the second FEC set on (the leader signs).
+            if i > 0 {
+                assert!(x1_ingest.ingest.num_held() >= set.len(), "set {i}");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            let packets = signature(set);
+            signature_packets_sent.extend(packets.clone());
+            run(&mut x1_ingest, packets);
+            assert_eq!(x1_ingest.ingest.num_held(), 0, "set {i}");
+        }
+        assert!(!x1_ingest.ingest.has_work());
+        drop(run);
+        drop(retransmit_sender);
+        let retransmitted: Vec<Vec<u8>> = retransmitted.try_iter().collect();
+        let honest: Vec<Vec<u8>> = sets.iter().flat_map(|set| shreds(set)).collect();
+        let forged: Vec<Vec<u8>> = shreds(&forged);
+        let mut expected = honest.clone();
+        expected.extend(signature_packets_sent);
+        let mut sorted = retransmitted.clone();
+        sorted.sort();
+        expected.sort();
+        assert_eq!(sorted, expected);
+        assert!(retransmitted.iter().all(|shred| !forged.contains(shred)));
+        let mut inserted: Vec<Vec<u8>> = verified_receiver
+            .try_iter()
+            .flatten()
+            .map(|(shred, _, _)| shred.to_vec())
+            .collect();
+        inserted.sort();
+        let mut honest = honest;
+        honest.sort();
+        assert_eq!(inserted, honest);
+        for set in &sets {
+            assert_eq!(
+                fec_roots.verified_root(SLOT, set[0].fec_set_index()),
+                set[0].merkle_root().ok()
+            );
+        }
+        assert_eq!(stats.x1_fec.num_signatures_verified, NUM_SETS);
+        assert_eq!(stats.x1_fec.num_dropped, forged.len());
+        assert_eq!(stats.x1_fec.num_hold_timeouts, 0);
     }
 
     #[test]

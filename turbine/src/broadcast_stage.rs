@@ -177,21 +177,21 @@ impl BroadcastStageType {
         let mldsa_slot_signer = cluster_info.mldsa_slot_signer();
         match self {
             BroadcastStageType::Standard => {
-                // X1 gap 6 step 2, phase 4: the FEC set signer, sending from
-                // a clone of the first broadcast socket.
-                let x1_fec_signer =
-                    sock.first()
-                        .and_then(|socket| socket.try_clone().ok())
-                        .map(|socket| {
-                            x1_fec_signer::spawn(
-                                socket,
-                                cluster_info.clone(),
-                                bank_forks.clone(),
-                                leader_schedule_cache.clone(),
-                                blockstore.mldsa_shred_guard().fec_roots().clone(),
-                                exit_sender.clone(),
-                            )
-                        });
+                // X1 gap 6 step 2, phase 4: the FEC set signers, each sending
+                // from a clone of the first broadcast socket.
+                let x1_fec_signer: Vec<_> = (0..x1_fec_signer::NUM_SIGNER_THREADS)
+                    .filter_map(|_| sock.first()?.try_clone().ok())
+                    .map(|socket| {
+                        x1_fec_signer::spawn(
+                            socket,
+                            cluster_info.clone(),
+                            bank_forks.clone(),
+                            leader_schedule_cache.clone(),
+                            blockstore.mldsa_shred_guard().fec_roots().clone(),
+                            exit_sender.clone(),
+                        )
+                    })
+                    .collect();
                 let mut stage = BroadcastStage::new(
                     sock,
                     cluster_info,

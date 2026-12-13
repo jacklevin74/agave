@@ -100,6 +100,10 @@ impl ShredFetchStage {
                 }
             };
             shred_filter_ctx.maybe_update(sharable_banks.root());
+            // X1 gap 6 step 2: FEC set signature packets pass only under the
+            // gate (read on the root bank, per batch).
+            let x1_fec_signatures = repair_context.is_none()
+                && solana_ledger::mldsa_fec_roots::is_gate_active(&sharable_banks.root());
             shred_filter_ctx.stats.shred_count += packet_batch.len();
 
             if let Some(repair_context) = repair_context {
@@ -128,9 +132,10 @@ impl ShredFetchStage {
                 // X1 gap 6 step 2, phase 4: a leader's FEC set signature
                 // packet on the turbine port is not a shred; shred
                 // sigverify checks it (under the gate) and takes it out.
-                // On the repair port it is discarded as before (no nonce).
+                // On the repair port, or with the gate off, it is discarded
+                // as before.
                 if repair_context.is_none() && x1_is_fec_signature_packet(packet) {
-                    if matches!(turbine_mode.get(), TurbineModeKind::Enabled) {
+                    if x1_fec_signatures && matches!(turbine_mode.get(), TurbineModeKind::Enabled) {
                         num_valid_packets += 1;
                     } else {
                         packet.meta_mut().set_discard(true);
@@ -316,14 +321,20 @@ mod tests {
 
     /// X1 gap 6 step 2, phase 4: FEC set signature packets on the turbine
     /// port go on to shred sigverify (which old nodes' shred filter would
-    /// discard: byte 64 is no shred variant); other non-shred packets are
-    /// still discarded; with turbine disabled the signature packets are
-    /// too.
-    #[test]
-    fn test_x1_fec_signature_packets_pass_turbine_ingress() {
-        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(
-            &create_genesis_config(1_000).genesis_config,
-        ));
+    /// discard: byte 64 is no shred variant) under the gate; other
+    /// non-shred packets are still discarded; with turbine disabled or the
+    /// gate off the signature packets are too.
+    #[test_case::test_case(true ; "gate active")]
+    #[test_case::test_case(false ; "gate inactive")]
+    fn test_x1_fec_signature_packets_pass_turbine_ingress(gate: bool) {
+        let mut genesis_config = create_genesis_config(1_000).genesis_config;
+        if gate {
+            solana_runtime::genesis_utils::activate_feature(
+                &mut genesis_config,
+                agave_feature_set::enable_mldsa_fec_signatures::id(),
+            );
+        }
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[5; 32]).unwrap();
         let signature = FecSetSignature::sign(
@@ -369,9 +380,13 @@ mod tests {
                 })
                 .collect()
         };
-        let mut expected = vec![true; 6];
+        let mut expected = vec![gate; 6];
         expected.push(false);
-        assert_eq!(run(TurbineModeKind::Enabled), expected);
+        if gate {
+            assert_eq!(run(TurbineModeKind::Enabled), expected);
+        } else {
+            assert!(run(TurbineModeKind::Enabled).is_empty());
+        }
         assert!(run(TurbineModeKind::TurbineDisabled).is_empty());
     }
 }

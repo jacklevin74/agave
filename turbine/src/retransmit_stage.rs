@@ -986,6 +986,36 @@ mod tests {
             // on.
             assert!(!deduper.dedup(shred_id, shred.payload(), MAX_DUPLICATE_COUNT));
         }
+        // Review 4 S1: the last FEC set's extra trees are those of the shred
+        // ids at the FEC set index + 1.
+        for (tree, shred_type) in [
+            (shred_path::TREE_DATA_NEXT, ShredType::Data),
+            (shred_path::TREE_CODE_NEXT, ShredType::Code),
+        ] {
+            let shred_id = ShredId::new(SLOT, FEC_SET_INDEX + 1, shred_type);
+            let expected = cluster_nodes
+                .get_retransmit_addrs(&leader, &shred_id, DATA_PLANE_FANOUT, &socket_addr_space)
+                .unwrap()
+                .1
+                .len();
+            for packet in shred_path::packets(&signature, tree) {
+                assert_eq!(
+                    mldsa_fec_roots::signature_packet_tree(&packet),
+                    Some(shred_id)
+                );
+                let mut stats = BatchStats::default();
+                retransmit_shred(
+                    shred::Payload::from(packet),
+                    &root_bank,
+                    &deduper,
+                    &cache,
+                    &socket_addr_space,
+                    &RetransmitSocket::Socket(&socket),
+                    &mut stats,
+                );
+                assert_eq!(stats.num_nodes, expected);
+            }
+        }
     }
 
     #[test]

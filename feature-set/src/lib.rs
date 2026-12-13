@@ -2033,11 +2033,16 @@ pub mod enable_mldsa_fec_signatures {
     //! records the root (`solana_ledger::mldsa_fec_roots`), drops every shred
     //! of that FEC set with another merkle root and every FEC set past the
     //! leader's verified last set, and holds a signing leader's turbine shreds
-    //! of a set until its signature arrives (`solana_turbine::x1_fec_ingest`).
-    //! Liveness: a held set goes on unchecked after 100 ms, a slot with 3
-    //! such timeouts is no longer held, a leader that does not sign is not
-    //! held to it, and a leader that signs two roots for one FEC set stops the
-    //! filtering for that slot. A certified block always gets through: the
+    //! of a set until it is decided, by its signature or by the next set's
+    //! verified chained root (`solana_turbine::x1_fec_ingest`). Liveness: a
+    //! held set is never released unchecked before the slot's expected end
+    //! (set by verified signatures only); after it a set the leader reached
+    //! goes on after 100 ms (3 such in a slot end holding for it), any other
+    //! after a second, and a leader with no verified signature in such a slot
+    //! is no longer held to signing; over the hold caps shreds are dropped,
+    //! never passed; a leader that signs two roots for one FEC set stops the
+    //! filtering for that slot. Nodes need the Votor checkpoint service and
+    //! anchored identity cache, which publish the committees. A certified block always gets through: the
     //! filter stops for a slot (and releases what it holds) once block-id
     //! repair is asked for a certified block of it the node does not hold,
     //! and never applies to the shreds block-id repair fetches. The Votor

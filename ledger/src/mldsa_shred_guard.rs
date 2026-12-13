@@ -160,6 +160,7 @@ impl MlDsaShredGuard {
         if self.fec_roots.is_active() {
             let (dropped, verified, equivocations, sign_queue_full) =
                 self.fec_roots.take_counters();
+            let (sign_stale, sign_send_failed) = self.fec_roots.take_sign_failures();
             datapoint_info!(
                 "x1_mldsa_fec_roots",
                 ("root", root, i64),
@@ -173,6 +174,8 @@ impl MlDsaShredGuard {
                     self.fec_roots.take_num_sign_skipped(),
                     i64
                 ),
+                ("num_sign_stale", sign_stale, i64),
+                ("num_sign_send_failed", sign_send_failed, i64),
             );
         }
     }

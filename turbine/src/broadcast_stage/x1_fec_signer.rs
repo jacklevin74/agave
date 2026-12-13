@@ -7,10 +7,14 @@
 //! broadcast thread, and sends the signature's packets
 //! (`x1_mldsa_pq::fec_signature::shred_path`, at most 1,232 bytes each) to
 //! the TVU port of the root of the FEC set's two turbine trees (those of
-//! the data and the coding shred id at the FEC set index), from where every
-//! node relays them to its children after verifying them, as for shreds,
-//! and to the next leader, which `broadcast_shreds` sends the shreds to
-//! directly as well. Nothing goes through Votor.
+//! the data and the coding shred id at the FEC set index; for the slot's
+//! last FEC set also those at the FEC set index + 1), from where every node
+//! relays them to its children after verifying them, as for shreds, and to
+//! the next leader, which `broadcast_shreds` sends the shreds to directly
+//! as well. A tree whose root has no usable TVU address gets the packets
+//! at the next node of its shuffle. Roots whose slot is more than one slot
+//! behind the working bank are dropped, not signed late (review 4 S3).
+//! Nothing goes through Votor.
 
 use {
     super::{CLUSTER_NODES_CACHE_NUM_EPOCH_CAP, CLUSTER_NODES_CACHE_TTL},
@@ -37,15 +41,15 @@ use {
         committee::Committee,
         fec_signature::{
             FecSetSignature,
-            shred_path::{self, TREE_CODE, TREE_DATA},
+            shred_path::{self, TREE_CODE, TREE_CODE_NEXT, TREE_DATA, TREE_DATA_NEXT, tree_shred},
         },
     },
 };
 
 /// The signature packets of `own` and where they go: `(packet, address)`,
-/// for each tree whose root `tree_root` knows, and the data tree's packets
-/// to `next_leader` too. `None` unless `identity`'s anchored committee key
-/// is among `keys`.
+/// for each tree (two, or four for the slot's last FEC set) whose peer
+/// `tree_root` knows, and the data tree's packets to `next_leader` too.
+/// `None` unless `identity`'s anchored committee key is among `keys`.
 pub fn signature_packets(
     own: &OwnFecRoot,
     identity: &solana_pubkey::Pubkey,
@@ -68,8 +72,20 @@ pub fn signature_packets(
         *identity,
     );
     let mut out = Vec::new();
-    for (tree, shred_type) in [(TREE_DATA, ShredType::Data), (TREE_CODE, ShredType::Code)] {
-        let root = tree_root(&ShredId::new(own.slot, own.fec_set_index, shred_type));
+    let trees: &[u8] = if own.last_in_slot {
+        &[TREE_DATA, TREE_CODE, TREE_DATA_NEXT, TREE_CODE_NEXT]
+    } else {
+        &[TREE_DATA, TREE_CODE]
+    };
+    for &tree in trees {
+        let (offset, coding) = tree_shred(tree)?;
+        let shred_type = if coding {
+            ShredType::Code
+        } else {
+            ShredType::Data
+        };
+        let index = own.fec_set_index.checked_add(offset)?;
+        let root = tree_root(&ShredId::new(own.slot, index, shred_type));
         let next = next_leader.filter(|addr| tree == TREE_DATA && Some(*addr) != root);
         let packets = shred_path::packets(&signature, tree);
         for addr in root.into_iter().chain(next) {
@@ -78,6 +94,12 @@ pub fn signature_packets(
     }
     Some(out)
 }
+
+/// Signer threads sharing the queue. Measured in a release build (review 4
+/// S3): about 0.5 ms per signature with its packets at ML-DSA-44 and 0.8 ms
+/// at ML-DSA-87, so a 200-FEC-set slot at 200 ms (1,000 signatures per
+/// second) takes 50 % or 80 % of one thread; two leave headroom.
+pub const NUM_SIGNER_THREADS: usize = 2;
 
 pub(crate) fn spawn(
     socket: UdpSocket,
@@ -106,6 +128,13 @@ pub(crate) fn spawn(
                     (bank_forks.root_bank(), bank_forks.working_bank())
                 };
                 if !mldsa_fec_roots::is_gate_active(&root_bank) {
+                    // Queued under the gate on the working bank, before the
+                    // root bank has it.
+                    fec_roots.note_sign_skipped();
+                    continue;
+                }
+                if own.slot.saturating_add(1) < working_bank.slot() {
+                    fec_roots.note_sign_stale();
                     continue;
                 }
                 let keys = cluster_info
@@ -145,10 +174,9 @@ pub(crate) fn spawn(
                     &committee,
                     &root_bank.genesis_hash().to_bytes(),
                     |shred_id| {
-                        cluster_nodes
-                            .get_broadcast_peer(shred_id)
-                            .and_then(|node| node.tvu(Protocol::UDP))
-                            .filter(|addr| !addr.is_ipv6() && socket_addr_space.check(addr))
+                        cluster_nodes.x1_get_signature_peer(shred_id, |addr| {
+                            !addr.is_ipv6() && socket_addr_space.check(addr)
+                        })
                     },
                     next_leader,
                 ) else {
@@ -157,6 +185,7 @@ pub(crate) fn spawn(
                 };
                 for (packet, addr) in packets {
                     if let Err(err) = socket.send_to(&packet, addr) {
+                        fec_roots.note_sign_send_failed();
                         debug!("X1 FEC set signature packet to {addr} not sent: {err}");
                     }
                 }

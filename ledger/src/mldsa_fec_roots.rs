@@ -16,16 +16,20 @@
 //! * a shred whose root is verified extends the verified roots back through
 //!   its chained merkle root (covered by the merkle proof), so the earlier
 //!   FEC sets of the slot become known too, including those whose shreds
-//!   arrived before any signature (recorded, bounded, as candidates);
+//!   arrived before any signature (recorded, bounded, as candidates); and
+//!   it pins the previous FEC set's root even if none of that set's shreds
+//!   or its signature was seen (review 4), a contradicting signed root being
+//!   the leader's equivocation;
 //! * a shred of a FEC set past the leader's verified last FEC set (the set
 //!   of its LAST_SHRED_IN_SLOT data shred) is dropped;
 //! * any other shred is [`Verdict::Unverified`]: the ingest holds a
-//!   signing leader's turbine shreds until the set's signature arrives (or
-//!   a timeout), and lets everything else pass, as before.
+//!   signing leader's turbine shreds until the set is decided (or a
+//!   timeout past the slot's expected end), and lets everything else pass,
+//!   as before.
 //!
 //! Rollout and liveness: nothing is dropped for a FEC set without a
-//! verified root (shreds of a signing leader are only held, for at most
-//! 100 ms), so a leader that does not sign yet, an unanchored leader
+//! verified root (shreds of a signing leader are only held, or dropped over
+//! the ingest's hold caps and repaired), so a leader that does not sign yet, an unanchored leader
 //! or a node that missed the signature behaves exactly as upstream. A
 //! leader that signs two roots for one FEC set (its own equivocation, or a
 //! restart that re-broadcasts the slot) stops the filtering for that slot.
@@ -73,6 +77,9 @@ pub struct OwnFecRoot {
     pub slot: Slot,
     pub fec_set_index: u32,
     pub merkle_root: Hash,
+    /// The slot's last data FEC set (its signature goes down two more
+    /// trees: no later set's chained root can stand in for it).
+    pub last_in_slot: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +114,28 @@ impl SlotRoots {
             .len()
             .saturating_add(self.genuine.len())
             .saturating_add(self.seen.len())
+    }
+
+    /// Review 4 M1: a shred of FEC set `fec_set_index` whose root is the
+    /// leader's chains (under its merkle proof) to the leader's root of the
+    /// previous FEC set, `fec_set_index - 32` (every FEC set has
+    /// `DATA_SHREDS_PER_FEC_BLOCK` data shreds; the shred filter and
+    /// blockstore rely on it). Pin it, so the previous set's other versions
+    /// are dropped even if its own signature never arrives; a contradiction
+    /// with a signed root there is the leader's own equivocation.
+    fn pin_previous(&mut self, fec_set_index: u32, chained_root: Hash) {
+        const SET: u32 = crate::shred::DATA_SHREDS_PER_FEC_BLOCK as u32;
+        if fec_set_index < SET || !fec_set_index.is_multiple_of(SET) {
+            return;
+        }
+        let previous = fec_set_index - SET;
+        match self.verified.get(&previous) {
+            Some(root) if *root != chained_root => self.equivocated = true,
+            Some(_) => {}
+            None => {
+                self.verified.insert(previous, chained_root);
+            }
+        }
     }
 
     /// `root` is the leader's: mark it and every candidate it chains to.
@@ -145,6 +174,8 @@ pub struct MlDsaFecRoots {
     num_sign_queue_full: AtomicU64,
     num_released: AtomicU64,
     num_sign_skipped: AtomicU64,
+    num_sign_stale: AtomicU64,
+    num_sign_send_failed: AtomicU64,
     /// Phase 4: the committee (anchored ML-DSA keys) per epoch, published by
     /// the Votor checkpoint service, against which shred sigverify checks
     /// the leaders' FEC set signatures.
@@ -199,6 +230,8 @@ impl Default for MlDsaFecRoots {
             num_sign_queue_full: AtomicU64::default(),
             num_released: AtomicU64::default(),
             num_sign_skipped: AtomicU64::default(),
+            num_sign_stale: AtomicU64::default(),
+            num_sign_send_failed: AtomicU64::default(),
             committees: RwLock::default(),
         }
     }
@@ -287,9 +320,30 @@ impl MlDsaFecRoots {
         self.committees.read().unwrap().get(&epoch).cloned()
     }
 
-    /// The signer skipped an own root (queue or send failure).
+    /// The signer skipped an own root: no published committee or no
+    /// anchored key, or the gate is not active on the root bank yet (a full
+    /// queue is `num_sign_queue_full`).
     pub fn note_sign_skipped(&self) {
         self.num_sign_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The signer dropped an own root whose slot was already behind the
+    /// working bank (review 4 S3: a backlog is not signed late).
+    pub fn note_sign_stale(&self) {
+        self.num_sign_stale.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A signature packet the signer could not send.
+    pub fn note_sign_send_failed(&self) {
+        self.num_sign_send_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (stale roots dropped, packets not sent) since the last call.
+    pub fn take_sign_failures(&self) -> (u64, u64) {
+        (
+            self.num_sign_stale.swap(0, Ordering::Relaxed),
+            self.num_sign_send_failed.swap(0, Ordering::Relaxed),
+        )
     }
 
     /// Own roots the signer skipped since the last call.
@@ -422,11 +476,13 @@ impl MlDsaFecRoots {
                 if !roots.genuine.contains(&chained_root) {
                     roots.extend_genuine(chained_root);
                 }
+                roots.pin_previous(fec_set_index, chained_root);
                 Verdict::Verified
             }
             None if roots.genuine.contains(&root) => {
                 roots.verified.insert(fec_set_index, root);
                 roots.extend_genuine(chained_root);
+                roots.pin_previous(fec_set_index, chained_root);
                 Verdict::Verified
             }
             None => {
@@ -538,19 +594,25 @@ pub fn is_signature_packet(bytes: &[u8]) -> bool {
 }
 
 /// Phase 4: the turbine tree a FEC set signature packet goes down: that of
-/// the data or of the coding shred id at the FEC set index.
+/// the data or of the coding shred id at the FEC set index (or, for a
+/// slot's last FEC set, also at the FEC set index + 1).
 pub fn signature_packet_tree(bytes: &[u8]) -> Option<crate::shred::ShredId> {
     use {
         crate::shred::{ShredId, ShredType},
-        x1_mldsa_pq::fec_signature::shred_path::{TREE_CODE, route},
+        x1_mldsa_pq::fec_signature::shred_path::{route, tree_shred},
     };
     let (slot, fec_set_index, tree) = route(bytes)?;
-    let shred_type = if tree == TREE_CODE {
+    let (offset, coding) = tree_shred(tree)?;
+    let shred_type = if coding {
         ShredType::Code
     } else {
         ShredType::Data
     };
-    Some(ShredId::new(slot, fec_set_index, shred_type))
+    Some(ShredId::new(
+        slot,
+        fec_set_index.checked_add(offset)?,
+        shred_type,
+    ))
 }
 
 /// The fields of a shred the filter reads (see [`ShredCheck`]).
@@ -865,6 +927,29 @@ mod tests {
         assert!(keep(&roots, &set0).into_iter().all(|k| k));
         // Not a shred: nothing to check.
         assert_eq!(roots.keep_payloads([&[1u8, 2, 3][..]]), vec![true]);
+
+        // Review 4 M1: FEC set 1 never seen at all. Set 2's verified shreds
+        // pin set 1's root (their chained root, under the merkle proof), so
+        // a forged set 1 arriving afterwards is dropped and the honest one
+        // kept; a signed root contradicting the pin is the leader's
+        // equivocation.
+        let roots = MlDsaFecRoots::default();
+        roots.set_root(slot - 1, true);
+        assert_eq!(roots.record_verified(slot, index2, root2), Recorded::New);
+        assert!(keep(&roots, &set2).into_iter().all(|k| k));
+        assert_eq!(
+            roots.verified_root(slot, set1[0].fec_set_index()),
+            Some(set1[0].merkle_root().unwrap())
+        );
+        assert!(keep(&roots, &forged1).into_iter().all(|k| !k));
+        assert!(keep(&roots, &set1).into_iter().all(|k| k));
+        let roots = MlDsaFecRoots::default();
+        roots.set_root(slot - 1, true);
+        let index1 = set1[0].fec_set_index();
+        roots.record_verified(slot, index1, forged1[0].merkle_root().unwrap());
+        roots.record_verified(slot, index2, root2);
+        keep(&roots, &set2);
+        assert!(!roots.filters(slot));
     }
 
     #[test]
@@ -892,6 +977,7 @@ mod tests {
                 slot: 501,
                 fec_set_index: i,
                 merkle_root: h(1),
+                last_in_slot: false,
             });
         }
         assert_eq!(roots.sign_receiver().len(), SIGN_QUEUE_SIZE);

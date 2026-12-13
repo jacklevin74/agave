@@ -634,6 +634,12 @@ impl StandardBroadcastRun {
             && self.mldsa_slot_signer.read().unwrap().is_some()
         {
             let fec_roots = blockstore.mldsa_shred_guard().fec_roots();
+            // The FEC set of the last-in-slot data shred (a batch holds
+            // whole FEC sets).
+            let last_set = shreds
+                .iter()
+                .find(|shred| shred.is_data() && shred.last_in_slot())
+                .map(|shred| (shred.slot(), shred.fec_set_index()));
             for shred in shreds
                 .iter()
                 .filter(|shred| shred.is_data() && shred.index() == shred.fec_set_index())
@@ -643,6 +649,7 @@ impl StandardBroadcastRun {
                         slot: shred.slot(),
                         fec_set_index: shred.fec_set_index(),
                         merkle_root,
+                        last_in_slot: last_set == Some((shred.slot(), shred.fec_set_index())),
                     });
                 }
             }
@@ -1579,6 +1586,16 @@ mod test {
             .collect();
         got.sort();
         assert_eq!(got, expected);
+        // Exactly the last data FEC set is marked last (review 4 S1).
+        let last = shreds.iter().find(|shred| shred.last_in_slot()).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|own| own.last_in_slot)
+                .map(|own| own.fec_set_index)
+                .collect::<Vec<_>>(),
+            vec![last.fec_set_index()]
+        );
     }
 
     /// X1 `enable_mldsa_slot_signatures`: a leader with an ML-DSA identity

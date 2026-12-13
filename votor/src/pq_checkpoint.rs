@@ -127,8 +127,7 @@ pub const MAX_ANSWERS_PER_SECOND: u32 = 64;
 const KIND_VOTE: u8 = 1;
 const KIND_CERTIFICATE: u8 = 2;
 const KIND_REQUEST: u8 = 3;
-/// Failures are forgotten this often even without a rooted checkpoint (the
-/// FEC signature path runs without the finality gate).
+/// Failures are forgotten this often even without a rooted checkpoint.
 const FAILURE_RESET: Duration = Duration::from_secs(60);
 
 pub use solana_runtime::x1_pq_finality::PqFinalityStatus;

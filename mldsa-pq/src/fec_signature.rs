@@ -166,7 +166,10 @@ impl FecSetSignature {
 /// the signature, as it retransmits shreds. Each signature goes down two
 /// trees ([`TREE_DATA`], [`TREE_CODE`]: those of the data and of the coding
 /// shred id at the FEC set index) so that one missing relay does not cut a
-/// subtree off.
+/// subtree off; the signature of a slot's last FEC set, which no later
+/// set's chained root covers, also goes down [`TREE_DATA_NEXT`] and
+/// [`TREE_CODE_NEXT`] (the shred ids at the FEC set index + 1). See
+/// [`tree_shred`].
 ///
 /// Layout (offsets in bytes):
 ///
@@ -196,6 +199,22 @@ pub mod shred_path {
     pub const TREE_DATA: u8 = 0;
     /// The turbine tree of the coding shred id at the FEC set index.
     pub const TREE_CODE: u8 = 1;
+    /// The turbine tree of the data shred id at the FEC set index + 1.
+    pub const TREE_DATA_NEXT: u8 = 2;
+    /// The turbine tree of the coding shred id at the FEC set index + 1.
+    pub const TREE_CODE_NEXT: u8 = 3;
+
+    /// The shred id whose turbine tree `tree` is: (index offset from the FEC
+    /// set index, coding).
+    pub fn tree_shred(tree: u8) -> Option<(u32, bool)> {
+        match tree {
+            TREE_DATA => Some((0, false)),
+            TREE_CODE => Some((0, true)),
+            TREE_DATA_NEXT => Some((1, false)),
+            TREE_CODE_NEXT => Some((1, true)),
+            _ => None,
+        }
+    }
     pub const MAX_CHUNKS: usize = 5;
     const CHUNK_HASH_LEN: usize = 16;
     /// Where a shred has its variant byte.
@@ -236,7 +255,7 @@ pub mod shred_path {
     /// checking its chunk (the retransmit stage only relays packets shred
     /// sigverify checked).
     pub fn route(bytes: &[u8]) -> Option<(u64, u32, u8)> {
-        if !is_packet(bytes) || bytes[5] > TREE_CODE {
+        if !is_packet(bytes) || tree_shred(bytes[5]).is_none() {
             return None;
         }
         Some((
@@ -285,7 +304,11 @@ pub mod shred_path {
             return None;
         }
         let (tree, index, count) = (bytes[5], bytes[6], bytes[7]);
-        if tree > TREE_CODE || count == 0 || usize::from(count) > MAX_CHUNKS || index >= count {
+        if tree_shred(tree).is_none()
+            || count == 0
+            || usize::from(count) > MAX_CHUNKS
+            || index >= count
+        {
             return None;
         }
         let hashes_end =
@@ -374,7 +397,7 @@ mod tests {
         for (level, count, bytes) in [(Level::MlDsa44, 3, 2_933), (Level::MlDsa87, 5, 5_430)] {
             let key = MlDsaIdentityKeypair::from_seed(level, &[3; 32]).unwrap();
             let signature = FecSetSignature::sign(&key, &GENESIS, 42, 96, [5; 32], leader);
-            for tree in [TREE_DATA, TREE_CODE] {
+            for tree in [TREE_DATA, TREE_CODE, TREE_DATA_NEXT, TREE_CODE_NEXT] {
                 let packets = packets(&signature, tree);
                 assert_eq!(packets.len(), count, "{level:?}");
                 assert_eq!(packets.iter().map(Vec::len).sum::<usize>(), bytes);
@@ -399,7 +422,7 @@ mod tests {
                 *tampered.last_mut().unwrap() ^= 1;
                 assert_eq!(parse(&tampered), None);
                 // Another version, tree or a non-zero variant byte: not ours.
-                for (at, value) in [(4, 2), (5, 2), (VARIANT_OFFSET, 0x5a), (0, b'Y')] {
+                for (at, value) in [(4, 2), (5, 4), (VARIANT_OFFSET, 0x5a), (0, b'Y')] {
                     let mut other = packets[0].clone();
                     other[at] = value;
                     assert_eq!(parse(&other), None, "{at}");
@@ -419,6 +442,52 @@ mod tests {
         }
         // Not a packet: a real shred-sized buffer without the magic.
         assert!(!is_packet(&[0u8; 1_200]));
+    }
+
+    /// Review 4 S3: signatures and verifications per second (with the
+    /// shred-path packets and their reassembly), for doc 06 §7. Run in a
+    /// release build: `cargo test -p x1-mldsa-pq --release -- --ignored
+    /// fec_signature_rate --nocapture`.
+    #[test]
+    #[ignore]
+    fn fec_signature_rate() {
+        use shred_path::*;
+        const N: u32 = 2_000;
+        let leader = Pubkey::new_unique();
+        let vote = Pubkey::new_unique();
+        for level in [Level::MlDsa44, Level::MlDsa87] {
+            let key = MlDsaIdentityKeypair::from_seed(level, &[3; 32]).unwrap();
+            let committee = committee_of(leader, vote, &key);
+            let start = std::time::Instant::now();
+            let signed: Vec<_> = (0..N)
+                .map(|i| {
+                    let signature =
+                        FecSetSignature::sign(&key, &GENESIS, 42, i * 32, [5; 32], leader);
+                    let packets: Vec<_> = [TREE_DATA, TREE_CODE]
+                        .into_iter()
+                        .flat_map(|tree| packets(&signature, tree))
+                        .collect();
+                    packets
+                })
+                .collect();
+            let sign = start.elapsed();
+            let start = std::time::Instant::now();
+            for packets in &signed {
+                let count = packets.len() / 2;
+                let parsed: Vec<_> = packets[..count].iter().map(|p| parse(p).unwrap()).collect();
+                let chunks: Vec<&[u8]> = parsed.iter().map(|p| p.chunk).collect();
+                let signature = assemble(&parsed[0], &chunks).unwrap();
+                assert_eq!(signature.verify(&GENESIS, &committee), Ok(()));
+            }
+            let verify = start.elapsed();
+            println!(
+                "{level:?}: sign + packets {:.1} us ({:.0}/s), parse + verify {:.1} us ({:.0}/s)",
+                sign.as_secs_f64() * 1e6 / f64::from(N),
+                f64::from(N) / sign.as_secs_f64(),
+                verify.as_secs_f64() * 1e6 / f64::from(N),
+                f64::from(N) / verify.as_secs_f64(),
+            );
+        }
     }
 
     #[test]
