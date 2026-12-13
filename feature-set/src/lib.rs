@@ -92,6 +92,7 @@ pub struct FeatureSnapshot {
     pub enable_mldsa_87: bool,
     pub enable_mldsa_identity_anchor: bool,
     pub enable_mldsa_anchor_authority: bool,
+    pub require_mldsa_identity_anchor: bool,
 }
 
 impl FeatureSnapshot {
@@ -220,6 +221,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             enable_mldsa_87: is_active(&enable_mldsa_87::ID),
             enable_mldsa_identity_anchor: is_active(&enable_mldsa_identity_anchor::ID),
             enable_mldsa_anchor_authority: is_active(&enable_mldsa_anchor_authority::ID),
+            require_mldsa_identity_anchor: is_active(&require_mldsa_identity_anchor::ID),
         }
     }
 }
@@ -230,6 +232,14 @@ pub struct FeatureSet {
     inactive: AHashSet<Pubkey>,
     snapshot: FeatureSnapshot,
 }
+
+/// X1: gates that turn off a classical (Ed25519-only) path for everyone, so a
+/// cluster can only activate them once its validators have migrated (see
+/// `docs/x1-pq/README.md`, activation plan). `FeatureSet::all_enabled` and
+/// dev genesis (`solana_runtime::genesis_utils::activate_all_features`) leave
+/// them inactive; X1 genesis activates them explicitly
+/// (`genesis_utils::activate_x1_pq_features`).
+pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[require_mldsa_identity_anchor::ID];
 
 impl Default for FeatureSet {
     fn default() -> Self {
@@ -303,13 +313,21 @@ impl FeatureSet {
         hash_set
     }
 
-    /// All features enabled, useful for testing
+    /// All features enabled, useful for testing. X1: except the opt-in gates
+    /// of [`X1_OPT_IN_FEATURES`], which stay inactive (a test or a cluster
+    /// that wants them activates them explicitly).
     pub fn all_enabled() -> Self {
-        let active = AHashMap::from_iter((*FEATURE_NAMES).keys().cloned().map(|key| (key, 0)));
+        let active = AHashMap::from_iter(
+            (*FEATURE_NAMES)
+                .keys()
+                .filter(|key| !X1_OPT_IN_FEATURES.contains(key))
+                .cloned()
+                .map(|key| (key, 0)),
+        );
         let feature_snapshot = FeatureSnapshot::from(&active);
         Self {
             active,
-            inactive: AHashSet::new(),
+            inactive: AHashSet::from_iter(X1_OPT_IN_FEATURES.iter().cloned()),
             snapshot: feature_snapshot,
         }
     }
@@ -386,6 +404,7 @@ impl FeatureSet {
             enable_mldsa_87: snapshot.enable_mldsa_87,
             enable_mldsa_identity_anchor: snapshot.enable_mldsa_identity_anchor,
             enable_mldsa_anchor_authority: snapshot.enable_mldsa_anchor_authority,
+            require_mldsa_identity_anchor: snapshot.require_mldsa_identity_anchor,
         }
     }
 }
@@ -1779,6 +1798,26 @@ pub mod enable_mldsa_anchor_authority {
     solana_pubkey::declare_id!("HABndsr17XaTERxUZWorQYaMUevc8mRqdzW1yyj999NC");
 }
 
+pub mod require_mldsa_identity_anchor {
+    //! X1 (gap 4 of `docs/x1-pq`): ML-DSA identity anchoring becomes mandatory.
+    //! * Replay: a slot whose leader has no active identity anchor on the parent
+    //!   bank is invalid (dead, `BlockError::UnanchoredMlDsaLeader`), so an
+    //!   Ed25519 forger can no longer produce complete blocks for an unanchored
+    //!   leader.
+    //! * Vote program: `OP_SET` (the first anchor of a vote account) needs the
+    //!   account's authorized withdrawer to be an ML-DSA account address
+    //!   (off-curve, signing at transaction level, i.e. authenticated by the
+    //!   ML-DSA account-auth precompile), so an Ed25519 forger cannot anchor
+    //!   its own key first on an unanchored account.
+    //! Activate only once every leader of the schedule is anchored (see the
+    //! activation plan in `docs/x1-pq/README.md`): an unanchored leader's slots
+    //! are dead afterwards. Left off by `FeatureSet::all_enabled` and dev
+    //! genesis (`X1_OPT_IN_FEATURES`).
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("Hot6kgo7tgx7eKVo9XCpoddXvebBgb4mcJx99bQgRuai");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3016,6 +3055,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_anchor_authority::id(),
             "X1: authority changes of an anchored vote account need the anchored ML-DSA key",
+        ),
+        (
+            require_mldsa_identity_anchor::id(),
+            "X1: every leader needs an ML-DSA identity anchor; an anchor can only be set by an ML-DSA withdrawer",
         ),
         (
             define_ltds_fee_only_semantics::id(),

@@ -1746,7 +1746,8 @@ fn check_mldsa_slot_signature(
 ) -> result::Result<(), BlockstoreProcessorError> {
     use {
         crate::shred::mldsa_slot_root::{
-            SlotSignatureError, check_slot_signature_with_kind, signed_slot_roots,
+            SlotSignatureError, check_leader_anchored, check_slot_signature_with_kind,
+            signed_slot_roots,
         },
         x1_mldsa_identity::SlotRootKind,
     };
@@ -1789,6 +1790,15 @@ fn check_mldsa_slot_signature(
         None => None,
     };
     let anchors = leader_identity_anchors(bank, &leader);
+    check_leader_anchored(
+        bank.feature_set
+            .is_active(&agave_feature_set::require_mldsa_identity_anchor::id()),
+        &anchors,
+    )
+    .map_err(|err| {
+        warn!("slot {slot}: leader {leader}: {err}");
+        BlockstoreProcessorError::InvalidBlock(BlockError::UnanchoredMlDsaLeader)
+    })?;
     check_slot_signature_with_kind(slot_signature, kind, slot, &leader, root.as_ref(), &anchors)
         .map_err(|err| {
             warn!("slot {slot}: ML-DSA slot signature of leader {leader}: {err}");

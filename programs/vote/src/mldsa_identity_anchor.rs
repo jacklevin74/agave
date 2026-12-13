@@ -129,7 +129,10 @@ pub(crate) fn process<S: std::hash::BuildHasher>(
         .get_clock()?
         .slot;
     let (signer_level, signer_commitment, anchored_slot) = match (ix.op, current) {
-        (OP_SET, None) => (ix.level, ix.commitment, slot),
+        (OP_SET, None) => {
+            require_mldsa_withdrawer(invoke_context, &withdrawer)?;
+            (ix.level, ix.commitment, slot)
+        }
         (OP_SET, Some(_)) => return Err(InstructionError::AccountAlreadyInitialized),
         (OP_ROTATE, Some(record)) => (record.level, record.commitment, record.anchored_slot),
         (OP_ROTATE, None) => return Err(InstructionError::UninitializedAccount),
@@ -159,6 +162,32 @@ pub(crate) fn process<S: std::hash::BuildHasher>(
         commitment: ix.commitment,
     };
     write_record(vote_account, &record)
+}
+
+/// X1 (`require_mldsa_identity_anchor`, gap 4 of `docs/x1-pq`): the first
+/// anchor of a vote account (`OP_SET`) needs the authorized withdrawer to be
+/// an ML-DSA account: an off-curve address (no Ed25519 key exists for it)
+/// that signs at transaction level, where the only way an off-curve address
+/// signs is the ML-DSA account-auth precompile. (Through CPI an off-curve
+/// signer is a program's PDA, whose control is only as strong as that
+/// program's upgrade authority: refused.) Without the gate, no change.
+fn require_mldsa_withdrawer(
+    invoke_context: &InvokeContext,
+    withdrawer: &Pubkey,
+) -> Result<(), InstructionError> {
+    if !invoke_context
+        .get_feature_set()
+        .require_mldsa_identity_anchor
+    {
+        return Ok(());
+    }
+    if withdrawer.is_on_curve()
+        || invoke_context.get_stack_height()
+            != solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT
+    {
+        return Err(InstructionError::IncorrectAuthority);
+    }
+    Ok(())
 }
 
 /// `MissingRequiredSignature` unless the transaction has a self-contained

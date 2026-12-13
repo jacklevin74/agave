@@ -5756,6 +5756,21 @@ fn x1_feature_ids() -> Vec<Pubkey> {
         f::enable_mldsa_identity_anchor::id(),
         f::enable_mldsa_slot_signatures::id(),
     ]
+    .into_iter()
+    .chain(x1_pq_gap_feature_ids())
+    .collect()
+}
+
+/// X1: the gates of the post-quantum gap work (`docs/x1-pq`) that
+/// `FeatureSet::all_enabled` activates (the opt-in ones it leaves off). Their
+/// feature accounts change the genesis hash, so the pinned "with the X1
+/// gates" hashes (the PR #3 gates) are computed without them.
+fn x1_pq_gap_feature_ids() -> Vec<Pubkey> {
+    use agave_feature_set as f;
+    vec![
+        f::enable_mldsa_finality_checkpoints::id(),
+        f::enable_mldsa_anchor_authority::id(),
+    ]
 }
 
 // DEVELOPERS: This test is intended to ensure that the bank hash remains
@@ -5997,6 +6012,8 @@ fn test_bank_hash_deterministic_with_stakes_cache(x1_gates: bool) {
     genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
     if !x1_gates {
         genesis_utils::deactivate_features(&mut genesis_config, &x1_feature_ids());
+    } else {
+        genesis_utils::deactivate_features(&mut genesis_config, &x1_pq_gap_feature_ids());
     }
 
     let mut bank0 = Bank::new_for_tests(&genesis_config);
@@ -16015,4 +16032,147 @@ fn test_mldsa_anchor_authority_gate(gate: bool) {
             InstructionError::MissingRequiredSignature
         ))
     );
+}
+
+/// X1 `require_mldsa_identity_anchor` (gap 4 of `docs/x1-pq`), vote program
+/// side: with the gate, the first anchor (`OP_SET`) of a vote account needs
+/// its authorized withdrawer to be an ML-DSA account signing the
+/// transaction, so an Ed25519 forger (who can sign as any on-curve node
+/// identity and withdrawer) cannot anchor its own key first. Without the
+/// gate an Ed25519 withdrawer anchors as before. (Replay side:
+/// `shred::mldsa_slot_root::check_leader_anchored`.)
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
+    use {
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_transaction},
+        x1_mldsa_identity::{
+            Level, MlDsaIdentityKeypair,
+            anchor::{AnchorTarget, RecordPosition, set_anchor_instructions},
+        },
+    };
+    let AnchorSetup {
+        mut genesis_config,
+        payer,
+        node,
+        withdrawer,
+        vote,
+    } = anchor_setup(true);
+    // An ML-DSA account as the withdrawer of a second vote account of the
+    // same node.
+    let mldsa_withdrawer = MlDsaAccountKeypair::from_seed_44(&[41; 32]);
+    let vote2 = Pubkey::new_from_array([42; 32]);
+    genesis_config.add_account(
+        vote2,
+        create_v4_account_with_authorized(
+            &node.pubkey(),
+            &node.pubkey(),
+            [0; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            &mldsa_withdrawer.address(),
+            0,
+            &mldsa_withdrawer.address(),
+            0,
+            &mldsa_withdrawer.address(),
+            1_000_000_000,
+        ),
+    );
+    genesis_config.add_account(
+        mldsa_withdrawer.address(),
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    // Activate the way a cluster would (creating the precompile accounts).
+    let mut activate = vec![
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ];
+    if gate {
+        activate.push(feature_set::require_mldsa_identity_anchor::id());
+    }
+    for id in &activate {
+        bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, _bank_forks.as_ref());
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_identity_anchor::id()),
+        gate
+    );
+    // Not in FeatureSet::all_enabled (opt-in gate).
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_identity_anchor::id())
+    );
+
+    let genesis = bank.genesis_hash().to_bytes();
+    let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[43; 32]).unwrap();
+    let node_pk = node.pubkey();
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(60_000),
+        loaded_accounts_data_size_limit: Some(256 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+
+    // Ed25519 withdrawer.
+    let withdrawer_pk = withdrawer.pubkey();
+    let set = set_anchor_instructions(
+        &key,
+        &genesis,
+        AnchorTarget {
+            vote_account: &vote,
+            node_identity: &node_pk,
+            withdrawer: &withdrawer_pk,
+        },
+        RecordPosition::default(),
+    )
+    .unwrap();
+    let result = process_one(
+        &bank,
+        anchor_tx(&bank, &payer, &[&payer, &node, &withdrawer], &set),
+    );
+    if gate {
+        assert_eq!(
+            result,
+            Err(TransactionError::InstructionError(
+                1,
+                InstructionError::IncorrectAuthority
+            ))
+        );
+        assert_eq!(anchor_record(&bank, &vote), None);
+    } else {
+        assert_eq!(result, Ok(()));
+        assert!(anchor_record(&bank, &vote).is_some());
+    }
+
+    // ML-DSA withdrawer (fee payer too): anchors with or without the gate.
+    let mldsa_address = mldsa_withdrawer.address();
+    let set2 = set_anchor_instructions(
+        &key,
+        &genesis,
+        AnchorTarget {
+            vote_account: &vote2,
+            node_identity: &node_pk,
+            withdrawer: &mldsa_address,
+        },
+        RecordPosition::default(),
+    )
+    .unwrap();
+    let tx = build_v1_transaction(
+        &mldsa_withdrawer,
+        &set2,
+        &[&node],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert!(wincode::serialized_size(&tx).unwrap() <= 8192);
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    let record = anchor_record(&bank, &vote2).unwrap();
+    assert_eq!(record.node_identity, node_pk);
 }

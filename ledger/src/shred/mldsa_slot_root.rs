@@ -402,6 +402,23 @@ pub enum SlotSignatureError {
     NotAnchoredKey,
     #[error("slot leader has an ML-DSA identity anchor but the slot has no signature")]
     Missing,
+    /// `require_mldsa_identity_anchor`: the slot leader has no anchor.
+    #[error("slot leader has no ML-DSA identity anchor")]
+    Unanchored,
+}
+
+/// X1 (`require_mldsa_identity_anchor`, gap 4 of `docs/x1-pq`): with
+/// `required`, a leader without an active identity anchor makes the slot
+/// invalid whatever the slot carries; otherwise no change.
+pub fn check_leader_anchored(
+    required: bool,
+    anchors: &LeaderAnchors,
+) -> Result<(), SlotSignatureError> {
+    if required && anchors.is_empty() {
+        Err(SlotSignatureError::Unanchored)
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a deshredded data payload is a slot signature record (by its
@@ -1783,5 +1800,21 @@ mod tests {
             entry_block_id(&roots.entry_set_roots, parent_slot, &Hash::new_unique()),
             signed
         );
+    }
+
+    #[test]
+    fn require_anchor_rejects_unanchored_leaders() {
+        let anchored: LeaderAnchors = vec![(Pubkey::new_unique(), 87, [1; 32])];
+        // Gate off: no change for either.
+        assert_eq!(check_leader_anchored(false, &vec![]), Ok(()));
+        assert_eq!(check_leader_anchored(false, &anchored), Ok(()));
+        // Gate on: an unanchored leader's slot is invalid, even one that
+        // carries a valid record (made with any key: it authenticates
+        // nothing without an anchor).
+        assert_eq!(
+            check_leader_anchored(true, &vec![]),
+            Err(SlotSignatureError::Unanchored)
+        );
+        assert_eq!(check_leader_anchored(true, &anchored), Ok(()));
     }
 }

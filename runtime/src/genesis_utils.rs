@@ -413,11 +413,27 @@ pub fn activate_all_features_tower(genesis_config: &mut GenesisConfig) {
 
 fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut GenesisConfig) {
     // Activate all features at genesis in development mode
+    // (X1: except the opt-in gates, see `activate_x1_pq_features`)
     for feature_id in FeatureSet::default().inactive() {
-        if IS_ALPENGLOW || *feature_id != agave_feature_set::alpenglow::id() {
+        if (IS_ALPENGLOW || *feature_id != agave_feature_set::alpenglow::id())
+            && !agave_feature_set::X1_OPT_IN_FEATURES.contains(feature_id)
+        {
             activate_feature(genesis_config, *feature_id);
         }
     }
+}
+
+/// X1: activate the opt-in post-quantum gates
+/// (`agave_feature_set::X1_OPT_IN_FEATURES`) at genesis, for a cluster whose
+/// genesis validators are all set up for them (ML-DSA identity anchors in
+/// their genesis vote accounts, ML-DSA withdrawers, ...). Plain dev genesis
+/// leaves them off. Returns the gates activated.
+pub fn activate_x1_pq_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
+    agave_feature_set::X1_OPT_IN_FEATURES
+        .iter()
+        .inspect(|feature_id| activate_feature(genesis_config, **feature_id))
+        .copied()
+        .collect()
 }
 
 pub fn deactivate_features(
