@@ -446,7 +446,7 @@ pub mod pico_inflation {
 
 pub mod full_inflation {
     pub mod devnet_and_testnet {
-        solana_pubkey::declare_id!("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
+        solana_pubkey::declare_id!("3qTfebr3GDnsBwiifmVsU6uPqfinCzwYqgCtN3FFjgJd");
     }
 
     pub mod mainnet {
@@ -502,7 +502,7 @@ pub mod system_transfer_zero_check {
 }
 
 pub mod blake3_syscall_enabled {
-    solana_pubkey::declare_id!("6CSztLtGqDRdqDK5j62DyUPoz3w1yQv2VyPhWvdjJaBF");
+    solana_pubkey::declare_id!("5VAACbCZispumFXMb9frTAFJwzLcFC39pKcWrpDdpu99");
 }
 
 pub mod dedupe_config_program_signers {
@@ -546,7 +546,7 @@ pub mod stake_merge_with_unmatched_credits_observed {
 }
 
 pub mod zk_token_sdk_enabled {
-    solana_pubkey::declare_id!("3f7zVRmqxhN9Ca76fdt5YiDzpKHoR1o2BzeoD5Wb8Uu9");
+    solana_pubkey::declare_id!("43XuaFmpSgY6mejuttRGhXc8FsuUQxFZdBMG95bhv17M");
 }
 
 pub mod curve25519_syscall_enabled {
@@ -562,7 +562,7 @@ pub mod versioned_tx_message_enabled {
 }
 
 pub mod libsecp256k1_fail_on_bad_count {
-    solana_pubkey::declare_id!("52oCWo3U9di8LdfjYFfGqg3ZvaCMLo8QFWxCA1uzPrfc");
+    solana_pubkey::declare_id!("6ugpUDwk4mm3oyhJPgzEerwNyeGqXT2c28xt1jpTD9JH");
 }
 
 pub mod libsecp256k1_fail_on_bad_count2 {
@@ -602,7 +602,7 @@ pub mod sol_log_data_syscall_enabled {
 }
 
 pub mod stakes_remove_delegation_if_inactive {
-    solana_pubkey::declare_id!("HFpdDDNQjvcXnXKec697HDDsyk6tFoWS2o8fkxuhQZpL");
+    solana_pubkey::declare_id!("DPxADooexTiz7mJYdTjrXqB6qdVh6iFy7V1ZRUoptAte");
 }
 
 pub mod do_support_realloc {
@@ -774,7 +774,7 @@ pub mod update_rewards_from_cached_accounts {
 }
 
 pub mod partitioned_epoch_rewards_superfeature {
-    solana_pubkey::declare_id!("PERzQrt5gBD1XEe2c9XdFWqwgHY3mr7cYWbm5V772V8");
+    solana_pubkey::declare_id!("6RV2Lg6pWaRoXXfmJuA13VYYs62Vh6aEm85TrAJha36i");
 }
 
 pub mod spl_token_v3_4_0 {
@@ -799,7 +799,7 @@ pub mod require_static_program_ids_in_transaction {
 
 pub mod stake_raise_minimum_delegation_to_1_sol {
     // This is a feature-proposal *feature id*.  The feature keypair address is `GQXzC7YiSNkje6FFUk6sc2p53XRvKoaZ9VMktYzUMnpL`.
-    solana_pubkey::declare_id!("9onWzzvCzNC2jfhxxeqRgs5q7nFAAKpCUvkj6T6GJK9i");
+    solana_pubkey::declare_id!("C1xe15McRHEXgrPgwvXwFRjexp5Z6eCw5y4P91PddTa7");
 }
 
 pub mod add_set_compute_unit_price_ix {
@@ -875,7 +875,7 @@ pub mod cap_bpf_program_instruction_accounts {
 }
 
 pub mod loosen_cpi_size_restriction {
-    solana_pubkey::declare_id!("GDH5TVdbTPUpRnXaRyQqiKUa7uZAbZ28Q2N9bhbKoMLm");
+    solana_pubkey::declare_id!("E58Zgc3dt388eJHxCbsUn5fqt1gxxJHwfxbMiVxgZZzo");
 }
 
 pub mod use_default_units_in_fee_calculation {
@@ -959,7 +959,7 @@ pub mod enable_alt_bn128_compression_syscall {
 }
 
 pub mod fix_alt_bn128_multiplication_input_length {
-    solana_pubkey::declare_id!("bn2puAyxUx6JUabAxYdKdJ5QHbNNmKw8dCGuGCyRrFN");
+    solana_pubkey::declare_id!("AW1FXHU9bdoh17JkeGVFrEXJahk6sUXDNL82A38wh9Ch");
 }
 
 pub mod enable_program_redeployment_cooldown {
@@ -975,7 +975,7 @@ pub mod enable_turbine_fanout_experiments {
 }
 
 pub mod disable_turbine_fanout_experiments {
-    solana_pubkey::declare_id!("turbnbNRp22nwZCmgVVXFSshz7H7V23zMzQgA46YpmQ");
+    solana_pubkey::declare_id!("Gs72Tfm4r2AHCTx5jZyYH1fb9W9uEskQFotUxkZgKbF");
 }
 
 pub mod move_serialized_len_ptr_in_cpi {
@@ -987,7 +987,7 @@ pub mod update_hashes_per_tick {
 }
 
 pub mod enable_big_mod_exp_syscall {
-    solana_pubkey::declare_id!("AYZjUfsbjAnFmSAypngzFpYkHr6DbNU5WrJC6RXr6uDx");
+    solana_pubkey::declare_id!("AfhVLYsJaGJmkhoex1xJa3Me8hX8QUvoXBfecTqnc7rr");
 }
 
 pub mod disable_builtin_loader_ownership_chains {
@@ -1015,19 +1015,19 @@ pub mod delay_visibility_of_program_deployment {
 }
 
 pub mod apply_cost_tracker_during_replay {
-    solana_pubkey::declare_id!("2ry7ygxiYURULZCrypHhveanvP5tzZ4toRwVp89oCNSj");
+    solana_pubkey::declare_id!("ASCW2GdNG2NL6yY6FxzA8qwMXck4F6sH27pbuWDVaF5R");
 }
 
 pub mod syscall_parameter_address_restrictions {
-    solana_pubkey::declare_id!("EDGMC5kxFxGk4ixsNkGt8bW7QL5hDMXnbwaZvYMwNfzF");
+    solana_pubkey::declare_id!("5Tx7ZWg1NXYMNZyXtvh7xZa5b82Z85SZ5vTFv9SuyN25");
 }
 
 pub mod virtual_address_space_adjustments {
-    solana_pubkey::declare_id!("7VgiehxNxu53KdxgLspGQY8myE6f7UokaWa4jsGcaSz");
+    solana_pubkey::declare_id!("Dww8cW11AnspwCYK75deMyRFAcHMpY3SAFLAdooiSDB");
 }
 
 pub mod account_data_direct_mapping {
-    solana_pubkey::declare_id!("CR3dVN2Yoo95Y96kLSTaziWDAQT2MNEpiWh5cqVq2pNE");
+    solana_pubkey::declare_id!("6xynfKaVRYRaVAC8MpDGdZcBX2iE7RDrFateMxAPFDLk");
 }
 
 pub mod add_set_tx_loaded_accounts_data_size_instruction {
@@ -1047,7 +1047,7 @@ pub mod remove_bpf_loader_incorrect_program_id {
 }
 
 pub mod include_loaded_accounts_data_size_in_fee_calculation {
-    solana_pubkey::declare_id!("EaQpmC6GtRssaZ3PCUM5YksGqUdMLeZ46BQXYtHYakDS");
+    solana_pubkey::declare_id!("B13W9CVw5Y8aJz8hVeufEvkDnhsEN7vj3N4Hxutmec19");
 }
 
 pub mod native_programs_consume_cu {
@@ -1091,15 +1091,15 @@ pub mod enable_poseidon_syscall {
 }
 
 pub mod timely_vote_credits {
-    solana_pubkey::declare_id!("tvcF6b1TRz353zKuhBjinZkKzjmihXmBAHJdjNYw1sQ");
+    solana_pubkey::declare_id!("9KJNDPGuTnfn5s1GouSTacWLhPykiwWSKu4rM6VbRWJi");
 }
 
 pub mod remaining_compute_units_syscall_enabled {
-    solana_pubkey::declare_id!("69bSxfXrYacbC6zCSf4D9iAqtyQsSVC2mRGbFV3q6Pkd");
+    solana_pubkey::declare_id!("2nYzqcvNZL3ZSs1Pi1n6KV2J7FAsxkd8B3xxWX7Ef8Br");
 }
 
 pub mod enable_loader_v4 {
-    solana_pubkey::declare_id!("LoaderV4WasAbandoned11111111111111111111111");
+    solana_pubkey::declare_id!("HZro5bep1Dq8QAGXC7qdT6vxXSnzaE7BuGspyepJPHUG");
 }
 
 pub mod require_rent_exempt_split_destination {
@@ -1135,11 +1135,11 @@ pub mod validate_fee_collector_account {
 }
 
 pub mod disable_rent_fees_collection {
-    solana_pubkey::declare_id!("CJzY83ggJHqPGDq8VisV3U91jDJLuEaALZooBrXtnnLU");
+    solana_pubkey::declare_id!("7AGXomaRfTPdvQf2u8UcuYA2FvtjkHuA89JmwUEaDmkR");
 }
 
 pub mod enable_zk_transfer_with_fee {
-    solana_pubkey::declare_id!("zkNLP7EQALfC1TYeB3biDU7akDckj8iPkvh9y2Mt2K3");
+    solana_pubkey::declare_id!("CHmwMhpP6xzvDYmNhw4gnqRqXVh85WwP9BCDPCyVWPTE");
 }
 
 pub mod drop_legacy_shreds {
@@ -1147,11 +1147,11 @@ pub mod drop_legacy_shreds {
 }
 
 pub mod allow_commission_decrease_at_any_time {
-    solana_pubkey::declare_id!("decoMktMcnmiq6t3u7g5BfgcQu91nKZr6RvMYf9z1Jb");
+    solana_pubkey::declare_id!("4UfcHnpkGmXywhfc64GpcdMX9vvKqWRbCkhm5xa3s1kh");
 }
 
 pub mod add_new_reserved_account_keys {
-    solana_pubkey::declare_id!("8U4skmMVnF6k2kMvrWbQuRUT3qQSiTYpSjqmhmgfthZu");
+    solana_pubkey::declare_id!("BXX4YtTzSytrSVtQS9Z4QkzqigBbvCiCi2qxcrrNqigC");
 }
 
 pub mod consume_blockstore_duplicate_proofs {
@@ -1171,11 +1171,11 @@ pub mod disable_bpf_loader_instructions {
 }
 
 pub mod enable_zk_proof_from_account {
-    solana_pubkey::declare_id!("zkiTNuzBKxrCLMKehzuQeKZyLtX2yvFcEKMML8nExU8");
+    solana_pubkey::declare_id!("3N5XWwvVqYQoaaHe1GNjjKUkw7GJNp7vGbSQmeGNxAPk");
 }
 
 pub mod cost_model_requested_write_lock_cost {
-    solana_pubkey::declare_id!("wLckV1a64ngtcKPRGU4S4grVTestXjmNjxBjaKZrAcn");
+    solana_pubkey::declare_id!("DntdotNCp9vpUHuLnfaxmByBgXYTQqYnXLiUs72dWFTR");
 }
 
 pub mod enable_gossip_duplicate_proof_ingestion {
@@ -1183,19 +1183,19 @@ pub mod enable_gossip_duplicate_proof_ingestion {
 }
 
 pub mod chained_merkle_conflict_duplicate_proofs {
-    solana_pubkey::declare_id!("91LeCvGYAknA55ebadzKF8FjkESpwcXzNiDg8oKYogSg");
+    solana_pubkey::declare_id!("2CbuwkZK29P7xG3d2gSnAeXSQjXAqgGZYDTxAab1VWxc");
 }
 
 pub mod enable_chained_merkle_shreds {
-    solana_pubkey::declare_id!("7uZBkJXJ1HkuP6R3MJfZs7mLwymBcDbKdqbF51ZWLier");
+    solana_pubkey::declare_id!("8jZbyCfqexBiQAbAZGbzaJpMsjtquyBJfh9bs88m847b");
 }
 
 pub mod remove_rounding_in_fee_calculation {
-    solana_pubkey::declare_id!("BtVN7YjDzNE6Dk7kTT7YTDgMNUZTNgiSJgsdzAeTg2jF");
+    solana_pubkey::declare_id!("CqdEoqodBTXnMyiu7FsBb9E9RWNWgDoFjHeLGb9V647i");
 }
 
 pub mod enable_tower_sync_ix {
-    solana_pubkey::declare_id!("tSynMCspg4xFiCj1v3TDb4c7crMR5tSBhLz4sF7rrNA");
+    solana_pubkey::declare_id!("HUEndw3RHoHH4S53PbsRuxMGenyB1V2Wn9xA3tWqKjBK");
 }
 
 pub mod deprecate_unused_legacy_vote_plumbing {
@@ -1203,59 +1203,59 @@ pub mod deprecate_unused_legacy_vote_plumbing {
 }
 
 pub mod reward_full_priority_fee {
-    solana_pubkey::declare_id!("3opE3EzAKnUftUDURkzMgwpNgimBAypW1mNDYH4x4Zg7");
+    solana_pubkey::declare_id!("2XpLmpsc1hzebVpeLXRdeFV3dwSgDju19kPns7JMzU61");
 }
 
 pub mod get_sysvar_syscall_enabled {
-    solana_pubkey::declare_id!("CLCoTADvV64PSrnR6QXty6Fwrt9Xc6EdxSJE4wLRePjq");
+    solana_pubkey::declare_id!("FEgZJQb5dVHjrz54XTtT3qdjz7S75jJQcZ6LHHCmFhFi");
 }
 
 pub mod abort_on_invalid_curve {
-    solana_pubkey::declare_id!("FuS3FPfJDKSNot99ECLXtp3rueq36hMNStJkPJwWodLh");
+    solana_pubkey::declare_id!("6YnJWqMgY6VD9PL4uw5QsweoSDuTYmoHLsSHuFn7t7TH");
 }
 
 pub mod migrate_feature_gate_program_to_core_bpf {
-    solana_pubkey::declare_id!("4eohviozzEeivk1y9UbrnekbAFMDQyJz5JjA9Y6gyvky");
+    solana_pubkey::declare_id!("7TuSw9fK36GFDd1XCZTvYSztFY3B6hoA1RxcdNCxph64");
 }
 
 pub mod vote_only_full_fec_sets {
-    solana_pubkey::declare_id!("ffecLRhhakKSGhMuc6Fz2Lnfq4uT9q3iu9ZsNaPLxPc");
+    solana_pubkey::declare_id!("tVBwmaFrFsLU6TVMbUSxsbRGkbspH7EeBPqkpAL2iy9");
 }
 
 pub mod migrate_config_program_to_core_bpf {
-    solana_pubkey::declare_id!("2Fr57nzzkLYXW695UdDxDeR5fhnZWSttZeZYemrnpGFV");
+    solana_pubkey::declare_id!("HJQ15RuGc2jpdDhLGWQp3dJ4Tn4bKLAW1UdX3g38dfZe");
 }
 
 pub mod enable_get_epoch_stake_syscall {
-    solana_pubkey::declare_id!("FKe75t4LXxGaQnVHdUKM6DSFifVVraGZ8LyNo7oPwy1Z");
+    solana_pubkey::declare_id!("BfHftpufmhttQSbmaH98ArbsWwJoqY67MhH84yBALXdL");
 }
 
 pub mod migrate_address_lookup_table_program_to_core_bpf {
-    solana_pubkey::declare_id!("C97eKZygrkU4JxJsZdjgbUY7iQR7rKTr4NyDWo2E5pRm");
+    solana_pubkey::declare_id!("8fqszxYA2HscUsVHtGGrb1Kx6KxRbLbT3oo76BZ97kay");
 }
 
 pub mod zk_elgamal_proof_program_enabled {
-    solana_pubkey::declare_id!("zkhiy5oLowR7HY4zogXjCjeMXyruLqBwSWH21qcFtnv");
+    solana_pubkey::declare_id!("GQoUMg4TcmEcMP5GEpPZ6KAj5ZNJamCNi8S3XrdgNSSs");
 }
 
 pub mod verify_retransmitter_signature {
-    solana_pubkey::declare_id!("CLQ19gqzFSdHougKg3EQ7fRvajXrJWiqMQ4HAwzmDsHB");
+    solana_pubkey::declare_id!("5YR5DAcXTLuEaRXKij5xgqKrNYg9v7BMNKZJX7icZYPQ");
 }
 
 pub mod move_stake_and_move_lamports_ixs {
-    solana_pubkey::declare_id!("7bTK6Jis8Xpfrs8ZoUfiMDPazTcdPcTWheZFJTA5Z6X4");
+    solana_pubkey::declare_id!("FEyzUKsMzdQfZVFqkZsQPrKoa4Czry6UMLJNxBvnU2aN");
 }
 
 pub mod ed25519_precompile_verify_strict {
-    solana_pubkey::declare_id!("ed9tNscbWLYBooxWA7FE2B5KHWs8A6sxfY8EzezEcoo");
+    solana_pubkey::declare_id!("548TrfeYwJMbmWq6QnUQEzsc3TvRQjQFBwyW9kSW2PjT");
 }
 
 pub mod vote_only_retransmitter_signed_fec_sets {
-    solana_pubkey::declare_id!("BpyAbnf4QeGuwZ4PWk7GLudMdwPYJdsfDVeJCQyj5gfG");
+    solana_pubkey::declare_id!("EtBvWkoRp8PeYXLEzaJ1FTHhRtUhydeAgesvD6HFktL6");
 }
 
 pub mod move_precompile_verification_to_svm {
-    solana_pubkey::declare_id!("9ypxGLzkMxi89eDerRKXWDXe44UY2z4hBig4mDhNq5Dp");
+    solana_pubkey::declare_id!("DDpaE8hh47otx64Pn5win3XVj1jiQqqhYcBjK3sEf7XB");
 }
 
 pub mod relax_transaction_loading_constraints {
@@ -1263,7 +1263,7 @@ pub mod relax_transaction_loading_constraints {
 }
 
 pub mod deprecate_legacy_vote_ixs {
-    solana_pubkey::declare_id!("56mCtPL5Lfedyzpt1P7MLNNVP1WkYLbKi9wGZKyw8r1b");
+    solana_pubkey::declare_id!("29Zvc7JoHZeCMHMCHmNXde496UhgohU3gnFTxy6DMoQ2");
 }
 
 pub mod disable_sbpf_v0_execution {
@@ -1275,7 +1275,7 @@ pub mod reenable_sbpf_v0_execution {
 }
 
 pub mod enable_sbpf_v1_deployment_and_execution {
-    solana_pubkey::declare_id!("JE86WkYvTrzW8HgNmrHY7dFYpCmSptUpKupbo2AdQ9cG");
+    solana_pubkey::declare_id!("ErsgdwB83u5fke7DrDtq8BHdpxNbUrrzEbbB9ML3Xf6e");
 }
 
 pub mod enable_sbpf_v2_deployment_and_execution {
@@ -1283,119 +1283,119 @@ pub mod enable_sbpf_v2_deployment_and_execution {
 }
 
 pub mod enable_sbpf_v3_deployment_and_execution {
-    solana_pubkey::declare_id!("5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC");
+    solana_pubkey::declare_id!("HvS4VVbUxk74CeXnq57vWPh6W7UauJy1KSCHgXiGzHYX");
 }
 
 pub mod disable_sbpf_v0_v1_v2_deployment {
-    solana_pubkey::declare_id!("B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g");
+    solana_pubkey::declare_id!("H5tHG6Gm5C43MTxoqic4n4DCZsrn6XVCgPJmxgiPgmAF");
 }
 
 pub mod remove_accounts_executable_flag_checks {
-    solana_pubkey::declare_id!("FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM");
+    solana_pubkey::declare_id!("2k9v3itqEGYLuazyzLu9bueUfbgTpBGTHijLG7R7mGCB");
 }
 
 pub mod disable_account_loader_special_case {
-    solana_pubkey::declare_id!("EQUMpNFr7Nacb1sva56xn1aLfBxppEoSBH8RRVdkcD1x");
+    solana_pubkey::declare_id!("7QkayNydJtEKXghHvc4EqedXWsadK3crvFs732jruVXM");
 }
 
 pub mod enable_secp256r1_precompile {
-    solana_pubkey::declare_id!("srremy31J5Y25FrAApwVb9kZcfXbusYMMsvTK9aWv5q");
+    solana_pubkey::declare_id!("37yU7yEZ8Xevha57jw4vBWg5ibeMarMFtuRsn57VBADs");
 }
 
 pub mod accounts_lt_hash {
-    solana_pubkey::declare_id!("LTHasHQX6661DaDD4S6A2TFi6QBuiwXKv66fB1obfHq");
+    solana_pubkey::declare_id!("4bpWWYTgJ2au6cxEZX9i4sCWV63ntMKttQpLohDHTEGN");
 }
 
 pub mod snapshots_lt_hash {
-    solana_pubkey::declare_id!("LTsNAP8h1voEVVToMNBNqoiNQex4aqfUrbFhRH3mSQ2");
+    solana_pubkey::declare_id!("DGuntUN9xUXxCVYjmqZjLV11RvGtdwgD1sAZ6QveCsff");
 }
 
 pub mod remove_accounts_delta_hash {
-    solana_pubkey::declare_id!("LTdLt9Ycbyoipz5fLysCi1NnDnASsZfmJLJXts5ZxZz");
+    solana_pubkey::declare_id!("KYYUhEVUkBhw6d3pZmh3FEP7tuDhkT2aL9wqHg2bnxa");
 }
 
 pub mod migrate_stake_program_to_core_bpf {
-    solana_pubkey::declare_id!("6M4oQ6eXneVhtLoiAr4yRYQY43eVLjrKbiDZDJc892yk");
+    solana_pubkey::declare_id!("8v4oWsx9gG9rXREnejzNYyjpYF5oTP1igE7pqLDt9bKe");
 }
 
 pub mod deplete_cu_meter_on_vm_failure {
-    solana_pubkey::declare_id!("B7H2caeia4ZFcpE3QcgMqbiWiBtWrdBRBSJ1DY6Ktxbq");
+    solana_pubkey::declare_id!("AzyiPiimVY1t36eTKGW25nV6e6mHiJLraaab8myHc967");
 }
 
 pub mod reserve_minimal_cus_for_builtin_instructions {
-    solana_pubkey::declare_id!("C9oAhLxDBm3ssWtJx1yBGzPY55r2rArHmN1pbQn6HogH");
+    solana_pubkey::declare_id!("6mdWCzYcD9yrUoTXhBZo5Pq8Ngx3Yv7QR4vuzpakC4ny");
 }
 
 pub mod raise_block_limits_to_50m {
-    solana_pubkey::declare_id!("5oMCU3JPaFLr8Zr4ct7yFA7jdk6Mw1RmB8K4u9ZbS42z");
+    solana_pubkey::declare_id!("vvVa3d4zrkcncsUdSNmSnHuDAq3GGkLLi6FwLS8fF4g");
 }
 
 pub mod drop_unchained_merkle_shreds {
-    solana_pubkey::declare_id!("5KLGJSASDVxKPjLCDWNtnABLpZjsQSrYZ8HKwcEdAMC8");
+    solana_pubkey::declare_id!("9N93hx5aB1XwqrHfdhDaQRm3masEToJRoqUX9Pavjbia");
 }
 
 pub mod relax_intrabatch_account_locks {
-    solana_pubkey::declare_id!("4WeHX6QoXCCwqbSFgi6dxnB6QsPo6YApaNTH7P4MLQ99");
+    solana_pubkey::declare_id!("FEXUN9pvrihWND26rtFbigKhipakxPegNtkSPDWBCo8k");
 }
 
 pub mod disable_partitioned_rent_collection {
-    solana_pubkey::declare_id!("2B2SBNbUcr438LtGXNcJNBP2GBSxjx81F945SdSkUSfC");
+    solana_pubkey::declare_id!("8sfsbvSaKerJgQWrA7631wH39XndqLfmGNXVw8wvefmk");
 }
 
 pub mod enable_vote_address_leader_schedule {
-    solana_pubkey::declare_id!("5JsG4NWH8Jbrqdd8uL6BNwnyZK3dQSoieRXG5vmofj9y");
+    solana_pubkey::declare_id!("5xSmCtbqUE1b7SDNYrf9kBw5xwdEnTPnEhHPdGp5Kufg");
 }
 
 pub mod require_static_nonce_account {
-    solana_pubkey::declare_id!("7VVhpg5oAjAmnmz1zCcSHb2Z9ecZB2FQqpnEwReka9Zm");
+    solana_pubkey::declare_id!("6xZkFd5hiuFNQzV5YBCW2WWV9CWfwRNTbcYeZ7oc1skw");
 }
 
 pub mod raise_block_limits_to_60m {
-    solana_pubkey::declare_id!("6oMCUgfY6BzZ6jwB681J6ju5Bh6CjVXbd7NeWYqiXBSu");
+    solana_pubkey::declare_id!("CvX8LpFnAZcPEFrfR7jsMWMNhf8wYgD9keLhL6xnYL7q");
 }
 
 pub mod mask_out_rent_epoch_in_vm_serialization {
-    solana_pubkey::declare_id!("RENtePQcDLrAbxAsP3k8dwVcnNYQ466hi2uKvALjnXx");
+    solana_pubkey::declare_id!("PQ2UuqjikpyASB7hUQ14BJLmLpbiTpe7tMF5QgbihLp");
 }
 
 pub mod enable_extend_program_checked {
-    solana_pubkey::declare_id!("ExtendProgCheckedWi11BeDe1eted11111111111111");
+    solana_pubkey::declare_id!("5NtyxaarjuKSfFCs6Kxm4pVHKSHsW1hATDyFdu53TiW8");
 }
 
 pub mod formalize_loaded_transaction_data_size {
-    solana_pubkey::declare_id!("DeS7sR48ZcFTUmt5FFEVDr1v1bh73aAbZiZq3SYr8Eh8");
+    solana_pubkey::declare_id!("HPLZs7RXVL7QW8wJmvzspEsvQi8FF5wNdv5ek9vBdENZ");
 }
 
 pub mod alpenglow {
-    solana_pubkey::declare_id!("A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS");
+    solana_pubkey::declare_id!("Akbg7s7jHkWBesstQvmYKgaErVo5115aL6etUxb33UJU");
 }
 
 pub mod disable_zk_elgamal_proof_program {
-    solana_pubkey::declare_id!("zkdoVwnSFnSLtGJG7irJPEYUpmb4i7sGMGcnN6T9rnC");
+    solana_pubkey::declare_id!("6nFDWCp647F9i76eFfZeEDGfotA4BarvM8KhxHGTkeB3");
 }
 
 pub mod reenable_zk_elgamal_proof_program {
-    solana_pubkey::declare_id!("zkexuyPRdyTVbZqEAREueqL2xvvoBhRgth9xGSc1tMN");
+    solana_pubkey::declare_id!("Dr89rckLS2qXmN8H68BTB4MGKHx3524yuLGAt8DRqgcP");
 }
 
 pub mod raise_block_limits_to_100m {
-    solana_pubkey::declare_id!("P1BCUMpAC7V2GRBRiJCNUgpMyWZhoqt3LKo712ePqsz");
+    solana_pubkey::declare_id!("6bEZLncrDVunEc6z9LY4KxPLwvfLnKaEL3JUWa9vwFDe");
 }
 
 pub mod raise_account_cu_limit {
-    solana_pubkey::declare_id!("htsptAwi2yRoZH83SKaUXykeZGtZHgxkS2QwW1pssR8");
+    solana_pubkey::declare_id!("F7isprqVVtvatDXRivFxCvMUemXzxrWdPJk2nxZhM1VZ");
 }
 
 pub mod delay_commission_updates {
-    solana_pubkey::declare_id!("76dHtohc2s5dR3ahJyBxs7eJJVipFkaPdih9CLgTTb4B");
+    solana_pubkey::declare_id!("4BZd1L3xdx4yqhoB5x64xM4MFEN96A2MLpFjjkyKosUF");
 }
 
 pub mod raise_cpi_nesting_limit_to_8 {
-    solana_pubkey::declare_id!("5mT3JqdhEGvkwQWJo7ZhdDyBybq4tQ4paVuy88EQbXUG");
+    solana_pubkey::declare_id!("BdiNewmjsR3a2whzb5zPSgyHbGQVToEGPd8XY6NuCphf");
 }
 
 pub mod enforce_fixed_fec_set {
-    solana_pubkey::declare_id!("fixfecLZYMfkGzwq6NJA11Yw6KYztzXiK9QcL3K78in");
+    solana_pubkey::declare_id!("6NXRkicnLYLaegj5iSHb2mXg7K6Jk1xgXvDDVYm73BvL");
 }
 
 pub mod enforce_correct_proof_size {
@@ -1407,53 +1407,53 @@ pub mod stricter_shred_validation {
 }
 
 pub mod provide_instruction_data_offset_in_vm_r2 {
-    solana_pubkey::declare_id!("5xXZc66h4UdB6Yq7FzdBxBiRAFMMScMLwHxk2QZDaNZL");
+    solana_pubkey::declare_id!("CfQXtkcbvDfW2rdKUrnWjEdDiWmt6at3NUutqndeBGSn");
 }
 
 pub mod create_account_allow_prefund {
-    solana_pubkey::declare_id!("6sPDzwyARRExKH52LECxcGoqziH8G7SZofwuxi8Ja331");
+    solana_pubkey::declare_id!("CEcWg4qpTS3fzAXaZM2Si4XeKSpzEhX5ra6tjuwU26DB");
 }
 
 pub mod static_instruction_limit {
-    solana_pubkey::declare_id!("64ixypL1HPu8WtJhNSMb9mSgfFaJvsANuRkTbHyuLfnx");
+    solana_pubkey::declare_id!("H1xfzk8BQr7B2msaMFPYKpMnDgBatWHKMYM9NnEDiuLG");
 }
 
 pub mod discard_unexpected_data_complete_shreds {
-    solana_pubkey::declare_id!("disCA4efguFL6Wqa4pGdG7jpjC7C5uiKzKnhEBqchBe");
+    solana_pubkey::declare_id!("HCAVQ23dmngwuBbVhR3tuKH3ePmtCXH3eKaNxs577UBS");
 }
 
 pub mod vote_state_v4 {
-    solana_pubkey::declare_id!("Gx4XFcrVMt4HUvPzTpTSVkdDVgcDSjKhDN1RqRS6KDuZ");
+    solana_pubkey::declare_id!("3FiVTM8kwsQ8gqdpBuhKoQUGRZPfKMVsKC6YbrcfjB4i");
 
     pub mod stake_program_buffer {
-        solana_pubkey::declare_id!("BM11F4hqrpinQs28sEZfzQ2fYddivYs4NEAHF6QMjkJF");
+        solana_pubkey::declare_id!("3mxN2qXYsGMMQbpW13Gq2pZGEFvAwVwa84kNeVtug8B3");
     }
 }
 
 pub mod switch_to_chacha8_turbine {
-    solana_pubkey::declare_id!("CHaChatUnR3s6cPyPMMGNJa3VdQQ8PNH2JqdD4LpCKnB");
+    solana_pubkey::declare_id!("4ir27Ux1hhcnFGPZK4MKoEmMsyYfrbGCPznP9LSHaBXi");
 }
 
 pub mod increase_cpi_account_info_limit {
-    solana_pubkey::declare_id!("H6iVbVaDZgDphcPbcZwc5LoznMPWQfnJ1AM7L1xzqvt5");
+    solana_pubkey::declare_id!("8KyJ4c8skAFPcq8BKwxWPAuM6btEp8HYpr9qYDrKAGTw");
 }
 
 pub mod deprecate_rent_exemption_threshold {
-    solana_pubkey::declare_id!("rent6iVy6PDoViPBeJ6k5EJQrkj62h7DPyLbWGHwjrC");
+    solana_pubkey::declare_id!("CUVnURvdxMeFo3pZ22C5WpYGNXaAdgCZpfGyFuPBreEp");
 }
 
 pub mod poseidon_enforce_padding {
-    solana_pubkey::declare_id!("poUdAqRXXsNmfqAZ6UqpjbeYgwBygbfQLEvWSqVhSnb");
+    solana_pubkey::declare_id!("6vdzYte1QFtLR8aLW6mo1zGDn1kW8etkPNAuanF43mVB");
 }
 
 pub mod fix_alt_bn128_pairing_length_check {
-    solana_pubkey::declare_id!("bnYzodLwmybj7e1HAe98yZrdJTd7we69eMMLgCXqKZm");
+    solana_pubkey::declare_id!("C8iqU2B7o42rHReUQvKxDDyqajpgCPWmMdwxnp1rqYDS");
 }
 
 pub mod replace_spl_token_with_p_token {
     use super::Pubkey;
 
-    solana_pubkey::declare_id!("ptokFjwyJtrwCa9Kgo9xoDS59V4QccBGEaRFnRPnSdP");
+    solana_pubkey::declare_id!("AHK6QUkHPbom1bFpJi45qzKVGh3E12dVqEh5NSE7c1Up");
 
     pub const SPL_TOKEN_PROGRAM_ID: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -1463,74 +1463,74 @@ pub mod replace_spl_token_with_p_token {
 }
 
 pub mod alt_bn128_little_endian {
-    solana_pubkey::declare_id!("bn2oPgpkzQPT3tohMaAsMVGjhDmmDa4jCaVPqCFmtxM");
+    solana_pubkey::declare_id!("27nGQNFnLrrYnq7UjqLdaCrSvHKB9e1sssx35ouP7sN5");
 }
 
 pub mod bls_pubkey_management_in_vote_account {
-    solana_pubkey::declare_id!("AnAP9zPV4KL7czAPQbFhpDKV2tx7g4UGNbK9wvXwjaRo");
+    solana_pubkey::declare_id!("9WhdYX1mYoXR5KFdrp8qaMrmTokMS8ikUCdMH6cuf6Mi");
 }
 
 pub mod relax_programdata_account_check_migration {
-    solana_pubkey::declare_id!("rexav5eNTUSNT1K2N7cfRjnthwhcP5BC25v2tA4rW4h");
+    solana_pubkey::declare_id!("Cb2uYmcksVhd9G7ksTh7cksXfeDdPoKSe4bdukD72cRc");
 }
 
 pub mod enable_alt_bn128_g2_syscalls {
-    solana_pubkey::declare_id!("bn1hKNURMGQaQoEVxahcEAcqiX3NwRs6hgKKNSLeKxH");
+    solana_pubkey::declare_id!("C14PtjP5LwUVtRsDrnQ8rHwigKe7uPsFHxZqtaihHrCs");
 }
 
 pub mod commission_rate_in_basis_points {
-    solana_pubkey::declare_id!("Eg7tXEwMZzS98xaZ1YHUbdRHsaYZiCsSaR6sKgxreoaj");
+    solana_pubkey::declare_id!("61bEFTdhEVGJCzoXtqjDEhVijHBswRPfdJNGZnGCMa5X");
 }
 
 pub mod custom_commission_collector {
-    solana_pubkey::declare_id!("3HcSrCTGXTUnrTueHi4DAwNuMxZSsm5xui2Ax3mgxHqf");
+    solana_pubkey::declare_id!("CustomCommissionCo11ector111111111111111111");
 }
 
 pub mod enable_bls12_381_syscall {
-    solana_pubkey::declare_id!("b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ");
+    solana_pubkey::declare_id!("6omPdxUbzYBosMxYKa9dNUjLxdRkCi3MvHto3NhVcacW");
 }
 
 // SIMD-0437 feature gates
 pub mod set_lamports_per_byte_to_6333 {
-    solana_pubkey::declare_id!("4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC");
+    solana_pubkey::declare_id!("HmcciRCmsB9v3tjXAL4mb7GDnrkbC7tc5JDjPBPuPCtZ");
 
     pub const LAMPORTS_PER_BYTE: u64 = 6333;
 }
 
 pub mod set_lamports_per_byte_to_5080 {
-    solana_pubkey::declare_id!("61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81");
+    solana_pubkey::declare_id!("EXKux9PTQjqtY3cxKkEc8j5GfEDC8YndDa951hZ3qejE");
 
     pub const LAMPORTS_PER_BYTE: u64 = 5080;
 }
 
 pub mod set_lamports_per_byte_to_2575 {
-    solana_pubkey::declare_id!("rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D");
+    solana_pubkey::declare_id!("DJbhLx8CKmpx38xKgdg8NWJZLUHR92msKm4VvHeDKcsB");
 
     pub const LAMPORTS_PER_BYTE: u64 = 2575;
 }
 
 pub mod set_lamports_per_byte_to_1322 {
-    solana_pubkey::declare_id!("4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6");
+    solana_pubkey::declare_id!("FPvxo5zfFk5wc2G6Hea5ci77rDT7EuPMj5BXjRd4t8C8");
 
     pub const LAMPORTS_PER_BYTE: u64 = 1322;
 }
 
 pub mod set_lamports_per_byte_to_696 {
-    solana_pubkey::declare_id!("4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME");
+    solana_pubkey::declare_id!("E5i4Tuuz9V9yEEVtfwB48w5a1fiC8YbKHfXD6a2vk2Ct");
 
     pub const LAMPORTS_PER_BYTE: u64 = 696;
 }
 
 pub mod remove_simple_vote_from_cost_model {
-    solana_pubkey::declare_id!("2GCrNXbzmt4xrwdcKS2RdsLzsgu4V5zHAemW57pcHT6a");
+    solana_pubkey::declare_id!("946a3XE1npFDfcsHFBEN4PN9peh3hDxt6EXeBfS4uhzj");
 }
 
 pub mod limit_instruction_accounts {
-    solana_pubkey::declare_id!("6aHuNsUmwSzCEMjrBzBCYaxHAyAcQBjVES92JigHBDuC");
+    solana_pubkey::declare_id!("DmcKp66WAU54yDkek3UqV9oM15trqx4mFkgJRzY7YN75");
 }
 
 pub mod block_revenue_sharing {
-    solana_pubkey::declare_id!("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX");
+    solana_pubkey::declare_id!("B1ockRevenueSharing111111111111111111111111");
 }
 
 pub mod vote_account_initialize_v2 {
@@ -1538,35 +1538,35 @@ pub mod vote_account_initialize_v2 {
 }
 
 pub mod validate_chained_block_id {
-    solana_pubkey::declare_id!("vcmrbYbiMVKaq1snKP6eCacNDcr6qZvpCNUjmk6gxvZ");
+    solana_pubkey::declare_id!("5rtouXrdfZ3tbcAWXf7bzuRuakYNULHmsSBR8DEkSjne");
 }
 
 pub mod validate_chained_block_id_2 {
-    solana_pubkey::declare_id!("vcmrw431aNM8ngQ46derkZXipoTGQdbHkEygBDh12dA");
+    solana_pubkey::declare_id!("7gzRhLKVH7AgZkPrzBFXEt6MA1EPiWbw8bdZgYWSeLfa");
 }
 
 pub mod validator_admission_ticket {
-    solana_pubkey::declare_id!("VAT9huvhPjRN9cyrPytq9rwvEJ3J4ADtjdncgZRyANJ");
+    solana_pubkey::declare_id!("EcDswJzDkgDXD1TYKyWdXBheeGjjzqocNVzx2gRiWhth");
 }
 
 pub mod direct_account_pointers_in_program_input {
-    solana_pubkey::declare_id!("ptr9umikaeAS7ZBBp2fsfRhie16F1V2jCKA2y6gXNAK");
+    solana_pubkey::declare_id!("GQvVfaUfRVL1eRQh6tsNxBTvqPt2SMyP2ga8cYBQPjBG");
 }
 
 pub mod loader_v3_minimum_extend_program_size {
-    solana_pubkey::declare_id!("YbbRLkvenrocjGPGyoQE4wjnvYzTgfsk38NFmcYK7a5");
+    solana_pubkey::declare_id!("8V2wkLxjq8fNRwi16ZXokpCyBTqD88fQNSqmG93bY52p");
 }
 
 pub mod upgrade_bpf_stake_program_to_v5 {
-    solana_pubkey::declare_id!("STk5Xj8hdAx3sTzmtJ3QysKkq6X2A3yj73JtxttiRyk");
+    solana_pubkey::declare_id!("EuvKrWuxk9Dtu448etY554V1iU7CXXnT3gS6drqQwByc");
 }
 
 pub mod enable_sha512_syscall {
-    solana_pubkey::declare_id!("s512oDwgx8hjMnaQjXfqqrZroVj4HvC6TkN3iSSWXCh");
+    solana_pubkey::declare_id!("HTkY1GTvpcZVGnTVkT9JqL6vgtHgARHkXus2JGN5PAMy");
 }
 
 pub mod relax_post_exec_min_balance_check {
-    solana_pubkey::declare_id!("BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME");
+    solana_pubkey::declare_id!("Fcm2NFLGq8Z4iXPhcAPeWRAfUBSDx4eeXw9oemmCLyve");
 }
 
 /// SIMD-0385 transaction v1. Upstream Agave removed every check of this gate
@@ -1576,7 +1576,7 @@ pub mod relax_post_exec_min_balance_check {
 /// block byte budget (`MAX_BLOCK_TX_BYTES`, see
 /// `solana_cost_model::block_cost_limits`).
 pub mod enable_tx_v1 {
-    solana_pubkey::declare_id!("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL");
+    solana_pubkey::declare_id!("4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv");
 }
 
 // ---- X1 gates (not in upstream Agave) ----
@@ -2121,7 +2121,7 @@ pub mod enable_mldsa_repair_ping {
 }
 
 pub mod define_ltds_fee_only_semantics {
-    solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
+    solana_pubkey::declare_id!("4SXsTS1DG3tLHjvNnXeyFBaHmczku6yHT1HD5R9Gc5r8");
 }
 
 pub mod set_lamports_per_byte_to_6960 {
@@ -2236,7 +2236,7 @@ pub mod invoke_signed_v2 {
 }
 
 pub mod loaderv3_programdata_size_floor {
-    solana_pubkey::declare_id!("8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1");
+    solana_pubkey::declare_id!("6EEGb3bMQeaTNn3G1v983dDh6NnBHZFkMWWFiQojxor4");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {

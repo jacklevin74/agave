@@ -91,7 +91,7 @@ log "feature gates"
 python3 - "$URL" > "$S/features.json" <<'PY'
 import json, sys, urllib.request, base64
 gates = [
-  ("enable_tx_v1 (upstream, X1-gated)", "txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL"),
+  ("enable_tx_v1 (X1 v4.1 id, X1-gated)", "4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv"),
   ("enable_x1_tx_v1_fees", "8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ"),
   ("enable_tx_v1_8k", "AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf"),
   ("enable_mldsa_precompile", "5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP"),
@@ -105,7 +105,7 @@ gates = [
   ("validate_fee_vote_transaction_instructions (X1 fee)", "4Kp81AABcBifmGpHrSPxRHDo6uDRMEdXxmkUiofzHofG"),
   ("enforce_minimum_transaction_fee (X1 fee)", "6GpyYbXUcGNXcGh9R9S7XQmh5ppPcz6zqiKJhPKySnj9"),
   ("require_vote_submission_for_fee_exemption (X1 fee)", "HhtwM53u6wMoeLM5gAFNjY9Epx16mx2YVPzDZeUzq2a3"),
-  ("alpenglow (upstream consensus)", "A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS"),
+  ("alpenglow (X1 v4.1 id)", "Akbg7s7jHkWBesstQvmYKgaErVo5115aL6etUxb33UJU"),
 ]
 req = {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
        "params": [[g[1] for g in gates], {"encoding": "base64", "commitment": "finalized"}]}
