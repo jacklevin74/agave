@@ -21,6 +21,15 @@
 //! holds. Every consumer of the CRDS table (turbine, repair, TPU forwards,
 //! the Votor peer list, snapshot peers) only ever sees attested values of
 //! those origins.
+//!
+//! Review 2 S2: when an attestation is recorded, the value held for it is
+//! checked too (`ClusterInfo::record_mldsa_crds_attestation`). A held value
+//! that does not match is removed: it was inserted before its origin was
+//! attested, or it is an outdated version. The newest dropped values per
+//! (origin, kind) are kept ([`CrdsAttestationTable::hold_dropped`]), so a
+//! value that arrived before its attestation is inserted once the
+//! attestation is recorded. SnapshotHashes are pushed once, so they would
+//! otherwise only come back through pull.
 
 use {
     crate::{crds_data::CrdsData, crds_value::CrdsValue},
@@ -48,6 +57,23 @@ pub fn attested_content(data: &CrdsData) -> Option<(CrdsKind, Vec<u8>)> {
     }
 }
 
+/// The kind of an attested value, without serializing it.
+fn attested_kind(data: &CrdsData) -> Option<CrdsKind> {
+    match data {
+        CrdsData::ContactInfo(_) => Some(CrdsKind::ContactInfo),
+        CrdsData::SnapshotHashes(_) => Some(CrdsKind::SnapshotHashes),
+        _ => None,
+    }
+}
+
+/// The content hash of an attested value (`None` for other values).
+pub fn attested_value_hash(data: &CrdsData) -> Option<(CrdsKind, [u8; 32])> {
+    attested_content(data).map(|(kind, content)| (kind, crds_value_hash(kind, &content)))
+}
+
+/// Dropped values kept per (origin, kind), newest first.
+pub const MAX_HELD_PER_KEY: usize = 4;
+
 /// What gossip knows of attestations: the gate, the origins whose values
 /// need one, and the newest verified attestation per (origin, kind).
 #[derive(Debug, Default)]
@@ -56,6 +82,9 @@ pub struct CrdsAttestationTable {
     attested_origins: HashSet<Pubkey>,
     /// (origin, kind) → (attestation wallclock, value hash).
     verified: HashMap<(Pubkey, CrdsKind), (u64, [u8; 32])>,
+    /// (origin, kind) → the newest values dropped for lack of a matching
+    /// attestation (at most [`MAX_HELD_PER_KEY`], attested origins only).
+    held: HashMap<(Pubkey, CrdsKind), Vec<CrdsValue>>,
 }
 
 impl CrdsAttestationTable {
@@ -64,6 +93,7 @@ impl CrdsAttestationTable {
         if !active {
             self.attested_origins.clear();
             self.verified.clear();
+            self.held.clear();
         }
     }
 
@@ -76,6 +106,7 @@ impl CrdsAttestationTable {
     pub fn set_attested_origins(&mut self, origins: HashSet<Pubkey>) {
         self.verified
             .retain(|(origin, _), _| origins.contains(origin));
+        self.held.retain(|(origin, _), _| origins.contains(origin));
         self.attested_origins = origins;
     }
 
@@ -104,6 +135,43 @@ impl CrdsAttestationTable {
                 true
             }
         }
+    }
+
+    /// Keep a value [`Self::retain`] refused, in case its attestation is
+    /// recorded later (the newest [`MAX_HELD_PER_KEY`] per origin and kind,
+    /// by wallclock; a forger with newer wallclocks can displace honest
+    /// ones, which then come back through push or pull as before).
+    pub fn hold_dropped(&mut self, value: CrdsValue) {
+        let origin = value.pubkey();
+        if !self.is_attested_origin(&origin) {
+            return;
+        }
+        let Some(kind) = attested_kind(value.data()) else {
+            return;
+        };
+        let held = self.held.entry((origin, kind)).or_default();
+        if held.iter().any(|other| other.hash() == value.hash()) {
+            return;
+        }
+        held.push(value);
+        held.sort_by_key(|value| std::cmp::Reverse(value.wallclock()));
+        held.truncate(MAX_HELD_PER_KEY);
+    }
+
+    /// Take the newest held value of `origin` and `kind` whose content
+    /// hash is `value_hash` (and forget the others).
+    pub fn take_held(
+        &mut self,
+        origin: &Pubkey,
+        kind: CrdsKind,
+        value_hash: &[u8; 32],
+    ) -> Option<CrdsValue> {
+        self.held
+            .remove(&(*origin, kind))?
+            .into_iter()
+            .find(|value| {
+                attested_value_hash(value.data()).is_some_and(|(_, hash)| hash == *value_hash)
+            })
     }
 
     /// The newest verified attestation of `origin`'s value of `kind`.

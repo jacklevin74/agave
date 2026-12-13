@@ -34,7 +34,7 @@ use {
         epoch_slots::EpochSlots,
         epoch_specs::EpochSpecs,
         gossip_error::GossipError,
-        mldsa_crds_attestation::{CrdsAttestationTable, attested_content},
+        mldsa_crds_attestation::{CrdsAttestationTable, attested_content, attested_value_hash},
         ping_pong::Pong,
         protocol::{
             DUPLICATE_SHRED_MAX_PAYLOAD_SIZE, GossipProtocolWincodeConfig,
@@ -250,6 +250,9 @@ pub struct ClusterInfo {
     /// X1 gap 7: received ContactInfo / SnapshotHashes values of attested
     /// origins dropped for lack of a matching attestation.
     num_unattested_values_dropped: AtomicU64,
+    /// X1 gap 7 (review 2 S2): held values removed when a non-matching
+    /// attestation was recorded.
+    num_unattested_values_removed: AtomicU64,
     /// X1: this node's ML-DSA slot signer (identity key and vote account),
     /// shared with the broadcast stage, which signs the slots this node leads
     /// once `enable_mldsa_slot_signatures` is active.
@@ -296,6 +299,7 @@ impl ClusterInfo {
             mldsa_identity_binding_active: AtomicBool::new(false),
             mldsa_crds_attestations: RwLock::default(),
             num_unattested_values_dropped: AtomicU64::default(),
+            num_unattested_values_removed: AtomicU64::default(),
             mldsa_slot_signer: MlDsaSlotSignerHandle::default(),
         };
         me.refresh_my_gossip_contact_info();
@@ -991,7 +995,11 @@ impl ClusterInfo {
     }
 
     /// X1 gap 7: record an attestation verified against `origin`'s anchored
-    /// key (only a newer one replaces the held one).
+    /// key (only a newer one replaces the held one). Then (review 2 S2) the
+    /// CRDS value of that origin and kind is made to match it: a held value
+    /// with other content is removed (inserted before the origin was
+    /// attested, or outdated), and a matching value dropped earlier for
+    /// lack of this attestation is inserted.
     pub fn record_mldsa_crds_attestation(
         &self,
         origin: Pubkey,
@@ -999,9 +1007,42 @@ impl ClusterInfo {
         wallclock: u64,
         value_hash: [u8; 32],
     ) -> bool {
-        self.mldsa_crds_attestations
-            .write()
-            .record(origin, kind, wallclock, value_hash)
+        let mut table = self.mldsa_crds_attestations.write();
+        if !table.record(origin, kind, wallclock, value_hash) {
+            return false;
+        }
+        let held = table.take_held(&origin, kind, &value_hash);
+        drop(table);
+        // This node's own values are its own: never removed here.
+        if origin == self.id() {
+            return true;
+        }
+        let label = match kind {
+            CrdsKind::ContactInfo => CrdsValueLabel::ContactInfo(origin),
+            CrdsKind::SnapshotHashes => CrdsValueLabel::SnapshotHashes(origin),
+        };
+        let now = timestamp();
+        let mut crds = self.gossip.crds.write();
+        let current = crds.get::<&CrdsValue>(&label).map(|value| {
+            attested_value_hash(value.data()).map(|(_, hash)| hash) == Some(value_hash)
+        });
+        if current == Some(false) {
+            crds.remove(&label, now);
+            self.num_unattested_values_removed
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if current != Some(true)
+            && let Some(value) = held
+        {
+            let _ = crds.insert(value, now, GossipRoute::PullResponse);
+        }
+        true
+    }
+
+    /// X1 gap 7: held values removed when an attestation that they do not
+    /// match was recorded.
+    pub fn num_unattested_values_removed(&self) -> u64 {
+        self.num_unattested_values_removed.load(Ordering::Relaxed)
     }
 
     /// X1 gap 7: the newest verified attestation of `origin`'s value of
@@ -1022,16 +1063,29 @@ impl ClusterInfo {
     /// X1 gap 7: keep only the received values the attestation table
     /// accepts (`CrdsAttestationTable::retain`).
     fn retain_attested(&self, values: &mut Vec<CrdsValue>) {
-        let table = self.mldsa_crds_attestations.read();
-        if !table.is_active() {
+        let mut dropped = Vec::new();
+        {
+            let table = self.mldsa_crds_attestations.read();
+            if !table.is_active() {
+                return;
+            }
+            values.retain(|value| {
+                let keep = table.retain(value);
+                if !keep {
+                    dropped.push(value.clone());
+                }
+                keep
+            });
+        }
+        if dropped.is_empty() {
             return;
         }
-        let len = values.len();
-        values.retain(|value| table.retain(value));
-        let dropped = len.saturating_sub(values.len());
-        if dropped > 0 {
-            self.num_unattested_values_dropped
-                .fetch_add(dropped as u64, Ordering::Relaxed);
+        self.num_unattested_values_dropped
+            .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+        // Kept for an attestation recorded later (review 2 S2).
+        let mut table = self.mldsa_crds_attestations.write();
+        for value in dropped {
+            table.hold_dropped(value);
         }
     }
 
@@ -5069,6 +5123,75 @@ mod mldsa_crds_attestation_tests {
         assert_eq!(
             cluster_info.push_mldsa_crds_attestation(CrdsKind::ContactInfo, &[1; 2500]),
             Ok(3)
+        );
+    }
+
+    /// Review 2 S2: recording an attestation checks the held value too. A
+    /// forged ContactInfo inserted before its origin was attested (with a
+    /// newer wallclock than the honest one) is removed and the honest value,
+    /// dropped earlier for lack of the attestation, is inserted; a
+    /// SnapshotHashes that arrived before its attestation is inserted once
+    /// the attestation is recorded.
+    #[test]
+    fn recorded_attestations_check_held_values() {
+        let me = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(me);
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        let origin = Keypair::new();
+        let stakes = HashMap::from([(origin.pubkey(), 1)]);
+        let lookup =
+            || cluster_info.lookup_contact_info(&origin.pubkey(), |node| node.shred_version());
+        let now = timestamp();
+        // Before the origin is attested: a forged value gets in.
+        let forged = contact_info_value(&origin, now + 5_000, 7);
+        cluster_info.handle_batch_pull_responses(vec![forged], &stakes);
+        assert_eq!(lookup(), Some(7));
+        cluster_info.set_mldsa_attested_origins(HashSet::from([origin.pubkey()]));
+        // The honest value (older wallclock) arrives before its
+        // attestation: dropped and held.
+        let honest = contact_info_value(&origin, now, 1);
+        cluster_info.handle_batch_pull_responses(vec![honest.clone()], &stakes);
+        assert_eq!(lookup(), Some(7));
+        // The attestation: the forged value is removed, the honest inserted.
+        let (kind, hash) = content_hash(&honest);
+        assert!(cluster_info.record_mldsa_crds_attestation(origin.pubkey(), kind, 10, hash));
+        assert_eq!(lookup(), Some(1));
+        assert_eq!(cluster_info.num_unattested_values_removed(), 1);
+        // A matching held value is left alone by a newer attestation of it.
+        assert!(cluster_info.record_mldsa_crds_attestation(origin.pubkey(), kind, 11, hash));
+        assert_eq!(lookup(), Some(1));
+        assert_eq!(cluster_info.num_unattested_values_removed(), 1);
+        // SnapshotHashes pushed before their attestation.
+        let snapshot = CrdsValue::new(
+            CrdsData::SnapshotHashes(SnapshotHashes {
+                from: origin.pubkey(),
+                full: (5, Hash::new_unique()),
+                incremental: vec![],
+                wallclock: now,
+            }),
+            &origin,
+        );
+        cluster_info.handle_batch_pull_responses(vec![snapshot.clone()], &stakes);
+        assert!(
+            cluster_info
+                .get_snapshot_hashes_for_node(&origin.pubkey())
+                .is_none()
+        );
+        let (kind, hash) = content_hash(&snapshot);
+        assert!(cluster_info.record_mldsa_crds_attestation(origin.pubkey(), kind, 12, hash));
+        assert_eq!(
+            cluster_info
+                .get_snapshot_hashes_for_node(&origin.pubkey())
+                .unwrap()
+                .full
+                .0,
+            5
+        );
+        // Gate off: everything is forgotten.
+        cluster_info.set_mldsa_crds_attestation_active(false);
+        assert_eq!(
+            cluster_info.mldsa_crds_attestation(&origin.pubkey(), kind),
+            None
         );
     }
 

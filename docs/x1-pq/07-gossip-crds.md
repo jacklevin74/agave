@@ -96,8 +96,17 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   The value it holds stays.
 * So every reader of the CRDS table sees only attested values of anchored origins: turbine, repair, TPU forwards, the
   Votor peer list, snapshot peers.
-* Ordering: a node pushes a new ContactInfo immediately and its attestation within a second. A receiver may drop the
-  ContactInfo first; it gets it through pull once the attestation arrives.
+* **Held values** (review 2 S2). When an attestation is recorded (`ClusterInfo::record_mldsa_crds_attestation`), the
+  value the table holds for that origin and kind is checked too:
+  * a value with other content is removed (counter `num_unattested_values_removed`). Such a value was inserted before
+    the origin became attested (node start, gate activation, binding arriving late), or it is outdated. This also
+    clears a forged value whose wallclock is ahead of the honest one, which would otherwise block it;
+  * this node's own values are never removed this way.
+* **Ordering.** A node pushes a changed ContactInfo or SnapshotHashes immediately, and its attestation within a
+  second. A receiver drops the value first and keeps the newest 4 dropped values per origin and kind
+  (`CrdsAttestationTable::hold_dropped`). When the matching attestation is recorded, the held value is inserted. This
+  matters for SnapshotHashes, which are pushed once. A forger with newer wallclocks can push honest values out of that
+  buffer; they then come back through pull, as before.
 
 **Not covered.**
 * Nodes without an anchored key and binding: unchanged.
@@ -105,6 +114,10 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   That needs the anchors before the first bank, for example from the genesis config or a trusted list.
 * Values other than ContactInfo and SnapshotHashes: unchanged.
 * Gossip transport (Ed25519, DoS): unchanged.
+* **Attestation chunks are Ed25519-signed CRDS values** (review 2 S2). A forger can overwrite an origin's chunk values
+  with newer-wallclock garbage. That does not let a forged ContactInfo or SnapshotHashes in, but it stops new
+  attestations of that origin from assembling. Its attested values then stay frozen at the last verified ones: a
+  denial of updates, not a redirection.
 
 **Tests.**
 * `solana-gossip`, `cluster_info::mldsa_crds_attestation_tests`:
@@ -112,7 +125,10 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   * the gate on ingress and egress;
   * unattested and forged values not inserted (pull path), refreshed values kept, no rollback, SnapshotHashes, other
     origins, gate off;
-  * own content ignores the wallclock.
+  * own content ignores the wallclock;
+  * `recorded_attestations_check_held_values`: a forged value held from before the origin was attested is removed and
+    the honest, held value inserted; a SnapshotHashes that arrived before its attestation is inserted when it is
+    recorded; gate off forgets everything.
 * `solana-core`, `mldsa_identity_service::tests::crds_attestations_end_to_end`:
   * A signs, B verifies and records;
   * attestation before binding;
