@@ -98,7 +98,9 @@ anchors itself:
 * **Operator procedure:**
   * keep a node running as the old identity, with the same `--mldsa-identity` key file, until the schedule turns over
     (or accept missing those slots);
-  * anchor the new identity (`OP_SET`) right after the change, before the schedule picks it up.
+  * anchor the new identity (`OP_SET`) before the schedule picks it up, **on another vote account, or after the old
+    identity's scheduled slots are over**. An `OP_SET` on the same vote account overwrites the retired record, which
+    ends this fallback: the old identity's remaining slots are then dead (review 2 nit).
   * For a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby.
 * Not covered: the gossip binding and gap 6/7/8/9 consumers treat the old identity as unanchored once its record is
   retired (they use active records only). That is acceptable for an identity on its way out.

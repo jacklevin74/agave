@@ -122,6 +122,65 @@ pub fn onchain_anchors(vote_accounts: &VoteAccountsHashMap) -> HashMap<Pubkey, V
 
 /// How often the gate is read and new chunks are processed.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the gap 7, 8 and 9 counters are reported.
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Report the gap 7 (gossip), 8 (QUIC) and 9 (repair) counters.
+fn report_counters(
+    cluster_info: &ClusterInfo,
+    peer_attestation: &MlDsaPeerAttestation,
+    repair_sessions: &MlDsaRepairSessions,
+) {
+    let load = |counter: &std::sync::atomic::AtomicU64| {
+        counter.load(std::sync::atomic::Ordering::Relaxed) as i64
+    };
+    datapoint_info!(
+        "x1_mldsa_network_attestations",
+        (
+            "crds_unattested_dropped",
+            cluster_info.num_unattested_values_dropped() as i64,
+            i64
+        ),
+        (
+            "crds_unattested_removed",
+            cluster_info.num_unattested_values_removed() as i64,
+            i64
+        ),
+        ("peer_sent", load(&peer_attestation.num_sent), i64),
+        ("peer_verified", load(&peer_attestation.num_verified), i64),
+        ("peer_refused", load(&peer_attestation.num_refused), i64),
+        (
+            "repair_grants_sent",
+            load(&repair_sessions.num_grants_sent),
+            i64
+        ),
+        (
+            "repair_grants_accepted",
+            load(&repair_sessions.num_grants_accepted),
+            i64
+        ),
+        (
+            "repair_grants_refused",
+            load(&repair_sessions.num_grants_refused),
+            i64
+        ),
+        (
+            "repair_grants_over_budget",
+            load(&repair_sessions.num_grants_over_budget),
+            i64
+        ),
+        (
+            "repair_tokens_accepted",
+            load(&repair_sessions.num_tokens_accepted),
+            i64
+        ),
+        (
+            "repair_requests_unauthenticated",
+            load(&repair_sessions.num_requests_unauthenticated),
+            i64
+        ),
+    );
+}
 /// How often the (unchanged) binding is pushed again with a new gossip
 /// wallclock. Staked gossip values time out after one epoch.
 pub const BINDING_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
@@ -563,6 +622,7 @@ impl MlDsaIdentityService {
     ) -> Self {
         let mut state = State::new(keys, cache);
         let mut anchors_slot = u64::MAX;
+        let mut last_report = Instant::now();
         let thread_hdl = Builder::new()
             .name("solMlDsaIdent".to_string())
             .spawn(move || {
@@ -639,6 +699,14 @@ impl MlDsaIdentityService {
                                 .map(|(identity, stake)| (*identity, *stake)),
                         ),
                     );
+                    // Review 2 nit: the gap 7, 8 and 9 counters as
+                    // datapoints (only while one of the gates is active).
+                    if (attestation_active || peer_active || repair_active)
+                        && last_report.elapsed() >= REPORT_INTERVAL
+                    {
+                        last_report = Instant::now();
+                        report_counters(&cluster_info, &peer_attestation, &repair_sessions);
+                    }
                     thread::sleep(POLL_INTERVAL);
                 }
             })
