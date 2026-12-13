@@ -841,4 +841,59 @@ mod tests {
         activate_all_features_tower(&mut activated_genesis);
         assert_tower_genesis(&activated_genesis);
     }
+
+    /// X1 (correction B of `docs/x1-pq`): dev genesis and
+    /// `FeatureSet::all_enabled` leave the opt-in post-quantum gates off;
+    /// `activate_x1_pq_features` turns on exactly those.
+    #[test]
+    fn test_x1_opt_in_features_need_explicit_activation() {
+        use agave_feature_set::{
+            X1_OPT_IN_FEATURES, disable_classical_signature_verifiers,
+            enable_mldsa_anchor_authority, enforce_mldsa_identity_binding,
+            require_mldsa_identity_anchor,
+        };
+        assert_eq!(
+            X1_OPT_IN_FEATURES,
+            &[
+                require_mldsa_identity_anchor::id(),
+                disable_classical_signature_verifiers::id(),
+                enforce_mldsa_identity_binding::id(),
+            ]
+        );
+        let all = FeatureSet::all_enabled();
+        for id in X1_OPT_IN_FEATURES {
+            assert!(FEATURE_NAMES.contains_key(id));
+            assert!(!all.is_active(id));
+            assert!(all.inactive().contains(id));
+        }
+        // Additive X1 gates stay in all_enabled.
+        assert!(all.is_active(&enable_mldsa_anchor_authority::id()));
+
+        for alpenglow in [true, false] {
+            let mut genesis = GenesisConfig::default();
+            if alpenglow {
+                activate_all_features(&mut genesis);
+            } else {
+                activate_all_features_tower(&mut genesis);
+            }
+            for id in X1_OPT_IN_FEATURES {
+                assert!(!genesis.accounts.contains_key(id));
+            }
+            assert!(
+                genesis
+                    .accounts
+                    .contains_key(&enable_mldsa_anchor_authority::id())
+            );
+            let before = genesis.accounts.len();
+            assert_eq!(activate_x1_pq_features(&mut genesis), X1_OPT_IN_FEATURES);
+            assert_eq!(genesis.accounts.len(), before + X1_OPT_IN_FEATURES.len());
+            for id in X1_OPT_IN_FEATURES {
+                let account = genesis.accounts.get(id).unwrap();
+                assert_eq!(
+                    feature::from_account(account).unwrap().activated_at,
+                    Some(0)
+                );
+            }
+        }
+    }
 }

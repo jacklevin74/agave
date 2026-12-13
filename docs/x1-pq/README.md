@@ -1,0 +1,93 @@
+# X1 post-quantum gaps (PR #3 signature audit follow-up)
+
+This index covers the ten classical-signature gaps found by the PR #3 signature audit, and two corrections:
+
+* **A:** the gossip binding is wired into consensus;
+* **B:** an activation plan for the ML-DSA gates.
+
+Every behaviour change sits behind a **new** feature gate. Nothing changes on a cluster until a gate is activated.
+
+Status key:
+* **implemented:** wired into the validator/runtime behind its gate, with tests;
+* **prototyped:** standalone, tested code (mostly the `x1-mldsa-pq` crate) and a gate that is declared but not read
+  yet;
+* **design:** a document only.
+
+| # | gap | status | gate | doc | code |
+|---|---|---|---|---|---|
+| 1 | Votor BLS certificates | prototyped (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `x1_mldsa_pq::{committee, finality, fragment}` |
+| 2 | Vote / stake authorities not anchor-gated | implemented (vote program); stake: design + operational migration | `enable_mldsa_anchor_authority` | [02](02-vote-stake-authorities.md) | `programs/vote/src/mldsa_identity_anchor.rs` |
+| 3 | BLS key derived from the Ed25519 voter signature | implemented (`--authorized-voter-bls-keypair`; no gate, local) | — | [03](03-bls-key-derivation.md) | `votor/src/voting_utils.rs` |
+| 4 | Optional anchoring, anchor-first lockout | implemented (opt-in gate) | `require_mldsa_identity_anchor` | [04](04-mandatory-anchoring.md) | `ledger` replay rule, vote program `OP_SET` |
+| 5 | User transactions / fee payers on Ed25519 | design + prototyped rule (re-key commitments) | `enable_mldsa_account_rekey` | [05](05-user-transactions.md) | `x1_mldsa_pq::rekey` |
+| 6 | Shreds: Ed25519 at ingest, ML-DSA at replay | design + prototyped ML-DSA equivocation proofs and duplicate rule | `enable_mldsa_shred_equivocation_proofs` | [06](06-shreds.md) | `x1_mldsa_pq::slot_equivocation` |
+| 7 | Gossip CRDS | design + prototyped CRDS attestations | `enable_mldsa_crds_attestation` | [07](07-gossip-crds.md) | `x1_mldsa_pq::attestation` |
+| 8 | QUIC/TLS identities | design + prototyped TLS-exporter peer attestation | `enable_mldsa_peer_attestation` | [08](08-quic-tls.md) | `x1_mldsa_pq::attestation` |
+| 9 | Repair / ping-pong | design + prototyped hash-chain repair sessions | `enable_mldsa_repair_sessions` | [09](09-repair.md) | `x1_mldsa_pq::repair_session` |
+| 10 | Always-on classical precompiles / syscalls | implemented (opt-in gate) | `disable_classical_signature_verifiers` | [10](10-classical-precompiles.md) | `precompiles`, `syscalls` |
+| A | Gossip binding unused by consensus | implemented (replay checks unanchored leaders' slot signer against the binding) | `enforce_mldsa_identity_binding` | [A](A-binding-in-consensus.md) | `core` replay, `MlDsaIdentityCache::check_slot_signer` |
+| B | Activation plan | done: this document (below), `X1_OPT_IN_FEATURES`, `genesis_utils::activate_x1_pq_features` (test `test_x1_opt_in_features_need_explicit_activation`) | — | here | `feature-set`, `runtime/src/genesis_utils.rs` |
+
+## Gates
+
+The new gates. Keypairs are held off-repo by the X1 dev team.
+
+| gate | pubkey | kind |
+|---|---|---|
+| `enable_mldsa_finality_checkpoints` | `CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5` | declared (prototype) |
+| `enable_mldsa_anchor_authority` | `HABndsr17XaTERxUZWorQYaMUevc8mRqdzW1yyj999NC` | additive |
+| `require_mldsa_identity_anchor` | `Hot6kgo7tgx7eKVo9XCpoddXvebBgb4mcJx99bQgRuai` | **opt-in** (restrictive) |
+| `enable_mldsa_account_rekey` | `DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9` | declared (prototype) |
+| `enable_mldsa_shred_equivocation_proofs` | `ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4` | declared (prototype) |
+| `enable_mldsa_crds_attestation` | `4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt` | declared (prototype) |
+| `enable_mldsa_peer_attestation` | `8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE` | declared (prototype) |
+| `enable_mldsa_repair_sessions` | `9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr` | declared (prototype) |
+| `disable_classical_signature_verifiers` | `D1dApkwM4FkcxB49h4M75f7XLnR9sXQwiGUXVA7snQnX` | **opt-in** (breaking for programs) |
+| `enforce_mldsa_identity_binding` | `FfQwGNwncEPGCZ3Pytv7y8U4T3WnmVeJboTh6AZD2HTJ` | **opt-in** (restrictive, local) |
+
+**Opt-in gates** (`agave_feature_set::X1_OPT_IN_FEATURES`) refuse something that works today. They are left out of
+`FeatureSet::all_enabled()` and of dev genesis (`solana-genesis`, `activate_all_features`), so test suites,
+`solana-test-validator`, local clusters and existing dev setups keep today's behaviour. A cluster activates them
+deliberately: with the feature CLI on a live cluster, or at genesis with `genesis_utils::activate_x1_pq_features`.
+
+## Activation plan (correction B)
+
+Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
+epoch boundary, after checking its precondition.
+
+1. **Already in PR #3:** `enable_mldsa_precompile`, `enable_mldsa_accounts`, `enable_mldsa_identity_binding`,
+   `enable_mldsa_identity_anchor`, `enable_mldsa_slot_signatures`.
+2. **`enable_mldsa_anchor_authority`** (gap 2). It only affects anchored vote accounts. Precondition: operator tooling
+   for authority changes with the anchored key (`x1_mldsa_identity::anchor::authority_change_authorization`) has been
+   released.
+3. **Operator migration window**, with no gate. Each validator:
+   * moves its vote withdrawer to a native ML-DSA account;
+   * anchors its ML-DSA identity;
+   * runs with `--mldsa-identity`;
+   * runs with `--authorized-voter-bls-keypair` (gap 3).
+   Track progress with a scan of staked vote accounts without an active anchor record.
+4. **`enforce_mldsa_identity_binding`** (A). Optional transition step: protects unanchored leaders that publish a
+   binding while anchoring is still voluntary. Precondition: most stake runs with `--mldsa-identity`. It becomes
+   redundant after step 5.
+5. **`require_mldsa_identity_anchor`** (gap 4). Precondition: **every** leader in the schedules of the activation epoch
+   and the next is anchored, otherwise its slots are dead.
+6. **Prototype gates (1, 5, 6, 7, 8, 9).** Activated once their wiring lands, each with its own precondition (see the
+   docs). None of them is read by code in this PR.
+7. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
+
+New X1 clusters can start with steps 1–5 at genesis (`activate_x1_pq_features` on a genesis whose vote accounts already
+hold anchors with ML-DSA withdrawers).
+
+## Tests
+
+See each document. Targeted test commands used in this branch:
+
+* `cargo test -p x1-mldsa-pq`
+* `cargo test -p x1-mldsa-identity`
+* `cargo test -p x1-mldsa-program`
+* `cargo test -p solana-vote-program`
+* `cargo test -p solana-ledger mldsa_slot_root`
+* `cargo test -p solana-runtime --features agave-unstable-api --lib -- mldsa anchor`
+* `cargo test -p agave-votor voting_utils`
+* `cargo test -p agave-precompiles`
+* `cargo test -p solana-core mldsa`
