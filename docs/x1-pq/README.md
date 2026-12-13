@@ -16,7 +16,7 @@ Status key:
 | # | gap | status | gate | doc | code |
 |---|---|---|---|---|---|
 | 1 | Votor BLS certificates | prototyped (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `x1_mldsa_pq::{committee, finality, fragment}` |
-| 2 | Vote / stake authorities not anchor-gated | implemented (vote program); stake: design + operational migration | `enable_mldsa_anchor_authority` | [02](02-vote-stake-authorities.md) | `programs/vote/src/mldsa_identity_anchor.rs` |
+| 2 | Vote / stake authorities not anchor-gated | implemented: vote program (anchored key); stake (program runtime: no Ed25519 stake authority, top-level or CPI) | `enable_mldsa_anchor_authority`, `require_mldsa_stake_authority` | [02](02-vote-stake-authorities.md) | `programs/vote/src/mldsa_identity_anchor.rs`, `program-runtime/src/x1_stake_authority.rs` |
 | 3 | BLS key derived from the Ed25519 voter signature | implemented (`--authorized-voter-bls-keypair`; no gate, local) | — | [03](03-bls-key-derivation.md) | `votor/src/voting_utils.rs` |
 | 4 | Optional anchoring, anchor-first lockout | implemented (opt-in gate) | `require_mldsa_identity_anchor` | [04](04-mandatory-anchoring.md) | `ledger` replay rule, vote program `OP_SET` |
 | 5 | User transactions / fee payers on Ed25519 | design + prototyped rule (re-key commitments) | `enable_mldsa_account_rekey` | [05](05-user-transactions.md) | `x1_mldsa_pq::rekey` |
@@ -44,6 +44,7 @@ The new gates. Keypairs are held off-repo by the X1 dev team.
 | `enable_mldsa_repair_sessions` | `9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr` | declared (prototype) |
 | `disable_classical_signature_verifiers` | `D1dApkwM4FkcxB49h4M75f7XLnR9sXQwiGUXVA7snQnX` | **opt-in** (breaking for programs) |
 | `enforce_mldsa_identity_binding` | `FfQwGNwncEPGCZ3Pytv7y8U4T3WnmVeJboTh6AZD2HTJ` | **opt-in** (restrictive, local) |
+| `require_mldsa_stake_authority` | `HbcPN9a6xAhuzt88AfvjkwR16ycFfQBP8xQqEha28PFx` | **opt-in** (restrictive: freezes Ed25519-controlled stake) |
 
 **Opt-in gates** (`agave_feature_set::X1_OPT_IN_FEATURES`) refuse something that works today. They are left out of
 `FeatureSet::all_enabled()` and of dev genesis (`solana-genesis`, `activate_all_features`), so test suites,
@@ -69,20 +70,23 @@ epoch boundary, after checking its precondition.
 4. **`enforce_mldsa_identity_binding`** (A). Optional transition step: protects unanchored leaders that publish a
    binding while anchoring is still voluntary. Precondition: most stake runs with `--mldsa-identity`. It becomes
    redundant after step 5.
-5. **`require_mldsa_identity_anchor`** (gap 4). Preconditions:
+5. **`require_mldsa_stake_authority`** (gap 2, stake). Precondition: stake authorities have moved to native ML-DSA
+   addresses or PDAs. Scan stake accounts with on-curve authorities by stake weight; accounts left on Ed25519 are
+   frozen until gap 5's re-key path (doc 02 §4).
+6. **`require_mldsa_identity_anchor`** (gap 4). Preconditions:
    * `enable_mldsa_slot_signatures` is active; without it only the `OP_SET` half runs;
    * **every** leader in the schedules of the activation epoch and the next is anchored, otherwise its slots are dead.
 
    From then on, a validator that changes its node identity forfeits its scheduled leader slots until the schedule
    turns over (doc 04 §3, with the operator procedure).
-6. **Prototype gates (1, 5, 6, 7, 8, 9).** Activated once their wiring lands, each with its own precondition (see the
+7. **Prototype gates (1, 5, 6, 7, 8, 9).** Activated once their wiring lands, each with its own precondition (see the
    docs). None of them is read by code in this PR.
    * Their ids are already in `FEATURE_NAMES`, so dev genesis and `all_enabled` turn them on, which is harmless while
      nothing reads them.
    * **Do not activate them on a real cluster before their wiring release.** Otherwise the behaviour would switch at
      the binary upgrade rather than at an epoch boundary. If one is activated by mistake, the wiring PR must issue a
      new id.
-7. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
+8. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
 
 New X1 clusters can start with the gates at genesis:
 * `solana-genesis --mldsa-identity-anchor VOTE_PUBKEY:PUBLIC_KEY_FILE` (one per genesis vote account);

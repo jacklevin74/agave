@@ -9791,6 +9791,7 @@ name = "solana-program-runtime"
 version = "4.5.0"
 dependencies = [
  "base64 0.23.1",
+ "bincode",
  "itertools 0.15.0",
  "libsecp256k1",
  "log",
@@ -9825,6 +9826,7 @@ dependencies = [
  "solana-slot-hashes",
  "solana-stable-layout 4.0.0",
  "solana-stake-history",
+ "solana-stake-interface",
  "solana-svm-callback",
  "solana-svm-feature-set",
  "solana-svm-log-collector",

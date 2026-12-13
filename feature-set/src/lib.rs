@@ -94,6 +94,7 @@ pub struct FeatureSnapshot {
     pub enable_mldsa_anchor_authority: bool,
     pub require_mldsa_identity_anchor: bool,
     pub disable_classical_signature_verifiers: bool,
+    pub require_mldsa_stake_authority: bool,
 }
 
 impl FeatureSnapshot {
@@ -226,6 +227,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             disable_classical_signature_verifiers: is_active(
                 &disable_classical_signature_verifiers::ID,
             ),
+            require_mldsa_stake_authority: is_active(&require_mldsa_stake_authority::ID),
         }
     }
 }
@@ -247,6 +249,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     require_mldsa_identity_anchor::ID,
     disable_classical_signature_verifiers::ID,
     enforce_mldsa_identity_binding::ID,
+    require_mldsa_stake_authority::ID,
 ];
 
 impl Default for FeatureSet {
@@ -414,6 +417,7 @@ impl FeatureSet {
             enable_mldsa_anchor_authority: snapshot.enable_mldsa_anchor_authority,
             require_mldsa_identity_anchor: snapshot.require_mldsa_identity_anchor,
             disable_classical_signature_verifiers: snapshot.disable_classical_signature_verifiers,
+            require_mldsa_stake_authority: snapshot.require_mldsa_stake_authority,
         }
     }
 }
@@ -1922,6 +1926,27 @@ pub mod enforce_mldsa_identity_binding {
     solana_pubkey::declare_id!("FfQwGNwncEPGCZ3Pytv7y8U4T3WnmVeJboTh6AZD2HTJ");
 }
 
+pub mod require_mldsa_stake_authority {
+    //! X1 (gap 2, stake; phase 2): the stake program (core BPF, out of tree)
+    //! keeps its own signer checks; the runtime adds, on every invocation of the
+    //! stake program (top-level or CPI), two rules (`solana_program_runtime::
+    //! x1_stake_authority`):
+    //!
+    //! * an instruction account that signs and is the staker, withdrawer or
+    //!   lockup custodian of a writable stake account in the instruction must be
+    //!   off-curve (a native ML-DSA address or a PDA): an on-curve signer is an
+    //!   Ed25519 key, so its signature is refused (`MissingRequiredSignature`);
+    //! * the instruction may not leave a stake account with a *changed* on-curve
+    //!   staker, withdrawer or custodian (`InvalidAccountData`).
+    //!
+    //! Stake accounts must therefore move their authorities to native ML-DSA
+    //! addresses before activation. An opt-in gate (`X1_OPT_IN_FEATURES`). See
+    //! `docs/x1-pq/02-vote-stake-authorities.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("HbcPN9a6xAhuzt88AfvjkwR16ycFfQBP8xQqEha28PFx");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3191,6 +3216,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enforce_mldsa_identity_binding::id(),
             "X1: replay checks unanchored leaders' slot signatures against their gossip ML-DSA binding",
+        ),
+        (
+            require_mldsa_stake_authority::id(),
+            "X1: stake authorities must be ML-DSA (no Ed25519 stake authority signer)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

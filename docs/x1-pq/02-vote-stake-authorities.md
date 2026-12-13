@@ -3,8 +3,9 @@
 Status:
 * **Vote program: implemented** behind `enable_mldsa_anchor_authority`
   (`HABndsr17XaTERxUZWorQYaMUevc8mRqdzW1yyj999NC`), with tests.
-* **Stake: design and operational migration.** The stake program is an external core-BPF binary and is not changed
-  here.
+* **Stake: implemented** (phase 2) behind the opt-in gate `require_mldsa_stake_authority`
+  (`HbcPN9a6xAhuzt88AfvjkwR16ycFfQBP8xQqEha28PFx`). The program runtime enforces it around every stake-program
+  invocation (§4). The stake program itself, an external core-BPF binary, is not changed.
 
 ## 1. What was open
 
@@ -93,35 +94,70 @@ before signing the next one.
 
 The existing anchor tests (`test_mldsa_identity_anchor_*`) pass unchanged with the new gate active.
 
-## 4. Stake authorities (design)
+## 4. Stake authorities (implemented, `require_mldsa_stake_authority`)
 
 The stake program (`core_bpf_stake-5.1.0.so`, `program-binaries/src/lib.rs:76-78`) is built and audited outside this
-repository. Changing its signer checks is out of scope, and a fork of it would have to be maintained by X1.
+repository, so its signer checks are not changed. The rule lives in the **program runtime** instead, around every
+invocation of the stake program (`program-runtime/src/x1_stake_authority.rs`, hooked in
+`InvokeContext::process_executable_chain`).
 
 **Threat.** Forged staker signatures redelegate stake to attacker vote accounts. The supermajority built this way is
-real, so no BLS or ML-DSA certificate check catches it.
+real, so no BLS or ML-DSA certificate check catches it. Forged withdrawer signatures drain the stake.
 
-**What limits it already.**
-* Deactivation takes one epoch of cooldown, and activation is rate-limited by the warmup/cooldown rate (9 % of
-  effective stake per epoch under v5.1). Moving from < 20 % to > 60 % of stake takes several epochs. That is visible
-  on chain: `getVoteAccounts`, epoch stakes and per-vote-account inflows.
-* Under `enable_mldsa_finality_checkpoints` (gap 1) every honest validator's checkpoint vote carries its anchored key.
-  An attacker that becomes the supermajority through stake still has to sign checkpoints with *its own* anchored keys,
-  so there is no forgery, but finality is then genuinely under its control. That is the general stake-takeover
-  problem, not a signature problem.
+**Rule (gate active).**
+1. **Before the stake program runs**, no instruction account that **signs** and is the staker, withdrawer or lockup
+   custodian of a writable stake account of the instruction may be **on-curve**. Otherwise the instruction fails
+   with `MissingRequiredSignature`.
+   * An on-curve signer can only be an Ed25519 key: native ML-DSA addresses and PDAs are off-curve.
+   * A CPI's signer privileges come from transaction signers or PDAs, so a wrapper program cannot launder an Ed25519
+     signature either.
+2. **After a successful stake instruction**, no writable stake account of the instruction may hold a staker,
+   withdrawer or custodian that the instruction **changed** (or set, on `Initialize`) to an on-curve address.
+   Otherwise the instruction fails with `InvalidAccountData`. No new Ed25519-controlled stake can appear, and no
+   authority can move back to Ed25519.
 
-**Plan.**
-1. **Use native ML-DSA stake authorities.** The stake program checks signer flags, and an ML-DSA address signs a v1
-   transaction through the auth precompile, which sets the flag.
-   * Recommend that every staker and withdrawer authority on X1 move to native ML-DSA addresses with `Authorize`
-     (signed by the current Ed25519 authority) **before** any credible quantum threat. This is an operator and wallet
-     action.
-   * Verification still to add: a runtime test that loads `core_bpf_stake` and runs `Authorize`, `Delegate`,
-     `Deactivate` and `Withdraw` with an ML-DSA authority. This needs the program binary in the test genesis. It is
-     tracked in `README.md`.
-2. **Monitoring.** An alert on large per-epoch redelegations (a vote account gaining > x % of stake in one epoch) and on
-   stake accounts whose authority is still on-curve Ed25519 (by stake weight).
-3. **Optional protocol gate (later).** A runtime rule could count only stake whose stake account authorities are
-   native ML-DSA addresses (or that has not been re-authorized/redelegated since a cutoff epoch) in `EpochStakes` once
-   activated. It changes leader schedules and voting weights at once, so it needs its own SIMD-style proposal and a
-   long notice period. It is not prototyped here.
+This covers every authority-bearing instruction at once, because the rule is about who signs, not which instruction
+it is:
+* `Authorize*`, `SetLockup*`;
+* `Withdraw`, `Delegate`, `Redelegate`, `Deactivate`, `Split`, `Merge`, `MoveStake`, `MoveLamports`;
+* every future instruction.
+
+Permissionless instructions (`DeactivateDelinquent`) pass no authority signer and are unaffected. The rule reads
+only the instruction's own accounts, in the state the instruction sees, so every node and every replay order reaches
+the same result. Top-level instructions and CPI both go through `process_executable_chain`.
+
+**Why not a pre-execution transaction check.** A check in `check_transactions` would read stake accounts outside the
+account locks: an earlier transaction of the same block could change the authorities, and the result would depend on
+scheduling. It would also miss CPI.
+
+**Migration (before activation).**
+* Every staker, withdrawer and custodian moves to a **native ML-DSA address** with `Authorize` / `SetLockup`, signed
+  by the current Ed25519 authority. Stake pools and other programs keep PDA authorities, which stay allowed.
+* After activation an account still on Ed25519 authorities is **frozen**: it keeps its delegation and earns rewards,
+  but nothing can sign for it. The re-key path of gap 5 (doc 05) is the way out: a pre-registered commitment lets
+  the owner prove an ML-DSA key.
+* Activation check (operational): a scan of stake accounts with on-curve authorities, by stake weight.
+
+**Limits.**
+* A program that holds stake under a PDA authority is as secure as that program and its upgrade authority. That is
+  a property of the program, not of a signature.
+* The gate does not reweigh existing stake. Stake moved by a forger *before* activation stays where it is. The
+  rate-limited warmup and cooldown (9 % of effective stake per epoch) and the visibility of large redelegations
+  still matter until then.
+* With `enable_mldsa_finality_checkpoints` (gap 1), an attacker that gains a real supermajority through stake still
+  signs checkpoints with its own anchored keys. That is a genuine stake takeover, not a forgery.
+
+**Tests.**
+* `solana-program-runtime`:
+  * `x1_stake_authority::tests::layout_matches_the_stake_interface`: the raw offsets agree with `StakeStateV2`
+    (bincode).
+  * `ed25519_authority_refused_top_level_and_through_cpi`: a mock stake program at the stake program id, invoked
+    top-level and through a caller program's CPI. An Ed25519 authority signer is refused; ML-DSA/PDA authorities and
+    unrelated Ed25519 signers pass. Setting an on-curve withdrawer is refused, an off-curve one is not, and nothing
+    changes without the gate.
+* `solana-runtime`: `test_require_mldsa_stake_authority`, gate on and off, against the **real** core-BPF stake
+  program loaded in the test genesis:
+  * Ed25519 `Deactivate` and `Withdraw` are refused (`MissingRequiredSignature`);
+  * ML-DSA `Deactivate` (v1 transaction, native ML-DSA fee payer and authority) works;
+  * handing the withdrawer to an Ed25519 key is refused (`InvalidAccountData`);
+  * creating a stake account with Ed25519 authorities is refused, and one with ML-DSA authorities is created.

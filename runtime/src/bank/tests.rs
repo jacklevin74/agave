@@ -16228,3 +16228,216 @@ fn test_disable_classical_signature_verifiers(gate: bool) {
         assert_eq!(result, Ok(()));
     }
 }
+
+/// X1 `require_mldsa_stake_authority` (gap 2, stake; phase 2), against the
+/// real core-BPF stake program: with the gate an Ed25519 stake authority
+/// can no longer sign for a stake account, and no instruction may set a new
+/// on-curve authority; ML-DSA authorities work as before. Without the gate
+/// nothing changes.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_require_mldsa_stake_authority(gate: bool) {
+    use {
+        solana_stake_interface::state::{Authorized, Lockup, StakeAuthorize},
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_transaction},
+    };
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair: payer,
+        voting_keypair,
+        ..
+    } = create_genesis_config_with_leader(
+        1_000_000_000_000_000,
+        &Pubkey::new_from_array([51; 32]),
+        1_000_000_000_000,
+    );
+    genesis_config.rent = Rent::default();
+    for (pubkey, account) in
+        solana_program_binaries::by_id(&stake_program::id(), &genesis_config.rent).unwrap()
+    {
+        genesis_config.add_account(pubkey, account);
+    }
+    let vote = voting_keypair.pubkey();
+    let vote_account = AccountSharedData::from(genesis_config.accounts[&vote].clone());
+    let ed25519_authority = Keypair::new_from_array([52; 32]);
+    let mldsa = MlDsaAccountKeypair::from_seed_44(&[53; 32]);
+    let stake_lamports = 10_000_000_000;
+    // A legacy stake account (Ed25519 authorities) and a migrated one
+    // (native ML-DSA authorities), both delegated in genesis.
+    let legacy = Pubkey::new_from_array([54; 32]);
+    let migrated = Pubkey::new_from_array([55; 32]);
+    for (address, authority) in [
+        (legacy, ed25519_authority.pubkey()),
+        (migrated, mldsa.address()),
+    ] {
+        genesis_config.add_account(
+            address,
+            stake_utils::create_stake_account(
+                &authority,
+                &vote,
+                &vote_account,
+                &genesis_config.rent,
+                stake_lamports,
+            ),
+        );
+    }
+    genesis_config.add_account(
+        mldsa.address(),
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    genesis_config.add_account(
+        ed25519_authority.pubkey(),
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    let mut activate = vec![
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ];
+    if gate {
+        activate.push(feature_set::require_mldsa_stake_authority::id());
+    }
+    for id in &activate {
+        bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_stake_authority::id()),
+        gate
+    );
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_stake_authority::id())
+    );
+    let legacy_tx = |instructions: &[Instruction], signers: &[&Keypair]| {
+        VersionedTransaction::from(Transaction::new(
+            signers,
+            Message::new(instructions, Some(&payer.pubkey())),
+            bank.last_blockhash(),
+        ))
+    };
+    let mldsa_tx = |instructions: &[Instruction]| {
+        build_v1_transaction(
+            &mldsa,
+            instructions,
+            &[],
+            bank.last_blockhash(),
+            v1::TransactionConfig {
+                compute_unit_limit: Some(200_000),
+                loaded_accounts_data_size_limit: Some(1024 * 1024),
+                ..v1::TransactionConfig::empty()
+            },
+        )
+        .unwrap()
+    };
+    let refused = |index: u8, error: InstructionError| {
+        if gate {
+            Err(TransactionError::InstructionError(index, error))
+        } else {
+            Ok(())
+        }
+    };
+
+    // 1. The Ed25519 staker of the legacy account deactivates it: refused
+    //    under the gate (a forger of that key gets nothing).
+    let deactivate = stake_instruction::deactivate_stake(&legacy, &ed25519_authority.pubkey());
+    assert_eq!(
+        process_one(
+            &bank,
+            legacy_tx(&[deactivate], &[&payer, &ed25519_authority])
+        ),
+        refused(0, InstructionError::MissingRequiredSignature)
+    );
+    // ... and the same signer as fee payer (top-level signer of the whole
+    //    transaction) makes no difference.
+    let withdraw = stake_instruction::withdraw(
+        &legacy,
+        &ed25519_authority.pubkey(),
+        &ed25519_authority.pubkey(),
+        1,
+        None,
+    );
+    let tx = VersionedTransaction::from(Transaction::new(
+        &[&ed25519_authority],
+        Message::new(&[withdraw], Some(&ed25519_authority.pubkey())),
+        bank.last_blockhash(),
+    ));
+    let result = process_one(&bank, tx);
+    if gate {
+        assert_eq!(
+            result,
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    } else {
+        // Without the gate the stake program's own rules decide (all of
+        // the account's lamports are delegated, so it refuses the withdraw
+        // for lack of funds), never the signature.
+        assert!(!matches!(
+            result,
+            Err(TransactionError::InstructionError(
+                _,
+                InstructionError::MissingRequiredSignature
+            ))
+        ));
+    }
+
+    // 2. The ML-DSA authority of the migrated account deactivates it: works
+    //    with and without the gate.
+    let deactivate = stake_instruction::deactivate_stake(&migrated, &mldsa.address());
+    assert_eq!(process_one(&bank, mldsa_tx(&[deactivate])), Ok(()));
+
+    // 3. ... but cannot hand the withdrawer to an Ed25519 key under the gate.
+    let authorize = stake_instruction::authorize(
+        &migrated,
+        &mldsa.address(),
+        &ed25519_authority.pubkey(),
+        StakeAuthorize::Withdrawer,
+        None,
+    );
+    assert_eq!(
+        process_one(&bank, mldsa_tx(&[authorize])),
+        refused(0, InstructionError::InvalidAccountData)
+    );
+
+    // 4. A new stake account with Ed25519 authorities is refused under the
+    //    gate (it could only ever be controlled by Ed25519); one with ML-DSA
+    //    authorities is created.
+    let rent_exempt = bank.get_minimum_balance_for_rent_exemption(StakeStateV2::size_of());
+    let new_legacy = Keypair::new_from_array([56; 32]);
+    let create = stake_instruction::create_account(
+        &payer.pubkey(),
+        &new_legacy.pubkey(),
+        &Authorized::auto(&ed25519_authority.pubkey()),
+        &Lockup::default(),
+        rent_exempt,
+    );
+    assert_eq!(
+        process_one(&bank, legacy_tx(&create, &[&payer, &new_legacy])),
+        refused(1, InstructionError::InvalidAccountData)
+    );
+    let new_migrated = Keypair::new_from_array([57; 32]);
+    let create = stake_instruction::create_account(
+        &payer.pubkey(),
+        &new_migrated.pubkey(),
+        &Authorized::auto(&mldsa.address()),
+        &Lockup::default(),
+        rent_exempt,
+    );
+    assert_eq!(
+        process_one(&bank, legacy_tx(&create, &[&payer, &new_migrated])),
+        Ok(())
+    );
+}
