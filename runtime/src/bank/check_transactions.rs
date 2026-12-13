@@ -453,6 +453,7 @@ impl Bank {
         tx: &impl StaticTransactionWithMeta,
         features: AccountFeatures,
     ) -> TransactionResult<()> {
+        debug_assert!(self.feature_set.snapshot().require_mldsa_rekey_signature);
         let account_keys = tx.static_account_keys();
         let mut auth_entries = None;
         for (index, (signature, signer)) in
@@ -461,13 +462,9 @@ impl Bank {
             if x1_mldsa_account::slot_scheme(signature).is_some() {
                 continue;
             }
-            // Existence from the cache (fixed under the sunset); content
-            // read now.
-            let record_address = if self.feature_set.snapshot().require_mldsa_rekey_signature {
-                self.x1_rekey_records.record_address(self, signer)
-            } else {
-                Some(x1_mldsa_rekey_program::record_address(signer).0)
-            };
+            // Existence from the cache (fixed under the sunset, the only
+            // state this check runs in); content read now.
+            let record_address = self.x1_rekey_records.record_address(self, signer);
             let Some((record_address, record)) = record_address.and_then(|record_address| {
                 self.read_rekey_record(&record_address, signer)
                     .map(|record| (record_address, record))

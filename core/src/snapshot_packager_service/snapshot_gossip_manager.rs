@@ -52,6 +52,9 @@ struct X1SnapshotHold {
     full: VecDeque<FullSnapshotHash>,
     /// (base slot, hash)
     incremental: VecDeque<(Slot, IncrementalSnapshotHash)>,
+    /// The cap last reported as having no archive on disk (review 3 nit:
+    /// logged once per cap).
+    reported_no_archive: Option<Slot>,
 }
 
 impl SnapshotGossipManager {
@@ -75,6 +78,7 @@ impl SnapshotGossipManager {
                 retained,
                 full: VecDeque::new(),
                 incremental: VecDeque::new(),
+                reported_no_archive: None,
             }),
         };
         if let Some(starting_snapshot_hashes) = starting_snapshot_hashes {
@@ -176,6 +180,15 @@ impl SnapshotGossipManager {
             .filter(|f| f.0.0 <= cap && retained.full.contains(&f.0.0))
             .max_by_key(|f| f.0.0)
         else {
+            if hold.reported_no_archive != Some(cap) {
+                hold.reported_no_archive = Some(cap);
+                warn!(
+                    "X1 PQ finality: no full snapshot archive at or below the PQ-finalized slot \
+                     {cap} is on disk; advertised SnapshotHashes stay at {:?}. Keep more full \
+                     snapshot archives (doc 01 section 6, item 8)",
+                    current.map(|c| c.full.0.0)
+                );
+            }
             return;
         };
         let incrementals = current

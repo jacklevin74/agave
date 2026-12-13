@@ -285,7 +285,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      explicit `finalized` they use the finalized bank, as asked;
    * SnapshotHashes advertise an archive only while it is on disk. If the incremental archive at or below the finalized
      slot has been purged (`--maximum-incremental-snapshots-to-retain`), the full snapshot is advertised alone; keep
-     enough incremental archives to cover one checkpoint interval.
+     enough incremental archives to cover one checkpoint interval. When no full archive at or below the finalized slot
+     is on disk at all, the advertised SnapshotHashes stay where they are and a warning is logged once per finalized
+     slot (review 3 nit).
 9. **Catch-up.** A node that restarted, or missed an interval's votes (own votes are re-sent only 3 times, and
    certificates above 7 ML-DSA-44 signers are not transported), would never certify that interval, and its
    `finalized` would stall. Now:
