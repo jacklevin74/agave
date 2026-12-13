@@ -55,6 +55,7 @@ pub struct SVMFeatureSet {
     pub enable_mldsa_verify_syscall: bool,
     pub enable_mldsa_87: bool,
     pub enable_mldsa_identity_anchor: bool,
+    pub enable_mldsa_anchor_authority: bool,
 }
 
 impl SVMFeatureSet {
@@ -113,6 +114,7 @@ impl SVMFeatureSet {
             enable_mldsa_verify_syscall: true,
             enable_mldsa_87: true,
             enable_mldsa_identity_anchor: true,
+            enable_mldsa_anchor_authority: true,
         }
     }
 }

@@ -20,7 +20,8 @@ use {
         MlDsaParameterSet,
         identity_anchor::{
             AnchorInstruction, MESSAGE_SIZE, OP_ROTATE, OP_SET, anchor_instructions,
-            authorization_instruction, close_message, commitment, identity_change_message,
+            authority_message, authorization_instruction, close_message, commitment,
+            identity_change_message,
         },
     },
 };
@@ -154,6 +155,26 @@ pub fn close_authorization(
     authorization(
         key,
         &close_message(genesis_hash, vote_account, record, recipient),
+    )
+}
+
+/// The ML-DSA precompile instruction by which the anchored `key` of the
+/// vote account holding `record` authorizes `vote_instruction` (an
+/// `Authorize*`, commission, commission-collector or partial `Withdraw`
+/// instruction of the vote program; `enable_mldsa_anchor_authority`). It
+/// signs the instruction's data and account keys exactly; put it in the
+/// same transaction. Each authorization advances the record's sequence, so
+/// read the record again before signing the next one.
+pub fn authority_change_authorization(
+    key: &MlDsaIdentityKeypair,
+    genesis_hash: &[u8; 32],
+    vote_account: &Pubkey,
+    record: &AnchorRecord,
+    vote_instruction: &Instruction,
+) -> Result<Instruction, IdentityError> {
+    authorization(
+        key,
+        &authority_message(genesis_hash, vote_account, record, vote_instruction),
     )
 }
 

@@ -82,6 +82,22 @@
 //! These ops exist only in the signed message, never in anchor instruction
 //! data.
 //!
+//! # Authority changes of an anchored vote account (`enable_mldsa_anchor_authority`)
+//!
+//! Once `enable_mldsa_anchor_authority` is active, every other vote-program
+//! instruction that changes who controls the vote account or its funds also
+//! needs the anchored key's ML-DSA signature while the account has an
+//! active record, next to the Ed25519 authority the vote program checks:
+//! `Authorize`, `AuthorizeChecked`, `AuthorizeWithSeed` and
+//! `AuthorizeCheckedWithSeed` (voter, withdrawer and voter-with-BLS-key),
+//! `UpdateCommission`, `UpdateCommissionBps`, `UpdateCommissionCollector`
+//! and a `Withdraw` that leaves a balance. Op [`OP_AUTHORITY`], subject =
+//! [`authority_subject`] of the vote instruction (its data and the keys of
+//! its accounts, in order), so the signature authorizes exactly one
+//! instruction. The record's sequence then advances by one
+//! ([`AnchorRecord::bump`]), so the same signature never authorizes a
+//! second instruction.
+//!
 //! # Signed message (ML-DSA precompile, context [`ANCHOR_CONTEXT`], 147 bytes)
 //!
 //! `version (3) || op || genesis hash (32) || vote account (32) ||
@@ -162,6 +178,12 @@ pub const OP_CHANGE_IDENTITY: u8 = 2;
 /// Signed-message op (not an instruction op): `Withdraw` of the whole
 /// balance of an anchored vote account, signed by the anchored key.
 pub const OP_CLOSE: u8 = 3;
+/// Signed-message op (not an instruction op): an authority, commission or
+/// partial-withdraw instruction of an anchored vote account, signed by the
+/// anchored key (`enable_mldsa_anchor_authority`).
+pub const OP_AUTHORITY: u8 = 4;
+/// Domain tag of [`authority_subject`].
+pub const AUTHORITY_SUBJECT_DOMAIN: &[u8] = b"x1-mldsa-anchor-authority-v1";
 
 /// Signed message version (2: with the genesis hash; 3: with the anchored
 /// slot).
@@ -320,6 +342,15 @@ impl AnchorRecord {
             .filter(|r| !r.retired && r.node_identity == *node_identity)
     }
 
+    /// The record after an authorized authority change
+    /// (`enable_mldsa_anchor_authority`): sequence + 1, nothing else.
+    pub fn bump(self) -> Self {
+        Self {
+            sequence: self.sequence.saturating_add(1),
+            ..self
+        }
+    }
+
     /// The record after the vote account's node identity was changed:
     /// retired, sequence + 1.
     pub fn retire(self) -> Self {
@@ -443,6 +474,46 @@ pub fn close_message(
         &record.node_identity,
         record.level,
         &recipient.to_bytes(),
+        RecordPosition::of(Some(record)),
+    )
+}
+
+/// The subject of an [`OP_AUTHORITY`] message: SHA-256 of
+/// [`AUTHORITY_SUBJECT_DOMAIN`], the length of the vote instruction's data
+/// (u64 LE), the data, and the keys of its accounts in order.
+pub fn authority_subject<'a>(
+    instruction_data: &[u8],
+    account_keys: impl IntoIterator<Item = &'a Pubkey>,
+) -> [u8; 32] {
+    let mut hasher = solana_sha256_hasher::Hasher::default();
+    hasher.hash(AUTHORITY_SUBJECT_DOMAIN);
+    hasher.hash(&(instruction_data.len() as u64).to_le_bytes());
+    hasher.hash(instruction_data);
+    for key in account_keys {
+        hasher.hash(key.as_ref());
+    }
+    hasher.result().to_bytes()
+}
+
+/// The message the anchored key signs to authorize the vote instruction
+/// `instruction` on the vote account holding `record`
+/// (`enable_mldsa_anchor_authority`).
+pub fn authority_message(
+    genesis_hash: &[u8; 32],
+    vote_account: &Pubkey,
+    record: &AnchorRecord,
+    instruction: &Instruction,
+) -> [u8; MESSAGE_SIZE] {
+    anchor_message(
+        OP_AUTHORITY,
+        genesis_hash,
+        vote_account,
+        &record.node_identity,
+        record.level,
+        &authority_subject(
+            &instruction.data,
+            instruction.accounts.iter().map(|meta| &meta.pubkey),
+        ),
         RecordPosition::of(Some(record)),
     )
 }
@@ -842,5 +913,40 @@ mod tests {
         data[7] = 0;
         assert_eq!(parse_self_contained(&data), None);
         assert_eq!(parse_self_contained(&data[..10]), None);
+    }
+
+    #[test]
+    fn authority_subject_binds_data_and_accounts() {
+        let a = Pubkey::new_from_array([1; 32]);
+        let b = Pubkey::new_from_array([2; 32]);
+        let base = authority_subject(&[1, 2, 3], [&a, &b]);
+        assert_ne!(base, authority_subject(&[1, 2, 4], [&a, &b]));
+        assert_ne!(base, authority_subject(&[1, 2, 3], [&b, &a]));
+        assert_ne!(base, authority_subject(&[1, 2, 3], [&a]));
+        // Length-prefixed: data and keys cannot be shifted into each other.
+        assert_ne!(
+            authority_subject(&[], [&a, &b]),
+            authority_subject(a.as_ref(), [&b])
+        );
+        let record = AnchorRecord {
+            level: 44,
+            retired: false,
+            sequence: 3,
+            anchored_slot: 9,
+            node_identity: b,
+            commitment: [5; 32],
+        };
+        let ix = Instruction::new_with_bytes(
+            VOTE_PROGRAM_ID,
+            &[1, 2, 3],
+            vec![AccountMeta::new(a, false), AccountMeta::new_readonly(b, true)],
+        );
+        let message = authority_message(&[7; 32], &a, &record, &ix);
+        assert_eq!(message[1], OP_AUTHORITY);
+        assert_eq!(&message[99..131], &base);
+        // The position is the record's; a bump changes the message.
+        assert_ne!(message, authority_message(&[7; 32], &a, &record.bump(), &ix));
+        assert_eq!(record.bump().sequence, 4);
+        assert_eq!(record.bump().anchored_slot, 9);
     }
 }

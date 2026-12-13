@@ -91,6 +91,7 @@ pub struct FeatureSnapshot {
     pub enable_mldsa_verify_syscall: bool,
     pub enable_mldsa_87: bool,
     pub enable_mldsa_identity_anchor: bool,
+    pub enable_mldsa_anchor_authority: bool,
 }
 
 impl FeatureSnapshot {
@@ -218,6 +219,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             enable_mldsa_verify_syscall: is_active(&enable_mldsa_verify_syscall::ID),
             enable_mldsa_87: is_active(&enable_mldsa_87::ID),
             enable_mldsa_identity_anchor: is_active(&enable_mldsa_identity_anchor::ID),
+            enable_mldsa_anchor_authority: is_active(&enable_mldsa_anchor_authority::ID),
         }
     }
 }
@@ -383,6 +385,7 @@ impl FeatureSet {
             enable_mldsa_verify_syscall: snapshot.enable_mldsa_verify_syscall,
             enable_mldsa_87: snapshot.enable_mldsa_87,
             enable_mldsa_identity_anchor: snapshot.enable_mldsa_identity_anchor,
+            enable_mldsa_anchor_authority: snapshot.enable_mldsa_anchor_authority,
         }
     }
 }
@@ -1757,6 +1760,25 @@ pub mod enable_mldsa_finality_checkpoints {
     solana_pubkey::declare_id!("CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5");
 }
 
+pub mod enable_mldsa_anchor_authority {
+    //! X1 (gap 2 of `docs/x1-pq`): with `enable_mldsa_identity_anchor`, an
+    //! anchored vote account (one with an active identity anchor record) also
+    //! needs the anchored ML-DSA key for every change of its authorities and
+    //! funds, next to the Ed25519 authority the vote program already checks:
+    //! `Authorize*` (voter, withdrawer, voter with BLS key, all variants),
+    //! `UpdateCommission`, `UpdateCommissionBps`, `UpdateCommissionCollector`
+    //! and a partial `Withdraw` (a full withdraw already needs it). The anchored
+    //! key signs (ML-DSA precompile instruction, context
+    //! `x1-mldsa-identity-anchor-v1`, op `OP_AUTHORITY`) a message that commits
+    //! to the exact vote instruction (data and account keys), the cluster and
+    //! the record's position; the record's sequence then advances, so the
+    //! signature cannot be replayed. Before activation, and for unanchored vote
+    //! accounts, nothing changes. See `docs/x1-pq/02-vote-stake-authorities.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("HABndsr17XaTERxUZWorQYaMUevc8mRqdzW1yyj999NC");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -2990,6 +3012,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_finality_checkpoints::id(),
             "X1 (prototype): ML-DSA finality checkpoint certificates next to the BLS certificates",
+        ),
+        (
+            enable_mldsa_anchor_authority::id(),
+            "X1: authority changes of an anchored vote account need the anchored ML-DSA key",
         ),
         (
             define_ltds_fee_only_semantics::id(),

@@ -128,6 +128,16 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
     let instruction: VoteInstruction =
         wincode::config::deserialize(data, PACKET_DATA_WINCODE_CONFIG)
             .map_err(|_| InstructionError::InvalidInstructionData)?;
+    // X1 (`enable_mldsa_anchor_authority`): an anchored vote account changes
+    // its authorities, commission, collector or (partially) its balance only
+    // with the anchored ML-DSA key too.
+    if crate::mldsa_identity_anchor::is_authority_change(&instruction, me.get_lamports()) {
+        crate::mldsa_identity_anchor::authorize_authority_change(
+            invoke_context,
+            &instruction_context,
+            &mut me,
+        )?;
+    }
     match instruction {
         VoteInstruction::InitializeAccount(vote_init) => {
             let rent =
@@ -512,6 +522,8 @@ mod tests {
         block_revenue_sharing: bool,
         vote_account_initialize_v2: bool,
         alpenglow_migration_succeeded: bool,
+        /// X1 `enable_mldsa_anchor_authority` (off in the upstream tests).
+        mldsa_anchor_authority: bool,
     }
 
     impl VoteProgramFeatures {
@@ -522,6 +534,7 @@ mod tests {
                 block_revenue_sharing: true,
                 vote_account_initialize_v2: true,
                 alpenglow_migration_succeeded: false,
+                mldsa_anchor_authority: false,
             }
         }
     }
@@ -557,6 +570,7 @@ mod tests {
             block_revenue_sharing,
             vote_account_initialize_v2,
             alpenglow_migration_succeeded,
+            mldsa_anchor_authority,
         } = features;
         let cu_consumed = RefCell::new(0u64);
         let accounts = mock_process_instruction_with_feature_set(
@@ -586,6 +600,7 @@ mod tests {
                 custom_commission_collector,
                 block_revenue_sharing,
                 vote_account_initialize_v2,
+                enable_mldsa_anchor_authority: mldsa_anchor_authority,
                 ..SVMFeatureSet::all_enabled()
             },
         );
@@ -971,6 +986,7 @@ mod tests {
             block_revenue_sharing,
             vote_account_initialize_v2,
             alpenglow_migration_succeeded: false,
+            mldsa_anchor_authority: false,
         };
 
         let accounts = process_instruction(
@@ -1102,6 +1118,7 @@ mod tests {
             block_revenue_sharing,
             vote_account_initialize_v2,
             alpenglow_migration_succeeded: false,
+            mldsa_anchor_authority: false,
         };
 
         let all_v2_features_enabled = bls_pubkey_management_in_vote_account
@@ -5541,6 +5558,22 @@ mod tests {
             instruction: &Instruction,
             expected: Result<(), InstructionError>,
         ) -> AccountSharedData {
+            run_with_features(
+                keys,
+                vote_account,
+                instruction,
+                expected,
+                VoteProgramFeatures::default(),
+            )
+        }
+
+        fn run_with_features(
+            keys: &Keys,
+            vote_account: &AccountSharedData,
+            instruction: &Instruction,
+            expected: Result<(), InstructionError>,
+            features: VoteProgramFeatures,
+        ) -> AccountSharedData {
             let mut transaction_accounts = sysvars();
             for meta in &instruction.accounts {
                 if transaction_accounts
@@ -5561,7 +5594,7 @@ mod tests {
                 .position(|(key, _)| *key == keys.vote)
                 .unwrap();
             process_instruction(
-                VoteProgramFeatures::default(),
+                features,
                 &instruction.data,
                 transaction_accounts,
                 instruction.accounts.clone(),
@@ -5572,6 +5605,74 @@ mod tests {
 
         fn record_bytes(account: &AccountSharedData) -> Vec<u8> {
             account.data()[RECORD_OFFSET..].to_vec()
+        }
+
+        /// X1 `enable_mldsa_anchor_authority`: with an active record, the
+        /// Ed25519 authority alone no longer changes the account (there is
+        /// no ML-DSA precompile instruction here; the accepted path is
+        /// tested in the runtime, `test_mldsa_anchor_authority_gate`); a
+        /// retired record, or no record, keeps the upstream behaviour.
+        #[test]
+        fn anchor_authority_gate_needs_the_anchored_key() {
+            let keys = Keys {
+                vote: Pubkey::new_unique(),
+                node: Pubkey::new_unique(),
+                voter: Pubkey::new_unique(),
+                withdrawer: Pubkey::new_unique(),
+            };
+            let gate = VoteProgramFeatures {
+                mldsa_anchor_authority: true,
+                ..VoteProgramFeatures::default()
+            };
+            let mut vote_account =
+                AccountSharedData::new(1_000_000_000, VoteStateV4::size_of(), &id());
+            vote_account
+                .set_state(&VoteStateVersions::V4(Box::new(max_v4(&keys, 1))))
+                .unwrap();
+            let unanchored = vote_account.clone();
+            let record = AnchorRecord {
+                level: 44,
+                retired: false,
+                sequence: 1,
+                anchored_slot: 42,
+                node_identity: keys.node,
+                commitment: [0xAB; 32],
+            };
+            vote_account.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.encode());
+            let mut retired = vote_account.clone();
+            retired.data_as_mut_slice()[RECORD_OFFSET..]
+                .copy_from_slice(&record.retire().encode());
+            let new_key = Pubkey::new_unique();
+            let to = Pubkey::new_unique();
+            let gated = [
+                authorize(&keys.vote, &keys.withdrawer, &new_key, VoteAuthorize::Withdrawer),
+                authorize(&keys.vote, &keys.voter, &new_key, VoteAuthorize::Voter),
+                update_commission(&keys.vote, &keys.withdrawer, 5),
+                withdraw(&keys.vote, &keys.withdrawer, 1_000, &to),
+            ];
+            for ix in &gated {
+                let after = run_with_features(
+                    &keys,
+                    &vote_account,
+                    ix,
+                    Err(InstructionError::MissingRequiredSignature),
+                    gate,
+                );
+                assert_eq!(after, vote_account);
+                // Gate off, no record, or a retired record: as upstream.
+                run(&keys, &vote_account, ix);
+                run_with_features(&keys, &unanchored, ix, Ok(()), gate);
+                run_with_features(&keys, &retired, ix, Ok(()), gate);
+            }
+            // Not authority changes: a vote is not gated.
+            let tower = TowerSync::new_from_slot(LAST_VOTE + 1, Hash::new_from_array([9; 32]));
+            run_with_features(
+                &keys,
+                &vote_account,
+                &tower_sync(&keys.vote, &keys.voter, tower),
+                Ok(()),
+                gate,
+            );
         }
 
         #[test]

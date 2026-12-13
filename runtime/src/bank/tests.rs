@@ -14929,12 +14929,19 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
         }
     }
     let AnchorSetup {
-        genesis_config,
+        mut genesis_config,
         payer,
         node,
         withdrawer,
         vote,
     } = anchor_setup(true);
+    // The anchor rules of PR #3 alone; the authority gate of gap 2
+    // (`enable_mldsa_anchor_authority`) is tested in
+    // `test_mldsa_anchor_authority_gate`.
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_anchor_authority::id()],
+    );
     let (bank, bank_forks) = anchor_bank(&genesis_config);
     let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[1; 32]).unwrap();
     let key2 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[2; 32]).unwrap();
@@ -15779,4 +15786,233 @@ fn test_mldsa_identity_anchor_gate_off_bank_hash_unchanged() {
     assert!(!unchanged_on);
     assert_ne!(hash_anchor_on, hash_anchor_off);
     assert_eq!(garbage_on, garbage_off);
+}
+
+/// X1 `enable_mldsa_anchor_authority` (gap 2 of docs/x1-pq): authority,
+/// commission and partial-withdraw instructions of an anchored vote account
+/// need the anchored ML-DSA key over the exact instruction, once; unanchored
+/// accounts and the gate off are unchanged.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_mldsa_anchor_authority_gate(gate: bool) {
+    use x1_mldsa_identity::{
+        Level, MlDsaIdentityKeypair,
+        anchor::{
+            AnchorTarget, RecordPosition, authority_change_authorization, set_anchor_instructions,
+        },
+    };
+    let AnchorSetup {
+        mut genesis_config,
+        payer,
+        node,
+        withdrawer,
+        vote,
+    } = anchor_setup(true);
+    if !gate {
+        crate::genesis_utils::deactivate_features(
+            &mut genesis_config,
+            &vec![feature_set::enable_mldsa_anchor_authority::id()],
+        );
+    }
+    let (bank, _bank_forks) = anchor_bank(&genesis_config);
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::enable_mldsa_anchor_authority::id()),
+        gate
+    );
+    let genesis = bank.genesis_hash().to_bytes();
+    let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap();
+    let wrong = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[2; 32]).unwrap();
+    let new_withdrawer = Keypair::new_from_array([40; 32]);
+    let withdraw_to = Pubkey::new_from_array([41; 32]);
+    let authorize = vote_instruction::authorize(
+        &vote,
+        &withdrawer.pubkey(),
+        &new_withdrawer.pubkey(),
+        VoteAuthorize::Withdrawer,
+    );
+
+    // Unanchored: an Ed25519 withdrawer signature is enough (as upstream);
+    // authorize to itself so the setup stays the same.
+    let same = vote_instruction::authorize(
+        &vote,
+        &withdrawer.pubkey(),
+        &withdrawer.pubkey(),
+        VoteAuthorize::Withdrawer,
+    );
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], &[same])
+        ),
+        Ok(())
+    );
+
+    // Anchor the account.
+    let node_pk = node.pubkey();
+    let withdrawer_pk = withdrawer.pubkey();
+    let target = AnchorTarget {
+        vote_account: &vote,
+        node_identity: &node_pk,
+        withdrawer: &withdrawer_pk,
+    };
+    let set = set_anchor_instructions(&key, &genesis, target, RecordPosition::default()).unwrap();
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &node, &withdrawer], &set)
+        ),
+        Ok(())
+    );
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 1);
+
+    let ed25519_only = |ix: &Instruction| {
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], std::slice::from_ref(ix)),
+        )
+    };
+    let commission = vote_instruction::update_commission(&vote, &withdrawer.pubkey(), 5);
+    let partial = vote_instruction::withdraw(&vote, &withdrawer.pubkey(), 1_000, &withdraw_to);
+    if !gate {
+        // Gate off: the Ed25519 withdrawer alone still changes everything.
+        for ix in [&commission, &partial, &authorize] {
+            assert_eq!(ed25519_only(ix), Ok(()));
+        }
+        assert_eq!(anchor_record(&bank, &vote), Some(record));
+        return;
+    }
+
+    // Gate on: the Ed25519 withdrawer alone (what a quantum attacker can
+    // forge) changes nothing; instruction index 0 is the vote instruction.
+    for ix in [&authorize, &commission, &partial] {
+        assert_eq!(
+            ed25519_only(ix),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    }
+    // Another key's signature, or one for another instruction, is refused.
+    let by_wrong =
+        authority_change_authorization(&wrong, &genesis, &vote, &record, &authorize).unwrap();
+    let for_commission =
+        authority_change_authorization(&key, &genesis, &vote, &record, &commission).unwrap();
+    for auth in [by_wrong, for_commission] {
+        assert_eq!(
+            process_one(
+                &bank,
+                anchor_tx(
+                    &bank,
+                    &payer,
+                    &[&payer, &withdrawer],
+                    &[auth, authorize.clone()]
+                )
+            ),
+            Err(TransactionError::InstructionError(
+                1,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    }
+    // The anchored key does not replace the Ed25519 authority: both sign.
+    let auth = authority_change_authorization(&key, &genesis, &vote, &record, &commission).unwrap();
+    let mut unsigned = commission.clone();
+    unsigned.accounts[1].is_signer = false;
+    let auth_unsigned =
+        authority_change_authorization(&key, &genesis, &vote, &record, &unsigned).unwrap();
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer], &[auth_unsigned, unsigned])
+        ),
+        Err(TransactionError::InstructionError(
+            1,
+            InstructionError::MissingRequiredSignature
+        ))
+    );
+    assert_eq!(anchor_record(&bank, &vote), Some(record));
+
+    // Commission: authorized, then the record's sequence advances.
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(
+                &bank,
+                &payer,
+                &[&payer, &withdrawer],
+                &[auth.clone(), commission.clone()]
+            )
+        ),
+        Ok(())
+    );
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 2);
+    assert!(!record.retired);
+    // The same authorization cannot be used again (stale sequence; another
+    // fee payer so that the transaction is new).
+    let commission_again = vote_instruction::update_commission(&vote, &withdrawer.pubkey(), 5);
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(
+                &bank,
+                &node,
+                &[&node, &withdrawer],
+                &[auth, commission_again]
+            )
+        ),
+        Err(TransactionError::InstructionError(
+            1,
+            InstructionError::MissingRequiredSignature
+        ))
+    );
+
+    // Partial withdraw: authorized.
+    let auth = authority_change_authorization(&key, &genesis, &vote, &record, &partial).unwrap();
+    let before = bank.get_balance(&vote);
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], &[auth, partial])
+        ),
+        Ok(())
+    );
+    assert_eq!(bank.get_balance(&vote), before - 1_000);
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 3);
+
+    // Withdrawer change: authorized; the new withdrawer then needs the
+    // anchored key as well.
+    let auth = authority_change_authorization(&key, &genesis, &vote, &record, &authorize).unwrap();
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], &[auth, authorize])
+        ),
+        Ok(())
+    );
+    let state = VoteStateV4::deserialize(bank.get_account(&vote).unwrap().data(), &vote).unwrap();
+    assert_eq!(state.authorized_withdrawer, new_withdrawer.pubkey());
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 4);
+    assert_eq!(record.anchored_slot, anchor_record(&bank, &vote).unwrap().anchored_slot);
+    let back = vote_instruction::authorize(
+        &vote,
+        &new_withdrawer.pubkey(),
+        &withdrawer.pubkey(),
+        VoteAuthorize::Withdrawer,
+    );
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &new_withdrawer], &[back])
+        ),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::MissingRequiredSignature
+        ))
+    );
 }

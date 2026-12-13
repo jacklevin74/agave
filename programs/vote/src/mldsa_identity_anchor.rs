@@ -43,6 +43,14 @@
 //! (`InitializeAccount` needs an uninitialized account, which an anchored
 //! one is not, and a withdraw that leaves a balance keeps the data).
 //!
+//! With `enable_mldsa_anchor_authority` (gap 2 of `docs/x1-pq`) an active
+//! record also guards every authority, commission and partial-withdraw
+//! instruction ([`is_authority_change`], [`authorize_authority_change`]):
+//! the anchored key signs the exact instruction (op `OP_AUTHORITY`) and the
+//! record's sequence advances, so a quantum attacker who forges the Ed25519
+//! withdrawer or voter can no longer swap the BLS voter key, take the
+//! withdrawer, change the commission or drain the account.
+//!
 //! The precompile verifies the ML-DSA signature (AWS-LC) as part of the same
 //! transaction: if it fails, nothing of the transaction is committed. The
 //! record is written to the last 128 bytes of the account, which the vote
@@ -60,12 +68,12 @@ use {
     solana_transaction_context::{
         instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
     },
-    solana_vote_interface::state::VoteStateVersions,
+    solana_vote_interface::{instruction::VoteInstruction, state::VoteStateVersions},
     std::collections::HashSet,
     x1_mldsa_program::identity_anchor::{
-        AnchorInstruction, AnchorRecord, OP_CHANGE_IDENTITY, OP_CLOSE, OP_ROTATE, OP_SET,
-        RECORD_OFFSET, RecordPosition, anchor_message, find_anchor_signature,
-        vote_account_authorized_withdrawer, vote_account_node_identity,
+        AnchorInstruction, AnchorRecord, OP_AUTHORITY, OP_CHANGE_IDENTITY, OP_CLOSE, OP_ROTATE,
+        OP_SET, RECORD_OFFSET, RecordPosition, anchor_message, authority_subject,
+        find_anchor_signature, vote_account_authorized_withdrawer, vote_account_node_identity,
     },
 };
 
@@ -263,4 +271,75 @@ pub(crate) fn retire(
     record: AnchorRecord,
 ) -> Result<(), InstructionError> {
     write_record(vote_account, &record.retire())
+}
+
+/// X1 (`enable_mldsa_anchor_authority`): whether `instruction` changes who
+/// controls an anchored vote account or its funds, and so needs the
+/// anchored key: every `Authorize*` (voter, withdrawer, voter with BLS key),
+/// the commission and commission-collector updates, and a `Withdraw` that
+/// leaves a balance (`balance` is the account's lamports; a withdraw of all
+/// of it closes the account and is guarded by [`authorize_end_of_anchor`]).
+/// Votes, `UpdateValidatorIdentity` (guarded by [`authorize_end_of_anchor`])
+/// and the initializations are not.
+pub(crate) fn is_authority_change(instruction: &VoteInstruction, balance: u64) -> bool {
+    match instruction {
+        VoteInstruction::Authorize(..)
+        | VoteInstruction::AuthorizeChecked(_)
+        | VoteInstruction::AuthorizeWithSeed(_)
+        | VoteInstruction::AuthorizeCheckedWithSeed(_)
+        | VoteInstruction::UpdateCommission(_)
+        | VoteInstruction::UpdateCommissionBps { .. }
+        | VoteInstruction::UpdateCommissionCollector(_) => true,
+        VoteInstruction::Withdraw(lamports) => *lamports != balance,
+        _ => false,
+    }
+}
+
+/// X1 (`enable_mldsa_anchor_authority`, with `enable_mldsa_identity_anchor`):
+/// if `vote_account` holds an active record, the transaction must carry the
+/// anchored key's ML-DSA signature over the current instruction (op
+/// `OP_AUTHORITY`, subject = `authority_subject` of its data and account
+/// keys, the record's position); the record's sequence is then advanced
+/// (written before the instruction runs: if the instruction fails, the
+/// transaction and this write fail with it). No-op while either gate is
+/// inactive or the account has no active record.
+pub(crate) fn authorize_authority_change(
+    invoke_context: &InvokeContext,
+    instruction_context: &InstructionContext,
+    vote_account: &mut BorrowedInstructionAccount,
+) -> Result<(), InstructionError> {
+    let feature_set = invoke_context.get_feature_set();
+    if !(feature_set.enable_mldsa_identity_anchor && feature_set.enable_mldsa_anchor_authority) {
+        return Ok(());
+    }
+    let data = vote_account.get_data();
+    let Some(node_identity) = vote_account_node_identity(data) else {
+        return Ok(());
+    };
+    let Some(record) = AnchorRecord::for_identity(data, &node_identity) else {
+        return Ok(());
+    };
+    let keys = (0..instruction_context.get_number_of_instruction_accounts())
+        .map(|index| instruction_context.get_key_of_instruction_account(index).copied())
+        .collect::<Result<Vec<Pubkey>, InstructionError>>()?;
+    let subject = authority_subject(instruction_context.get_instruction_data(), keys.iter());
+    let vote_pubkey = *vote_account.get_key();
+    let message = anchor_message(
+        OP_AUTHORITY,
+        &invoke_context.get_genesis_hash(),
+        &vote_pubkey,
+        &node_identity,
+        record.level,
+        &subject,
+        RecordPosition::of(Some(&record)),
+    );
+    require_anchor_signature(
+        invoke_context,
+        record.level,
+        &message,
+        &node_identity,
+        &vote_pubkey,
+        &record.commitment,
+    )?;
+    write_record(vote_account, &record.bump())
 }
