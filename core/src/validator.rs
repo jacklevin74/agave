@@ -654,16 +654,18 @@ impl ValidatorTpuConfig {
     /// A convenient function to build a ValidatorTpuConfig for testing with good
     /// default.
     pub fn new_for_tests() -> Self {
-        // X1: TPU and TPU-forward streams sized for 8,192-byte v1
-        // transactions, as the validator binary configures them
+        // X1: TPU and TPU-forward streams accept 8,192-byte v1 transactions
+        // with upstream's 4,096-byte per-stream receive window, as the
+        // validator binary configures them
         // (`validator/src/commands/run/args/tpu_config.rs`); sigverify and
         // the bank enforce the active limit.
-        let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+        let max_stream_data_bytes = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+        let stream_receive_window_size = agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE as u32;
         let tpu_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: max_transaction_size,
-                max_stream_data_bytes: max_transaction_size,
+                stream_receive_window_size,
+                max_stream_data_bytes,
                 ..Default::default()
             },
             qos_config: SwQosConfig::default(),
@@ -672,8 +674,8 @@ impl ValidatorTpuConfig {
         let tpu_fwd_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: max_transaction_size,
-                max_stream_data_bytes: max_transaction_size,
+                stream_receive_window_size,
+                max_stream_data_bytes,
                 ..Default::default()
             },
             qos_config: SwQosConfig {
@@ -1847,6 +1849,11 @@ impl Validator {
             }
         };
         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
+        if config.enable_scheduler_bindings
+            && let Some(warning) = scheduler_bindings_transaction_size_warning()
+        {
+            warn!("{warning}");
+        }
         let tpu = Tpu::new_with_client(
             &cluster_info,
             &poh_recorder,
@@ -3360,6 +3367,30 @@ fn init_mldsa_backend(init: impl FnOnce() -> &'static str) -> &'static str {
     backend
 }
 
+/// Largest transaction the external-scheduler bridge (`--enable-scheduler-bindings`)
+/// can pass on: the largest allocation of its shared-memory allocator
+/// (`rts_alloc::MAX_ALLOC_SIZE`).
+const SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE: usize = rts_alloc::MAX_ALLOC_SIZE;
+
+/// The startup warning for `--enable-scheduler-bindings`, if this binary can
+/// accept transactions the bridge cannot carry: v1 transactions of up to
+/// 8,192 bytes once `enable_tx_v1_8k` is active. The bridge drops each such
+/// packet (`tpu_to_pack` `dropped_oversize`), so they never land in blocks
+/// produced by this leader.
+fn scheduler_bindings_transaction_size_warning() -> Option<String> {
+    let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
+    (max_transaction_size > SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE).then(|| {
+        format!(
+            "WARNING: --enable-scheduler-bindings is set, but the external scheduler bridge can \
+             only carry transactions of up to {SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE} bytes \
+             while this validator accepts v1 transactions of up to {max_transaction_size} bytes \
+             once enable_tx_v1_8k is active. Larger transactions (for example ML-DSA-87 \
+             transfers) are dropped on this node's leader slots (tpu_to_pack dropped_oversize). \
+             Run without --enable-scheduler-bindings to include them."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -3380,6 +3411,16 @@ mod tests {
         solana_vote_program::vote_state::{LandedVote, Lockout, VoteStateVersions},
         std::{assert_matches, fs::remove_dir_all, num::NonZeroU64, thread, time::Duration},
     };
+
+    #[test]
+    fn test_scheduler_bindings_transaction_size_warning() {
+        assert_eq!(SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE, 4096);
+        let warning = scheduler_bindings_transaction_size_warning()
+            .expect("this binary accepts 8 KB v1 transactions");
+        assert!(warning.contains("--enable-scheduler-bindings"), "{warning}");
+        assert!(warning.contains("4096"), "{warning}");
+        assert!(warning.contains("8192"), "{warning}");
+    }
 
     #[test]
     fn test_initialize_event_system() {
@@ -4018,7 +4059,8 @@ mod tests {
     }
 
     /// X1: test validators / local clusters accept 8,192-byte v1 transactions
-    /// on TPU and TPU-forward (sigverify enforces the active limit).
+    /// on TPU and TPU-forward (sigverify enforces the active limit), with
+    /// upstream's 4,096-byte per-stream receive window.
     #[test]
     fn test_tpu_config_for_tests_stream_sizes() {
         let config = ValidatorTpuConfig::new_for_tests();
@@ -4027,7 +4069,7 @@ mod tests {
             &config.tpu_fwd_quic_server_config.quic_streamer_config,
         ] {
             assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
-            assert_eq!(quic_streamer_config.stream_receive_window_size, 8192);
+            assert_eq!(quic_streamer_config.stream_receive_window_size, 4096);
         }
     }
 }

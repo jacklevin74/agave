@@ -238,6 +238,14 @@ pub struct StreamerStats {
 }
 
 impl StreamerStats {
+    /// Streams stopped so far because their connection was at its
+    /// large-transaction in-flight limit.
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn large_transaction_in_flight_limit_exceeded(&self) -> usize {
+        self.large_transaction_in_flight_limit_exceeded
+            .load(Ordering::Relaxed)
+    }
+
     pub fn report(&self, name: &'static str) {
         datapoint_info!(
             name,

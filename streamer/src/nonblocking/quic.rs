@@ -75,9 +75,29 @@ const CONNECTION_CLOSE_REASON_INVALID_STREAM: &[u8] = b"invalid_stream";
 /// `enable_tx_v1`. The transaction in a stopped stream is dropped, not queued.
 /// A client sees the stop as a stream write error carrying code 6 (quinn
 /// `WriteError::Stopped(6)`); it should treat it as back-pressure and resend
-/// later or on another connection. Existing clients (`tpu-client-next`,
-/// `quic-client`) only count it as a generic stopped write.
+/// later or on another connection (`tpu-client-next` retries it).
 pub const STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT: u32 = 6;
+
+/// Returns packet bytes that do not hold a large-transaction in-flight slot.
+///
+/// A received transaction larger than `PACKET_DATA_SIZE` keeps its
+/// connection's large-transaction slot for as long as any clone of its bytes
+/// exists. Consumers that may hold a transaction for a long time (the banking
+/// stage buffer and the forwarding stage, up to the transaction's max age)
+/// must take its bytes through this function at the sigverify handoff: a
+/// large payload (at most 8 KiB) is copied into an owned buffer, so the slot
+/// is released as soon as the sigverified batch is dropped. Otherwise one
+/// sender could keep `max_large_transactions_in_flight_per_connection`
+/// transactions parked downstream and get every other large transaction on
+/// the same connection stopped. Payloads of `PACKET_DATA_SIZE` bytes or less
+/// never hold a slot and are returned without copying.
+pub fn detach_large_packet_bytes(bytes: &Bytes) -> Bytes {
+    if bytes.len() > PACKET_DATA_SIZE {
+        Bytes::copy_from_slice(bytes)
+    } else {
+        bytes.clone()
+    }
+}
 
 /// Total new connection counts per second. Heuristically taken from
 /// the default staked and unstaked connection limits. Might be adjusted
@@ -176,10 +196,11 @@ impl PacketAccumulator {
 /// One instance is shared by all streams of a connection. A
 /// [`LargeTransactionGuard`] is taken when a stream crosses
 /// `PACKET_DATA_SIZE` bytes and is released when the last reference to the
-/// resulting packet buffer is dropped (or when the stream fails), so the count
-/// covers the whole time the validator holds the transaction bytes: stream
-/// reassembly, the sigverify channel, sigverify, and the banking / forwarding
-/// ingest buffers.
+/// resulting packet buffer is dropped (or when the stream fails). The banking
+/// and forwarding stages copy large payloads at the sigverify handoff
+/// ([`detach_large_packet_bytes`]), so the count covers stream reassembly, the
+/// sigverify channel and sigverify, not the time a transaction waits in a
+/// downstream buffer.
 #[derive(Clone)]
 struct LargeTransactionLimiter {
     in_flight: Arc<AtomicUsize>,
@@ -2650,6 +2671,39 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
+    /// The validator's TPU configuration (the audit's finding 8): an
+    /// 8,192-byte stream completes with a 4,096-byte per-stream receive
+    /// window, since the window is extended as the server reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_connection_accepts_8192_byte_stream_with_4096_window() {
+        let SpawnTestServerResult {
+            join_handle,
+            receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig {
+                stream_receive_window_size: 4096,
+                max_stream_data_bytes: 8192,
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+
+        let client_connection = make_client_endpoint(&server_address, None).await;
+        let mut send_stream = client_connection.open_uni().await.unwrap();
+        send_stream.write_all(&[42; 8192]).await.unwrap();
+        send_stream.finish().unwrap();
+
+        check_received_packets(receiver, 1, 8192).await;
+        assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
     /// Feed one complete stream of `len` bytes (in ~1200-byte chunks, as QUIC
     /// delivers them) through `handle_chunks`.
     fn feed_stream(
@@ -2825,6 +2879,72 @@ pub mod test {
         // Dropping everything downstream releases every slot.
         drop(receiver);
         assert_eq!(limiter.in_flight(), 0);
+    }
+
+    /// The audit's finding 2: with the default limit, 64 large transactions
+    /// whose packets stay alive downstream (as a banking or forwarding buffer
+    /// would keep them) get the 65th large stream on the connection stopped.
+    /// Taking the bytes through `detach_large_packet_bytes` at the handoff, as
+    /// the banking and forwarding stages do, releases every slot once the
+    /// received batches are dropped, while the copies stay readable.
+    #[test]
+    fn test_large_transaction_slots_released_at_handoff() {
+        use crate::quic::DEFAULT_MAX_LARGE_TRANSACTIONS_IN_FLIGHT_PER_CONNECTION as LIMIT;
+
+        let (sender, receiver) = unbounded();
+        let stats = StreamerStats::default();
+        let limiter = LargeTransactionLimiter::new(LIMIT);
+        let feed = |len| feed_stream(len, &sender, &stats, &limiter);
+
+        // Without the copy: the held packets pin every slot.
+        for _ in 0..LIMIT {
+            assert_matches!(feed(8192), Ok(StreamState::Finished));
+        }
+        let held: Vec<PacketBatch> = receiver.try_iter().collect();
+        assert_eq!(held.len(), LIMIT);
+        assert_eq!(limiter.in_flight(), LIMIT);
+        assert_eq!(feed(8192).err(), Some(StreamError::LargeTransactionLimit));
+        assert_eq!(
+            feed(PACKET_DATA_SIZE + 1).err(),
+            Some(StreamError::LargeTransactionLimit)
+        );
+        drop(held);
+        assert_eq!(limiter.in_flight(), 0);
+
+        // With the copy at the handoff: the downstream buffer owns its bytes,
+        // so the slots come back as soon as the received batches are dropped.
+        let mut downstream = Vec::new();
+        for round in 0..3 {
+            for _ in 0..LIMIT {
+                assert_matches!(feed(8192), Ok(StreamState::Finished));
+            }
+            assert_matches!(feed(PACKET_DATA_SIZE), Ok(StreamState::Finished));
+            for batch in receiver.try_iter() {
+                for packet in batch.iter() {
+                    let detached = detach_large_packet_bytes(packet.buffer());
+                    if packet.buffer().len() > PACKET_DATA_SIZE {
+                        assert_ne!(detached.as_ptr(), packet.buffer().as_ptr());
+                    } else {
+                        // Small payloads stay zero-copy.
+                        assert_eq!(detached.as_ptr(), packet.buffer().as_ptr());
+                    }
+                    downstream.push(detached);
+                }
+            }
+            assert_eq!(limiter.in_flight(), 0, "round {round}");
+            assert_eq!(downstream.len(), (LIMIT + 1) * (round + 1));
+        }
+        assert!(
+            downstream
+                .iter()
+                .all(|bytes| bytes.iter().all(|byte| *byte == 7))
+        );
+        assert_eq!(
+            stats
+                .large_transaction_in_flight_limit_exceeded
+                .load(Ordering::Relaxed),
+            2
+        );
     }
 
     #[test]

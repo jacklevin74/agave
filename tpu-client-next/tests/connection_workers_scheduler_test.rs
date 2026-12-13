@@ -1000,3 +1000,105 @@ async fn test_client_builder() {
     cancel.cancel();
     server_handle.await.unwrap();
 }
+
+/// Receives the next packet from the test server, failing after
+/// `TEST_MAX_TIME`.
+async fn recv_one_packet(receiver: &CrossbeamReceiver<PacketBatch>) -> PacketBatch {
+    let now = Instant::now();
+    loop {
+        if let Ok(packets) = receiver.try_recv() {
+            assert_eq!(packets.len(), 1);
+            return packets;
+        }
+        assert!(
+            now.elapsed() < TEST_MAX_TIME,
+            "no packet received in {TEST_MAX_TIME:?}"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// A stream the server stops with `STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`
+/// (6) is back-pressure: the client keeps the connection and resends the
+/// transaction after a back-off, instead of reconnecting and losing it.
+///
+/// The server allows one large transaction in flight per connection and the
+/// test holds the first one's packet, so the second is stopped until the
+/// first packet is dropped. The transaction is larger than the server's
+/// 4,096-byte stream window, so the stop arrives while the write is still in
+/// progress and fails it (a stop of a stream that fit in the window is not
+/// reported to the client by QUIC).
+async fn run_large_transaction_limit_resend(transaction_size: usize) {
+    let SpawnTestServerResult {
+        join_handle: server_handle,
+        receiver,
+        server_address,
+        stats: server_stats,
+        cancel,
+    } = setup_quic_server(
+        None,
+        QuicStreamerConfig {
+            stream_receive_window_size: 4096,
+            max_stream_data_bytes: 8192,
+            max_large_transactions_in_flight_per_connection: 1,
+            ..QuicStreamerConfig::default_for_tests()
+        },
+        SwQosConfig::default(),
+    );
+
+    let (transaction_sender, transaction_receiver) = channel(10);
+    let (scheduler_handle, _update_identity_sender, _scheduler_cancel) =
+        setup_connection_worker_scheduler(server_address, transaction_receiver, None).await;
+
+    let first: WireTransaction = vec![1u8; transaction_size].into();
+    let second: WireTransaction = vec![2u8; transaction_size].into();
+
+    transaction_sender.send(first.clone()).await.unwrap();
+    // Holding the packet keeps the connection's only large-transaction slot.
+    let held = recv_one_packet(&receiver).await;
+    assert_eq!(held.first().unwrap().data(..).unwrap(), first.as_ref());
+
+    transaction_sender.send(second.clone()).await.unwrap();
+    let now = Instant::now();
+    while server_stats.large_transaction_in_flight_limit_exceeded() == 0 {
+        assert!(
+            now.elapsed() < TEST_MAX_TIME,
+            "the server never stopped the second transaction"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+    drop(held);
+
+    // The second transaction arrives after all, resent on the same connection.
+    let resent = recv_one_packet(&receiver).await;
+    assert_eq!(resent.first().unwrap().data(..).unwrap(), second.as_ref());
+    assert!(receiver.try_recv().is_err());
+
+    drop(transaction_sender);
+    let stats = join_scheduler(scheduler_handle).await;
+    assert!(stats.large_transaction_limit_stopped >= 1, "{stats:?}");
+    assert!(stats.successfully_sent >= 2, "{stats:?}");
+    // No connection error, no generic stopped-write error, nothing dropped.
+    assert_eq!(
+        SendTransactionStatsNonAtomic {
+            successfully_sent: 0,
+            large_transaction_limit_stopped: 0,
+            transport_congestion_events: 0,
+            ..stats
+        },
+        SendTransactionStatsNonAtomic::default()
+    );
+
+    cancel.cancel();
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_large_transaction_limit_stop_is_resent_5000() {
+    run_large_transaction_limit_resend(5_000).await;
+}
+
+#[tokio::test]
+async fn test_large_transaction_limit_stop_is_resent_8192() {
+    run_large_transaction_limit_resend(8_192).await;
+}

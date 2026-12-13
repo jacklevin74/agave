@@ -40,19 +40,25 @@ pub(crate) fn new_config(
         "tpu_max_large_transactions_in_flight_per_connection",
         usize
     )?;
-    // X1: TPU and TPU-forward streams are sized for the largest transaction
-    // any feature set accepts (8192-byte v1 transactions once
-    // `enable_tx_v1_8k` is active); the streamer cannot see the feature set,
-    // so sigverify / banking enforce the active limit (4096 bytes for v1
-    // until `enable_tx_v1_8k`).
-    let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+    // X1: TPU and TPU-forward streams accept the largest transaction any
+    // feature set accepts (8192-byte v1 transactions once `enable_tx_v1_8k` is
+    // active); the streamer cannot see the feature set, so sigverify / banking
+    // enforce the active limit (4096 bytes for v1 until `enable_tx_v1_8k`).
+    //
+    // The per-stream receive window stays at upstream's 4096 bytes: an
+    // 8192-byte stream still completes (QUIC extends a stream's credit as the
+    // server reads it, at most one extra flow-control update), while the
+    // memory a peer can make the server buffer across its concurrent streams
+    // is not doubled before `enable_tx_v1_8k` is active.
+    let max_stream_data_bytes = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+    let stream_receive_window_size = agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE as u32;
 
     let tpu_quic_server_config = SwQosQuicStreamerConfig {
         quic_streamer_config: QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: tpu_max_connections_per_ipaddr_per_minute,
             num_threads: num_threads.tpu_transaction_receive_threads,
-            stream_receive_window_size: max_transaction_size,
-            max_stream_data_bytes: max_transaction_size,
+            stream_receive_window_size,
+            max_stream_data_bytes,
             max_large_transactions_in_flight_per_connection,
             ..Default::default()
         },
@@ -69,8 +75,8 @@ pub(crate) fn new_config(
         quic_streamer_config: QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: tpu_max_connections_per_ipaddr_per_minute,
             num_threads: num_threads.tpu_transaction_forward_receive_threads,
-            stream_receive_window_size: max_transaction_size,
-            max_stream_data_bytes: max_transaction_size,
+            stream_receive_window_size,
+            max_stream_data_bytes,
             max_large_transactions_in_flight_per_connection,
             ..Default::default()
         },
@@ -298,8 +304,19 @@ mod tests {
             &config.tpu_quic_server_config.quic_streamer_config,
             &config.tpu_fwd_quic_server_config.quic_streamer_config,
         ] {
+            // 8192-byte v1 transactions are accepted ...
             assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
-            assert_eq!(quic_streamer_config.stream_receive_window_size, 8192);
+            assert_eq!(
+                quic_streamer_config.max_stream_data_bytes as usize,
+                agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+            );
+            // ... but the per-stream window is not doubled (the audit's
+            // finding 8): it stays at upstream's 4096-byte v1 size.
+            assert_eq!(quic_streamer_config.stream_receive_window_size, 4096);
+            assert_eq!(
+                quic_streamer_config.stream_receive_window_size as usize,
+                agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE
+            );
         }
         assert_eq!(
             config

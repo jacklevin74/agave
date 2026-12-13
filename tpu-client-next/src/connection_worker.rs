@@ -9,10 +9,11 @@ use {
         quic_networking::send_data_over_stream,
         send_transaction_stats::record_error,
     },
-    quinn::{ConnectError, Connection, ConnectionError, Endpoint},
+    quinn::{ConnectError, Connection, ConnectionError, Endpoint, VarInt, WriteError},
     solana_clock::DEFAULT_MS_PER_SLOT,
     solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_measure::measure::Measure,
+    solana_streamer::nonblocking::quic::STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT,
     solana_tls_utils::socket_addr_to_quic_server_name,
     std::{
         net::SocketAddr,
@@ -34,6 +35,85 @@ pub(crate) const DEFAULT_MAX_CONNECTION_HANDSHAKE_TIMEOUT: Duration = Duration::
 /// a best-effort estimate, based on current network conditions.
 const RETRY_SLEEP_INTERVAL: Duration =
     Duration::from_millis(NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64 * DEFAULT_MS_PER_SLOT);
+
+/// How many times a transaction is resent after the server stopped its stream
+/// with [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`].
+const MAX_LARGE_TRANSACTION_LIMIT_RESENDS: usize = 5;
+
+/// Back-off before the first resend of a transaction stopped with
+/// [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`]; doubled for every further
+/// resend (10, 20, 40, 80, 160 ms). The server frees its large-transaction
+/// slots once sigverify hands the packets on, so a short wait is enough.
+const LARGE_TRANSACTION_LIMIT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Most resends a worker holds at once, waiting out their back-off or queued
+/// to be sent. Further stopped transactions are dropped and counted in
+/// `large_transaction_limit_dropped`, so a server that stops every large
+/// stream cannot make the worker's memory grow.
+const MAX_PENDING_LARGE_TRANSACTION_RESENDS: usize = 64;
+
+/// A transaction to send again on this worker's connection.
+struct Resend {
+    transaction: WireTransaction,
+    /// Number of resends already made for this transaction (1 for the first).
+    attempt: usize,
+}
+
+/// Whether a stream stop code is the server's large-transaction in-flight
+/// limit: back-pressure on a healthy connection, not a connection error.
+fn is_large_transaction_limit(code: VarInt) -> bool {
+    code == VarInt::from_u32(STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT)
+}
+
+/// Handles one [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`] stop of
+/// `transaction` after `attempt` resends: reserves a place in the bounded
+/// resend queue, then waits the back-off and queues the transaction for
+/// another send on the same connection. The transaction is dropped once
+/// [`MAX_LARGE_TRANSACTION_LIMIT_RESENDS`] resends were stopped too, or when
+/// [`MAX_PENDING_LARGE_TRANSACTION_RESENDS`] resends are already pending.
+fn schedule_large_transaction_resend(
+    transaction: WireTransaction,
+    attempt: usize,
+    resend_sender: &mpsc::Sender<Resend>,
+    stats: &SendTransactionStats,
+) {
+    stats
+        .large_transaction_limit_stopped
+        .fetch_add(1, Ordering::Relaxed);
+    if attempt >= MAX_LARGE_TRANSACTION_LIMIT_RESENDS {
+        stats
+            .large_transaction_limit_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        debug!("Large transaction stopped {attempt} times, dropping it");
+        return;
+    }
+    // The permit holds a place in the channel during the back-off, so
+    // sleeping and queued resends together stay within the bound.
+    let Ok(permit) = resend_sender.clone().try_reserve_owned() else {
+        stats
+            .large_transaction_limit_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        debug!("Resend queue full (or worker gone), dropping a stopped large transaction");
+        return;
+    };
+    let backoff = LARGE_TRANSACTION_LIMIT_BACKOFF.saturating_mul(1u32 << attempt.min(16));
+    tokio::spawn(async move {
+        sleep(backoff).await;
+        // Dropped with the transaction if the worker is gone.
+        permit.send(Resend {
+            transaction,
+            attempt: attempt.saturating_add(1),
+        });
+    });
+}
+
+/// Resends that have reserved a place in the resend queue and not been taken
+/// by the worker yet: waiting out their back-off, or queued.
+fn pending_resends(resend_sender: &mpsc::Sender<Resend>) -> usize {
+    resend_sender
+        .max_capacity()
+        .saturating_sub(resend_sender.capacity())
+}
 
 /// [`ConnectionState`] represents the current state of a quic connection.
 ///
@@ -82,6 +162,24 @@ pub(crate) struct ConnectionWorker {
     send_transaction_stats: Arc<SendTransactionStats>,
     handshake_timeout: Duration,
     cancel: CancellationToken,
+    /// Transactions the server stopped with
+    /// [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`], queued for another send
+    /// once their back-off has passed.
+    resend_sender: mpsc::Sender<Resend>,
+    resend_receiver: mpsc::Receiver<Resend>,
+}
+
+impl Drop for ConnectionWorker {
+    /// Resends still pending when the worker goes away are lost with it;
+    /// count them as dropped.
+    fn drop(&mut self) {
+        let pending = pending_resends(&self.resend_sender);
+        if pending > 0 {
+            self.send_transaction_stats
+                .large_transaction_limit_dropped
+                .fetch_add(pending as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ConnectionWorker {
@@ -102,6 +200,7 @@ impl ConnectionWorker {
         handshake_timeout: Duration,
     ) -> (Self, CancellationToken) {
         let cancel = CancellationToken::new();
+        let (resend_sender, resend_receiver) = mpsc::channel(MAX_PENDING_LARGE_TRANSACTION_RESENDS);
         let this = Self {
             endpoint,
             peer,
@@ -112,6 +211,8 @@ impl ConnectionWorker {
             send_transaction_stats,
             handshake_timeout,
             cancel: cancel.clone(),
+            resend_sender,
+            resend_receiver,
         };
 
         (this, cancel)
@@ -142,7 +243,7 @@ impl ConnectionWorker {
                                 match transaction {
                                     Some(transaction) => {
                                         self
-                                            .send_transaction(connection.clone(), transaction)
+                                            .send_transaction(connection.clone(), transaction, 0)
                                             .await;
                                     }
                                     None => {
@@ -154,6 +255,18 @@ impl ConnectionWorker {
                                         continue;
                                     }
                                 }
+                            }
+
+                            // Resend transactions the server stopped with the
+                            // large-transaction limit (back-pressure).
+                            Some(resend) = self.resend_receiver.recv() => {
+                                self
+                                    .send_transaction(
+                                        connection.clone(),
+                                        resend.transaction,
+                                        resend.attempt,
+                                    )
+                                    .await;
                             }
 
                             // Monitor connection health proactively
@@ -252,13 +365,49 @@ impl ConnectionWorker {
 
     /// Sends a transaction using the provided `connection`.
     ///
-    /// In case of error, it doesn't retry to send the same transaction again
-    /// but transitions to retry state.
-    async fn send_transaction(&mut self, connection: Connection, transaction: WireTransaction) {
+    /// `attempt` is the number of times this transaction was already resent
+    /// after a [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`] stop.
+    ///
+    /// A stream the server stops with
+    /// [`STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`] is back-pressure: the
+    /// connection is kept and the transaction is resent after a back-off (see
+    /// [`schedule_large_transaction_resend`]).
+    ///
+    /// The client only learns of the stop while the write is still in
+    /// progress, i.e. for a transaction larger than the server's stream
+    /// receive window (4,096 bytes on validators). A transaction that fits in
+    /// the window is written, finished and acknowledged by the transport
+    /// before the server reads far enough to stop it; QUIC then drops the
+    /// stream's send state and the later STOP_SENDING is not reported.
+    ///
+    /// In case of any other error, it doesn't retry to send the same
+    /// transaction again but transitions to retry state.
+    async fn send_transaction(
+        &mut self,
+        connection: Connection,
+        transaction: WireTransaction,
+        attempt: usize,
+    ) {
         let mut measure_send = Measure::start("send transaction");
-        let result = send_data_over_stream(&connection, transaction).await;
+        // `WireTransaction` is `Bytes`: the clone kept for a resend is cheap.
+        let result = send_data_over_stream(&connection, transaction.clone()).await;
 
         if let Err(error) = result {
+            if let QuicError::StreamWrite(WriteError::Stopped(code)) = &error
+                && is_large_transaction_limit(*code)
+            {
+                debug!(
+                    "{} is at its large-transaction limit, resending later",
+                    self.peer
+                );
+                schedule_large_transaction_resend(
+                    transaction,
+                    attempt,
+                    &self.resend_sender,
+                    &self.send_transaction_stats,
+                );
+                return;
+            }
             trace!(
                 "Failed to send transaction to {} over stream with error: {error}",
                 self.peer
@@ -371,5 +520,84 @@ impl ConnectionWorker {
         // need to call config.enable_0rtt() on the client side and where
         // session tickets are stored.
         self.create_connection(num_reconnects).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, bytes::Bytes};
+
+    #[tokio::test]
+    async fn test_large_transaction_resend_queue_is_bounded() {
+        let stats = SendTransactionStats::default();
+        let (sender, mut receiver) = mpsc::channel(2);
+        let transaction: WireTransaction = Bytes::from(vec![7u8; 5_000]);
+
+        // Two resends fit; the third finds the queue full and is dropped.
+        for _ in 0..3 {
+            schedule_large_transaction_resend(transaction.clone(), 0, &sender, &stats);
+        }
+        assert_eq!(pending_resends(&sender), 2);
+        assert_eq!(
+            stats
+                .large_transaction_limit_stopped
+                .load(Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            stats
+                .large_transaction_limit_dropped
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        for _ in 0..2 {
+            let resend = timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resend.attempt, 1);
+            assert_eq!(resend.transaction, transaction);
+        }
+        assert!(receiver.try_recv().is_err());
+
+        // Places free up once the queued resends are taken.
+        assert_eq!(pending_resends(&sender), 0);
+        schedule_large_transaction_resend(transaction.clone(), 1, &sender, &stats);
+        // Reserved during the back-off: pending, and lost if the worker ends.
+        assert_eq!(pending_resends(&sender), 1);
+        let resend = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resend.attempt, 2);
+        assert_eq!(pending_resends(&sender), 0);
+        assert_eq!(
+            stats
+                .large_transaction_limit_dropped
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // After the last allowed resend the transaction is dropped.
+        schedule_large_transaction_resend(
+            transaction,
+            MAX_LARGE_TRANSACTION_LIMIT_RESENDS,
+            &sender,
+            &stats,
+        );
+        assert_eq!(
+            stats
+                .large_transaction_limit_stopped
+                .load(Ordering::Relaxed),
+            5
+        );
+        assert_eq!(
+            stats
+                .large_transaction_limit_dropped
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert!(receiver.try_recv().is_err());
     }
 }

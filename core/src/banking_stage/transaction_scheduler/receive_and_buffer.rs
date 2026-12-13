@@ -7,8 +7,7 @@ use {
     },
     crate::{
         banking_stage::{
-            consumer::Consumer, decision_maker::BufferedPacketsDecision, packet_bytes,
-            scheduler_messages::MaxAge,
+            consumer::Consumer, decision_maker::BufferedPacketsDecision, scheduler_messages::MaxAge,
         },
         transaction_priority::calculate_priority_and_cost,
     },
@@ -33,6 +32,7 @@ use {
     },
     solana_sdk_ids::{ed25519_program, secp256k1_program, secp256r1_program},
     solana_secp256k1_program as secp256k1, solana_secp256r1_program as secp256r1,
+    solana_streamer::nonblocking::quic::detach_large_packet_bytes,
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
     solana_transaction::sanitized::MessageHash,
@@ -523,15 +523,19 @@ impl TransactionViewReceiveAndBuffer {
         stats: &mut ReceivingStats,
     ) -> Result<(), DisconnectedError> {
         for packet in batch.iter() {
-            let Some(work) = packet_bytes(packet) else {
+            if packet.meta().discard() {
                 continue;
-            };
+            }
 
             stats.num_received += 1;
             if !should_check {
+                // Checked before the payload is detached, which copies large
+                // payloads: nothing is copied just to be dropped.
                 stats.num_dropped_without_parsing += 1;
                 continue;
             }
+            // `packet_bytes` without its discard check, done above.
+            let work = detach_large_packet_bytes(packet.buffer());
 
             match self.check_work_sender.try_send(work) {
                 Ok(()) => {}
@@ -723,6 +727,120 @@ mod tests {
         assert_eq!(state.transaction().get_durable_nonce(true), None);
         assert_eq!(validated_nonce_address, None);
         assert_eq!(state.nonce_address(), None);
+    }
+
+    /// Packet bytes whose owner records when it is dropped, standing in for
+    /// the streamer's large-transaction guard, which lives exactly as long as
+    /// the received buffer.
+    struct TrackedBytes {
+        bytes: Vec<u8>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for TrackedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for TrackedBytes {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn tracked_packet(data: Vec<u8>) -> (BytesPacket, Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut meta = Meta::default();
+        meta.size = data.len();
+        let bytes = Bytes::from_owner(TrackedBytes {
+            bytes: data,
+            dropped: Arc::clone(&dropped),
+        });
+        (BytesPacket::new(bytes, meta), dropped)
+    }
+
+    /// When the node is not checking (e.g. forwarding only), packets are
+    /// counted and dropped without being copied or queued; discarded packets
+    /// are not counted as received.
+    #[test]
+    fn packets_dropped_without_check_are_not_queued() {
+        let payer = Keypair::new();
+        let (large, large_dropped) = tracked_packet(v1_transaction_bytes_of_size(&payer, 4096));
+        let (small, small_dropped) = tracked_packet(
+            wincode::serialize(&transfer(&payer, &Pubkey::new_unique(), 1, Hash::default()))
+                .unwrap(),
+        );
+        let (mut discarded, _) = tracked_packet(v1_transaction_bytes_of_size(&payer, 2048));
+        discarded.meta_mut().set_discard(true);
+        let batch: BankingPacketBatch = Arc::new(PacketBatch::from(vec![large, small, discarded]));
+
+        let (_packet_sender, packet_receiver) = crossbeam_channel::unbounded();
+        let (work_sender, work_receiver) = bounded(16);
+        let (_result_sender, result_receiver) = bounded(16);
+        let receive_and_buffer =
+            TransactionViewReceiveAndBuffer::new(packet_receiver, work_sender, result_receiver);
+        let mut stats = ReceivingStats::default();
+        receive_and_buffer
+            .process_packet_batch(batch, false, &mut stats)
+            .unwrap();
+        assert_eq!(stats.num_received, 2);
+        assert_eq!(stats.num_dropped_without_parsing, 2);
+        assert_eq!(work_receiver.try_iter().count(), 0);
+        // Nothing kept a reference past the batch.
+        assert!(large_dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert!(small_dropped.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// The inverse of `prechecked_transaction_owns_packet_bytes` for packets
+    /// over `PACKET_DATA_SIZE`: at the sigverify -> banking handoff a large
+    /// payload is copied, so the received buffer (and with it the QUIC
+    /// large-transaction slot) is released once the sigverified batch is
+    /// dropped, while the queued work keeps its own copy. Small payloads stay
+    /// zero-copy.
+    #[test]
+    fn large_packet_bytes_are_detached_at_banking_handoff() {
+        let payer = Keypair::new();
+        let small_data =
+            wincode::serialize(&transfer(&payer, &Pubkey::new_unique(), 1, Hash::default()))
+                .unwrap();
+        assert!(small_data.len() <= PACKET_DATA_SIZE);
+        let large_data = v1_transaction_bytes_of_size(&payer, 4096);
+        let boundary_data = v1_transaction_bytes_of_size(&payer, PACKET_DATA_SIZE + 1);
+
+        let (small, small_dropped) = tracked_packet(small_data.clone());
+        let small_ptr = small.buffer().as_ptr();
+        let (large, large_dropped) = tracked_packet(large_data.clone());
+        let large_ptr = large.buffer().as_ptr();
+        let (boundary, boundary_dropped) = tracked_packet(boundary_data.clone());
+        let batch: BankingPacketBatch = Arc::new(PacketBatch::from(vec![small, large, boundary]));
+
+        let (_packet_sender, packet_receiver) = crossbeam_channel::unbounded();
+        let (work_sender, work_receiver) = bounded(16);
+        let (_result_sender, result_receiver) = bounded(16);
+        let receive_and_buffer =
+            TransactionViewReceiveAndBuffer::new(packet_receiver, work_sender, result_receiver);
+        let mut stats = ReceivingStats::default();
+        receive_and_buffer
+            .process_packet_batch(batch, true, &mut stats)
+            .unwrap();
+        assert_eq!(stats.num_received, 3);
+
+        let work: Vec<Bytes> = work_receiver.try_iter().collect();
+        assert_eq!(work.len(), 3);
+        // Large payloads: copied; the received buffers are already gone.
+        assert!(large_dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert!(boundary_dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert_ne!(work[1].as_ptr(), large_ptr);
+        assert_eq!(work[1].as_ref(), large_data.as_slice());
+        assert_eq!(work[2].as_ref(), boundary_data.as_slice());
+        // Small payload: zero-copy, still shared with the received buffer.
+        assert!(!small_dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(work[0].as_ptr(), small_ptr);
+        assert_eq!(work[0].as_ref(), small_data.as_slice());
+        drop(work);
+        assert!(small_dropped.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

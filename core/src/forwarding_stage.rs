@@ -24,7 +24,10 @@ use {
     solana_runtime_transaction::{
         runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
     },
-    solana_streamer::sendmmsg::{SendPktsError, batch_send},
+    solana_streamer::{
+        nonblocking::quic::detach_large_packet_bytes,
+        sendmmsg::{SendPktsError, batch_send},
+    },
     solana_tls_utils::NotifyKeyUpdate,
     solana_tpu_client_next::{
         ConnectionWorkersScheduler, WireTransaction,
@@ -347,7 +350,15 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
                     usize::from(!dropped_packet.meta().is_simple_vote_tx());
             }
 
-            self.packet_container.insert(packet.clone(), priority);
+            // Sigverify -> forwarding handoff: a payload larger than
+            // PACKET_DATA_SIZE is copied, so the buffered packet does not
+            // keep its QUIC connection's large-transaction in-flight slot
+            // while it waits to be forwarded.
+            let packet = packet::BytesPacket::new(
+                detach_large_packet_bytes(packet.buffer()),
+                packet.meta().clone(),
+            );
+            self.packet_container.insert(packet, priority);
         }
     }
 
@@ -923,5 +934,99 @@ mod tests {
             non_vote_wired_txs[0],
             non_vote_packets.first().unwrap().data(..).unwrap()
         );
+    }
+
+    /// Packet bytes whose owner records when it is dropped, standing in for
+    /// the streamer's large-transaction guard.
+    struct TrackedBytes {
+        bytes: Vec<u8>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for TrackedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for TrackedBytes {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// A signed v1 transaction of more than `PACKET_DATA_SIZE` bytes.
+    fn large_v1_transaction(payer: &Keypair) -> Vec<u8> {
+        use solana_signer::Signer;
+
+        let ix = solana_message::Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[9u8; 3_000],
+            vec![],
+        );
+        let message = solana_message::v1::Message::try_compile_with_config(
+            &payer.pubkey(),
+            &[ix],
+            Hash::default(),
+            solana_message::v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let tx = solana_transaction::versioned::VersionedTransaction::try_new(
+            solana_message::VersionedMessage::V1(message),
+            &[payer],
+        )
+        .unwrap();
+        let data = wincode::serialize(&tx).unwrap();
+        assert!(data.len() > solana_packet::PACKET_DATA_SIZE);
+        data
+    }
+
+    /// Sigverify -> forwarding handoff: a buffered packet larger than
+    /// `PACKET_DATA_SIZE` is a copy, so the received buffer (and with it the
+    /// QUIC large-transaction slot) is released when the sigverified batch is
+    /// dropped, not when the packet is forwarded.
+    #[test]
+    fn test_large_packet_bytes_are_detached_when_buffered() {
+        use solana_perf::packet::bytes::Bytes;
+
+        let (_packet_batch_sender, packet_batch_receiver) = bounded(1);
+        let (_bank, bank_forks) =
+            Bank::new_with_bank_forks_for_tests(&create_genesis_config(1).genesis_config);
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
+        let non_vote_mock_client = MockClient::new();
+        let mut forwarding_stage = ForwardingStage::new(
+            packet_batch_receiver,
+            MockClient::new(),
+            Box::new([non_vote_mock_client.clone()]),
+            sharable_banks,
+            None,
+        );
+
+        let data = large_v1_transaction(&Keypair::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut meta = meta_with_flags(PacketFlags::FROM_STAKED_NODE);
+        meta.size = data.len();
+        let packet = BytesPacket::new(
+            Bytes::from_owner(TrackedBytes {
+                bytes: data.clone(),
+                dropped: Arc::clone(&dropped),
+            }),
+            meta,
+        );
+        let received_ptr = packet.buffer().as_ptr();
+        let batch = BankingPacketBatch::new(PacketBatch::from(vec![packet]));
+
+        let bank = forwarding_stage.sharable_banks.root();
+        forwarding_stage.buffer_packet_batches(batch, false, &bank);
+        assert!(!forwarding_stage.packet_container.is_empty());
+        // The batch is gone, and so is the received buffer it pointed to.
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+
+        forwarding_stage.forward_buffered_packets();
+        assert_eq!(forwarding_stage.metrics.non_votes_forwarded, 1);
+        let forwarded = non_vote_mock_client.get_packets();
+        assert_eq!(forwarded, vec![data]);
+        assert_ne!(forwarded[0].as_ptr(), received_ptr);
     }
 }

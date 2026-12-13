@@ -689,6 +689,7 @@ impl PartialEq for Bank {
             is_delta,
             accounts_lt_hash,
             is_alpenglow,
+            alpenglow_genesis_reached,
             // TODO: Confirm if all these fields are intentionally ignored!
             rewards: _,
             cluster_type: _,
@@ -757,6 +758,7 @@ impl PartialEq for Bank {
             && *accounts_lt_hash.lock().unwrap() == *other.accounts_lt_hash.lock().unwrap()
             && *block_id.read().unwrap() == *other.block_id.read().unwrap()
             && is_alpenglow.load(Relaxed) == other.is_alpenglow()
+            && *alpenglow_genesis_reached == other.alpenglow_genesis_reached
     }
 }
 
@@ -1037,6 +1039,15 @@ pub struct Bank {
     /// Cached Alpenglow migration state, derived from the genesis certificate account.
     is_alpenglow: AtomicBool,
 
+    /// Whether the Alpenglow genesis certificate was already reached when this
+    /// bank was created: the certificate account is in the bank's starting
+    /// state (its parent's frozen state) and was not written by this bank.
+    /// Fixed for the life of the bank, so the vote fee exemption
+    /// ([`FeeFeatures::alpenglow_genesis_reached`]) cannot change while the
+    /// bank executes, even in the first Alpenglow block, which writes the
+    /// certificate. See [`Self::compute_alpenglow_genesis_reached`].
+    alpenglow_genesis_reached: bool,
+
     /// Coordinates transaction execution with retirement of an unfrozen Bank. Padding keeps the
     /// frequently mutated lock state from sharing a cache line with unrelated Bank fields.
     transaction_execution_gate: CachePadded<TransactionExecutionGate>,
@@ -1299,6 +1310,7 @@ impl Bank {
             epoch_rewards_calculation_cache: Arc::new(Mutex::new(HashMap::default())),
             block_component_processor: RwLock::new(BlockComponentProcessor::default()),
             is_alpenglow: AtomicBool::new(false),
+            alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
         };
 
@@ -1380,6 +1392,7 @@ impl Bank {
         if bank.get_alpenglow_genesis_certificate().is_some() {
             bank.set_is_alpenglow();
         }
+        bank.alpenglow_genesis_reached = bank.compute_alpenglow_genesis_reached();
         bank
     }
 
@@ -1566,6 +1579,7 @@ impl Bank {
             epoch_rewards_calculation_cache: parent.epoch_rewards_calculation_cache.clone(),
             block_component_processor: RwLock::new(BlockComponentProcessor::default()),
             is_alpenglow: AtomicBool::new(parent.is_alpenglow()),
+            alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
         };
 
@@ -1629,6 +1643,9 @@ impl Bank {
             .unwrap()
             .stats
             .reset();
+
+        // `parent` was frozen above, so this reads its final state.
+        new.alpenglow_genesis_reached = new.compute_alpenglow_genesis_reached();
 
         new
     }
@@ -2325,12 +2342,14 @@ impl Bank {
             expected_bank_hash: RwLock::new(None),
             block_component_processor: RwLock::new(BlockComponentProcessor::default()),
             is_alpenglow: AtomicBool::new(false),
+            alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
         };
 
         if bank.get_alpenglow_genesis_certificate().is_some() {
             bank.set_is_alpenglow();
         }
+        bank.alpenglow_genesis_reached = bank.compute_alpenglow_genesis_reached();
 
         // Sanity assertions between bank snapshot and genesis config
         // Consider removing from serializable bank state
@@ -3588,7 +3607,30 @@ impl Bank {
     /// X1: the fee crate needs the X1 fee gates (vote fee exemption validation, minimum base
     /// fee, ...), so this is `FeeFeatures::from(&FeatureSet)` again (upstream 4.5 emptied it).
     pub fn fee_features(&self) -> FeeFeatures {
-        FeeFeatures::from(self.feature_set.as_ref())
+        FeeFeatures {
+            alpenglow_genesis_reached: self.alpenglow_genesis_reached,
+            ..FeeFeatures::from(self.feature_set.as_ref())
+        }
+    }
+
+    /// See [`Self::alpenglow_genesis_reached`] (the field).
+    pub fn alpenglow_genesis_reached(&self) -> bool {
+        self.alpenglow_genesis_reached
+    }
+
+    /// Computes [`Self::alpenglow_genesis_reached`] from the bank's state
+    /// before it executes anything (right after creation, or for a frozen
+    /// bank restored from a snapshot). The first Alpenglow block is the only
+    /// bank that writes the certificate, and it is the direct child of the
+    /// certified genesis block (`process_unvalidated_genesis_cert_block_marker`
+    /// requires `parent_slot == cert.block.slot`, and refuses `parent_slot ==
+    /// 0`), so a certificate whose block is this bank's parent was written by
+    /// this bank: not reached yet. A certificate for slot 0 is the placeholder
+    /// of a cluster that starts in Alpenglow at genesis: always reached. A
+    /// live bank and the same bank restored from a snapshot therefore agree.
+    fn compute_alpenglow_genesis_reached(&self) -> bool {
+        self.get_alpenglow_genesis_certificate()
+            .is_some_and(|cert| cert.block.slot == 0 || cert.block.slot != self.parent_slot())
     }
 
     pub fn get_lamports_per_signature_for_blockhash(&self, hash: &Hash) -> Option<u64> {
@@ -7121,6 +7163,8 @@ impl Bank {
             bank.hashes_per_tick(),
             bank.partitioned_rewards_stake_account_stores_per_block,
         ));
+        // As in the production constructors: fixed from the bank's starting state.
+        bank.alpenglow_genesis_reached = bank.compute_alpenglow_genesis_reached();
 
         bank
     }
