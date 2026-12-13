@@ -8704,6 +8704,8 @@ dependencies = [
  "tempfile",
  "test-case",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-program",
 ]
 
 [[package]]

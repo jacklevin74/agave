@@ -360,6 +360,45 @@ impl AnchorRecord {
             ..self
         }
     }
+
+    /// The record a cluster's genesis writes for an identity key (phase 2,
+    /// review S1): active, sequence 1, anchored at slot 0, committing to
+    /// `public_key` (level 44 or 87, of the right size) for `node_identity`
+    /// and `vote_account`. `None` for another level or a key of the wrong
+    /// size. Only genesis may write a record without the vote program: there
+    /// is no prior state an attacker could have raced.
+    pub fn genesis(
+        level: u8,
+        public_key: &[u8],
+        node_identity: &Pubkey,
+        vote_account: &Pubkey,
+    ) -> Option<Self> {
+        let size = match level {
+            44 => crate::ML_DSA_44_PUBLIC_KEY_SIZE,
+            87 => crate::ML_DSA_87_PUBLIC_KEY_SIZE,
+            _ => return None,
+        };
+        (public_key.len() == size).then(|| Self {
+            level,
+            retired: false,
+            sequence: 1,
+            anchored_slot: 0,
+            node_identity: *node_identity,
+            commitment: commitment(level, public_key, node_identity, vote_account),
+        })
+    }
+
+    /// Write this record into a V4 vote account's data (the 3,762-byte
+    /// account [`AnchorRecord::from_vote_account_data`] reads). `None`, and
+    /// nothing written, if `data` is not such an account.
+    pub fn write_to_vote_account_data(&self, data: &mut [u8]) -> Option<()> {
+        if data.len() != VOTE_ACCOUNT_SIZE || data.get(0..4)? != VOTE_STATE_V4_TAG.to_le_bytes() {
+            return None;
+        }
+        data.get_mut(RECORD_OFFSET..)?
+            .copy_from_slice(&self.encode());
+        Some(())
+    }
 }
 
 /// The node identity of a V4 vote account (its first field), if `data` is one.
@@ -954,5 +993,33 @@ mod tests {
         );
         assert_eq!(record.bump().sequence, 4);
         assert_eq!(record.bump().anchored_slot, 9);
+    }
+
+    /// Phase 2 S1: the genesis record is written where, and as, the reader
+    /// expects it.
+    #[test]
+    fn genesis_record_round_trips_through_a_vote_account() {
+        let identity = Pubkey::new_from_array([1; 32]);
+        let vote = Pubkey::new_from_array([2; 32]);
+        let key = [7u8; crate::ML_DSA_87_PUBLIC_KEY_SIZE];
+        let mut data = vec![0u8; VOTE_ACCOUNT_SIZE];
+        data[0..4].copy_from_slice(&VOTE_STATE_V4_TAG.to_le_bytes());
+        data[4..36].copy_from_slice(identity.as_ref());
+        let record = AnchorRecord::genesis(87, &key, &identity, &vote).unwrap();
+        assert_eq!(record.sequence, 1);
+        assert_eq!(record.anchored_slot, 0);
+        assert_eq!(record.commitment, commitment(87, &key, &identity, &vote));
+        record.write_to_vote_account_data(&mut data).unwrap();
+        assert_eq!(AnchorRecord::for_identity(&data, &identity), Some(record));
+        assert_eq!(AnchorRecord::for_identity(&data, &vote), None);
+        // Wrong level or key size; not a V4 vote account.
+        assert!(AnchorRecord::genesis(65, &key, &identity, &vote).is_none());
+        assert!(AnchorRecord::genesis(44, &key, &identity, &vote).is_none());
+        let mut short = vec![0u8; VOTE_ACCOUNT_SIZE - 1];
+        assert!(record.write_to_vote_account_data(&mut short).is_none());
+        let mut v3 = vec![0u8; VOTE_ACCOUNT_SIZE];
+        v3[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(record.write_to_vote_account_data(&mut v3).is_none());
+        assert!(v3[RECORD_OFFSET..].iter().all(|b| *b == 0));
     }
 }

@@ -3753,6 +3753,59 @@ pub mod tests {
             );
         }
 
+        /// Phase 2 (review S1): a key anchored in genesis with the genesis
+        /// writer (`genesis_utils::anchor_genesis_vote_account`) makes its
+        /// leader anchored from slot 1 on, so a cluster can start with
+        /// `require_mldsa_identity_anchor` active (`activate_x1_pq_features`);
+        /// a leader without one is refused as unanchored.
+        #[test]
+        fn test_x1_genesis_anchor_writer_anchors_slot_one() {
+            use crate::shred::mldsa_slot_root::{SlotSignatureError, check_leader_anchored};
+            let leader = Keypair::new();
+            let keypairs = [ValidatorVoteKeypairs::new(
+                leader.insecure_clone(),
+                Keypair::new(),
+                Keypair::new(),
+            )];
+            let vote = keypairs[0].vote_keypair.pubkey();
+            let GenesisConfigInfo {
+                mut genesis_config, ..
+            } = create_genesis_config_with_vote_accounts(
+                1_000_000 * LAMPORTS_PER_SOL,
+                &keypairs,
+                vec![1_000 * LAMPORTS_PER_SOL],
+            );
+            let a = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[7; 32]).unwrap();
+            solana_runtime::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis_config,
+                &vote,
+                a.level().as_u8(),
+                a.public_key(),
+            )
+            .unwrap();
+            solana_runtime::genesis_utils::activate_x1_pq_features(&mut genesis_config);
+            let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+            let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+            assert!(
+                bank1
+                    .feature_set
+                    .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
+            );
+            let anchors = leader_identity_anchors(&bank1, &leader.pubkey());
+            assert_eq!(
+                anchors,
+                vec![(vote, 87, anchor_commitment(&a, &leader.pubkey(), &vote))]
+            );
+            assert_eq!(check_leader_anchored(true, &anchors), Ok(()));
+            assert_eq!(
+                check_leader_anchored(
+                    true,
+                    &leader_identity_anchors(&bank1, &Pubkey::new_unique())
+                ),
+                Err(SlotSignatureError::Unanchored)
+            );
+        }
+
         /// Delay boundary. A set executed in block c: c itself (D - 1 = 0
         /// blocks after) is judged by the state before it, c's child (D = 1)
         /// and grandchild (D + 1) by the new anchor. Slot gaps (skipped

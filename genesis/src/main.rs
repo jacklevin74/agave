@@ -619,6 +619,29 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 ),
         )
         .arg(
+            Arg::with_name("mldsa_identity_anchor")
+                .long("mldsa-identity-anchor")
+                .takes_value(true)
+                .value_name("VOTE_PUBKEY:PUBLIC_KEY_FILE")
+                .multiple(true)
+                .number_of_values(1)
+                .help(
+                    "X1: anchor the ML-DSA identity key of PUBLIC_KEY_FILE (an identity \
+                     public-key file: mldsa-cli pubkey --key KEY --out FILE) in the genesis vote \
+                     account VOTE_PUBKEY, for its node identity",
+                ),
+        )
+        .arg(
+            Arg::with_name("activate_x1_pq_features")
+                .long("activate-x1-pq-features")
+                .takes_value(false)
+                .help(
+                    "X1: activate the opt-in post-quantum gates (X1_OPT_IN_FEATURES, incl. \
+                     require_mldsa_identity_anchor) at genesis. Every genesis vote account must \
+                     then hold an ML-DSA identity anchor (--mldsa-identity-anchor)",
+                ),
+        )
+        .arg(
             Arg::with_name("max_genesis_archive_unpacked_size")
                 .long("max-genesis-archive-unpacked-size")
                 .value_name("NUMBER")
@@ -864,6 +887,24 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         for file in files {
             load_validator_accounts(file, commission, &rent, &mut genesis_config)?;
         }
+    }
+
+    if let Some(anchors) = matches.values_of("mldsa_identity_anchor") {
+        for arg in anchors {
+            let (vote, path) = solana_genesis::mldsa_anchors::parse_mldsa_identity_anchor(arg)
+                .map_err(io::Error::other)?;
+            solana_genesis::mldsa_anchors::anchor_from_public_key_file(
+                &mut genesis_config,
+                &vote,
+                &path,
+            )
+            .map_err(io::Error::other)?;
+        }
+    }
+    if matches.is_present("activate_x1_pq_features") {
+        solana_genesis::mldsa_anchors::check_genesis_vote_accounts_anchored(&genesis_config)
+            .map_err(io::Error::other)?;
+        solana_runtime::genesis_utils::activate_x1_pq_features(&mut genesis_config);
     }
 
     let max_genesis_archive_unpacked_size =

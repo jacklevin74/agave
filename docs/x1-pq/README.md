@@ -84,10 +84,9 @@ epoch boundary, after checking its precondition.
      new id.
 7. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
 
-New X1 clusters can start with steps 1–4 at genesis. **`require_mldsa_identity_anchor` cannot be activated at genesis
-yet**: no genesis helper writes anchor records into genesis vote accounts, so every slot would be dead (doc 04 §3,
-review S1). Start without it and activate it at an epoch boundary once the leaders have anchored.
-`activate_x1_pq_features` activates all three opt-in gates and is meant for tests until that helper exists.
+New X1 clusters can start with the gates at genesis:
+* `solana-genesis --mldsa-identity-anchor VOTE_PUBKEY:PUBLIC_KEY_FILE` (one per genesis vote account);
+* `--activate-x1-pq-features`, which refuses an unanchored genesis vote account (doc 04 §3).
 
 ## Tests
 

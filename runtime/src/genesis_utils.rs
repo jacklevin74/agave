@@ -436,6 +436,41 @@ pub fn activate_x1_pq_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey
         .collect()
 }
 
+/// X1 (phase 2, review S1): anchor an ML-DSA identity key in a genesis vote
+/// account. Writes the active record [`AnchorRecord::genesis`] (sequence 1,
+/// anchored slot 0) for the account's node identity, so that a cluster can
+/// start with `require_mldsa_identity_anchor` active: from slot 1 on, replay
+/// finds the leader anchored in the parent bank. Fails if `vote_pubkey` is
+/// not a V4 vote account in `genesis_config`, or the level / key size is
+/// wrong. Returns the record written.
+///
+/// [`AnchorRecord::genesis`]: x1_mldsa_program::identity_anchor::AnchorRecord::genesis
+pub fn anchor_genesis_vote_account(
+    genesis_config: &mut GenesisConfig,
+    vote_pubkey: &Pubkey,
+    level: u8,
+    public_key: &[u8],
+) -> Result<x1_mldsa_program::identity_anchor::AnchorRecord, String> {
+    use x1_mldsa_program::identity_anchor::{AnchorRecord, vote_account_node_identity};
+    let account = genesis_config
+        .accounts
+        .get_mut(vote_pubkey)
+        .ok_or_else(|| format!("{vote_pubkey} is not a genesis account"))?;
+    if account.owner != solana_sdk_ids::vote::id() {
+        return Err(format!("{vote_pubkey} is not a vote account"));
+    }
+    let node_identity = vote_account_node_identity(&account.data)
+        .ok_or_else(|| format!("{vote_pubkey} is not a V4 vote account"))?;
+    let record =
+        AnchorRecord::genesis(level, public_key, &node_identity, vote_pubkey).ok_or_else(|| {
+            "ML-DSA identity keys are level 44 or 87 with a key of that level's size".to_string()
+        })?;
+    record
+        .write_to_vote_account_data(&mut account.data)
+        .ok_or_else(|| format!("{vote_pubkey} is not a V4 vote account"))?;
+    Ok(record)
+}
+
 pub fn deactivate_features(
     genesis_config: &mut GenesisConfig,
     features_to_deactivate: &Vec<Pubkey>,
@@ -845,6 +880,40 @@ mod tests {
     /// X1 (correction B of `docs/x1-pq`): dev genesis and
     /// `FeatureSet::all_enabled` leave the opt-in post-quantum gates off;
     /// `activate_x1_pq_features` turns on exactly those.
+    #[test]
+    fn test_anchor_genesis_vote_account() {
+        use {
+            crate::bank::Bank,
+            solana_account::ReadableAccount,
+            x1_mldsa_program::identity_anchor::{AnchorRecord, commitment},
+        };
+        let leader = Pubkey::new_unique();
+        let GenesisConfigInfo {
+            mut genesis_config,
+            voting_keypair,
+            ..
+        } = create_genesis_config_with_leader(1_000_000_000_000, &leader, 1_000_000_000);
+        let vote = voting_keypair.pubkey();
+        let key = vec![5u8; 2592];
+        let record = anchor_genesis_vote_account(&mut genesis_config, &vote, 87, &key).unwrap();
+        assert_eq!(record.node_identity, leader);
+        assert_eq!(record.commitment, commitment(87, &key, &leader, &vote));
+        // Not a vote account / bad level / wrong key size.
+        assert!(anchor_genesis_vote_account(&mut genesis_config, &leader, 87, &key).is_err());
+        assert!(anchor_genesis_vote_account(&mut genesis_config, &vote, 65, &key).is_err());
+        assert!(anchor_genesis_vote_account(&mut genesis_config, &vote, 44, &key).is_err());
+        // The bank built from this genesis holds the anchor where replay
+        // looks for it: the leader's vote account in the stakes cache.
+        let bank = Bank::new_for_tests(&genesis_config);
+        let vote_accounts = bank.vote_accounts();
+        let (_, account) = vote_accounts.get(&vote).unwrap();
+        assert_eq!(account.node_pubkey(), &leader);
+        assert_eq!(
+            AnchorRecord::for_identity(account.account().data(), &leader),
+            Some(record)
+        );
+    }
+
     #[test]
     fn test_x1_opt_in_features_need_explicit_activation() {
         use agave_feature_set::{

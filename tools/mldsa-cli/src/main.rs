@@ -167,6 +167,11 @@ enum Cmd {
         /// Print base64 instead of hex.
         #[arg(long)]
         base64: bool,
+        /// Also write an identity public-key file (no secret; kind
+        /// `x1-mldsa-public-key`), e.g. for `solana-genesis
+        /// --mldsa-identity-anchor`. Level 44 or 87 keys only.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Native ML-DSA account address (v2, off-curve): first bump in 255..0 with
     /// sha256("x1-mldsa-account-v2" || p || pubkey || bump) not an Ed25519 point,
@@ -741,8 +746,20 @@ fn run(cli: Cli) -> Result<()> {
             x1_mldsa_cli::key::write_secret_file(&out, json.as_bytes(), force)?;
             println!("{}", kp.pubkey());
         }
-        Cmd::Pubkey { key, base64 } => {
-            let pk = MlDsaKeypair::read(&key)?.public_key();
+        Cmd::Pubkey { key, base64, out } => {
+            let kp = MlDsaKeypair::read(&key)?;
+            let pk = kp.public_key();
+            if let Some(out) = out {
+                let level = x1_mldsa_identity::identity_level(kp.parameter_set() as u8)
+                    .ok_or_else(|| anyhow::anyhow!("identity keys are ML-DSA-44 or ML-DSA-87"))?;
+                let text = x1_mldsa_identity::public_key_file_json(level, &pk);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+                    .with_context(|| format!("writing {}", out.display()))?;
+            }
             if base64 {
                 use base64::Engine;
                 println!("{}", base64::engine::general_purpose::STANDARD.encode(pk));

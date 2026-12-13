@@ -43,7 +43,10 @@ pub mod slot_root;
 pub use {
     binding::{MlDsaIdentityBinding, Rotation},
     cache::{BoundKey, CacheUpdate, MlDsaIdentityCache, SlotSignerError},
-    keypair::{KeyFileError, MlDsaIdentityKeypair},
+    keypair::{
+        KeyFileError, MlDsaIdentityKeypair, parse_public_key_file, public_key_file_json,
+        read_public_key_file,
+    },
     slot_root::{SlotRootKind, SlotRootSignature},
     x1_mldsa_verify::Level,
 };

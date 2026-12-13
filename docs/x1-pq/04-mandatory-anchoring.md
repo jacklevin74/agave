@@ -55,15 +55,28 @@ Steps in order:
 Existing clusters see no change until the gate is activated. Dev clusters and the upstream test suites keep the
 unanchored behaviour (opt-in gate).
 
-**Genesis activation is not supported yet** (review S1).
-* `activate_x1_pq_features` only creates the feature accounts. Nothing in `solana-genesis` or `genesis_utils` writes
-  an `AnchorRecord` into a genesis vote account or sets an ML-DSA withdrawer.
-* An anchor can otherwise only be written by a transaction in a block. With this gate active at genesis, every slot
-  is then dead from slot 1 on, and the cluster never starts.
-* Until a genesis anchor writer exists (an `AnchorRecord` with anchored slot 0 for a given ML-DSA public key, plus a
-  `solana-genesis` option and a test that slot 1 passes `check_leader_anchored`), a new cluster starts without this
-  gate and activates it at an epoch boundary once its leaders have anchored.
-* `activate_x1_pq_features` remains usable for the other opt-in gates and for tests.
+**Genesis activation** (review S1, implemented in phase 2). Without anchors in genesis, every slot would be dead from
+slot 1 on, because an anchor can otherwise only be written by a transaction in a block. Genesis therefore writes the
+anchors itself:
+* `x1_mldsa_program::identity_anchor::AnchorRecord::genesis` builds the record: active, sequence 1, anchored slot 0.
+  `write_to_vote_account_data` writes it at offset 3,634 of a V4 vote account.
+* `solana_runtime::genesis_utils::anchor_genesis_vote_account` anchors a key in a genesis vote account for that
+  account's node identity.
+* `solana-genesis`:
+  * `--mldsa-identity-anchor VOTE_PUBKEY:PUBLIC_KEY_FILE` (repeatable) anchors a key. The file is an identity
+    **public**-key file (`mldsa-cli pubkey --key KEY --out FILE`, kind `x1-mldsa-public-key`). Secret key files are
+    refused, so the genesis creator never handles validators' seeds.
+  * `--activate-x1-pq-features` activates the opt-in gates. It refuses to build a genesis in which any vote account
+    lacks an active anchor.
+* Only genesis writes a record outside the vote program. There is no earlier state for an attacker to race.
+* Genesis vote accounts keep their Ed25519 withdrawer. With `enable_mldsa_anchor_authority` (gap 2), changing it
+  already needs the anchored key; operators should still move it to a native ML-DSA address.
+* Tests:
+  * `x1-mldsa-program`: `genesis_record_round_trips_through_a_vote_account`;
+  * runtime: `genesis_utils::tests::test_anchor_genesis_vote_account`;
+  * `solana-genesis`: `mldsa_anchors::tests::anchors_from_public_key_files`;
+  * ledger: `test_x1_genesis_anchor_writer_anchors_slot_one`. On a genesis with the anchor and the opt-in gates,
+    the slot-1 bank finds the leader anchored and `check_leader_anchored` passes; another leader is refused.
 
 **Identity changes forfeit leader slots** (review S2).
 * Replay looks the anchor up by the vote account's **current** node identity in the parent bank. The slot's leader,

@@ -319,6 +319,72 @@ impl MlDsaIdentityKeypair {
     }
 }
 
+/// Kind of an ML-DSA identity **public**-key file (no secret): what a genesis
+/// creator collects from each genesis validator (`solana-genesis
+/// --mldsa-identity-anchor`).
+///
+/// ```json
+/// { "kind": "x1-mldsa-public-key", "version": 1, "parameter_set": 87, "public_key": "<hex>" }
+/// ```
+pub const PUBLIC_KEY_FILE_KIND: &str = "x1-mldsa-public-key";
+
+/// The public-key file JSON of an identity key.
+pub fn public_key_file_json(level: Level, public_key: &[u8]) -> String {
+    let mut text = serde_json::to_string_pretty(&json!({
+        "kind": PUBLIC_KEY_FILE_KIND,
+        "version": KEY_FILE_VERSION,
+        "parameter_set": level.as_u8(),
+        "public_key": hex::encode(public_key),
+    }))
+    .expect("plain JSON");
+    text.push('\n');
+    text
+}
+
+/// Parse public-key file JSON: level 44 or 87 and a public key of that
+/// level's size. A secret key file (`x1-mldsa-key`) is refused, so that
+/// genesis tooling never handles seeds.
+pub fn parse_public_key_file(text: &str) -> Result<(Level, Vec<u8>), KeyFileError> {
+    let invalid = |s: &str| KeyFileError::Invalid(s.to_string());
+    let value: Value = serde_json::from_str(text).map_err(KeyFileError::Json)?;
+    match value.get("kind").and_then(Value::as_str) {
+        Some(PUBLIC_KEY_FILE_KIND) => (),
+        Some(KEY_FILE_KIND) => {
+            return Err(invalid(
+                "this is a secret ML-DSA key file; pass its public-key file (mldsa-cli pubkey --key \
+                 FILE --out PUBLIC_FILE)",
+            ));
+        }
+        _ => return Err(invalid("not an ML-DSA public-key file")),
+    }
+    if value.get("version").and_then(Value::as_u64) != Some(KEY_FILE_VERSION) {
+        return Err(invalid("unsupported ML-DSA public-key file version"));
+    }
+    let level = value
+        .get("parameter_set")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .and_then(identity_level)
+        .ok_or_else(|| invalid("parameter_set must be 44 or 87"))?;
+    let public_key = value
+        .get("public_key")
+        .and_then(Value::as_str)
+        .and_then(|s| hex::decode(s).ok())
+        .ok_or_else(|| invalid("public_key must be hex"))?;
+    if public_key.len() != level.public_key_size() {
+        return Err(invalid(
+            "public_key has the wrong size for its parameter_set",
+        ));
+    }
+    Ok((level, public_key))
+}
+
+/// Read a public-key file (see [`parse_public_key_file`]).
+pub fn read_public_key_file(path: &Path) -> Result<(Level, Vec<u8>), KeyFileError> {
+    let text = Zeroizing::new(fs::read_to_string(path)?);
+    parse_public_key_file(&text)
+}
+
 /// Overwrite the hex seed held in key file JSON.
 fn zeroize_seed_string(value: &mut Value) {
     if let Some(Value::String(seed)) = value.get_mut("seed") {
@@ -443,5 +509,31 @@ mod tests {
         let mut v = k.to_json();
         zeroize_seed_string(&mut v);
         assert_eq!(v["seed"], json!(""));
+    }
+
+    /// Phase 2 S1: the public-key file genesis reads.
+    #[test]
+    fn public_key_file_round_trip() {
+        for level in [Level::MlDsa44, Level::MlDsa87] {
+            let k = MlDsaIdentityKeypair::from_seed(level, &[3; 32]).unwrap();
+            let text = public_key_file_json(level, k.public_key());
+            assert!(!text.contains("seed"));
+            assert_eq!(
+                parse_public_key_file(&text).unwrap(),
+                (level, k.public_key().to_vec())
+            );
+        }
+        let k = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[3; 32]).unwrap();
+        // A secret key file is refused.
+        let secret = serde_json::to_string(&k.to_json()).unwrap();
+        assert!(matches!(
+            parse_public_key_file(&secret),
+            Err(KeyFileError::Invalid(m)) if m.contains("secret")
+        ));
+        // Wrong size for the level, wrong level.
+        let wrong = public_key_file_json(Level::MlDsa44, k.public_key());
+        assert!(parse_public_key_file(&wrong).is_err());
+        let level65 = public_key_file_json(Level::MlDsa87, k.public_key()).replace("87", "65");
+        assert!(parse_public_key_file(&level65).is_err());
     }
 }
