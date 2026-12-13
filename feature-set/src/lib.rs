@@ -1843,6 +1843,18 @@ pub mod enable_mldsa_shred_equivocation_proofs {
     solana_pubkey::declare_id!("ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4");
 }
 
+pub mod enable_mldsa_crds_attestation {
+    //! X1 (gap 7 of `docs/x1-pq`, prototype): an anchored validator attests its
+    //! ContactInfo and SnapshotHashes gossip values with its ML-DSA identity key
+    //! (chunked gossip values of their own); consumers use such a value of an
+    //! anchored origin only with a valid attestation. Prototyped in
+    //! `x1_mldsa_pq::attestation::CrdsAttestation`. Declared only: nothing reads
+    //! this gate yet. See `docs/x1-pq/07-gossip-crds.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3092,6 +3104,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_shred_equivocation_proofs::id(),
             "X1 (prototype): only ML-DSA equivocation proofs mark an anchored leader's slot dead",
+        ),
+        (
+            enable_mldsa_crds_attestation::id(),
+            "X1 (prototype): ML-DSA attestations of ContactInfo and SnapshotHashes gossip values",
         ),
         (
             define_ltds_fee_only_semantics::id(),

@@ -17,6 +17,9 @@
 //! * [`slot_equivocation`] (gap 6, `enable_mldsa_shred_equivocation_proofs`):
 //!   leader equivocation proven by two ML-DSA slot signatures, and the
 //!   duplicate-shred rule that uses it.
+//! * [`attestation`] (gaps 7 and 8, `enable_mldsa_crds_attestation`,
+//!   `enable_mldsa_peer_attestation`): ML-DSA attestations of gossip values
+//!   and of QUIC/TLS sessions (over the TLS exporter).
 //! * [`rekey`] (gap 5, `enable_mldsa_account_rekey`): the rule for an
 //!   Ed25519 address that committed to an ML-DSA key.
 //!
@@ -24,6 +27,7 @@
 //! signature is made by an identity key with one of the PQ protocol
 //! contexts (`x1_mldsa_identity::PQ_PROTOCOL_CONTEXTS`).
 
+pub mod attestation;
 pub mod committee;
 pub mod finality;
 pub mod fragment;
