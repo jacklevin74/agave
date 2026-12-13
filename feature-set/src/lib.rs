@@ -1739,6 +1739,24 @@ pub mod enable_mldsa_slot_signatures {
 }
 
 
+pub mod enable_mldsa_finality_checkpoints {
+    //! X1 (prototype, gap 1 of `docs/x1-pq`): post-quantum finality
+    //! checkpoints. Every `CHECKPOINT_INTERVAL` slots each staked validator
+    //! signs the finalized (slot, block id, bank hash) with its anchored ML-DSA
+    //! identity key; a checkpoint certificate is the list of those signatures
+    //! for at least 60 % of the epoch stake, keyed by the on-chain identity
+    //! anchors (`x1_mldsa_pq::finality`). It sits next to the BLS certificates
+    //! (a hybrid): BLS keeps finalizing every slot, and a node treats a BLS
+    //! finalization as irreversible against a quantum attacker only once a
+    //! checkpoint certificate covers it. This branch carries the certificate
+    //! format, verification and the multi-packet vote transport with tests; the
+    //! gate is not read yet, so nothing changes when it is activated. See
+    //! `docs/x1-pq/01-votor-certificates.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -2968,6 +2986,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_slot_signatures::id(),
             "X1: per-slot ML-DSA leader signatures in a trailing FEC set, checked in replay",
+        ),
+        (
+            enable_mldsa_finality_checkpoints::id(),
+            "X1 (prototype): ML-DSA finality checkpoint certificates next to the BLS certificates",
         ),
         (
             define_ltds_fee_only_semantics::id(),

@@ -1,0 +1,26 @@
+//! X1 post-quantum gap closure: prototypes on ML-DSA (FIPS 204).
+//!
+//! The ML-DSA port protects block authorship (the per-slot leader signature,
+//! checked against the on-chain identity anchor). The signature audit of
+//! PR #3 lists ten paths that are still classical (`docs/x1-pq/README.md`).
+//! This crate holds the parts of their fixes that do not depend on the
+//! validator's network or consensus crates, so they can be specified and
+//! tested on their own before they are wired in behind their feature gates:
+//!
+//! * [`finality`] (gap 1, `enable_mldsa_finality_checkpoints`): ML-DSA
+//!   finality checkpoint votes and certificates, next to the BLS
+//!   certificates of Votor.
+//! * [`fragment`] (gaps 1, 7, 8): carrying an ML-DSA-signed object larger
+//!   than one 1,232-byte packet in several packets.
+//! * [`committee`]: the stake-weighted committee of anchored ML-DSA keys
+//!   that verifies certificates and attestations.
+//!
+//! Every verification goes through `x1-mldsa-verify` (AWS-LC), every
+//! signature is made by an identity key with one of the PQ protocol
+//! contexts (`x1_mldsa_identity::PQ_PROTOCOL_CONTEXTS`).
+
+pub mod committee;
+pub mod finality;
+pub mod fragment;
+
+pub use x1_mldsa_identity::Level;

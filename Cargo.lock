@@ -13822,6 +13822,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "x1-mldsa-pq"
+version = "4.5.0"
+dependencies = [
+ "solana-pubkey 4.4.0",
+ "solana-sha256-hasher",
+ "x1-mldsa-identity",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
+]
+
+[[package]]
 name = "x1-mldsa-program"
 version = "4.5.0"
 dependencies = [

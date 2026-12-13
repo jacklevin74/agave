@@ -1,0 +1,27 @@
+[package]
+name = "x1-mldsa-pq"
+description = "X1 post-quantum gap closure prototypes on ML-DSA (FIPS 204): finality checkpoint certificates, multi-packet transport, shred equivocation proofs, gossip and QUIC attestations, repair sessions. See docs/x1-pq."
+documentation = "https://docs.rs/x1-mldsa-pq"
+version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+solana-pubkey = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-program = { workspace = true }
+x1-mldsa-verify = { workspace = true }
+
+[dev-dependencies]
+solana-pubkey = { workspace = true, features = ["std", "rand"] }
+
+[lints]
+workspace = true

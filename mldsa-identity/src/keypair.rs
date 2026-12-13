@@ -169,6 +169,21 @@ impl MlDsaIdentityKeypair {
         }
     }
 
+    /// Signature over a post-quantum protocol message (finality checkpoint
+    /// votes, gossip and QUIC attestations, repair session grants), with one
+    /// of the [`crate::PQ_PROTOCOL_CONTEXTS`]; any other context is refused,
+    /// so this never signs a binding, rotation, slot root or anchor message.
+    pub fn sign_protocol_message(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<Vec<u8>, IdentityError> {
+        if !crate::PQ_PROTOCOL_CONTEXTS.contains(&context) {
+            return Err(IdentityError::Malformed("not a PQ protocol context"));
+        }
+        Ok(self.sign(message, context))
+    }
+
     /// Binding signature over a binding payload (crate-internal: the payload
     /// is always built by [`crate::MlDsaIdentityBinding`]).
     pub(crate) fn sign_binding(&self, payload: &[u8]) -> Vec<u8> {
