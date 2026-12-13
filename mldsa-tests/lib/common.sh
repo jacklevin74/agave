@@ -40,7 +40,7 @@ VERIFY_EXAMPLE_DIR="$REPO/mldsa-program/verify-example"
 # ---- feature gates (public ids, feature-set/src/lib.rs) ----
 # Upstream key on 4.5 (X1 re-keyed it to 4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv on v4.1;
 # the 4.5 port keeps the upstream gate keys, docs/mldsa/ALPENGLOW-PORT.md Q5).
-G_TX_V1=txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL
+G_TX_V1=4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv
 G_TX_V1_8K=AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf
 G_PRECOMPILE=5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP
 G_ACCOUNTS=J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh
