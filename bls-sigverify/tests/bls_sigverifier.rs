@@ -100,12 +100,13 @@ impl TestContext {
         Self::new_with_x1_pq(pool_capacity, migration_status, None)
     }
 
-    /// X1 (gap 1): `x1_pq` is the checkpoint fragment sender and whether
-    /// `enable_mldsa_finality_checkpoints` is active at genesis.
+    /// X1 (gap 1): `x1_pq` is the checkpoint fragment sender and the gate
+    /// active at genesis, if any (`enable_mldsa_finality_checkpoints` or
+    /// `enable_mldsa_fec_signatures`).
     fn new_with_x1_pq(
         pool_capacity: usize,
         migration_status: MigrationStatus,
-        x1_pq: Option<(Sender<Datagram>, bool)>,
+        x1_pq: Option<(Sender<Datagram>, Option<Pubkey>)>,
     ) -> Self {
         let (channel_to_pool, pool_receiver) = bounded(pool_capacity);
         let num_validators = 10;
@@ -122,11 +123,8 @@ impl TestContext {
         );
         genesis.genesis_config.epoch_schedule = EpochSchedule::without_warmup();
         let (x1_pq_checkpoint_sender, x1_pq_gate) = x1_pq.unzip();
-        if x1_pq_gate == Some(true) {
-            solana_runtime::genesis_utils::activate_feature(
-                &mut genesis.genesis_config,
-                agave_feature_set::enable_mldsa_finality_checkpoints::id(),
-            );
+        if let Some(gate) = x1_pq_gate.flatten() {
+            solana_runtime::genesis_utils::activate_feature(&mut genesis.genesis_config, gate);
         }
         let bank = Bank::new_for_tests(&genesis.genesis_config);
         let bank_forks = BankForks::new_rw_arc(bank);
@@ -351,19 +349,22 @@ fn datagram_from_bytes(message: impl Into<Bytes>, peer_pubkey: Pubkey) -> Datagr
     }
 }
 
-/// X1 (gap 1): ML-DSA checkpoint fragments go to the checkpoint service
-/// only while `enable_mldsa_finality_checkpoints` is active on the root bank;
-/// otherwise they are malformed packets, as before. BLS traffic is unchanged
-/// either way.
-#[test_case::test_case(true ; "gate active")]
-#[test_case::test_case(false ; "gate inactive")]
-fn test_x1_pq_checkpoint_fragments_are_routed(gate: bool) {
+/// X1 (gap 1, gap 6 step 2): ML-DSA checkpoint and FEC set signature
+/// fragments go to the checkpoint service only while
+/// `enable_mldsa_finality_checkpoints` or `enable_mldsa_fec_signatures` is
+/// active on the root bank; otherwise they are malformed packets, as
+/// before. BLS traffic is unchanged either way.
+#[test_case::test_case(Some(agave_feature_set::enable_mldsa_finality_checkpoints::id()) ; "finality gate")]
+#[test_case::test_case(Some(agave_feature_set::enable_mldsa_fec_signatures::id()) ; "fec signature gate")]
+#[test_case::test_case(None ; "gates inactive")]
+fn test_x1_pq_checkpoint_fragments_are_routed(gate: Option<Pubkey>) {
     let (x1_sender, x1_receiver) = bounded(16);
     let mut ctx = TestContext::new_with_x1_pq(
         1024,
         MigrationStatus::post_migration_status(),
         Some((x1_sender, gate)),
     );
+    let gate = gate.is_some();
     let fragments =
         x1_mldsa_pq::fragment::fragment(&[7u8; 2_527], x1_mldsa_pq::fragment::VOTOR_FRAGMENT_MTU)
             .unwrap();

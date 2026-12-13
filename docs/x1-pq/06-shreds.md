@@ -1,8 +1,11 @@
 # Gap 6: shreds are Ed25519 at ingest; ML-DSA only at replay
 
-Status: **step 1 implemented** (§6). An Ed25519-only conflict no longer kills an anchored leader's slot at shred
-insertion; ML-DSA equivocation proofs come from replay. Step 2 (ML-DSA at ingest) is design only.
-Gate: `enable_mldsa_shred_equivocation_proofs` (`ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4`), opt-in.
+Status: **steps 1 and 2 implemented.**
+* Step 1 (§6): an Ed25519-only conflict no longer kills an anchored leader's slot at shred insertion; ML-DSA
+  equivocation proofs come from replay. Gate `enable_mldsa_shred_equivocation_proofs`
+  (`ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4`), opt-in.
+* Step 2 (§7, phase 3): per-FEC-set ML-DSA signatures checked at ingest, before retransmit and insertion. Gate
+  `enable_mldsa_fec_signatures` (`GCdSzhd1UpJp1UXbv8bdGbxwN3gv12hSyo9RPPQTpKvt`), opt-in.
 
 ## 1. What is open
 
@@ -61,16 +64,15 @@ root). It is still costly: the node retransmits and executes it, and the honest 
   * replay runs on the first version; if that fails the ML-DSA check, the node repairs by the **certified block id**
     (Alpenglow block-id repair, `serve_repair.rs:316-380`).
 
-**Step 2 (later):** option B with k ≈ 8 (one ML-DSA-44 signature per 8 FEC sets ≈ 125 per slot, ~1 % extra shreds).
-Sigverify at ingest checks the k-set checkpoint signature against the anchored key, which the gossip binding provides
-(gap A). Sets between checkpoints are retransmitted provisionally and dropped if the next checkpoint does not cover
-them. This needs a wire-format change (a new shred variant or a payload type in the data stream) and its own gate.
+**Step 2 (implemented, §7):** option A/B without a shred wire-format change. The leader signs every FEC set root and
+sends the signature next to the shreds, over the Votor QUIC transport; a verified root also covers the FEC sets before
+it through the chained merkle roots (option B's coverage, for sets whose signature was lost).
 
 ## 5. Feature gates
 
 * `enable_mldsa_shred_equivocation_proofs`: step 1 (equivocation rule). Requires gap 4 (`require_mldsa_identity_anchor`)
   so every leader is anchored.
-* A later gate for step 2 (checkpointed per-FEC-set signatures).
+* `enable_mldsa_fec_signatures`: step 2 (per-FEC-set ML-DSA signatures at ingest). Independent of step 1.
 
 ## 6. Implementation (phase 2, step 1)
 
@@ -136,3 +138,64 @@ suspect). That is slower than upstream's immediate dead mark, but a forger can n
   * gate on, anchored leader, forged shred inserted first and the honest slot after it: the slot is neither dead nor
     full but suspect, and `FetchBlock` for the certified block yields `StartRepair`;
   * a partial slot without a conflict stays `KeepPending`.
+
+## 7. Implementation (phase 3, step 2)
+
+Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
+
+* **Signing (leader).** For every batch it broadcasts, `StandardBroadcastRun` queues the merkle root of each data FEC
+  set (first data shred of the set; the trailing slot-signature set included) in the blockstore's
+  `MlDsaFecRoots` (`queue_own`, bounded at 8,192). The Votor checkpoint service signs each with the node's anchored
+  ML-DSA identity key (`x1_mldsa_pq::fec_signature::FecSetSignature`, context `x1-mldsa-fec-root-v1`, over version,
+  genesis hash, slot, FEC set index, merkle root and leader) off the broadcast thread.
+* **Transport.** A signature is 2,498 B at ML-DSA-44 and 4,705 B at ML-DSA-87; with its object kind (4) it travels as
+  3 or 5 fragments of at most 1,200 B (`VOTOR_FRAGMENT_MTU`, below the 1,232 B packet), broadcast on Votor's existing
+  QUIC connections like the gap 1 checkpoint votes. The shred wire format does not change: a shred cannot hold an
+  ML-DSA signature (it is larger than a shred), and an in-band signature set would change every block's entry
+  stream and block id. The BLS sigverifier routes the fragments to the checkpoint service while either gap 1's or this
+  gate is active.
+* **Verification.** The service reassembles per QUIC peer, then (`PqCheckpointState::on_fec_signature`) skips a root
+  already verified, checks that the signer is the slot's leader in the root bank's schedule, and verifies the
+  signature against the leader's anchored key (the committee of gap 1: on-chain anchor plus gossip binding). A peer
+  whose signatures fail 8 times is ignored for a minute. The root is then recorded (`MlDsaFecRoots::record_verified`).
+* **Ingest.** Shred sigverify (`turbine/src/sigverify_shreds.rs`), after the Ed25519 check and **before retransmit
+  and before insertion**, asks `MlDsaFecRoots::keep_payloads` for every shred of the batch (one lock per batch):
+  * a shred of a FEC set whose verified root is another is dropped (counter `num_x1_fec_root_conflicts` in
+    `shred_sigverify`);
+  * a shred whose root is verified marks its chained merkle root (covered by the merkle proof) as the leader's, so
+    the earlier FEC sets of the slot become verified too, including sets whose shreds arrived before any signature
+    (kept as bounded candidates);
+  * every other shred passes. Repaired shreds take the same path.
+* **Rollout (no liveness hole).** Nothing is dropped for a FEC set without a verified root: a leader that does not sign
+  yet (older binary, no `--mldsa-identity`), an unanchored leader, or a lost signature leave the node exactly as
+  upstream. A leader that signs two roots for one FEC set (its own equivocation, or a re-broadcast after a restart)
+  stops the filtering for that slot; step 1 and replay then apply. Only shreds that contradict the leader's own
+  ML-DSA signature are ever dropped.
+* **Bounds.** 1,024 slots past the root (the oldest kept), 4,096 roots per slot, slots at most 4,096 ahead of the
+  root; pruned at every root. A `x1_mldsa_fec_roots` datapoint per root reports drops, verified roots, leader
+  equivocations and a full signing queue.
+* **What it buys.** A forged FEC set (Ed25519 forged by a quantum attacker) that arrives after the leader's signature
+  is neither retransmitted nor stored, so it no longer wins the first-shred race and the honest set is inserted. The
+  signature goes to every node in one hop while shreds take up to three turbine hops, so in practice it usually
+  arrives first. A forged set that arrives before the signature is still retransmitted and may be stored; step 1
+  (suspect slot, block-id repair) recovers from that as before.
+* **Cost.** One ML-DSA signature per FEC set at the leader (about 0.1 to 0.3 ms each at ML-DSA-44, on the checkpoint
+  service thread) and one verification per FEC set at every node; Votor traffic of 3 datagrams per FEC set per peer.
+  Signing every k-th set only (option B, the chained roots already cover the rest) is the next optimization if large
+  blocks need it.
+
+**Tests (phase 3).**
+* `x1-mldsa-pq`, `fec_signature::sign_verify_encode_and_fit_fragments`: 2,498 / 4,705 B; 3 / 5 fragments, each
+  ≤ 1,200 B and < 1,232 B; bound to the cluster, slot, FEC set, root and leader; another key fails.
+* `solana-ledger`, `mldsa_fec_roots::tests`: inert without the gate or outside the window; conflicting shreds dropped
+  after a verified root; back-extension through seen shreds; forged candidates never chained; leader equivocation
+  stops filtering; bounds; `real_shreds_forged_fec_set_dropped`: real chained merkle shreds (data and coding, all
+  ≤ 1,232 B), a forged FEC set signed with the leader's Ed25519 key is dropped and the honest sets kept once FEC set 2
+  is ML-DSA-verified.
+* `agave-votor`, `fec_signatures_verified_and_recorded`: sign (anchored key only), 3 fragments under the MTU,
+  reassembly, verify against the slot leader, record; wrong leader, wrong key and gate off record nothing; a failing
+  peer is ignored.
+* `solana-turbine`, `test_x1_fec_roots_queued_for_mldsa_signing`: with the gate and a key the leader queues exactly the
+  roots of the data FEC sets it stored; without either, nothing.
+* `agave-bls-sigverify`, `test_x1_pq_checkpoint_fragments_are_routed`: fragments are routed under either gate.
+

@@ -48,6 +48,13 @@
 //!    own signed vote for that interval, unicast. Both sides are rate-limited
 //!    ([`CATCH_UP_RETRY`], [`MAX_CATCH_UP_REQUESTS`],
 //!    [`ANSWER_INTERVAL_PER_SOURCE`], [`MAX_ANSWERS_PER_SECOND`]).
+//! 8. **FEC set signatures** (gap 6 step 2, `enable_mldsa_fec_signatures`,
+//!    its own gate). The same transport carries a leader's ML-DSA signature
+//!    over each FEC set root it broadcasts ([`PqObject::FecSignature`]): the
+//!    service signs the roots the broadcast stage queues
+//!    ([`MlDsaFecRoots::queue_own`]), and verifies received ones against the
+//!    slot leader's anchored key before recording the root for shred
+//!    ingest ([`MlDsaFecRoots::record_verified`]).
 //!
 //! See `docs/x1-pq/01-votor-certificates.md`.
 
@@ -58,6 +65,8 @@ use {
     crossbeam_channel::{Receiver, Sender},
     solana_clock::{Epoch, Slot},
     solana_gossip::cluster_info::ClusterInfo,
+    solana_hash::Hash,
+    solana_ledger::mldsa_fec_roots::{self, MlDsaFecRoots, OwnFecRoot, Recorded},
     solana_metrics::{datapoint_error, datapoint_info},
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks},
@@ -74,6 +83,7 @@ use {
     x1_mldsa_identity::{MlDsaIdentityCache, MlDsaIdentityKeypair},
     x1_mldsa_pq::{
         committee::Committee,
+        fec_signature::FecSetSignature,
         finality::{
             AggregatorEvent, CHECKPOINT_THRESHOLD_BPS, Checkpoint, CheckpointAggregator,
             CheckpointCertificate, CheckpointVote, DEFAULT_CHECKPOINT_INTERVAL, FinalityError,
@@ -120,6 +130,10 @@ pub const MAX_ANSWERS_PER_SECOND: u32 = 64;
 const KIND_VOTE: u8 = 1;
 const KIND_CERTIFICATE: u8 = 2;
 const KIND_REQUEST: u8 = 3;
+const KIND_FEC_SIGNATURE: u8 = 4;
+/// Failures are forgotten this often even without a rooted checkpoint (the
+/// FEC signature path runs without the finality gate).
+const FAILURE_RESET: Duration = Duration::from_secs(60);
 
 pub use solana_runtime::x1_pq_finality::PqFinalityStatus;
 
@@ -220,6 +234,8 @@ pub enum PqObject {
     Request {
         interval_index: u64,
     },
+    /// Gap 6 step 2: a leader's ML-DSA signature over a FEC set root.
+    FecSignature(FecSetSignature),
 }
 
 impl PqObject {
@@ -230,6 +246,7 @@ impl PqObject {
             Self::Request { interval_index } => {
                 (KIND_REQUEST, interval_index.to_le_bytes().to_vec())
             }
+            Self::FecSignature(signature) => (KIND_FEC_SIGNATURE, signature.encode()),
         };
         let mut out = Vec::with_capacity(body.len().saturating_add(1));
         out.push(kind);
@@ -248,6 +265,9 @@ impl PqObject {
                     interval_index: u64::from_le_bytes(k),
                 })
                 .map_err(|_| FinalityError::Malformed("request length")),
+            Some((&KIND_FEC_SIGNATURE, rest)) => FecSetSignature::decode(rest)
+                .map(Self::FecSignature)
+                .map_err(|_| FinalityError::Malformed("FEC set signature")),
             _ => Err(FinalityError::Malformed("object kind")),
         }
     }
@@ -449,6 +469,7 @@ impl PqCheckpointState {
             PqObject::Request { interval_index } => {
                 Ok(self.answer(source, interval_index, Instant::now()))
             }
+            PqObject::FecSignature(_) => Err(FinalityError::Malformed("FEC set signature")),
         });
         match &result {
             Ok(_) | Err(FinalityError::OutOfWindow { .. }) => {}
@@ -458,6 +479,79 @@ impl PqCheckpointState {
             }
         }
         result
+    }
+
+    /// Gap 6 step 2: a FEC set signature from `source`. Verified against the
+    /// anchored key of the slot's leader (`leader_of`, from the root bank's
+    /// leader schedule) unless the root is already known, then recorded for
+    /// shred ingest.
+    pub fn on_fec_signature(
+        &mut self,
+        source: Pubkey,
+        signature: &FecSetSignature,
+        leader_of: impl FnOnce(Slot) -> Option<Pubkey>,
+        committee_for: impl FnOnce(Slot) -> Option<Arc<Committee>>,
+        fec_roots: &MlDsaFecRoots,
+    ) -> Result<Recorded, FinalityError> {
+        if self
+            .failures
+            .get(&source)
+            .is_some_and(|f| *f >= MAX_FAILURES_PER_SOURCE)
+        {
+            return Ok(Recorded::Ignored);
+        }
+        let root = Hash::new_from_array(signature.merkle_root);
+        if !fec_roots.tracks(signature.slot) {
+            return Ok(Recorded::Ignored);
+        }
+        if fec_roots.verified_root(signature.slot, signature.fec_set_index) == Some(root) {
+            return Ok(Recorded::Known);
+        }
+        let result = (|| {
+            if leader_of(signature.slot) != Some(signature.leader) {
+                return Err(FinalityError::UnknownSigner(signature.leader));
+            }
+            let committee = committee_for(signature.slot)
+                .ok_or(FinalityError::UnknownSigner(signature.leader))?;
+            signature
+                .verify(&self.genesis_hash, &committee)
+                .map_err(|_| FinalityError::InvalidSignature(signature.leader))?;
+            Ok(fec_roots.record_verified(signature.slot, signature.fec_set_index, root))
+        })();
+        if result.is_err() {
+            let failures = self.failures.entry(source).or_default();
+            *failures = failures.saturating_add(1);
+        }
+        result
+    }
+
+    /// Gap 6 step 2, leader side: sign a FEC set root this node broadcast,
+    /// with whichever of `keys` is `identity`'s anchored committee key.
+    pub fn sign_fec_root(
+        &self,
+        own: &OwnFecRoot,
+        identity: &Pubkey,
+        keys: &[Arc<MlDsaIdentityKeypair>],
+        committee: Option<Arc<Committee>>,
+    ) -> Option<PqObject> {
+        let committee = committee?;
+        let member = committee.get(identity)?;
+        let key = keys.iter().find(|key| {
+            key.level() == member.level && key.public_key() == member.public_key.as_slice()
+        })?;
+        Some(PqObject::FecSignature(FecSetSignature::sign(
+            key,
+            &self.genesis_hash,
+            own.slot,
+            own.fec_set_index,
+            own.merkle_root.to_bytes(),
+            *identity,
+        )))
+    }
+
+    /// Forget peers' failures (see [`FAILURE_RESET`]).
+    pub fn reset_failures(&mut self) {
+        self.failures.clear();
     }
 
     /// Catch-up, answering side: this node's own vote for `interval_index`,
@@ -691,6 +785,9 @@ pub struct PqCheckpointServiceConfig {
     /// Shared with the commitment service and snapshot gossip, which cap
     /// `finalized` and SnapshotHashes at it while it is enforced.
     pub status: Arc<PqFinalityStatus>,
+    /// Gap 6 step 2: the blockstore's FEC set roots (signing queue and
+    /// verified roots); `None` disables FEC set signatures.
+    pub mldsa_fec_roots: Option<Arc<MlDsaFecRoots>>,
 }
 
 /// The thread that runs [`PqCheckpointState`] on Votor's traffic.
@@ -730,7 +827,13 @@ impl PqCheckpointService {
             rooted_receiver,
             datagram_receiver,
             status,
+            mldsa_fec_roots,
         } = config;
+        let fec_sign_receiver = mldsa_fec_roots
+            .as_ref()
+            .map(|roots| roots.sign_receiver())
+            .unwrap_or_else(crossbeam_channel::never);
+        let mut last_failure_reset = Instant::now();
         let mut ingress = PqIngress::default();
         let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
         let mut last_resend = Instant::now();
@@ -807,12 +910,58 @@ impl PqCheckpointService {
                     }
                     send(state.on_rooted(&rooted, &me, &keys, &mut committee_for));
                 }
-                recv(datagram_receiver) -> datagram => {
-                    let Ok(Datagram { peer_pubkey, message, .. }) = datagram else { break };
-                    if !is_active(&root_bank) {
+                recv(fec_sign_receiver) -> own => {
+                    let Ok(own) = own else { continue };
+                    if !mldsa_fec_roots::is_gate_active(&root_bank) {
                         continue;
                     }
-                    if let Some(object) = ingress.insert(peer_pubkey, &message) {
+                    let committee = committee_for(own.slot);
+                    if let Some(object) = state.sign_fec_root(&own, &me, &keys, committee) {
+                        send(vec![object]);
+                    }
+                }
+                recv(datagram_receiver) -> datagram => {
+                    let Ok(Datagram { peer_pubkey, message, .. }) = datagram else { break };
+                    let finality = is_active(&root_bank);
+                    let fec_signatures = mldsa_fec_roots.is_some()
+                        && mldsa_fec_roots::is_gate_active(&root_bank);
+                    if !finality && !fec_signatures {
+                        continue;
+                    }
+                    let Some(object) = ingress.insert(peer_pubkey, &message) else {
+                        continue;
+                    };
+                    if object.first() == Some(&KIND_FEC_SIGNATURE) {
+                        let Some(fec_roots) =
+                            mldsa_fec_roots.as_deref().filter(|_| fec_signatures)
+                        else {
+                            continue;
+                        };
+                        let result = PqObject::decode(&object).and_then(|object| {
+                            let PqObject::FecSignature(signature) = object else {
+                                return Err(FinalityError::Malformed("object kind"));
+                            };
+                            state.on_fec_signature(
+                                peer_pubkey,
+                                &signature,
+                                |slot| {
+                                    solana_runtime::leader_schedule_utils::slot_leader_at(
+                                        slot, &root_bank,
+                                    )
+                                },
+                                &mut committee_for,
+                                fec_roots,
+                            )
+                        });
+                        if let Err(err) = result {
+                            debug!("X1 FEC set signature from {peer_pubkey} refused: {err:?}");
+                        }
+                        continue;
+                    }
+                    if !finality {
+                        continue;
+                    }
+                    {
                         match state.on_object(peer_pubkey, &object, &mut committee_for) {
                             Ok(Some(out)) => send_one(out),
                             Ok(None) => {}
@@ -830,6 +979,10 @@ impl PqCheckpointService {
             }
             if let Some(request) = state.catch_up(Instant::now()) {
                 send(vec![request]);
+            }
+            if last_failure_reset.elapsed() >= FAILURE_RESET {
+                last_failure_reset = Instant::now();
+                state.reset_failures();
             }
         }
     }
@@ -1492,6 +1645,124 @@ mod tests {
         assert!(state.catch_up(at + CATCH_UP_RETRY * 4).is_none());
     }
 
+    /// Gap 6 step 2: the leader signs a queued FEC set root; the signature
+    /// travels in Votor fragments under the MTU, is reassembled, verified
+    /// against the slot leader's anchored key and recorded, and the forged
+    /// FEC set is then dropped at ingest. Wrong leader, wrong key and the
+    /// gate off record nothing.
+    #[test]
+    fn fec_signatures_verified_and_recorded() {
+        let net = Network::new(4);
+        let leader = &net.validators[0];
+        let committee = net.committee.clone();
+        let committee_for = |_| Some(committee.clone());
+        let signer = PqCheckpointState::new(INTERVAL, GENESIS);
+        let own = OwnFecRoot {
+            slot: 12,
+            fec_set_index: 32,
+            merkle_root: Hash::new_from_array([5; 32]),
+        };
+        // Only the anchored committee key signs.
+        assert!(
+            signer
+                .sign_fec_root(&own, &leader.identity, &[], Some(committee.clone()))
+                .is_none()
+        );
+        let object = signer
+            .sign_fec_root(
+                &own,
+                &leader.identity,
+                std::slice::from_ref(&leader.key),
+                Some(committee.clone()),
+            )
+            .unwrap();
+        let datagrams = object.datagrams().unwrap();
+        assert_eq!(datagrams.len(), 3);
+        assert!(
+            datagrams
+                .iter()
+                .all(|d| d.len() <= VOTOR_FRAGMENT_MTU && d.len() < PACKET_MTU)
+        );
+        let mut ingress = PqIngress::default();
+        let bytes = datagrams
+            .iter()
+            .rev()
+            .find_map(|d| ingress.insert(leader.identity, d))
+            .unwrap();
+        assert_eq!(bytes[0], KIND_FEC_SIGNATURE);
+        let PqObject::FecSignature(signature) = PqObject::decode(&bytes).unwrap() else {
+            panic!("not a FEC set signature");
+        };
+        // A FEC signature is not a finality object.
+        let mut receiver = PqCheckpointState::new(INTERVAL, GENESIS);
+        assert!(
+            receiver
+                .on_object(leader.identity, &bytes, committee_for)
+                .is_err()
+        );
+        receiver.reset_failures();
+
+        let fec_roots = MlDsaFecRoots::default();
+        let source = net.validators[1].identity;
+        let leader_of = |_| Some(leader.identity);
+        // Gate off: ignored, nothing recorded.
+        assert_eq!(
+            receiver.on_fec_signature(source, &signature, leader_of, committee_for, &fec_roots),
+            Ok(Recorded::Ignored)
+        );
+        fec_roots.set_root(10, true);
+        // The schedule names another leader: refused.
+        assert_eq!(
+            receiver.on_fec_signature(
+                source,
+                &signature,
+                |_| Some(net.validators[2].identity),
+                committee_for,
+                &fec_roots
+            ),
+            Err(FinalityError::UnknownSigner(leader.identity))
+        );
+        // Signed by a key that is not the leader's anchored one: refused.
+        let forged = FecSetSignature::sign(
+            &net.validators[1].key,
+            &GENESIS,
+            12,
+            32,
+            [9; 32],
+            leader.identity,
+        );
+        assert_eq!(
+            receiver.on_fec_signature(source, &forged, leader_of, committee_for, &fec_roots),
+            Err(FinalityError::InvalidSignature(leader.identity))
+        );
+        assert_eq!(fec_roots.verified_root(12, 32), None);
+        // The leader's: recorded (from any relaying peer), then known.
+        assert_eq!(
+            receiver.on_fec_signature(source, &signature, leader_of, committee_for, &fec_roots),
+            Ok(Recorded::New)
+        );
+        assert_eq!(
+            receiver.on_fec_signature(source, &signature, leader_of, committee_for, &fec_roots),
+            Ok(Recorded::Known)
+        );
+        assert_eq!(fec_roots.verified_root(12, 32), Some(own.merkle_root));
+        assert!(!fec_roots.keep(12, 32, Hash::new_from_array([9; 32]), Hash::default()));
+        assert!(fec_roots.keep(12, 32, own.merkle_root, Hash::default()));
+        // A peer whose signatures keep failing is ignored.
+        let liar = net.validators[3].identity;
+        for _ in 0..MAX_FAILURES_PER_SOURCE {
+            assert!(
+                receiver
+                    .on_fec_signature(liar, &forged, leader_of, committee_for, &fec_roots)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            receiver.on_fec_signature(liar, &forged, leader_of, committee_for, &fec_roots),
+            Ok(Recorded::Ignored)
+        );
+    }
+
     #[test]
     fn committee_from_anchors_bindings_and_own_key() {
         let validators: Vec<_> = (0..3)
@@ -1601,6 +1872,7 @@ mod tests {
                 rooted_receiver,
                 datagram_receiver,
                 status: Arc::default(),
+                mldsa_fec_roots: None,
             }));
             rooted_senders.push(rooted_sender);
             datagram_senders.push(datagram_sender);

@@ -7,6 +7,7 @@ use {
     solana_ledger::{
         blockstore_meta::BlockLocation,
         leader_schedule_cache::LeaderScheduleCache,
+        mldsa_fec_roots::MlDsaFecRoots,
         shred::{
             self,
             filter::{RETRANSMIT_SHRED_BATCH_SIZE, RetransmitSender},
@@ -257,6 +258,8 @@ pub fn spawn_shred_sigverify(
     verified_sender: Sender<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
     repair_nonce_location_lookup: Arc<RepairNonceLocationLookup>,
     num_sigverify_threads: NonZeroUsize,
+    // X1 gap 6 step 2 (`enable_mldsa_fec_signatures`).
+    mldsa_fec_roots: Option<Arc<MlDsaFecRoots>>,
 ) -> JoinHandle<()> {
     let mut stats = ShredSigVerifyStats::new(Instant::now());
 
@@ -294,6 +297,7 @@ pub fn spawn_shred_sigverify(
                 &retransmit_sender,
                 &verified_sender,
                 repair_nonce_location_lookup.as_ref(),
+                mldsa_fec_roots.as_deref(),
                 &mut stats,
                 &mut shred_buffer,
             ) {
@@ -320,6 +324,7 @@ fn run_shred_sigverify(
     retransmit_sender: &RetransmitSender,
     verified_sender: &Sender<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
     repair_nonce_location_lookup: &RepairNonceLocationLookup,
+    mldsa_fec_roots: Option<&MlDsaFecRoots>,
     stats: &mut ShredSigVerifyStats,
     shred_buffer: &mut Vec<PacketBatch>,
 ) -> Result<(), ShredSigverifyError> {
@@ -352,6 +357,7 @@ fn run_shred_sigverify(
     let mut verified_shreds = Vec::new();
 
     // Extract shred payload from packets, and separate out repaired shreds.
+    let mut extracted = Vec::new();
     for packet in shred_buffer
         .iter()
         .flat_map(|batch| batch.iter())
@@ -366,7 +372,20 @@ fn run_shred_sigverify(
         if maybe_clear_retransmitter_signature(&mut shred).is_err() {
             continue;
         }
+        extracted.push((shred, location));
+    }
 
+    // X1 gap 6 step 2: drop, before retransmit and insertion, the shreds of
+    // a FEC set whose root the leader's ML-DSA signature contradicts.
+    if let Some(fec_roots) = mldsa_fec_roots.filter(|roots| roots.is_active()) {
+        let keep = fec_roots.keep_payloads(extracted.iter().map(|(shred, _)| shred.as_ref()));
+        let before = extracted.len();
+        let mut keep = keep.into_iter();
+        extracted.retain(|_| keep.next().unwrap_or(true));
+        stats.num_x1_fec_root_conflicts += before.saturating_sub(extracted.len());
+    }
+
+    for (shred, location) in extracted {
         if let Some(location) = location {
             verified_shreds.push((shred, /* is_repaired */ true, location));
         } else {
@@ -510,6 +529,8 @@ struct ShredSigVerifyStats {
     /// This means the OutstandingRequests cache is saturated and we
     /// threw away a verified shred due to being unable to fetch the storage location
     num_unknown_block_location: usize,
+    /// X1 gap 6 step 2: shreds dropped for an ML-DSA-verified FEC set root.
+    num_x1_fec_root_conflicts: usize,
     elapsed_micros: u64,
     verify_micros: u64,
 }
@@ -530,6 +551,7 @@ impl ShredSigVerifyStats {
             num_retransmit_shreds: 0,
             max_retransmit_queue_len: 0,
             num_unknown_block_location: 0,
+            num_x1_fec_root_conflicts: 0,
             elapsed_micros: 0,
             verify_micros: 0,
         }
@@ -563,6 +585,11 @@ impl ShredSigVerifyStats {
             (
                 "num_unknown_block_location",
                 self.num_unknown_block_location,
+                i64
+            ),
+            (
+                "num_x1_fec_root_conflicts",
+                self.num_x1_fec_root_conflicts,
                 i64
             ),
             ("elapsed_micros", self.elapsed_micros, i64),

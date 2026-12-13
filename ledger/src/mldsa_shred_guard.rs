@@ -114,6 +114,9 @@ pub struct MlDsaShredGuard {
     /// Slots kept alive at least once (see [`Self::is_suspect`]).
     suspect: Mutex<BTreeSet<Slot>>,
     num_kept_alive: AtomicU64,
+    /// Gap 6 step 2 (`enable_mldsa_fec_signatures`): ML-DSA-verified FEC set
+    /// roots, checked at shred ingest.
+    fec_roots: Arc<crate::mldsa_fec_roots::MlDsaFecRoots>,
 }
 
 impl MlDsaShredGuard {
@@ -135,6 +138,8 @@ impl MlDsaShredGuard {
             anchored: anchored_identities(root_bank),
         });
         *self.context.write().unwrap() = context;
+        self.fec_roots
+            .set_root(root, crate::mldsa_fec_roots::is_gate_active(root_bank));
         let mut evidence = self.evidence.lock().unwrap();
         *evidence = evidence.split_off(&root);
         drop(evidence);
@@ -152,6 +157,24 @@ impl MlDsaShredGuard {
             ),
             ("num_suspect", num_suspect, i64),
         );
+        if self.fec_roots.is_active() {
+            let (dropped, verified, equivocations, sign_queue_full) =
+                self.fec_roots.take_counters();
+            datapoint_info!(
+                "x1_mldsa_fec_roots",
+                ("root", root, i64),
+                ("num_dropped", dropped, i64),
+                ("num_verified", verified, i64),
+                ("num_equivocations", equivocations, i64),
+                ("num_sign_queue_full", sign_queue_full, i64),
+            );
+        }
+    }
+
+    /// Gap 6 step 2: the ML-DSA-verified FEC set roots (shared with shred
+    /// sigverify, the broadcast stage and the Votor checkpoint service).
+    pub fn fec_roots(&self) -> &Arc<crate::mldsa_fec_roots::MlDsaFecRoots> {
+        &self.fec_roots
     }
 
     /// Whether insertion must **not** mark `slot` dead for an invalid or

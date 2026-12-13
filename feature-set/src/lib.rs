@@ -259,6 +259,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_crds_attestation::ID,
     enable_mldsa_peer_attestation::ID,
     enable_mldsa_repair_sessions::ID,
+    enable_mldsa_fec_signatures::ID,
 ];
 
 impl Default for FeatureSet {
@@ -2003,6 +2004,29 @@ pub mod require_mldsa_rekey_signature {
     solana_pubkey::declare_id!("BjWf6tnYETv5X6ohbpVLFuTtL51VnntniWTZkEiXVX7X");
 }
 
+pub mod enable_mldsa_fec_signatures {
+    //! X1 (gap 6 step 2 of `docs/x1-pq`, opt-in): ML-DSA signatures on shred
+    //! FEC sets, checked at ingest. Once active (read on the root bank), a
+    //! leader that runs `--mldsa-identity` signs the merkle root of every FEC
+    //! set it broadcasts with its anchored ML-DSA identity key
+    //! (`x1_mldsa_pq::fec_signature`, context `x1-mldsa-fec-root-v1`, bound to
+    //! the cluster's genesis hash, the slot, the FEC set index and the leader)
+    //! and sends the signature in fragments of at most 1,200 bytes over the
+    //! Votor QUIC transport. A node verifies it against the leader's anchored
+    //! key and records the root (`solana_ledger::mldsa_fec_roots`), then drops
+    //! at shred sigverify, before retransmit and insertion, every shred of
+    //! that FEC set with another merkle root; the chained merkle roots extend
+    //! the verified roots to the earlier FEC sets of the slot. Rollout: shreds
+    //! of FEC sets with no verified root (a leader that does not sign yet, an
+    //! unanchored leader) pass as before, and a leader that signs two roots for
+    //! one FEC set stops the filtering for that slot, so the gate cannot stall
+    //! the cluster. Inactive, nothing is signed, sent or dropped. See
+    //! `docs/x1-pq/06-shreds.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("GCdSzhd1UpJp1UXbv8bdGbxwN3gv12hSyo9RPPQTpKvt");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3280,6 +3304,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_rekey_signature::id(),
             "X1: re-keyed Ed25519 signers need their committed ML-DSA key (re-key sunset)",
+        ),
+        (
+            enable_mldsa_fec_signatures::id(),
+            "X1: ML-DSA per-FEC-set shred signatures checked at ingest (gap 6 step 2, opt-in)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

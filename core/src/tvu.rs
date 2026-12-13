@@ -454,6 +454,7 @@ impl Tvu {
                 }
             }),
             tvu_config.shred_sigverify_threads,
+            Some(blockstore.mldsa_shred_guard().fec_roots().clone()),
         );
 
         let (ancestor_duplicate_slots_sender, ancestor_duplicate_slots_receiver) = unbounded();
@@ -671,6 +672,7 @@ impl Tvu {
             rooted_receiver: x1_pq_rooted_receiver,
             datagram_receiver: x1_pq_datagram_receiver,
             status: tvu_config.x1_pq_finality.clone(),
+            mldsa_fec_roots: Some(blockstore.mldsa_shred_guard().fec_roots().clone()),
         });
 
         let bls_voting_service = BLSVotingService::new(

@@ -347,11 +347,15 @@ impl SigVerifier {
         let mut cert_groups = HashMap::<CertificateType, Vec<CertPayload>>::new();
         let mut num_pkts = 0u64;
         let my_shred_version = self.cluster_info.my_shred_version();
-        // X1 (gap 1): the gate is read on the root bank, once per batch.
+        // X1 (gap 1, and gap 6 step 2's FEC set signatures): the gates are
+        // read on the root bank, once per batch.
         let x1_pq_checkpoints = self.x1_pq_checkpoint_sender.is_some()
-            && root_bank
+            && (root_bank
                 .feature_set
-                .is_active(&agave_feature_set::enable_mldsa_finality_checkpoints::id());
+                .is_active(&agave_feature_set::enable_mldsa_finality_checkpoints::id())
+                || root_bank
+                    .feature_set
+                    .is_active(&agave_feature_set::enable_mldsa_fec_signatures::id()));
         for Datagram {
             peer_pubkey: sender_identity_pubkey,
             peer_address,
