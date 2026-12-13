@@ -104,10 +104,13 @@ impl PeerAttestationConfig {
     }
 }
 
-/// Clients start to require server attestations this many slots after
-/// `enable_mldsa_server_attestation` activates (about a minute), so that
-/// servers whose root lags the client's already send them.
-pub const SERVER_ATTESTATION_GRACE_SLOTS: u64 = 150;
+/// Clients start to require server attestations this many epochs after the
+/// epoch `enable_mldsa_server_attestation` activates in (features activate
+/// at an epoch's first slot), so that a server whose root lags the client's
+/// by up to an epoch (catching up, restarted from an older snapshot)
+/// already sends them. Review 3 S2: the first version waited 150 slots,
+/// which refused honest servers a minute behind.
+pub const SERVER_ATTESTATION_GRACE_EPOCHS: u64 = 1;
 
 /// What the QUIC paths need to send and check server attestations, while
 /// `enable_mldsa_server_attestation` is active.
@@ -121,7 +124,7 @@ pub struct ServerAttestationConfig {
     /// server's signing work (an unstaked client gets nothing).
     pub attested_clients: HashSet<Pubkey>,
     /// Whether this node, as a client, requires the attestations of anchored
-    /// servers (false during [`SERVER_ATTESTATION_GRACE_SLOTS`]).
+    /// servers (false during [`SERVER_ATTESTATION_GRACE_EPOCHS`]).
     pub enforce: bool,
 }
 
@@ -148,10 +151,15 @@ impl ServerAttestationConfig {
     }
 
     /// Whether this node, as a client, must check `server`'s attestation:
-    /// past the grace period, this node's key is anchored, and so is the
-    /// server's.
+    /// past the grace period, this node's key is anchored, so is the
+    /// server's, and this node is one of the clients servers attest to (a
+    /// staked identity of this epoch or the next): an anchored but unstaked
+    /// client gets no attestation from an honest server (review 3 S2).
     pub fn requires_server_attestation(&self, server: &Pubkey) -> bool {
-        self.enforce && self.peer.key.is_some() && self.peer.expects(server)
+        self.enforce
+            && self.peer.key.is_some()
+            && self.attested_clients.contains(&self.peer.identity)
+            && self.peer.expects(server)
     }
 
     /// Check the server attestation `bytes` received from `server` (the
@@ -575,14 +583,19 @@ mod tests {
                 .check_server_attestation(&server, &session, &bytes)
                 .is_err()
         );
-        // Not required: during the grace period, of an unanchored server, or
-        // by a client without an anchored key.
+        // Not required: during the grace period, of an unanchored server, by
+        // a client without an anchored key, or by an anchored client that is
+        // not staked (honest servers do not attest to it, review 3 S2).
         assert!(
             !config(client, client_config.peer.key.clone(), false)
                 .requires_server_attestation(&server)
         );
         assert!(!client_config.requires_server_attestation(&Pubkey::new_unique()));
         assert!(!config(client, None, true).requires_server_attestation(&server));
+        let mut unstaked = client_config.clone();
+        unstaked.attested_clients.remove(&client);
+        assert!(!unstaked.requires_server_attestation(&server));
+        assert!(client_config.requires_server_attestation(&server));
         // An unanchored server signs nothing.
         assert_eq!(
             config(server, None, true).server_attestation(&client, &session),

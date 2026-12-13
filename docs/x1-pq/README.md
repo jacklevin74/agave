@@ -109,8 +109,8 @@ epoch boundary, after checking its precondition.
      are the proofs). Then a duplicate-slot mark against an anchored leader needs an ML-DSA proof (doc 06 §6, liveness
      trade-off).
    * `enable_mldsa_server_attestation` (gap 8, phase 3): anchored validators run their anchored key (an anchored server
-     that cannot attest gets no transactions and no votes from anchored clients). Clients enforce 150 slots after
-     activation. `enable_mlkem_hybrid_kex` (gap 8): negotiated, safe in any order.
+     that cannot attest gets no transactions and no votes from anchored, staked clients). Clients enforce from the epoch
+     after activation; anchored clients that are not staked never require attestations (review 3 S2). `enable_mlkem_hybrid_kex` (gap 8): negotiated, safe in any order.
    * `enable_mldsa_repair_ping` (gap 9): after `enable_mldsa_repair_sessions`, once validators run a binary that answers
      ML-DSA pings (older requesters still get in through the Ed25519 pong).
    * `enable_mldsa_fec_signatures` (gap 6 step 2): anchored leaders run `--mldsa-identity` and Votor (the signatures

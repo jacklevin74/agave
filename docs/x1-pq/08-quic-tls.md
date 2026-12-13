@@ -142,21 +142,29 @@ Gate `enable_mldsa_server_attestation`, opt-in, read on the root bank with the b
 **State.** The ML-DSA identity service also sets `MlDsaPeerAttestation::set_server(ServerAttestationConfig)`:
 * the same peer state as §5 (genesis hash, identity, the node's anchored key or none, the committee);
 * `attested_clients`: the staked identities of the current and the next epoch;
-* `enforce`: true once the root is `SERVER_ATTESTATION_GRACE_SLOTS` (150, about a minute) past the gate's activation
-  slot, so that servers whose roots lag already send attestations when clients start to require them.
+* `enforce`: true once the root is in the epoch after the gate's activation epoch (`SERVER_ATTESTATION_GRACE_EPOCHS`
+  = 1; features activate at an epoch's first slot), so that servers whose roots lag by up to an epoch (catching up,
+  restarted from an older snapshot) already send attestations when clients start to require them. Review 3 S2: the
+  first version waited 150 slots, about a minute, and refused honest servers further behind.
 
 **Wire.** Right after the handshake a server whose key is anchored opens one unidirectional stream to a client in
 `attested_clients` and writes `PeerAttestation` (role `Server`, its identity, the client's identity, the session
 exporter, the genesis hash): 2,487 bytes at ML-DSA-44, 4,694 at ML-DSA-87. It is sent off the connection's path
 (spawned, bounded by 2 s), so it never delays the server's own handling.
 
-**Clients.** A client whose key is anchored (`requires_server_attestation`: enforcing, own key anchored, server in the
-committee) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
+**Clients.** A client whose key is anchored (`requires_server_attestation`: enforcing, own key anchored, own identity
+in `attested_clients`, server in the committee) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
 within 2 s) and verifies it against the server's anchored key, **before it sends anything**:
 * `tpu-client-next` (`ConnectionWorker::create_connection`): a refused attestation closes the connection
   (`x1_server_attestation`) and the worker retries (up to `max_reconnect_attempts`); no transaction is sent;
 * Votor transport client (`connect`): a refused attestation closes the connection (`INVALID_IDENTITY`) and counts a
   failed connect; no vote is sent. The check runs after the handshake's own timeout.
+
+**Who is never refused (review 3 S2).** An anchored client that is not staked in the current or the next epoch does
+not require server attestations: honest servers attest to staked clients only (bounding their signing work), so it
+would otherwise refuse every server. An unanchored client never requires them. A server more than an epoch behind
+the activation (its root bank does not have the gate yet) is still refused by enforcing clients; such a server is not
+serving current traffic.
 
 **Servers that send it.** TPU, TPU-forward, TPU-vote (`streamer::nonblocking::quic::setup_connection`) and the Votor
 transport server (`wait_for_complete_handshake`).
@@ -181,7 +189,8 @@ its server: anchored clients send it no transactions (it cannot drop or delay th
 **Tests (phase 3).**
 * `x1-mldsa-pq` `server_attestations_signed_for_staked_clients_and_checked`: signed for staked clients only; another
   session, another server, a client attestation in its place, another cluster: refused; not required during the
-  grace period, of an unanchored server, or without an own anchored key.
+  grace period, of an unanchored server, without an own anchored key, or by an anchored client that is not staked
+  (review 3 S2).
 * `solana-streamer` `test_quic_server_mldsa_server_attestation`, real QUIC against the TPU server: verified (then a
   transaction), another ML-DSA key refused, an unstaked client gets none.
 * `agave-votor-transport` `test_x1_pq_mldsa_server_attestation_gates_sending`: the anchored server receives the
@@ -189,7 +198,8 @@ its server: anchored clients send it no transactions (it cannot drop or delay th
   one that sends no attestation, receive nothing.
 * `solana-tpu-client-next` `test_x1_mldsa_server_attestation_checked_before_sending`: the scheduler delivers to an
   attested leader; to a leader signing with another key it delivers no transaction.
-* `solana-core` `server_attestation_config_follows_gate_and_grace`.
+* `solana-core` `server_attestation_config_follows_gate_and_grace`: no enforcement in the activation epoch, enforcement
+  from the next (review 3 S2).
 
 ## 7. Hybrid key exchange X25519MLKEM768 (phase 3)
 

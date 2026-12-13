@@ -2063,13 +2063,14 @@ pub mod enable_mldsa_server_attestation {
     //! staked client, on one stream it opens right after the handshake, its
     //! attestation of the session (`x1_mldsa_pq::attestation::PeerAttestation`,
     //! role `Server`, over the TLS exporter and the genesis hash). A client
-    //! whose own key is anchored, connecting to an anchored server, waits for
-    //! it (at most 2 s) and verifies it against the server's anchored key
-    //! before it sends anything; without a valid attestation it closes the
-    //! connection (`tpu-client-next`, Votor). Clients start to require it
-    //! `SERVER_ATTESTATION_GRACE_SLOTS` after activation, so that servers
-    //! whose roots lag already send it. While inactive, nothing is sent or
-    //! expected.
+    //! whose own key is anchored and that is staked (this epoch or the next),
+    //! connecting to an anchored server, waits for it (at most 2 s) and
+    //! verifies it against the server's anchored key before it sends
+    //! anything; without a valid attestation it closes the connection
+    //! (`tpu-client-next`, Votor). Clients start to require it in the epoch
+    //! after the activation epoch (`SERVER_ATTESTATION_GRACE_EPOCHS`), so
+    //! that servers whose roots lag by up to an epoch already send it. While
+    //! inactive, nothing is sent or expected.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("8PndGL8YZFtv5m3gpfvqDLQkjeWnSvh49H9obXrDV5tR");

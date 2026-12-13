@@ -70,7 +70,7 @@ use {
         attestation::{CrdsAttestation, CrdsKind, crds_value_hash},
         committee::Committee,
         peer_attestation::{
-            MlDsaPeerAttestation, PeerAttestationConfig, SERVER_ATTESTATION_GRACE_SLOTS,
+            MlDsaPeerAttestation, PeerAttestationConfig, SERVER_ATTESTATION_GRACE_EPOCHS,
             ServerAttestationConfig,
         },
         repair_session::MlDsaRepairSessions,
@@ -519,22 +519,22 @@ impl State {
     }
 
     /// Gap 8, phase 3: the server attestation state, while
-    /// `enable_mldsa_server_attestation` (activated at `activated_slot`) and
+    /// `enable_mldsa_server_attestation` (activated in `activated_epoch`) and
     /// the binding gate are active. Servers attest to the staked identities
     /// of this epoch and the next; clients require attestations
-    /// [`SERVER_ATTESTATION_GRACE_SLOTS`] after activation.
+    /// [`SERVER_ATTESTATION_GRACE_EPOCHS`] after the activation epoch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn server_attestation_config(
         &self,
         active: bool,
-        activated_slot: Option<u64>,
-        root_slot: u64,
+        activated_epoch: Option<u64>,
+        root_epoch: u64,
         identity: Pubkey,
         genesis_hash: [u8; 32],
         staked_nodes: &HashMap<Pubkey, u64>,
         next_epoch_staked_nodes: Option<&HashMap<Pubkey, u64>>,
     ) -> Option<ServerAttestationConfig> {
-        let activated_slot = activated_slot.filter(|_| active)?;
+        let activated_epoch = activated_epoch.filter(|_| active)?;
         let staked = |nodes: &HashMap<Pubkey, u64>| {
             nodes
                 .iter()
@@ -556,7 +556,7 @@ impl State {
                     .map(|(identity, stake)| (*identity, *stake)),
             )?,
             attested_clients,
-            enforce: root_slot >= activated_slot.saturating_add(SERVER_ATTESTATION_GRACE_SLOTS),
+            enforce: root_epoch >= activated_epoch.saturating_add(SERVER_ATTESTATION_GRACE_EPOCHS),
         })
     }
 
@@ -782,8 +782,9 @@ impl MlDsaIdentityService {
                         active,
                         root_bank
                             .feature_set
-                            .activated_slot(&feature_set::enable_mldsa_server_attestation::id()),
-                        root_bank.slot(),
+                            .activated_slot(&feature_set::enable_mldsa_server_attestation::id())
+                            .map(|slot| root_bank.epoch_schedule().get_epoch(slot)),
+                        root_bank.epoch(),
                         cluster_info.id(),
                         root_bank.genesis_hash().to_bytes(),
                         &staked_nodes,
@@ -1385,9 +1386,10 @@ mod tests {
         };
         assert!(config(true, None, 100).is_none());
         assert!(config(false, Some(10), 100).is_none());
-        let in_grace = config(true, Some(10), 10 + SERVER_ATTESTATION_GRACE_SLOTS - 1).unwrap();
+        // Review 3 S2: a whole epoch of grace (activation epoch 10).
+        let in_grace = config(true, Some(10), 10 + SERVER_ATTESTATION_GRACE_EPOCHS - 1).unwrap();
         assert!(!in_grace.enforce);
-        let enforced = config(true, Some(10), 10 + SERVER_ATTESTATION_GRACE_SLOTS).unwrap();
+        let enforced = config(true, Some(10), 10 + SERVER_ATTESTATION_GRACE_EPOCHS).unwrap();
         assert!(enforced.enforce);
         assert_eq!(
             enforced.attested_clients,
