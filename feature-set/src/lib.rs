@@ -2016,21 +2016,25 @@ pub mod require_mldsa_rekey_signature {
 pub mod enable_mldsa_fec_signatures {
     //! X1 (gap 6 step 2 of `docs/x1-pq`, opt-in): ML-DSA signatures on shred
     //! FEC sets, checked at ingest. Once active (read on the root bank), a
-    //! leader that runs `--mldsa-identity` signs the merkle root of every FEC
-    //! set it broadcasts with its anchored ML-DSA identity key
-    //! (`x1_mldsa_pq::fec_signature`, context `x1-mldsa-fec-root-v1`, bound to
-    //! the cluster's genesis hash, the slot, the FEC set index and the leader)
-    //! and sends the signature in fragments of at most 1,200 bytes over the
-    //! Votor QUIC transport. A node verifies it against the leader's anchored
-    //! key and records the root (`solana_ledger::mldsa_fec_roots`), then drops
-    //! at shred sigverify, before retransmit and insertion, every shred of
-    //! that FEC set with another merkle root; the chained merkle roots extend
-    //! the verified roots to the earlier FEC sets of the slot. Rollout: shreds
-    //! of FEC sets with no verified root (a leader that does not sign yet, an
-    //! unanchored leader) pass as before, and a leader that signs two roots for
-    //! one FEC set stops the filtering for that slot, so the gate cannot stall
-    //! the cluster. Inactive, nothing is signed, sent or dropped. See
-    //! `docs/x1-pq/06-shreds.md`.
+    //! leader that runs `--mldsa-identity` signs the merkle root of its
+    //! slot's last data FEC set (one per slot) with its anchored ML-DSA
+    //! identity key (`x1_mldsa_pq::fec_signature`, context
+    //! `x1-mldsa-fec-root-v1`, bound to the cluster's genesis hash, the slot,
+    //! the FEC set index and the leader) and sends the signature in fragments
+    //! of at most 1,200 bytes over the Votor QUIC transport, within 10
+    //! datagrams per second and only while its egress has room, so votes keep
+    //! their budget. A node verifies it against the leader's anchored key and
+    //! records the root (`solana_ledger::mldsa_fec_roots`), then drops at shred
+    //! sigverify, before retransmit and insertion, every shred of that FEC set
+    //! with another merkle root; the chained merkle roots extend the verified
+    //! roots to the earlier FEC sets of the slot. Rollout: shreds of FEC sets
+    //! with no verified root (a leader that does not sign yet, an unanchored
+    //! leader) pass as before, and a leader that signs two roots for one FEC
+    //! set stops the filtering for that slot. A certified block always gets
+    //! through: the filter stops for a slot once block-id repair is asked for
+    //! a certified block of it the node does not hold, and never applies to
+    //! the shreds block-id repair fetches. Inactive, nothing is signed, sent or
+    //! dropped. See `docs/x1-pq/06-shreds.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("GCdSzhd1UpJp1UXbv8bdGbxwN3gv12hSyo9RPPQTpKvt");

@@ -127,6 +127,57 @@ pub const ANSWER_INTERVAL_PER_SOURCE: Duration = Duration::from_secs(2);
 /// Answers (own votes) sent per second, all peers together.
 pub const MAX_ANSWERS_PER_SECOND: u32 = 64;
 
+/// Gap 6 step 2 (review 3 M3): Votor datagrams per second a leader spends
+/// on its FEC set signatures (one signature per slot: 3 datagrams at
+/// ML-DSA-44, 5 at ML-DSA-87). Half the standstill refresh allowance in
+/// `voting_service::votor_rate_limit_pps`, which no peer uses while slots
+/// progress, so the signatures never take a vote's place at a receiver's
+/// rate limiter even at the shortest slot time. Over it, a slot's signature
+/// is skipped (the filter then does nothing for that slot).
+pub const MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND: usize = 10;
+
+/// The sender side of [`MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND`], and the
+/// egress headroom check: a FEC signature is sent only while the Votor
+/// egress channel is at least half free, so the channel never fills with
+/// signatures and a vote or certificate is never the message dropped.
+#[derive(Debug, Default)]
+pub struct FecSendBudget {
+    window: Option<Instant>,
+    sent: usize,
+}
+
+impl FecSendBudget {
+    /// Whether the egress channel has room for signatures.
+    pub fn has_headroom(egress_free: usize, egress_capacity: usize) -> bool {
+        egress_free.saturating_mul(2) >= egress_capacity
+    }
+
+    /// Admit `datagrams` more now: headroom, and within this second's budget.
+    pub fn admit(
+        &mut self,
+        now: Instant,
+        datagrams: usize,
+        egress_free: usize,
+        egress_capacity: usize,
+    ) -> bool {
+        if !Self::has_headroom(egress_free, egress_capacity) {
+            return false;
+        }
+        if self
+            .window
+            .is_none_or(|window| now.saturating_duration_since(window) >= Duration::from_secs(1))
+        {
+            self.window = Some(now);
+            self.sent = 0;
+        }
+        if self.sent.saturating_add(datagrams) > MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND {
+            return false;
+        }
+        self.sent = self.sent.saturating_add(datagrams);
+        true
+    }
+}
+
 const KIND_VOTE: u8 = 1;
 const KIND_CERTIFICATE: u8 = 2;
 const KIND_REQUEST: u8 = 3;
@@ -842,6 +893,7 @@ impl PqCheckpointService {
         let mut ingress = PqIngress::default();
         let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
         let mut last_resend = Instant::now();
+        let mut fec_budget = FecSendBudget::default();
         let send_one = |send: PqSend| {
             let (peer, object) = match send {
                 PqSend::All(object) => (None, object),
@@ -925,9 +977,29 @@ impl PqCheckpointService {
                     if !mldsa_fec_roots::is_gate_active(&root_bank) {
                         continue;
                     }
+                    // Review 3 M3: within the Votor budget, after votes.
+                    let skip = || {
+                        if let Some(fec_roots) = mldsa_fec_roots.as_deref() {
+                            fec_roots.note_sign_skipped();
+                        }
+                    };
+                    if !FecSendBudget::has_headroom(egress.capacity(), egress.max_capacity()) {
+                        skip();
+                        continue;
+                    }
                     let committee = committee_for(own.slot);
                     if let Some(object) = state.sign_fec_root(&own, &me, &keys, committee) {
-                        send(vec![object]);
+                        let datagrams = object.datagrams().map_or(0, |datagrams| datagrams.len());
+                        if fec_budget.admit(
+                            Instant::now(),
+                            datagrams,
+                            egress.capacity(),
+                            egress.max_capacity(),
+                        ) {
+                            send(vec![object]);
+                        } else {
+                            skip();
+                        }
                     }
                 }
                 recv(datagram_receiver) -> datagram => {
@@ -1662,6 +1734,33 @@ mod tests {
     /// against the slot leader's anchored key and recorded, and the forged
     /// FEC set is then dropped at ingest. Wrong leader, wrong key and the
     /// gate off record nothing.
+    /// Review 3 M3: the leader's FEC signature sends stay within
+    /// `MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND` and stop while the Votor
+    /// egress channel is more than half full.
+    #[test]
+    fn fec_send_budget_bounds_signature_traffic() {
+        let mut budget = FecSendBudget::default();
+        let start = Instant::now();
+        // Plenty of headroom: 3 signatures of 3 datagrams fit a second, a
+        // fourth does not; the next second it does.
+        for _ in 0..3 {
+            assert!(budget.admit(start, 3, 1_000, 1_000));
+        }
+        assert!(!budget.admit(start, 3, 1_000, 1_000));
+        assert!(!budget.admit(start + Duration::from_millis(999), 3, 1_000, 1_000));
+        assert!(budget.admit(start + Duration::from_secs(1), 3, 1_000, 1_000));
+        // An ML-DSA-87 signature (5 datagrams): two per second.
+        let mut budget = FecSendBudget::default();
+        assert!(budget.admit(start, 5, 1_000, 1_000));
+        assert!(budget.admit(start, 5, 1_000, 1_000));
+        assert!(!budget.admit(start, 5, 1_000, 1_000));
+        // Egress more than half full: nothing, whatever the budget.
+        let mut budget = FecSendBudget::default();
+        assert!(!FecSendBudget::has_headroom(499, 1_000));
+        assert!(!budget.admit(start, 3, 499, 1_000));
+        assert!(budget.admit(start, 3, 500, 1_000));
+    }
+
     #[test]
     fn fec_signatures_verified_and_recorded() {
         let net = Network::new(4);

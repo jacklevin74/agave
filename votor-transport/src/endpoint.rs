@@ -1298,6 +1298,97 @@ mod tests {
         assert_not_delivered(&client2, &after, &server.ingress_receiver, 20);
     }
 
+    /// X1 review 3 M3: a leader's ML-DSA FEC set signature traffic (gap 6
+    /// step 2: one signature per slot, at most 10 datagrams per second,
+    /// `agave_votor::pq_checkpoint::MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND`)
+    /// next to its full BLS traffic (6 datagrams per slot) at the shortest
+    /// slot time (200 ms), over a real endpoint pair limited to the production
+    /// rate:
+    /// every BLS datagram arrives, nothing is rate-limited and the connection
+    /// stays up. (One signature per FEC set, 3 datagrams for each of a slot's
+    /// up to hundreds of FEC sets, would be several times the limit.)
+    #[test]
+    fn test_x1_fec_signature_traffic_within_votor_budget() {
+        // `agave_votor::voting_service::votor_rate_limit_pps()`: 6 packets per
+        // slot at the shortest slot time (200 ms) + 20, asserted there.
+        const VOTOR_PPS: usize = 50;
+        const SLOT: Duration = Duration::from_millis(200);
+        const SLOTS: usize = 15;
+        const BLS_PER_SLOT: usize = 6;
+        // 2 datagrams every slot: the 10 per second cap.
+        const FEC_DATAGRAMS: usize = 2;
+        const FEC_EVERY: usize = 1;
+        assert!(200 * FEC_DATAGRAMS > VOTOR_PPS);
+        let rt = make_runtime_for_tests();
+        let leader_keypair = Keypair::new();
+        let receiver = Node::spawn_node(
+            &rt,
+            Keypair::new(),
+            peer_list_with_unknown_addr(leader_keypair.pubkey()),
+            VOTOR_PPS,
+        );
+        receiver.freeze_server_stats(true);
+        let leader = Node::spawn_node(
+            &rt,
+            leader_keypair,
+            peer_list_of(receiver.pubkey(), receiver.addr),
+            VOTOR_PPS,
+        );
+        let probe = Bytes::from_static(b"probe");
+        send_until_received(&leader, &probe, &receiver.ingress_receiver, |d| {
+            (d.message == probe).then_some(())
+        })
+        .expect("first datagram never arrived");
+        drain_backlog(&receiver.ingress_receiver);
+        // Measured from here.
+        std::thread::sleep(Duration::from_secs(1));
+        let limited_before = receiver
+            .endpoint
+            .server_stats
+            .datagram_rate_limited
+            .load(Ordering::Relaxed);
+        let mut bls_sent = std::collections::HashSet::new();
+        for slot in 0..SLOTS {
+            for i in 0..BLS_PER_SLOT {
+                let payload = Bytes::from(format!("bls-{slot:03}-{i}").into_bytes());
+                bls_sent.insert(payload.clone());
+                leader.send(&payload);
+            }
+            if slot % FEC_EVERY == 0 {
+                for i in 0..FEC_DATAGRAMS {
+                    leader.send(&Bytes::from(vec![0xfe; 1_150 + i]));
+                }
+            }
+            std::thread::sleep(SLOT);
+        }
+        let mut bls_received = std::collections::HashSet::new();
+        while let Ok(datagram) = receiver
+            .ingress_receiver
+            .recv_timeout(Duration::from_millis(500))
+        {
+            if bls_sent.contains(&datagram.message) {
+                bls_received.insert(datagram.message);
+            }
+        }
+        assert_eq!(bls_received.len(), bls_sent.len());
+        assert_eq!(
+            receiver
+                .endpoint
+                .server_stats
+                .datagram_rate_limited
+                .load(Ordering::Relaxed),
+            limited_before
+        );
+        assert_eq!(
+            receiver
+                .endpoint
+                .server_stats
+                .connection_lost
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
     /// Peer rate-limit check: a burst above the refill rate is
     /// dropped and the connection survives. A sustained flood that drains
     /// the bucket dry closes the connection.

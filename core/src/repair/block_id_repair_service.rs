@@ -748,6 +748,23 @@ impl BlockIdRepairService {
                     }));
                 }
 
+                // X1 gap 6 step 2 (review 3 M2): a certified block of this
+                // slot is wanted that we do not hold. The FEC root filter
+                // must not keep its shreds out, even against a root the
+                // leader signed (a leader can sign one block's root to some
+                // validators and broadcast another block).
+                if blockstore
+                    .mldsa_shred_guard()
+                    .fec_roots()
+                    .stop_filtering(block.slot)
+                {
+                    info!(
+                        "{my_pubkey}: FetchBlock: slot {} released from ML-DSA FEC root \
+                         filtering for certified block_id={:?}",
+                        block.slot, block.block_id
+                    );
+                }
+
                 // We don't have the block. Check if turbine failed (dead)
                 // Note: we require the invariant that Turbine + Eager repair will either:
                 // - Eventually fill in all shreds for a slot (slot_meta.is_full()) resulting in the DMR calculation
@@ -1836,6 +1853,59 @@ mod tests {
 
         // Verify: block was NOT added to requested_blocks (so it can be re-added when reprocessed)
         assert!(!state.requested_blocks.contains(&Block { slot, block_id }));
+    }
+
+    /// Review 3 M2: a certified block wanted for a slot releases it from
+    /// the ML-DSA FEC root filter. The leader signed block A's root (sent to
+    /// this node only) and broadcast block B: B's shreds are dropped until
+    /// the FetchBlock for the certified block B, then kept, and the slot
+    /// completes.
+    #[test]
+    fn test_x1_fetch_block_releases_fec_root_filter() {
+        use {
+            solana_entry::entry::create_ticks,
+            solana_keypair::Keypair,
+            solana_ledger::{mldsa_fec_roots::shred_key, shred::Shredder},
+        };
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+        let (mut state, _bank_forks) = create_test_repair_state();
+        let slot = 100;
+        let leader = Keypair::new();
+        let shredder = Shredder::new(slot, slot - 1, 1, 0).unwrap();
+        let block = || {
+            let (data, code) = shredder.entries_to_resigned_merkle_shreds_for_tests(
+                &leader,
+                &create_ticks(4, 1, Hash::new_unique()),
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+            );
+            data.into_iter().chain(code).collect::<Vec<_>>()
+        };
+        let (block_a, block_b) = (block(), block());
+        let fec_roots = blockstore.mldsa_shred_guard().fec_roots().clone();
+        fec_roots.set_root(0, true);
+        let (_, fec_set_index, root_a, _) = shred_key(block_a[0].payload()).unwrap();
+        fec_roots.record_verified(slot, fec_set_index, root_a);
+        let keep_b =
+            || fec_roots.keep_payloads(block_b.iter().map(|shred| shred.payload().as_ref()));
+        assert!(keep_b().iter().all(|keep| !keep));
+        let event = RepairEvent::FetchBlock {
+            block: Block {
+                slot,
+                block_id: BlockId::new_unique(),
+            },
+        };
+        process_repair_event_for_test(Pubkey::new_unique(), event, 0, &blockstore, &mut state)
+            .unwrap();
+        assert!(keep_b().iter().all(|keep| *keep));
+        blockstore.insert_shreds(block_b, false).unwrap();
+        assert!(blockstore.meta(slot).unwrap().unwrap().is_full());
+        // Other slots keep filtering.
+        fec_roots.record_verified(slot + 1, 0, root_a);
+        assert!(!fec_roots.keep(slot + 1, 0, Hash::new_unique(), Hash::default()));
     }
 
     #[test]

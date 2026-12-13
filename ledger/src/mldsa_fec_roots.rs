@@ -21,8 +21,18 @@
 //! or a node that missed the signature behaves exactly as upstream. A
 //! leader that signs two roots for one FEC set (its own equivocation, or a
 //! restart that re-broadcasts the slot) stops the filtering for that slot.
+//!
+//! The filter must never keep a node from the block the cluster certified
+//! (review 3 M2): a leader can sign root A for a FEC set, send that
+//! signature to chosen validators only, and broadcast block B. So the
+//! filter stops for a slot as soon as the block-id repair service is asked
+//! for a certified block of that slot the node does not hold
+//! ([`MlDsaFecRoots::stop_filtering`]), and it never applies to shreds that
+//! block-id repair fetches into the alternate column (shred sigverify).
+//!
 //! The leader's own node queues the roots it broadcasts for signing
-//! ([`MlDsaFecRoots::queue_own`]).
+//! ([`MlDsaFecRoots::queue_own`]): one per slot, the last data FEC set's,
+//! whose chained roots cover every earlier FEC set (review 3 M3).
 
 use {
     crossbeam_channel::{Receiver, Sender, TrySendError},
@@ -120,6 +130,8 @@ pub struct MlDsaFecRoots {
     num_verified: AtomicU64,
     num_equivocations: AtomicU64,
     num_sign_queue_full: AtomicU64,
+    num_released: AtomicU64,
+    num_sign_skipped: AtomicU64,
 }
 
 impl Default for MlDsaFecRoots {
@@ -133,6 +145,8 @@ impl Default for MlDsaFecRoots {
             num_verified: AtomicU64::default(),
             num_equivocations: AtomicU64::default(),
             num_sign_queue_full: AtomicU64::default(),
+            num_released: AtomicU64::default(),
+            num_sign_skipped: AtomicU64::default(),
         }
     }
 }
@@ -172,6 +186,40 @@ impl MlDsaFecRoots {
             slots.remove(&last);
         }
         Some(slots.entry(slot).or_default())
+    }
+
+    /// Stop filtering `slot` (review 3 M2): a certified block of that slot is
+    /// wanted that this node does not hold, so a verified root must not keep
+    /// its shreds out. Returns whether filtering stopped now.
+    pub fn stop_filtering(&self, slot: Slot) -> bool {
+        if !self.tracks(slot) {
+            return false;
+        }
+        let mut slots = self.slots.lock().unwrap();
+        let Some(roots) = Self::slot_entry(&mut slots, slot) else {
+            return false;
+        };
+        if roots.equivocated {
+            return false;
+        }
+        roots.equivocated = true;
+        self.num_released.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The signer skipped an own root (Votor send budget, review 3 M3).
+    pub fn note_sign_skipped(&self) {
+        self.num_sign_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Own roots the signer skipped since the last call.
+    pub fn take_num_sign_skipped(&self) -> u64 {
+        self.num_sign_skipped.swap(0, Ordering::Relaxed)
+    }
+
+    /// Slots released by [`Self::stop_filtering`] since the last call.
+    pub fn take_num_released(&self) -> u64 {
+        self.num_released.swap(0, Ordering::Relaxed)
     }
 
     /// A root verified against the leader's ML-DSA signature.
@@ -437,6 +485,27 @@ mod tests {
         assert_eq!(roots.verified_root(5, 64), Some(h(3)));
         assert_eq!(roots.verified_root(5, 32), Some(h(2)));
         assert!(!roots.keep(5, 64, h(9), h(2)));
+    }
+
+    /// Review 3 M2: a certified block wanted for the slot stops filtering
+    /// it, even with the leader's verified root for another block.
+    #[test]
+    fn stop_filtering_releases_the_slot() {
+        let roots = MlDsaFecRoots::default();
+        assert!(!roots.stop_filtering(7));
+        roots.set_root(0, true);
+        assert_eq!(roots.record_verified(7, 0, h(1)), Recorded::New);
+        assert!(!roots.keep(7, 0, h(2), h(0)));
+        assert!(roots.stop_filtering(7));
+        assert!(!roots.stop_filtering(7));
+        assert!(roots.keep(7, 0, h(2), h(0)));
+        // A later signature does not resume it.
+        assert_eq!(roots.record_verified(7, 32, h(3)), Recorded::New);
+        assert!(roots.keep(7, 32, h(9), h(2)));
+        assert_eq!(roots.take_num_released(), 1);
+        // Other slots still filter.
+        assert_eq!(roots.record_verified(8, 0, h(1)), Recorded::New);
+        assert!(!roots.keep(8, 0, h(2), h(0)));
     }
 
     /// The leader signing two roots for one FEC set stops filtering for

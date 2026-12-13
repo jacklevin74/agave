@@ -614,6 +614,25 @@ mod tests {
         }
     }
 
+    /// Review 3 M3: the leader's FEC set signatures (X1 gap 6 step 2) take at
+    /// most half the standstill refresh allowance, so at every slot time an
+    /// honest leader's votes, certificates and signatures together stay
+    /// within the per-peer limit.
+    #[test]
+    fn test_x1_fec_signature_budget_within_votor_rate_limit() {
+        use crate::pq_checkpoint::MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND;
+        assert!(MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND * 2 <= STANDSTILL_REFRESH_BATCH_SIZE);
+        let limit = votor_rate_limit_pps();
+        // The rate `agave-votor-transport`'s
+        // `test_x1_fec_signature_traffic_within_votor_budget` runs at.
+        assert_eq!(limit, 50);
+        for (_, params) in slot_time_feature_gates() {
+            let duration = Duration::from_nanos_u128(params.ns_per_slot());
+            let votes = rate_limit_pps_for_slot_duration(duration) - STANDSTILL_REFRESH_BATCH_SIZE;
+            assert!(votes + MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND < limit);
+        }
+    }
+
     #[test]
     fn test_standstill_refresh_queue_cycles_by_slot() {
         let shred_verion = rand::rng().random();

@@ -627,15 +627,17 @@ impl StandardBroadcastRun {
         }
 
         // X1 gap 6 step 2 (`enable_mldsa_fec_signatures`): queue the root of
-        // every FEC set of this batch for the leader's ML-DSA signature (the
-        // Votor checkpoint service signs and sends it).
+        // the slot's last data FEC set for the leader's ML-DSA signature (the
+        // Votor checkpoint service signs and sends it). One per slot: its
+        // chained merkle roots cover every earlier FEC set, and the Votor
+        // transport has no budget for a signature per FEC set (review 3 M3).
         if solana_ledger::mldsa_fec_roots::is_gate_active(&bank)
             && self.mldsa_slot_signer.read().unwrap().is_some()
         {
             let fec_roots = blockstore.mldsa_shred_guard().fec_roots();
             for shred in shreds
                 .iter()
-                .filter(|shred| shred.is_data() && shred.index() == shred.fec_set_index())
+                .filter(|shred| shred.is_data() && shred.last_in_slot())
             {
                 if let Ok(merkle_root) = shred.merkle_root() {
                     fec_roots.queue_own(solana_ledger::mldsa_fec_roots::OwnFecRoot {
@@ -896,7 +898,7 @@ mod test {
         super::*,
         rand::Rng,
         solana_clock::DEFAULT_NS_PER_TICK_400_MS,
-        solana_entry::entry::create_ticks,
+        solana_entry::entry::{Entry, create_ticks},
         solana_genesis_config::GenesisConfig,
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
         solana_hash::Hash,
@@ -1517,20 +1519,42 @@ mod test {
             test_leader_schedule_cache(&bank),
         )
         .with_mldsa_slot_signer(cluster_info.mldsa_slot_signer());
+        // A batch of transactions spanning several FEC sets, then the final
+        // ticks.
+        let entries: Vec<Entry> = (0..10)
+            .map(|_| {
+                let transactions = (0..64)
+                    .map(|_| {
+                        solana_system_transaction::transfer(
+                            &Keypair::new(),
+                            &Pubkey::new_unique(),
+                            1,
+                            Hash::default(),
+                        )
+                    })
+                    .collect();
+                Entry::new(&Hash::default(), 1, transactions)
+            })
+            .collect();
         let ticks = create_ticks(genesis_config.ticks_per_slot, 0, genesis_config.hash());
-        run.test_process_receive_results(
-            &leader_keypair,
-            &cluster_info,
-            &socket,
-            &blockstore,
-            ReceiveResults {
-                item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
-                bank: bank.clone(),
-                last_tick_height: bank.tick_height() + ticks.len() as u64,
-            },
-            &bank_forks,
-        )
-        .unwrap();
+        for (batch, last_tick_height) in [
+            (entries, bank.tick_height()),
+            (ticks.clone(), bank.tick_height() + ticks.len() as u64),
+        ] {
+            run.test_process_receive_results(
+                &leader_keypair,
+                &cluster_info,
+                &socket,
+                &blockstore,
+                ReceiveResults {
+                    item: BroadcastItem::Component(BlockComponent::EntryBatch(batch)),
+                    bank: bank.clone(),
+                    last_tick_height,
+                },
+                &bank_forks,
+            )
+            .unwrap();
+        }
         let queued: Vec<_> = blockstore
             .mldsa_shred_guard()
             .fec_roots()
@@ -1541,23 +1565,23 @@ mod test {
             assert!(queued.is_empty());
             return;
         }
+        // Review 3 M3: one root per slot, the last data FEC set's (its
+        // chained roots cover the earlier sets), however many FEC sets the
+        // slot has.
         let shreds = blockstore.get_data_shreds_for_slot(1, 0).unwrap();
-        let mut expected: Vec<_> = shreds
+        let num_fec_sets = shreds
             .iter()
             .filter(|shred| shred.index() == shred.fec_set_index())
-            .map(|shred| (shred.fec_set_index(), shred.merkle_root().unwrap()))
-            .collect();
-        expected.sort();
-        let mut got: Vec<_> = queued
-            .iter()
-            .map(|own| {
-                assert_eq!(own.slot, 1);
-                (own.fec_set_index, own.merkle_root)
-            })
-            .collect();
-        got.sort();
-        assert!(!got.is_empty());
-        assert_eq!(got, expected);
+            .count();
+        assert!(num_fec_sets >= 3, "{num_fec_sets}");
+        let last = shreds.iter().find(|shred| shred.last_in_slot()).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|own| (own.slot, own.fec_set_index, own.merkle_root))
+                .collect::<Vec<_>>(),
+            vec![(1, last.fec_set_index(), last.merkle_root().unwrap())]
+        );
     }
 
     /// X1 `enable_mldsa_slot_signatures`: a leader with an ML-DSA identity

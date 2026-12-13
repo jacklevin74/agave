@@ -167,6 +167,12 @@ impl MlDsaShredGuard {
                 ("num_verified", verified, i64),
                 ("num_equivocations", equivocations, i64),
                 ("num_sign_queue_full", sign_queue_full, i64),
+                ("num_released", self.fec_roots.take_num_released(), i64),
+                (
+                    "num_sign_skipped",
+                    self.fec_roots.take_num_sign_skipped(),
+                    i64
+                ),
             );
         }
     }

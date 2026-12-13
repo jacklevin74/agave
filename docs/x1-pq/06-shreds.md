@@ -143,10 +143,12 @@ suspect). That is slower than upstream's immediate dead mark, but a forger can n
 
 Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
 
-* **Signing (leader).** For every batch it broadcasts, `StandardBroadcastRun` queues the merkle root of each data FEC
-  set (first data shred of the set; the trailing slot-signature set included) in the blockstore's
-  `MlDsaFecRoots` (`queue_own`, bounded at 8,192). The Votor checkpoint service signs each with the node's anchored
-  ML-DSA identity key (`x1_mldsa_pq::fec_signature::FecSetSignature`, context `x1-mldsa-fec-root-v1`, over version,
+* **Signing (leader).** `StandardBroadcastRun` queues **one root per slot**: the merkle root of the slot's last data
+  FEC set (the set of the last-in-slot data shred; with slot signatures, the trailing slot-signature set), in the
+  blockstore's `MlDsaFecRoots` (`queue_own`, bounded at 8,192). Its chained merkle roots cover every earlier FEC set
+  of the slot, so receivers learn them all from it. Review 3 M3: the first version signed every FEC set, which
+  does not fit the Votor transport (below). The Votor checkpoint service signs it with the node's anchored ML-DSA
+  identity key (`x1_mldsa_pq::fec_signature::FecSetSignature`, context `x1-mldsa-fec-root-v1`, over version,
   genesis hash, slot, FEC set index, merkle root and leader) off the broadcast thread.
 * **Transport.** A signature is 2,498 B at ML-DSA-44 and 4,705 B at ML-DSA-87; with its object kind (4) it travels as
   3 or 5 fragments of at most 1,200 B (`VOTOR_FRAGMENT_MTU`, below the 1,232 B packet), broadcast on Votor's existing
@@ -154,6 +156,19 @@ Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
   ML-DSA signature (it is larger than a shred), and an in-band signature set would change every block's entry
   stream and block id. The BLS sigverifier routes the fragments to the checkpoint service while either gap 1's or this
   gate is active.
+* **Datagram budget (review 3 M3).** The Votor transport is sized for BLS traffic: `votor_rate_limit_pps()` is
+  6 packets per slot at the shortest slot time plus a 20-per-second standstill refresh allowance (50 per second
+  today, 200 ms slots), and the egress channel (5 s), each connection's datagram buffers (1 s) and every receiver's
+  per-peer shaper and flood detector derive from it. Signatures must never take a vote's place. So:
+  * one signature per slot (above), not one per FEC set (3 datagrams for each of up to hundreds of FEC sets);
+  * at most `MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND` = 10 datagrams per second (`FecSendBudget`): half the standstill
+    allowance, which no peer uses while slots progress. At 400 ms slots that is every slot's signature (7.5 per
+    second at ML-DSA-44); at 200 ms slots about two slots in three at ML-DSA-44 and one in three at ML-DSA-87. A
+    skipped slot is counted (`num_sign_skipped`) and simply has no filter;
+  * a signature is signed and sent only while the Votor egress channel is at least half free, so the channel never
+    fills with signatures and a vote or certificate is never the message dropped;
+  * per slot that is at most 3 datagrams (ML-DSA-44) or 5 (ML-DSA-87) on top of the 6 BLS packets; per second at most
+    10 on top of 30 at the shortest slot time, within the 50 a peer may send. No transport limit changes.
 * **Verification.** The service reassembles per QUIC peer, then (`PqCheckpointState::on_fec_signature`) skips a root
   already verified, checks that the signer is the slot's leader in the root bank's schedule, and verifies the
   signature against the leader's anchored key (the committee of gap 1: on-chain anchor plus gossip binding). A peer
@@ -165,12 +180,25 @@ Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
   * a shred whose root is verified marks its chained merkle root (covered by the merkle proof) as the leader's, so
     the earlier FEC sets of the slot become verified too, including sets whose shreds arrived before any signature
     (kept as bounded candidates);
-  * every other shred passes. Repaired shreds take the same path.
-* **Rollout (no liveness hole).** Nothing is dropped for a FEC set without a verified root: a leader that does not sign
-  yet (older binary, no `--mldsa-identity`), an unanchored leader, or a lost signature leave the node exactly as
-  upstream. A leader that signs two roots for one FEC set (its own equivocation, or a re-broadcast after a restart)
-  stops the filtering for that slot; step 1 and replay then apply. Only shreds that contradict the leader's own
-  ML-DSA signature are ever dropped.
+  * every other shred passes. Repaired shreds into the original column take the same path; shreds that block-id
+    repair fetches into the **alternate column** never do (below).
+* **Rollout.** Nothing is dropped for a FEC set without a verified root: a leader that does not sign yet (older binary,
+  no `--mldsa-identity`), an unanchored leader, or a lost signature leave the node exactly as upstream. A leader that
+  signs two roots for one FEC set (its own equivocation, or a re-broadcast after a restart) stops the filtering for
+  that slot; step 1 and replay then apply. Only shreds that contradict the leader's own ML-DSA signature are ever
+  dropped.
+* **The certified block always gets through (review 3 M2).** The first version could strand a node: a leader (no
+  quantum capability needed) signs root A for a FEC set, sends that signature only to chosen validators (signatures
+  go one hop, leader to peer), and broadcasts block B to everyone. The others notarize and finalize B; the chosen
+  nodes dropped B's shreds, from turbine and repair, until the slot was rooted, which they could not do without B.
+  Repeated over a few leader slots that could take a large share of stake offline. Now:
+  * as soon as the block-id repair service is asked for a certified block of a slot that the node does not hold
+    (`RepairEvent::FetchBlock`, sent for a notarized or finalized block id), it calls
+    `MlDsaFecRoots::stop_filtering(slot)`: no shred of that slot is dropped any more (counter `num_released`);
+  * shreds that block-id repair fetches into the alternate column (`BlockLocation::Alternate`, the certified block id)
+    bypass the filter entirely;
+  * so the filter only ever acts before the cluster has certified a block for the slot; once it has, this node
+    follows the certificate like any other.
 * **Bounds.** 1,024 slots past the root (the oldest kept), 4,096 roots per slot, slots at most 4,096 ahead of the
   root; pruned at every root. A `x1_mldsa_fec_roots` datapoint per root reports drops, verified roots, leader
   equivocations and a full signing queue.
@@ -179,10 +207,11 @@ Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
   signature goes to every node in one hop while shreds take up to three turbine hops, so in practice it usually
   arrives first. A forged set that arrives before the signature is still retransmitted and may be stored; step 1
   (suspect slot, block-id repair) recovers from that as before.
-* **Cost.** One ML-DSA signature per FEC set at the leader (about 0.1 to 0.3 ms each at ML-DSA-44, on the checkpoint
-  service thread) and one verification per FEC set at every node; Votor traffic of 3 datagrams per FEC set per peer.
-  Signing every k-th set only (option B, the chained roots already cover the rest) is the next optimization if large
-  blocks need it.
+* **Cost.** One ML-DSA signature per slot at the leader (about 0.1 to 0.3 ms at ML-DSA-44, on the checkpoint service
+  thread) and one verification per slot at every node; Votor traffic as in the budget above. With one signature per
+  slot, covering the slot's earlier FEC sets through the chained roots, a forged set is recognised once the leader's
+  last set and the honest shreds chained to it are in, rather than set by set as the slot streams; most of the
+  protection is for late, retransmitted and repaired shreds.
 
 **Tests (phase 3).**
 * `x1-mldsa-pq`, `fec_signature::sign_verify_encode_and_fit_fragments`: 2,498 / 4,705 B; 3 / 5 fragments, each
@@ -195,6 +224,17 @@ Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
 * `agave-votor`, `fec_signatures_verified_and_recorded`: sign (anchored key only), 3 fragments under the MTU,
   reassembly, verify against the slot leader, record; wrong leader, wrong key and gate off record nothing; a failing
   peer is ignored.
-* `solana-turbine`, `test_x1_fec_roots_queued_for_mldsa_signing`: with the gate and a key the leader queues exactly the
-  roots of the data FEC sets it stored; without either, nothing.
+* `solana-turbine`, `test_x1_fec_roots_queued_for_mldsa_signing`: with the gate and a key, a slot of several FEC sets
+  queues exactly one root, the last data FEC set's (review 3 M3); without either, nothing.
+* Review 3 M2: `solana-ledger` `stop_filtering_releases_the_slot`; `solana-turbine`
+  `test_x1_fec_root_filter_skips_alternate_column` (alternate-column repair shreds bypass the filter; turbine and
+  original-column ones of a contradicted set do not, until the slot is released); `solana-core`
+  `test_x1_fetch_block_releases_fec_root_filter` (the leader signed block A's root, block B's real shreds are dropped
+  until the FetchBlock for the certified block, then kept, and the slot completes).
+* Review 3 M3: `agave-votor` `fec_send_budget_bounds_signature_traffic` (10 datagrams per second, nothing while the
+  egress channel is more than half full) and `test_x1_fec_signature_budget_within_votor_rate_limit` (the cap is half
+  the standstill allowance; votes plus signatures stay under `votor_rate_limit_pps()` at every slot time);
+  `agave-votor-transport` `test_x1_fec_signature_traffic_within_votor_budget` (a real endpoint pair at the production
+  rate, 200 ms slots, 6 BLS datagrams per slot plus signatures at the cap: every BLS datagram arrives, nothing is
+  rate-limited, the connection stays up).
 * `agave-bls-sigverify`, `test_x1_pq_checkpoint_fragments_are_routed`: fragments are routed under either gate.

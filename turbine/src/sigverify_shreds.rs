@@ -376,9 +376,11 @@ fn run_shred_sigverify(
     }
 
     // X1 gap 6 step 2: drop, before retransmit and insertion, the shreds of
-    // a FEC set whose root the leader's ML-DSA signature contradicts.
+    // a FEC set whose root the leader's ML-DSA signature contradicts. Never
+    // the shreds block-id repair fetches into the alternate column: that is
+    // the block the cluster certified (review 3 M2).
     if let Some(fec_roots) = mldsa_fec_roots.filter(|roots| roots.is_active()) {
-        let keep = fec_roots.keep_payloads(extracted.iter().map(|(shred, _)| shred.as_ref()));
+        let keep = x1_keep_by_fec_roots(fec_roots, &extracted);
         let before = extracted.len();
         let mut keep = keep.into_iter();
         extracted.retain(|_| keep.next().unwrap_or(true));
@@ -600,6 +602,28 @@ impl ShredSigVerifyStats {
     }
 }
 
+/// X1 gap 6 step 2: whether to keep each extracted shred under the verified
+/// FEC set roots. Shreds repaired into the alternate column (block-id
+/// repair of a certified block) are always kept.
+fn x1_keep_by_fec_roots<S: AsRef<[u8]>>(
+    fec_roots: &MlDsaFecRoots,
+    extracted: &[(S, Option<BlockLocation>)],
+) -> Vec<bool> {
+    let checked: Vec<usize> = extracted
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, location))| !matches!(location, Some(BlockLocation::Alternate { .. })))
+        .map(|(index, _)| index)
+        .collect();
+    let mut keep = vec![true; extracted.len()];
+    let verdicts =
+        fec_roots.keep_payloads(checked.iter().map(|&index| extracted[index].0.as_ref()));
+    for (index, verdict) in checked.into_iter().zip(verdicts) {
+        keep[index] = verdict;
+    }
+    keep
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -657,6 +681,48 @@ mod tests {
             bank_forks,
             leader_schedule_cache,
         )
+    }
+
+    /// Review 3 M2: shreds that block-id repair fetches into the alternate
+    /// column (the certified block) bypass the FEC root filter; turbine and
+    /// original-column repair shreds of a contradicted FEC set do not, until
+    /// the slot is released.
+    #[test]
+    fn test_x1_fec_root_filter_skips_alternate_column() {
+        let leader = Keypair::new();
+        let shredder = Shredder::new(5, 4, 1, 0).unwrap();
+        let make = || {
+            shredder
+                .entries_to_resigned_merkle_shreds_for_tests(
+                    &leader,
+                    &create_ticks(2, 1, Hash::new_unique()),
+                    true,
+                    Hash::default(),
+                    0,
+                    0,
+                )
+                .0
+        };
+        let (signed, other) = (make(), make());
+        assert_eq!(signed[0].fec_set_index(), other[0].fec_set_index());
+        let roots = MlDsaFecRoots::default();
+        roots.set_root(0, true);
+        roots.record_verified(5, 0, signed[0].merkle_root().unwrap());
+        let alternate = BlockLocation::Alternate {
+            block_id: Hash::new_unique(),
+        };
+        let extracted: Vec<(Vec<u8>, Option<BlockLocation>)> = vec![
+            (other[0].payload().to_vec(), None),
+            (other[0].payload().to_vec(), Some(BlockLocation::Original)),
+            (other[0].payload().to_vec(), Some(alternate)),
+            (signed[0].payload().to_vec(), None),
+        ];
+        assert_eq!(
+            x1_keep_by_fec_roots(&roots, &extracted),
+            vec![false, false, true, true]
+        );
+        assert!(roots.stop_filtering(5));
+        assert_eq!(x1_keep_by_fec_roots(&roots, &extracted), vec![true; 4]);
     }
 
     #[test]
