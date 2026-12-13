@@ -33,7 +33,7 @@ use {
     solana_pubkey::Pubkey,
     solana_sha256_hasher::hashv,
     std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         net::{IpAddr, SocketAddr, UdpSocket},
         sync::{
             Arc, Mutex, RwLock,
@@ -219,6 +219,8 @@ pub enum SessionError {
     NoSession,
     /// The table holds its maximum of sessions.
     Full,
+    /// The server's grant verification budget is used up (review 2 S3).
+    OverBudget,
 }
 
 /// The server's state for one session.
@@ -239,13 +241,13 @@ impl ServerSession {
     /// Accept `grant` for this server (`me`) if signed by the requester's
     /// anchored key in `committee`. Stateless: use [`SessionTable::accept`],
     /// which also refuses replayed grants.
-    fn accept(
+    /// The checks of [`Self::accept`] that need no signature verification.
+    fn precheck(
         grant: &SessionGrant,
-        genesis_hash: &[u8; 32],
         me: &Pubkey,
         now_ms: u64,
         committee: &Committee,
-    ) -> Result<Self, SessionError> {
+    ) -> Result<(), SessionError> {
         if grant.server != *me {
             return Err(SessionError::NotForThisServer);
         }
@@ -258,16 +260,30 @@ impl ServerSession {
         let member = committee
             .get(&grant.requester)
             .ok_or(SessionError::UnknownRequester)?;
-        if member.level != grant.level
-            || grant.length > MAX_SESSION_REQUESTS
-            || !verify_protocol_message(
-                grant.level,
-                &member.public_key,
-                &grant.message(genesis_hash),
-                PQ_REPAIR_SESSION_CONTEXT,
-                &grant.signature,
-            )
-        {
+        if member.level != grant.level || grant.length > MAX_SESSION_REQUESTS {
+            return Err(SessionError::InvalidGrant);
+        }
+        Ok(())
+    }
+
+    fn accept(
+        grant: &SessionGrant,
+        genesis_hash: &[u8; 32],
+        me: &Pubkey,
+        now_ms: u64,
+        committee: &Committee,
+    ) -> Result<Self, SessionError> {
+        Self::precheck(grant, me, now_ms, committee)?;
+        let member = committee
+            .get(&grant.requester)
+            .ok_or(SessionError::UnknownRequester)?;
+        if !verify_protocol_message(
+            grant.level,
+            &member.public_key,
+            &grant.message(genesis_hash),
+            PQ_REPAIR_SESSION_CONTEXT,
+            &grant.signature,
+        ) {
             return Err(SessionError::InvalidGrant);
         }
         Ok(Self {
@@ -337,6 +353,20 @@ impl SessionTable {
         now_ms: u64,
         committee: &Committee,
     ) -> Result<(), SessionError> {
+        self.accept_within_budget(grant, genesis_hash, now_ms, committee, &mut || true)
+    }
+
+    /// [`Self::accept`], spending one unit of `budget` (`false`: used up)
+    /// right before the signature verification, after every cheap check
+    /// (review 2 S3).
+    pub fn accept_within_budget(
+        &mut self,
+        grant: &SessionGrant,
+        genesis_hash: &[u8; 32],
+        now_ms: u64,
+        committee: &Committee,
+        budget: &mut dyn FnMut() -> bool,
+    ) -> Result<(), SessionError> {
         self.purge_expired(now_ms);
         if self.accepted_heads.contains_key(&grant.head) {
             return Err(SessionError::Replayed);
@@ -344,6 +374,10 @@ impl SessionTable {
         if !self.sessions.contains_key(&grant.requester) && self.sessions.len() >= self.max_sessions
         {
             return Err(SessionError::Full);
+        }
+        ServerSession::precheck(grant, &self.me, now_ms, committee)?;
+        if !budget() {
+            return Err(SessionError::OverBudget);
         }
         let session = ServerSession::accept(grant, genesis_hash, &self.me, now_ms, committee)?;
         self.accepted_heads.insert(grant.head, grant.expiry_ms);
@@ -455,51 +489,73 @@ impl RequesterSessions {
         now_ms: u64,
         seed: impl FnOnce() -> [u8; 32],
     ) -> WrappedRequest {
-        let Some(key) = &config.key else {
-            return WrappedRequest {
-                packet: request,
-                grant: None,
-            };
-        };
-        let live = self.sessions.get(server).is_some_and(|s| {
-            s.identity == config.identity
-                && s.genesis_hash == config.genesis_hash
-                && !s.chain.is_spent()
-                && now_ms.saturating_add(REQUESTER_RENEW_MARGIN_MS) < s.expiry_ms
-        });
+        let new = self
+            .needs_session(config, server, now_ms)
+            .then(|| new_session(config, server, now_ms, seed()))
+            .flatten();
+        self.wrap_with(config, server, request, now_ms, new)
+    }
+
+    /// Whether a request to `server` needs a new session (none, spent,
+    /// about to expire, or made for another identity or cluster). Always
+    /// false without an anchored key.
+    pub fn needs_session(
+        &self,
+        config: &PeerAttestationConfig,
+        server: &Pubkey,
+        now_ms: u64,
+    ) -> bool {
+        config.key.is_some()
+            && !self.sessions.get(server).is_some_and(|s| {
+                s.identity == config.identity
+                    && s.genesis_hash == config.genesis_hash
+                    && !s.chain.is_spent()
+                    && now_ms.saturating_add(REQUESTER_RENEW_MARGIN_MS) < s.expiry_ms
+            })
+    }
+
+    /// Wrap `request` in the next token of the session with `server`,
+    /// installing `new` (made by [`new_session`], possibly without holding
+    /// `self`, so that the ML-DSA signature is not made under a lock) if a
+    /// session is still needed. Unchanged without an anchored key, or if
+    /// no session is live and none is given.
+    fn wrap_with(
+        &mut self,
+        config: &PeerAttestationConfig,
+        server: &Pubkey,
+        request: Vec<u8>,
+        now_ms: u64,
+        new: Option<NewSession>,
+    ) -> WrappedRequest {
         let mut grant = None;
-        if !live {
+        if self.needs_session(config, server, now_ms) {
+            let Some(NewSession(session)) = new else {
+                return WrappedRequest {
+                    packet: request,
+                    grant: None,
+                };
+            };
             self.sessions.retain(|_, s| s.expiry_ms > now_ms);
             if self.sessions.len() >= MAX_REQUESTER_SESSIONS
                 && let Some(evict) = self.sessions.keys().next().copied()
             {
                 self.sessions.remove(&evict);
             }
-            let chain = SessionChain::new(seed(), REQUESTER_SESSION_LENGTH);
-            let expiry_ms = now_ms.saturating_add(REQUESTER_SESSION_LIFETIME_MS);
-            let encoded = SessionGrant::sign(
-                key,
-                &config.genesis_hash,
-                config.identity,
-                *server,
-                &chain,
-                expiry_ms,
-            )
-            .encode();
-            grant = Some(encoded.clone());
-            self.sessions.insert(
-                *server,
-                RequesterSession {
-                    identity: config.identity,
-                    genesis_hash: config.genesis_hash,
-                    chain,
-                    grant: encoded,
-                    expiry_ms,
-                },
-            );
+            grant = Some(session.grant.clone());
+            self.sessions.insert(*server, session);
         }
-        let session = self.sessions.get_mut(server).expect("just inserted");
-        let (index, token) = session.chain.next_token().expect("live session");
+        let Some(session) = self.sessions.get_mut(server) else {
+            return WrappedRequest {
+                packet: request,
+                grant: None,
+            };
+        };
+        let Some((index, token)) = session.chain.next_token() else {
+            return WrappedRequest {
+                packet: request,
+                grant: None,
+            };
+        };
         if index == GRANT_RESEND_INDEX {
             grant = Some(session.grant.clone());
         }
@@ -510,17 +566,81 @@ impl RequesterSessions {
     }
 }
 
+/// A requester session made (and its grant signed) ahead of installing it.
+pub struct NewSession(RequesterSession);
+
+/// Make a requester session with `server`: a fresh chain from `seed`, its
+/// grant signed by the node's anchored key. `None` without one.
+pub fn new_session(
+    config: &PeerAttestationConfig,
+    server: &Pubkey,
+    now_ms: u64,
+    seed: [u8; 32],
+) -> Option<NewSession> {
+    let key = config.key.as_ref()?;
+    let chain = SessionChain::new(seed, REQUESTER_SESSION_LENGTH);
+    let expiry_ms = now_ms.saturating_add(REQUESTER_SESSION_LIFETIME_MS);
+    let grant = SessionGrant::sign(
+        key,
+        &config.genesis_hash,
+        config.identity,
+        *server,
+        &chain,
+        expiry_ms,
+    )
+    .encode();
+    Some(NewSession(RequesterSession {
+        identity: config.identity,
+        genesis_hash: config.genesis_hash,
+        chain,
+        grant,
+        expiry_ms,
+    }))
+}
+
 /// Live sessions a server keeps (staked requesters only can make one).
 pub const MAX_SERVER_SESSIONS: usize = 8_192;
 /// Source addresses with partial grants a server keeps (one reassembler
-/// each, so a source can only evict its own partial grants).
+/// each, so a source can only evict its own partial grants; past the bound
+/// the oldest source is evicted).
 const MAX_GRANT_SOURCES: usize = 1_024;
+/// Grant signature verifications a server does per second (review 2 S3):
+/// grants arrive over unauthenticated UDP and a forged one naming a real
+/// anchored requester passes every cheap check. Past the budget, grants
+/// are refused unverified (`OverBudget`) and their requesters are served
+/// as unstaked until a later grant gets through.
+pub const MAX_GRANT_VERIFICATIONS_PER_SECOND: u32 = 128;
+
+/// The per-second grant verification budget.
+#[derive(Debug, Default)]
+struct GrantBudget {
+    second: u64,
+    used: u32,
+}
+
+impl GrantBudget {
+    fn take(&mut self, now_ms: u64) -> bool {
+        let second = now_ms / 1_000;
+        if second != self.second {
+            self.second = second;
+            self.used = 0;
+        }
+        if self.used >= MAX_GRANT_VERIFICATIONS_PER_SECOND {
+            return false;
+        }
+        self.used = self.used.saturating_add(1);
+        true
+    }
+}
 
 /// The server's sessions and the grant fragments it is assembling.
 #[derive(Default)]
 pub struct ServerSessions {
     table: Option<SessionTable>,
     reassemblers: HashMap<IpAddr, Reassembler>,
+    /// Sources in the order their reassembler was created (oldest first).
+    sources: VecDeque<IpAddr>,
+    budget: GrantBudget,
 }
 
 impl ServerSessions {
@@ -541,27 +661,34 @@ impl ServerSessions {
         packet: &[u8],
         now_ms: u64,
     ) -> Option<Result<Pubkey, SessionError>> {
-        if !self.reassemblers.contains_key(&source)
-            && self.reassemblers.len() >= MAX_GRANT_SOURCES
-            && let Some(evict) = self.reassemblers.keys().next().copied()
-        {
-            self.reassemblers.remove(&evict);
+        if !self.reassemblers.contains_key(&source) {
+            while self.reassemblers.len() >= MAX_GRANT_SOURCES {
+                let Some(oldest) = self.sources.pop_front() else {
+                    break;
+                };
+                self.reassemblers.remove(&oldest);
+            }
+            self.sources.push_back(source);
+            self.reassemblers.insert(source, Reassembler::new(2));
         }
-        let assembled = self
-            .reassemblers
-            .entry(source)
-            .or_insert_with(|| Reassembler::new(2))
-            .insert(packet)
-            .ok()??;
+        let assembled = self.reassemblers.get_mut(&source)?.insert(packet).ok()??;
         let Some(grant) = SessionGrant::decode(&assembled) else {
             return Some(Err(SessionError::InvalidGrant));
         };
         let requester = grant.requester;
-        Some(
-            self.table(config)
-                .accept(&grant, &config.genesis_hash, now_ms, &config.committee)
-                .map(|()| requester),
-        )
+        let mut budget = std::mem::take(&mut self.budget);
+        let result = self
+            .table(config)
+            .accept_within_budget(
+                &grant,
+                &config.genesis_hash,
+                now_ms,
+                &config.committee,
+                &mut || budget.take(now_ms),
+            )
+            .map(|()| requester);
+        self.budget = budget;
+        Some(result)
     }
 
     /// Check and spend `requester`'s token.
@@ -590,6 +717,8 @@ pub struct MlDsaRepairSessions {
     pub num_grants_sent: AtomicU64,
     pub num_grants_accepted: AtomicU64,
     pub num_grants_refused: AtomicU64,
+    /// Grants refused unverified, over the verification budget.
+    pub num_grants_over_budget: AtomicU64,
     pub num_tokens_accepted: AtomicU64,
     /// Requests of anchored requesters without a valid token (served as
     /// unstaked).
@@ -623,11 +752,24 @@ impl MlDsaRepairSessions {
                 packet: request,
                 grant: None,
             },
-            Some(config) => self
-                .requester
-                .lock()
-                .unwrap()
-                .wrap(&config, server, request, now_ms, seed),
+            Some(config) => {
+                // The ML-DSA signature of a new session's grant is made
+                // without holding the requester lock (review 2 S3). If
+                // another thread installed a session meanwhile, it is used
+                // and this one is dropped.
+                let needed = self
+                    .requester
+                    .lock()
+                    .unwrap()
+                    .needs_session(&config, server, now_ms);
+                let new = needed
+                    .then(|| new_session(&config, server, now_ms, seed()))
+                    .flatten();
+                self.requester
+                    .lock()
+                    .unwrap()
+                    .wrap_with(&config, server, request, now_ms, new)
+            }
         }
     }
 
@@ -662,6 +804,9 @@ impl MlDsaRepairSessions {
             {
                 Some(Ok(_)) => {
                     self.num_grants_accepted.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(SessionError::OverBudget)) => {
+                    self.num_grants_over_budget.fetch_add(1, Ordering::Relaxed);
                 }
                 Some(Err(_)) => {
                     self.num_grants_refused.fetch_add(1, Ordering::Relaxed);
@@ -924,5 +1069,67 @@ mod tests {
         assert!(SessionGrant::decode(&grant[..200]).is_none());
         assert!(unwrap_request(&request).is_none());
         assert!(unwrap_request(&w.packet[..TOKEN_ENVELOPE_SIZE]).is_none());
+    }
+
+    /// Review 2 S3: a flood of forged grants (another ML-DSA key in the
+    /// name of a real anchored requester, from spoofed sources) costs at
+    /// most the per-second verification budget; past it, grants are
+    /// refused unverified, the honest one included, until the next second.
+    /// Reassemblers are evicted oldest first.
+    #[test]
+    fn grant_flood_is_bounded() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, _) = keys.pop().unwrap();
+        let (requester, key) = keys.pop().unwrap();
+        let forger = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[66; 32]).unwrap();
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key: None,
+            committee,
+        }));
+        let grant_packets = |key: &MlDsaIdentityKeypair, seed: u8| {
+            let chain = SessionChain::new([seed; 32], 16);
+            let grant = SessionGrant::sign(key, &GENESIS, requester, server, &chain, 60_000);
+            fragment::fragment(&grant.encode(), fragment::PACKET_MTU).unwrap()
+        };
+        let source = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 | i));
+        let forged = MAX_GRANT_VERIFICATIONS_PER_SECOND.saturating_add(10);
+        for i in 0..forged {
+            for f in grant_packets(&forger, i as u8) {
+                assert!(serving.on_packet(source(i), &f, 1_000));
+            }
+        }
+        let refused = serving.num_grants_refused.load(Ordering::Relaxed);
+        let over = serving.num_grants_over_budget.load(Ordering::Relaxed);
+        assert_eq!(refused, u64::from(MAX_GRANT_VERIFICATIONS_PER_SECOND));
+        assert_eq!(over, 10);
+        // The honest grant in the same second: over budget, unverified.
+        let honest = grant_packets(&key, 200);
+        for f in &honest {
+            serving.on_packet(source(9_999), f, 1_500);
+        }
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(serving.num_grants_over_budget.load(Ordering::Relaxed), 11);
+        // Next second: the resend gets through.
+        for f in &honest {
+            serving.on_packet(source(9_999), f, 2_000);
+        }
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+
+        // Oldest-first eviction of partial grants.
+        let mut sessions = ServerSessions::default();
+        let config = serving.config().unwrap();
+        let packets = grant_packets(&key, 201);
+        // Source 0 starts a grant, then MAX_GRANT_SOURCES others do.
+        sessions.on_grant_fragment(&config, source(0), &packets[0], 3_000);
+        for i in 1..=MAX_GRANT_SOURCES as u32 {
+            sessions.on_grant_fragment(&config, source(i), &grant_packets(&forger, 7)[0], 3_000);
+        }
+        assert_eq!(sessions.reassemblers.len(), MAX_GRANT_SOURCES);
+        assert!(!sessions.reassemblers.contains_key(&source(0)));
+        assert!(sessions.reassemblers.contains_key(&source(1)));
+        assert_eq!(sessions.sources.len(), MAX_GRANT_SOURCES);
     }
 }

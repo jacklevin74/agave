@@ -97,7 +97,21 @@ Gate: `enable_mldsa_repair_sessions` (`9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3
   longer takes the validator's repair bandwidth or whitelisting.
 * Repaired data was never authenticated by this: shreds are verified on their own.
 
+**Grant flood** (review 2 S3). Grants arrive over unauthenticated UDP, and a forged grant naming a real anchored
+requester passes every cheap check:
+* the server verifies at most `MAX_GRANT_VERIFICATIONS_PER_SECOND` (128) grant signatures per second. The cheap checks
+  (replay, table full, server, expiry, lifetime, committee member, level) run first and cost no verification;
+* past the budget, grants are refused unverified (`num_grants_over_budget`). The repair listen thread's ML-DSA work is
+  bounded;
+* partial grants are reassembled per source IP, at most 1,024 sources, and the oldest source is evicted first;
+* the requester signs a new session's grant without holding its session lock.
+
 **Not covered (documented).**
+* **A grant flood degrades priority, not service.** A sustained flood uses up the verification budget. Honest grants
+  are then refused until a later one gets through, and their requesters are served as unstaked meanwhile. Spoofed
+  sources can also evict honest partial grants. Accepting grants only from addresses that answered the repair ping
+  would stop spoofing, but the grant is sent from a socket of its own (not the repair socket the ping cache knows).
+  That is later work.
 * Ping/pong stays Ed25519. A forged pong only lets the attacker receive responses at its own address, at unstaked
   priority.
 * A lost grant (and its resend) costs at most one session of unstaked priority. Reordered requests beyond the token
@@ -106,6 +120,10 @@ Gate: `enable_mldsa_repair_sessions` (`9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3
 * The server's session table holds at most 8,192 live sessions. Only anchored, staked requesters can open one.
 
 **Tests.**
+* `x1-mldsa-pq` `repair_session::tests::grant_flood_is_bounded`:
+  * 138 forged grants in one second: 128 verified and refused, 10 refused unverified;
+  * the honest grant in the same second is over budget, and the next second it is accepted;
+  * reassemblers are evicted oldest first.
 * `x1-mldsa-pq` `repair_session::tests::requester_and_server_sessions_over_the_wire`:
   * gate off;
   * no token;
