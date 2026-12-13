@@ -14,6 +14,9 @@
 //!   than one 1,232-byte packet in several packets.
 //! * [`committee`]: the stake-weighted committee of anchored ML-DSA keys
 //!   that verifies certificates and attestations.
+//! * [`slot_equivocation`] (gap 6, `enable_mldsa_shred_equivocation_proofs`):
+//!   leader equivocation proven by two ML-DSA slot signatures, and the
+//!   duplicate-shred rule that uses it.
 //! * [`rekey`] (gap 5, `enable_mldsa_account_rekey`): the rule for an
 //!   Ed25519 address that committed to an ML-DSA key.
 //!
@@ -25,5 +28,6 @@ pub mod committee;
 pub mod finality;
 pub mod fragment;
 pub mod rekey;
+pub mod slot_equivocation;
 
 pub use x1_mldsa_identity::Level;

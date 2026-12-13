@@ -1830,6 +1830,19 @@ pub mod enable_mldsa_account_rekey {
     solana_pubkey::declare_id!("DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9");
 }
 
+pub mod enable_mldsa_shred_equivocation_proofs {
+    //! X1 (gap 6 of `docs/x1-pq`, prototype): for an anchored leader, two
+    //! conflicting shreds that carry only Ed25519 signatures no longer mark the
+    //! slot dead (an Ed25519 forger could kill any slot with one shred); only an
+    //! ML-DSA equivocation proof (two slot signatures by the anchored key over
+    //! different roots of the slot) does. Prototyped in
+    //! `x1_mldsa_pq::slot_equivocation`. Declared only: nothing reads this gate
+    //! yet. See `docs/x1-pq/06-shreds.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3075,6 +3088,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_account_rekey::id(),
             "X1 (prototype): re-key commitments from Ed25519 addresses to ML-DSA keys",
+        ),
+        (
+            enable_mldsa_shred_equivocation_proofs::id(),
+            "X1 (prototype): only ML-DSA equivocation proofs mark an anchored leader's slot dead",
         ),
         (
             define_ltds_fee_only_semantics::id(),

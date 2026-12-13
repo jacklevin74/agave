@@ -5771,6 +5771,7 @@ fn x1_pq_gap_feature_ids() -> Vec<Pubkey> {
         f::enable_mldsa_finality_checkpoints::id(),
         f::enable_mldsa_anchor_authority::id(),
         f::enable_mldsa_account_rekey::id(),
+        f::enable_mldsa_shred_equivocation_proofs::id(),
     ]
 }
 
