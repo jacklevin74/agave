@@ -129,10 +129,17 @@ impl RecordAccount {
     }
 }
 
-/// What the proof of possession signs.
-pub fn register_message(address: &Pubkey, parameter_set: u8, public_key: &[u8]) -> Vec<u8> {
+/// What the proof of possession signs. Bound to the cluster by its
+/// genesis hash (review 2 S4), like every other X1 ML-DSA message.
+pub fn register_message(
+    genesis_hash: &[u8; 32],
+    address: &Pubkey,
+    parameter_set: u8,
+    public_key: &[u8],
+) -> Vec<u8> {
     [
         REGISTER_DOMAIN,
+        genesis_hash,
         address.as_ref(),
         &[parameter_set],
         public_key,
@@ -140,8 +147,12 @@ pub fn register_message(address: &Pubkey, parameter_set: u8, public_key: &[u8]) 
     .concat()
 }
 
-/// What the committed key signs to re-point the record.
+/// What the committed key signs to re-point the record. Bound to the
+/// cluster by its genesis hash (review 2 S4): `replace` needs no other
+/// signer, so without it an owner who uses one address and key on two X1
+/// clusters would let anyone replay a replacement from one on the other.
 pub fn replace_message(
+    genesis_hash: &[u8; 32],
     address: &Pubkey,
     new_parameter_set: u8,
     new_commitment: &[u8; 32],
@@ -149,6 +160,7 @@ pub fn replace_message(
 ) -> Vec<u8> {
     [
         REPLACE_DOMAIN,
+        genesis_hash,
         address.as_ref(),
         &[new_parameter_set],
         new_commitment,
@@ -316,7 +328,12 @@ fn process_register(
         invoke_context,
         level,
         public_key,
-        &register_message(&address, parameter_set, public_key),
+        &register_message(
+            &invoke_context.get_genesis_hash(),
+            &address,
+            parameter_set,
+            public_key,
+        ),
         proof,
     )?;
 
@@ -428,6 +445,7 @@ fn process_replace(
         current_level,
         current_key,
         &replace_message(
+            &invoke_context.get_genesis_hash(),
             &account.record.address,
             new_set,
             &new_commitment,
@@ -475,7 +493,16 @@ mod tests {
         bad[1] = 65;
         assert_eq!(RecordAccount::decode(&bad), None);
         // The proof of possession verifies under the re-key context only.
-        let message = register_message(&address, 44, key.public_key());
+        let message = register_message(&[3; 32], &address, 44, key.public_key());
+        // Another cluster signs another message.
+        assert_ne!(
+            message,
+            register_message(&[4; 32], &address, 44, key.public_key())
+        );
+        assert_ne!(
+            replace_message(&[3; 32], &address, 44, &[1; 32], 0),
+            replace_message(&[4; 32], &address, 44, &[1; 32], 0)
+        );
         let proof = key.sign_rekey_message(&message);
         assert!(
             x1_mldsa_verify::verify(

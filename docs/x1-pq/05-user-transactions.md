@@ -46,8 +46,7 @@ address A:
 * `RekeyRecord { address: A, level, commitment = SHA-256(domain || level || ML-DSA pk), registered_slot }`;
 * it is stored in a PDA of a new native "re-key" program;
 * registering needs A's Ed25519 signature **and** an ML-DSA signature by the committed key over (domain, A,
-  parameter set, public key), as a proof of possession (implemented without the genesis hash: the record lives on one
-  chain, and the proof only binds the key to A);
+  genesis hash, parameter set, public key), as a proof of possession;
 * the record is write-once. It can only be replaced by a message signed by the committed ML-DSA key.
 
 The record is registered while Ed25519 is still safe, so it is trustworthy.
@@ -107,6 +106,9 @@ the address.
 * Record: PDA `["x1-rekey", A]`, 82 bytes:
   `version || parameter set || A || commitment || registered slot || sequence`.
   `commitment = x1_mldsa_pq::rekey::rekey_commitment(parameter set, pk)`.
+* Both ML-DSA messages (`register_message`, `replace_message`) include the cluster's genesis hash
+  (`InvokeContext::get_genesis_hash`; review 2 S4). An owner who uses one address and key on two X1 clusters cannot
+  have a replacement from one replayed on the other.
 * `register`: A signs (Ed25519). The data carries the key and a proof of possession (ML-DSA signature with FIPS 204
   context `x1-mldsa-rekey-v1`, which no transaction signature uses). Only on-curve A. Write-once. Lamports sent to the
   PDA beforehand do not block it. Refused (`RegistrationClosed`) under `require_mldsa_rekey_signature`.
@@ -161,5 +163,5 @@ gate is active: one PDA derivation and one account lookup per Ed25519 signer.
   * corrupted ML-DSA signature;
   * fee payer not charged;
   * bystander unaffected;
-  * `replace` by the committed key only, with the sequence;
+  * `replace` by the committed key only, with the sequence, and not with a signature made for another cluster;
   * registration closed under the sunset.

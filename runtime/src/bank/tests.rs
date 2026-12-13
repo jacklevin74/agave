@@ -16562,9 +16562,14 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
         )
         .unwrap()
     };
+    let genesis_hash = bank.genesis_hash().to_bytes();
     let register_ix = |address: &Keypair, key: &MlDsaAccountKeypair| {
-        let proof =
-            key.sign_rekey_message(&register_message(&address.pubkey(), 44, key.public_key()));
+        let proof = key.sign_rekey_message(&register_message(
+            &genesis_hash,
+            &address.pubkey(),
+            44,
+            key.public_key(),
+        ));
         register(
             &address.pubkey(),
             &address.pubkey(),
@@ -16707,8 +16712,9 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
     // 5. The committed key re-points the record; the old key no longer
     //    opens it. Another key cannot.
     let commitment2 = rekey_commitment(44, key2.public_key());
-    let replace_ix = |current: &MlDsaAccountKeypair, sequence: u64| {
+    let replace_ix_for = |genesis_hash: &[u8; 32], current: &MlDsaAccountKeypair, sequence: u64| {
         let signature = current.sign_rekey_message(&replace_message(
+            genesis_hash,
             &owner.pubkey(),
             44,
             &commitment2,
@@ -16723,6 +16729,21 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
             &signature,
         )
     };
+    let replace_ix = |current: &MlDsaAccountKeypair, sequence: u64| {
+        replace_ix_for(&genesis_hash, current, sequence)
+    };
+    // Review 2 S4: a replacement signed on another cluster (same address,
+    // key and sequence) is refused here.
+    assert_eq!(
+        run(ed25519_v1(
+            &[replace_ix_for(&[7; 32], &key, 0)],
+            &[&bystander]
+        )),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(RekeyError::InvalidSignature as u32)
+        ))
+    );
     assert_eq!(
         run(ed25519_v1(&[replace_ix(&key2, 0)], &[&bystander])),
         Err(TransactionError::InstructionError(
