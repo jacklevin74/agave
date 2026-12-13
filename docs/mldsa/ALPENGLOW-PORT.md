@@ -200,7 +200,10 @@ replay rule. The cost (one more slice per block) is the same as under Turbine.
   (SIMD-0357) once Alpenglow is the plan for X1? Votes keep the fee exemption while `alpenglow` is active until the
   Alpenglow genesis certificate is reached (the migration needs them to land); after that a vote-program transaction,
   legacy, v0 or v1, pays the normal fee (`FeeFeatures::alpenglow` and `alpenglow_genesis_reached`, read by every fee
-  path through `Bank::fee_features`), so junk TowerSync / Vote transactions are no longer free once Alpenglow runs.
+  path through `Bank::fee_features`), so junk TowerSync / Vote transactions are no longer free once the genesis
+  certificate is reached. Until then (TowerBFT, pending epoch, migration) they are free, as in PR #2: the audit's
+  finding #1 stays open for that window (see rollout.md). Exempting only legacy messages would narrow it; that is a
+  separate consensus change needing its own review.
   The exemption has no stake check in the fee rule, as under TowerBFT; the leader's vote storage drops votes from
   unstaked vote accounts.
 * **Q3 block id vs signed root.** Alpenglow blocks sign the entry block id (3e). Accept that a re-wrapped trailing set
