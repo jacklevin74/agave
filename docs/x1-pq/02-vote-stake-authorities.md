@@ -133,9 +133,12 @@ scheduling. It would also miss CPI.
 **Migration (before activation).**
 * Every staker, withdrawer and custodian moves to a **native ML-DSA address** with `Authorize` / `SetLockup`, signed
   by the current Ed25519 authority. Stake pools and other programs keep PDA authorities, which stay allowed.
-* After activation an account still on Ed25519 authorities is **frozen**: it keeps its delegation and earns rewards,
-  but nothing can sign for it. The re-key path of gap 5 (doc 05) is the way out: a pre-registered commitment lets
-  the owner prove an ML-DSA key.
+* After activation an account still on Ed25519 authorities is **frozen for good** (review 2 S5): it keeps its
+  delegation and earns rewards, but nothing can sign for it. Gap 5's re-key records do **not** help: the rule refuses
+  every on-curve authority signer and never reads a re-key record. Unfreezing would need a rule that accepts a
+  re-keyed authority with its ML-DSA authorization (later work), so the move must happen before activation.
+* An **uninitialized** stake-owned account has no authorities, so its own on-curve key signing a `Withdraw` passes both
+  rules (as upstream: such an account holds only what was sent to it).
 * Activation check (operational): a scan of stake accounts with on-curve authorities, by stake weight.
 
 **Limits.**

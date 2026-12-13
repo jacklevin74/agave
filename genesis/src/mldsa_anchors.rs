@@ -8,11 +8,22 @@
 //! FILE`); secret key files are refused, so the genesis creator never
 //! handles validators' seeds.
 //!
-//! `--activate-x1-pq-features` activates `agave_feature_set::X1_OPT_IN_FEATURES`
-//! and then requires every genesis vote account to hold an active anchor
-//! ([`check_genesis_vote_accounts_anchored`]): with
-//! `require_mldsa_identity_anchor` active an unanchored genesis leader's
-//! slots are dead, and the cluster would not start.
+//! `--activate-x1-pq-features` activates the opt-in gates
+//! ([`x1_pq_genesis_features`]: `agave_feature_set::X1_OPT_IN_FEATURES`
+//! except the re-key sunset `require_mldsa_rekey_signature`) and then
+//! requires
+//! * every genesis vote account to hold an active anchor
+//!   ([`check_genesis_vote_accounts_anchored`]): with
+//!   `require_mldsa_identity_anchor` active an unanchored genesis leader's
+//!   slots are dead, and the cluster would not start;
+//! * every genesis stake account to have a staker and withdrawer that is
+//!   not an Ed25519 key ([`check_genesis_stake_authorities`], review 2 S5):
+//!   with `require_mldsa_stake_authority` active such an account could
+//!   never be deactivated or withdrawn.
+//!
+//! The re-key sunset is left out (review 2 S5): active from slot 0 it would
+//! close re-key registration before any address could register. Activate it
+//! later with a feature transaction, after the registration window.
 
 use {
     solana_genesis_config::GenesisConfig,
@@ -52,6 +63,70 @@ pub fn anchor_from_public_key_file(
     )
 }
 
+/// The gates `--activate-x1-pq-features` activates: every opt-in X1 gate
+/// but the re-key sunset `require_mldsa_rekey_signature`.
+pub fn x1_pq_genesis_features() -> impl Iterator<Item = Pubkey> {
+    agave_feature_set::X1_OPT_IN_FEATURES
+        .iter()
+        .copied()
+        .filter(|id| *id != agave_feature_set::require_mldsa_rekey_signature::id())
+}
+
+/// Activate [`x1_pq_genesis_features`] in `genesis_config`.
+pub fn activate_x1_pq_genesis_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
+    x1_pq_genesis_features()
+        .inspect(|id| solana_runtime::genesis_utils::activate_feature(genesis_config, *id))
+        .collect()
+}
+
+/// `StakeStateV2` (bincode) tags with a `Meta`, and the offsets of the
+/// staker and withdrawer in it.
+const STAKE_INITIALIZED: u32 = 1;
+const STAKE_DELEGATED: u32 = 2;
+const STAKER: usize = 12;
+const WITHDRAWER: usize = 44;
+
+/// The staker and withdrawer of an initialized or delegated stake account.
+fn stake_authorities(data: &[u8]) -> Option<[Pubkey; 2]> {
+    let tag = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
+    if tag != STAKE_INITIALIZED && tag != STAKE_DELEGATED {
+        return None;
+    }
+    let key = |at: usize| Pubkey::try_from(data.get(at..at.checked_add(32)?)?).ok();
+    Some([key(STAKER)?, key(WITHDRAWER)?])
+}
+
+/// No stake account in `genesis_config` has an Ed25519 (on-curve) staker or
+/// withdrawer; else the offending ones. Under `require_mldsa_stake_authority`
+/// such an account is frozen for good: every instruction it needs is
+/// signed by an on-curve key.
+pub fn check_genesis_stake_authorities(genesis_config: &GenesisConfig) -> Result<(), String> {
+    let ed25519: Vec<String> = genesis_config
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.owner == solana_sdk_ids::stake::id())
+        .filter(|(_, account)| {
+            stake_authorities(&account.data).is_some_and(|authorities| {
+                authorities
+                    .iter()
+                    .any(|key| *key != Pubkey::default() && key.is_on_curve())
+            })
+        })
+        .map(|(address, _)| address.to_string())
+        .collect();
+    if ed25519.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "--activate-x1-pq-features activates require_mldsa_stake_authority, under which a \
+             stake account with an Ed25519 staker or withdrawer can never be deactivated or \
+             withdrawn; give genesis stake accounts native ML-DSA authorities (for the \
+             bootstrap validator: --bootstrap-stake-authorized-pubkey). Ed25519 authorities: {}",
+            ed25519.join(", ")
+        ))
+    }
+}
+
 /// Every vote account in `genesis_config` holds an active anchor for its
 /// node identity; else the unanchored ones.
 pub fn check_genesis_vote_accounts_anchored(genesis_config: &GenesisConfig) -> Result<(), String> {
@@ -85,6 +160,53 @@ mod tests {
         std::io::Write,
         x1_mldsa_identity::{Level, MlDsaIdentityKeypair, public_key_file_json},
     };
+
+    /// Review 2 S5: the genesis gate set leaves out the re-key sunset, and
+    /// genesis stake accounts with an Ed25519 staker or withdrawer are
+    /// refused (they could never be deactivated or withdrawn).
+    #[test]
+    fn genesis_gates_and_stake_authorities() {
+        let features: Vec<Pubkey> = x1_pq_genesis_features().collect();
+        assert_eq!(
+            features.len(),
+            agave_feature_set::X1_OPT_IN_FEATURES.len() - 1
+        );
+        assert!(!features.contains(&agave_feature_set::require_mldsa_rekey_signature::id()));
+        assert!(features.contains(&agave_feature_set::require_mldsa_stake_authority::id()));
+        assert!(features.contains(&agave_feature_set::require_mldsa_identity_anchor::id()));
+
+        let stake_account = |tag: u32, staker: Pubkey, withdrawer: Pubkey| {
+            let mut data = vec![0u8; 200];
+            data[0..4].copy_from_slice(&tag.to_le_bytes());
+            data[STAKER..STAKER + 32].copy_from_slice(staker.as_ref());
+            data[WITHDRAWER..WITHDRAWER + 32].copy_from_slice(withdrawer.as_ref());
+            solana_account::AccountSharedData::from(solana_account::Account {
+                lamports: 1_000_000_000,
+                data,
+                owner: solana_sdk_ids::stake::id(),
+                executable: false,
+                rent_epoch: 0,
+            })
+        };
+        let off_curve = |seed: &[u8]| Pubkey::find_program_address(&[seed], &Pubkey::default()).0;
+        let ed25519 = solana_signer::Signer::pubkey(&solana_keypair::Keypair::new());
+        assert!(ed25519.is_on_curve());
+        let mut genesis_config = GenesisConfig::default();
+        genesis_config.add_account(
+            Pubkey::new_unique(),
+            stake_account(2, off_curve(b"a"), off_curve(b"b")),
+        );
+        // Uninitialized: no authorities.
+        genesis_config.add_account(Pubkey::new_unique(), stake_account(0, ed25519, ed25519));
+        check_genesis_stake_authorities(&genesis_config).unwrap();
+        let bad = Pubkey::new_unique();
+        genesis_config.add_account(bad, stake_account(1, off_curve(b"c"), ed25519));
+        let err = check_genesis_stake_authorities(&genesis_config).unwrap_err();
+        assert!(
+            err.ends_with(&format!("Ed25519 authorities: {bad}")),
+            "{err}"
+        );
+    }
 
     #[test]
     fn anchors_from_public_key_files() {

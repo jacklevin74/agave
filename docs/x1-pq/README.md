@@ -72,8 +72,9 @@ epoch boundary, after checking its precondition.
    binding while anchoring is still voluntary. Precondition: most stake runs with `--mldsa-identity`. It becomes
    redundant after step 5.
 5. **`require_mldsa_stake_authority`** (gap 2, stake). Precondition: stake authorities have moved to native ML-DSA
-   addresses or PDAs. Scan stake accounts with on-curve authorities by stake weight. Accounts left on Ed25519 move with
-   gap 5's re-key path (step 6); without it they are frozen (doc 02 §4).
+   addresses or PDAs. Scan stake accounts with on-curve authorities by stake weight. Accounts left on Ed25519 are
+   **frozen for good** unless they move before activation. The stake rule never consults gap 5's re-key records, so
+   re-keying an address does not unfreeze its stake (doc 02 §4).
 6. **Gap 5 re-key: `enable_mldsa_account_rekey`, then a registration window, then `require_mldsa_rekey_signature`.**
    * `enable_mldsa_account_rekey` loads the re-key program and lets a registered Ed25519 address sign with its
      committed ML-DSA key. Precondition: wallet / CLI support for `register` and `build_v1_rekeyed_transaction`.
@@ -105,11 +106,20 @@ epoch boundary, after checking its precondition.
    * The ids were declared in PR #3 as prototypes. **Do not activate any of them before this wiring release.**
      Otherwise the behaviour would switch at the binary upgrade rather than at an epoch boundary. If one was activated
      by mistake, issue a new id.
+   * **Dev clusters from a phase-1 binary** (review 2 nit): the prototype ids were then additive, so `all_enabled` and
+     dev genesis (`solana-genesis`, `solana-test-validator`) activated them. Such a cluster has gaps 1, 5, 6, 7, 8 and 9
+     active and switches their behaviour on when upgraded to this branch. Restart dev clusters from a new genesis; for
+     a cluster that must keep its ledger, these gates must get new ids before upgrading it.
 9. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
 
 New X1 clusters can start with the gates at genesis:
 * `solana-genesis --mldsa-identity-anchor VOTE_PUBKEY:PUBLIC_KEY_FILE` (one per genesis vote account);
-* `--activate-x1-pq-features`, which refuses an unanchored genesis vote account (doc 04 §3).
+* `--activate-x1-pq-features` activates every opt-in gate except the re-key sunset `require_mldsa_rekey_signature`.
+  Active from slot 0, the sunset would close registration before any address could register, so activate it later
+  with a feature transaction (review 2 S5). The flag refuses:
+  * an unanchored genesis vote account (doc 04 §3);
+  * a genesis stake account with an Ed25519 staker or withdrawer, which `require_mldsa_stake_authority` would freeze
+    for good. Give the bootstrap validator's stake a native ML-DSA authority with `--bootstrap-stake-authorized-pubkey`.
 
 ## Tests
 

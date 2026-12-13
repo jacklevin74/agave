@@ -637,8 +637,13 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 .takes_value(false)
                 .help(
                     "X1: activate the opt-in post-quantum gates (X1_OPT_IN_FEATURES, incl. \
-                     require_mldsa_identity_anchor) at genesis. Every genesis vote account must \
-                     then hold an ML-DSA identity anchor (--mldsa-identity-anchor)",
+                     require_mldsa_identity_anchor and require_mldsa_stake_authority) at genesis, \
+                     except the re-key sunset require_mldsa_rekey_signature (activate it later, \
+                     after the re-key registration window). Every genesis vote account must then \
+                     hold an ML-DSA identity anchor (--mldsa-identity-anchor), and no genesis \
+                     stake account may have an Ed25519 staker or withdrawer (it could never be \
+                     deactivated or withdrawn): use --bootstrap-stake-authorized-pubkey with a \
+                     native ML-DSA address",
                 ),
         )
         .arg(
@@ -904,7 +909,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     if matches.is_present("activate_x1_pq_features") {
         solana_genesis::mldsa_anchors::check_genesis_vote_accounts_anchored(&genesis_config)
             .map_err(io::Error::other)?;
-        solana_runtime::genesis_utils::activate_x1_pq_features(&mut genesis_config);
+        solana_genesis::mldsa_anchors::activate_x1_pq_genesis_features(&mut genesis_config);
     }
 
     let max_genesis_archive_unpacked_size =
@@ -920,6 +925,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         &mut genesis_config,
         issued_lamports - faucet_account_lamports,
     );
+    if matches.is_present("activate_x1_pq_features") {
+        solana_genesis::mldsa_anchors::check_genesis_stake_authorities(&genesis_config)
+            .map_err(io::Error::other)?;
+    }
 
     let parse_address = |address: &str, input_type: &str| {
         address.parse::<Pubkey>().unwrap_or_else(|err| {

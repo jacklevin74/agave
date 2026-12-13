@@ -18,9 +18,13 @@
 //!    (`InvalidAccountData`), so no new Ed25519-controlled stake appears.
 //!
 //! Stake authorities must therefore be native ML-DSA addresses (or PDAs of
-//! programs) before the gate is activated; an account still on Ed25519
-//! authorities is frozen (it keeps its delegation and rewards) until the
-//! re-key path of gap 5 lets its owner prove an ML-DSA key.
+//! programs) before the gate is activated. An account still on Ed25519
+//! authorities is frozen for good (it keeps its delegation and rewards):
+//! neither rule reads gap 5's re-key records, so re-keying the address does
+//! not unfreeze it (review 2 S5).
+//!
+//! An uninitialized stake-owned account (no `Meta`) has no authorities: its
+//! own on-curve key signing a `Withdraw` passes both rules, as upstream.
 //!
 //! Both rules read only the instruction's own accounts, in the state the
 //! instruction sees, so the outcome is the same on every node and in every
