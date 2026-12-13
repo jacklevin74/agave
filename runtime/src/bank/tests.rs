@@ -15780,3 +15780,159 @@ fn test_mldsa_identity_anchor_gate_off_bank_hash_unchanged() {
     assert_ne!(hash_anchor_on, hash_anchor_off);
     assert_eq!(garbage_on, garbage_off);
 }
+
+mod genesis_certificate_layouts {
+    use {
+        super::*,
+        agave_votor_messages::consensus_message::Block,
+        solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
+    };
+
+    /// The genesis certificate account of a 3-node X1 v4.1 (608203cef9) cluster that migrated
+    /// to Alpenglow with the genesis certificate on (5031, 9wrzbBmpLq22F8g9NKGwE4xeBptY72UbaMeRCeJtmQSj).
+    const X1_V41_GENESIS_CERT_ACCOUNT_HEX: &str = concat!(
+        "05000000a71300000000000084eb62e30768f97f2af49bec8e3dc4325f829a7ad67f0999a262cef5c06409800c73b889",
+        "aa02e0b4a546f7c9e868a0fb974160d01809f500e639cd316d2ac01f4e316eb3c45312baa2a0cc36661782a30afd2d57",
+        "dd2941c29a4a50929374ef531191b89ecca95583d5b52c535d4335ee8a829e77c3e0ee5d62aafc48914c79561388ef3b",
+        "e7c6f09c990db5266d28a311cf6dce784b0b20355ac937c3f24cb31cc32360fa9edc8684d93f422fca178cb116ad6444",
+        "8e949a062c916d8ea9517cf291612a8902d5e270c45b2739a4eede307682aeae59e86386da67e34705c3e60404000000",
+        "0000000000030007",
+    );
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn sample_cert(slot: Slot) -> GenesisCert {
+        GenesisCert {
+            block: Block {
+                slot,
+                block_id: Hash::new_unique().into(),
+            },
+            signature: CertSignature {
+                signature: BLSSignature([7; BLS_SIGNATURE_AFFINE_SIZE]),
+                bitmap: vec![0, 3, 0, 7],
+            },
+        }
+    }
+
+    fn native_bytes(cert: &GenesisCert) -> Vec<u8> {
+        wincode::serialize(&WireBlockCertMessage {
+            block: cert.block,
+            signature: WireCertSignature {
+                signature: cert.signature.signature,
+                bitmap: cert.signature.bitmap.clone(),
+            },
+        })
+        .unwrap()
+    }
+
+    fn v41_bytes(cert: &GenesisCert) -> Vec<u8> {
+        let mut data = 5u32.to_le_bytes().to_vec();
+        data.extend(native_bytes(cert));
+        data
+    }
+
+    #[test]
+    fn test_decode_genesis_certificate_native_layout() {
+        for slot in [0, 5, 5031, u64::MAX] {
+            let cert = sample_cert(slot);
+            assert_eq!(decode_genesis_certificate(&native_bytes(&cert)), Some(cert));
+        }
+    }
+
+    #[test]
+    fn test_decode_genesis_certificate_x1_v41_layout() {
+        let data = from_hex(X1_V41_GENESIS_CERT_ACCOUNT_HEX);
+        assert_eq!(data.len(), 248);
+        let cert = decode_genesis_certificate(&data).unwrap();
+        assert_eq!(cert.block.slot, 5031);
+        assert_eq!(
+            cert.block.block_id,
+            Hash::from_str("9wrzbBmpLq22F8g9NKGwE4xeBptY72UbaMeRCeJtmQSj")
+                .unwrap()
+                .into()
+        );
+        assert_eq!(cert.signature.signature.0[..], data[44..236]);
+        assert_eq!(cert.signature.bitmap, vec![0, 3, 0, 7]);
+
+        for slot in [0, 5, 5031, u64::MAX] {
+            let cert = sample_cert(slot);
+            assert_eq!(decode_genesis_certificate(&v41_bytes(&cert)), Some(cert));
+        }
+    }
+
+    #[test]
+    fn test_decode_genesis_certificate_rejects_garbage() {
+        let cert = sample_cert(5031);
+        let native = native_bytes(&cert);
+        let v41 = v41_bytes(&cert);
+
+        let mut bad = vec![vec![], vec![5, 0, 0, 0], vec![0; 8], vec![0xff; 248]];
+        // truncated or extended by one byte
+        bad.push(native[..native.len() - 1].to_vec());
+        bad.push(v41[..v41.len() - 1].to_vec());
+        bad.push([native.as_slice(), &[0]].concat());
+        bad.push([v41.as_slice(), &[0]].concat());
+        // another CertificateType tag in front of the payload
+        for tag in [0u32, 4, 6] {
+            bad.push([tag.to_le_bytes().as_slice(), &native].concat());
+        }
+        // huge declared bitmap length
+        let mut huge = native.clone();
+        let len_offset = native.len() - cert.signature.bitmap.len() - 8;
+        huge[len_offset..len_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad.push(huge.clone());
+        bad.push([5u32.to_le_bytes().as_slice(), &huge].concat());
+        for data in bad {
+            assert_eq!(decode_genesis_certificate(&data), None, "{data:?}");
+        }
+
+        // arbitrary data of every length up to 300 bytes never panics
+        for len in 0..300 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let _ = decode_genesis_certificate(&data);
+        }
+    }
+
+    #[test]
+    fn test_get_alpenglow_genesis_certificate_layouts() {
+        let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000_000);
+        // start without the placeholder certificate that alpenglow test genesis configs carry
+        genesis_config.accounts.remove(&GENESIS_CERTIFICATE_ACCOUNT);
+        let bank = Bank::new_for_tests(&genesis_config);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), None);
+
+        let store = |data: Vec<u8>| {
+            let lamports = Rent::default().minimum_balance(data.len());
+            bank.store_account(
+                &GENESIS_CERTIFICATE_ACCOUNT,
+                &AccountSharedData::new_with_data(lamports, data, &system_program::ID),
+            );
+        };
+
+        // prefunded, no data
+        store(vec![]);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), None);
+
+        // X1 v4.1 layout
+        store(from_hex(X1_V41_GENESIS_CERT_ACCOUNT_HEX));
+        assert_eq!(
+            bank.get_alpenglow_genesis_certificate()
+                .map(|cert| cert.block.slot),
+            Some(5031)
+        );
+
+        // garbage: no panic
+        store(vec![0xab; 100]);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), None);
+
+        // native layout, written by this version
+        let cert = sample_cert(5031);
+        bank.set_alpenglow_genesis_certificate(&cert);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), Some(cert));
+    }
+}

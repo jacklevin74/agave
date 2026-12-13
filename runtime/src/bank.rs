@@ -3697,21 +3697,22 @@ impl Bank {
     /// - If `get_alpenglow_genesis_certificate` is called after the marker is processed, we return the certificate
     pub fn get_alpenglow_genesis_certificate(&self) -> Option<GenesisCert> {
         let acct = self.get_account(&GENESIS_CERTIFICATE_ACCOUNT)?;
-        (!acct.data().is_empty()).then(|| {
-            // The address is known in advance, so the account could already exist if it was prefunded.
-            // However this account cannot be written to except by us in `set_alpenglow_genesis_certificate`,
-            // so this deserialize is safe if the account is non-empty
-            let cert: WireBlockCertMessage = acct
-                .state()
-                .expect("Programmer error deserializing genesis certificate");
-            GenesisCert {
-                block: cert.block,
-                signature: CertSignature {
-                    signature: cert.signature.signature,
-                    bitmap: cert.signature.bitmap,
-                },
-            }
-        })
+        // The address is known in advance, so the account could already exist if it was prefunded.
+        // Only `set_alpenglow_genesis_certificate` (or X1 v4.1's equivalent, on a chain that
+        // migrated before upgrading) writes data to it.
+        if acct.data().is_empty() {
+            return None;
+        }
+        let cert = decode_genesis_certificate(acct.data());
+        if cert.is_none() {
+            error!(
+                "slot {}: unable to decode the Alpenglow genesis certificate account {} ({} bytes)",
+                self.slot(),
+                *GENESIS_CERTIFICATE_ACCOUNT,
+                acct.data().len(),
+            );
+        }
+        cert
     }
 
     pub fn is_alpenglow(&self) -> bool {
@@ -7545,6 +7546,33 @@ pub(crate) fn rewards_calculation_thread_pool() -> &'static ThreadPool {
 
 /// Compute how much an account has changed size.  This function is useful when the data size delta
 /// needs to be computed and passed to an `update_accounts_data_size_delta` function.
+/// `u32` wincode tag of `CertificateType::Genesis` in X1 v4.1, whose genesis certificate
+/// account holds `Certificate { cert_type: CertificateType::Genesis(slot, block_id), signature,
+/// bitmap }`. Apart from this leading tag, that is the same byte layout as `WireBlockCertMessage`.
+const X1_V41_GENESIS_CERT_TYPE_TAG: [u8; 4] = 5u32.to_le_bytes();
+
+/// Decode the data of the Alpenglow genesis certificate account.
+///
+/// Two layouts are accepted, and each must consume the data exactly:
+/// - this version's `WireBlockCertMessage`, written by `Bank::set_alpenglow_genesis_certificate`;
+/// - X1 v4.1's wincode `Certificate` (see `X1_V41_GENESIS_CERT_TYPE_TAG`). A chain that migrated
+///   to Alpenglow on v4.1 carries this layout into the snapshots that upgraded nodes start from.
+///
+/// Returns `None` for data that matches neither layout.
+pub(crate) fn decode_genesis_certificate(data: &[u8]) -> Option<GenesisCert> {
+    let cert: WireBlockCertMessage = wincode::deserialize_exact(data).ok().or_else(|| {
+        data.strip_prefix(&X1_V41_GENESIS_CERT_TYPE_TAG)
+            .and_then(|rest| wincode::deserialize_exact(rest).ok())
+    })?;
+    Some(GenesisCert {
+        block: cert.block,
+        signature: CertSignature {
+            signature: cert.signature.signature,
+            bitmap: cert.signature.bitmap,
+        },
+    })
+}
+
 fn calculate_data_size_delta(old_data_size: usize, new_data_size: usize) -> i64 {
     assert!(old_data_size <= i64::MAX as usize);
     assert!(new_data_size <= i64::MAX as usize);
