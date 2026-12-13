@@ -231,13 +231,17 @@ pub fn generate_vote_tx(
         return GenerateVoteTxResult::HotSpare;
     }
 
-    // X1 (gap 3): a held keypair (configured from a file, or derived
-    // earlier) that matches the on-chain BLS key; else derive one from the
-    // authorized voters (upstream).
+    // X1 (gap 3): a *configured* keypair (loaded from a file, stored under
+    // `configured_bls_keypair_key`) that matches the on-chain BLS key; else
+    // derive one from the current authorized voters, exactly as upstream. A
+    // keypair derived earlier from a voter that has since been removed is
+    // never used (it is stored under that voter's pubkey).
     let held = derived_bls_keypairs
-        .values()
-        .find(|keypair| &keypair.public == expected_bls_pubkey)
-        .cloned();
+        .iter()
+        .find(|(key, keypair)| {
+            &keypair.public == expected_bls_pubkey && **key == configured_bls_keypair_key(keypair)
+        })
+        .map(|(_, keypair)| keypair.clone());
     let Some(bls_keypair) = held.or_else(|| {
         authorized_voter_keypairs
             .read()
@@ -688,6 +692,47 @@ mod tests {
             configured_bls_keypair_key(&on_chain_bls),
             validator_keypairs[my_index].vote_keypair.pubkey()
         );
+    }
+
+    /// X1 (gap 3, review M2): without a configured keypair the derived path
+    /// is upstream's: a BLS keypair derived from a voter that was removed
+    /// from the authorized voters is not used any more.
+    #[test]
+    fn test_removed_voter_derived_bls_keypair_is_not_reused() {
+        let (own_vote_sender, _own_vote_receiver) = EvictingSender::new_bounded(1024);
+        let validator_keypairs = (0..10)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect::<Vec<_>>();
+        let my_index = 0;
+        let (mut voting_context, _reward_votes_receiver) =
+            setup_voting_context_and_bank_forks(own_vote_sender, &validator_keypairs, my_index);
+        let vote = Vote::new_skip_vote(5);
+        let generate = |context: &mut VotingContext| {
+            generate_vote_tx(
+                vote,
+                &context.sharable_banks.root(),
+                context.vote_account_pubkey,
+                context.cluster_info.my_shred_version(),
+                &context.identity_keypair,
+                &context.authorized_voter_keypairs,
+                context.wait_to_vote_slot,
+                &mut context.derived_bls_keypairs,
+            )
+        };
+        // Voter V: votes, and its derived BLS keypair is cached.
+        assert!(matches!(
+            generate(&mut voting_context),
+            GenerateVoteTxResult::Vote(_)
+        ));
+        assert!(!voting_context.derived_bls_keypairs.is_empty());
+        // removeAllAuthorizedVoters + addAuthorizedVoter W: W derives another
+        // BLS key, so the node does not vote (V's cached key is not used).
+        voting_context.authorized_voter_keypairs =
+            Arc::new(RwLock::new(vec![Arc::new(Keypair::new())]));
+        assert!(matches!(
+            generate(&mut voting_context),
+            GenerateVoteTxResult::NonVoting
+        ));
     }
 
     #[test]

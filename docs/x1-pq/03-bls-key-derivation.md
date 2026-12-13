@@ -20,14 +20,18 @@ safe.
 * The votor `VotingContext` BLS keypair map is seeded with these keypairs (`voting_utils::bls_keypairs_with_configured`).
   They are keyed by `SHA-256("x1-configured-bls-keypair" || compressed BLS pubkey)`, so they can never collide with
   the voter-pubkey keys of derived entries.
-* `generate_vote_tx` first looks for a **held** keypair whose public key is the vote account's on-chain BLS key, and
-  only then derives one from the authorized voters, as upstream does. The Alpenglow genesis vote (replay stage) uses
-  the same map.
+* `generate_vote_tx` first looks for a **configured** keypair, one stored under its `configured_bls_keypair_key`,
+  whose public key is the vote account's on-chain BLS key. Only then does it derive one from the current authorized
+  voters, exactly as upstream does. The Alpenglow genesis vote (replay stage) uses the same map.
+  * A keypair derived earlier from a voter that has since been removed is stored under that voter's pubkey and is
+    never searched. A revoked voter's BLS key therefore stops signing exactly as upstream (review M2).
 * Without the flag nothing changes: the map starts empty and every key is derived as before.
 
 Test: `votor::voting_utils::tests::test_configured_bls_keypair_without_derivation`. The authorized voter is an
 unrelated Ed25519 key, so derivation gives the wrong BLS key and the node is `NonVoting`. With the on-chain BLS key
 configured from "a file" the node votes, and the signature verifies under that key.
+`test_removed_voter_derived_bls_keypair_is_not_reused`: without a configured keypair, voter V votes, then the voter
+set is replaced by W, and the node is `NonVoting` (V's cached derived key is not used).
 
 ## 3. Migration for an operator
 
@@ -42,6 +46,13 @@ configured from "a file" the node votes, and the signature verifies under that k
    `vote_instruction::authorize_checked(..., VoteAuthorize::VoterWithBLS(..))`.
 3. Restart the validator with `--authorized-voter-bls-keypair <file>`. Keep `--authorized-voter` as before: the
    node still needs an authorized voter to be a voting node.
+
+**Failover with the admin RPCs.** A configured BLS keypair is not tied to any authorized voter:
+* `removeAllAuthorizedVoters` stops voting, because `generate_vote_tx` returns `NonVoting` for an empty voter set.
+* After `addAuthorizedVoter` of **any** key, the node votes again **with the file BLS key**, whichever voter was
+  added.
+* So for failover, the standby must not run with the same `--authorized-voter-bls-keypair` file until it is meant to
+  vote, exactly as with the identity keypair: two nodes signing with one BLS key double-vote.
 
 ## 4. Why no feature gate
 
