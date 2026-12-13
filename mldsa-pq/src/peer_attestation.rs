@@ -17,6 +17,17 @@
 //! identity service from the root bank and read by every connection through
 //! a shared [`MlDsaPeerAttestation`]. `None` means the gate is off: nothing
 //! is sent or expected.
+//!
+//! Phase 3 (`enable_mldsa_server_attestation`, its own gate): the other
+//! direction ([`ServerAttestationConfig`]). Right after the handshake, a
+//! server whose key is anchored opens one unidirectional stream to each
+//! staked client and writes its attestation (role `Server`, its identity,
+//! the client's identity, the session's exporter). A client whose own key is
+//! anchored, connected to an anchored server, grants that one stream, reads
+//! it within [`PEER_ATTESTATION_TIMEOUT`] and verifies it against the
+//! server's anchored key **before it sends anything**; without it, it
+//! closes the connection. A quantum attacker who forges the server's
+//! Ed25519 certificate thus receives no transaction and no vote.
 
 use {
     crate::{
@@ -25,6 +36,7 @@ use {
     },
     solana_pubkey::Pubkey,
     std::{
+        collections::HashSet,
         sync::{Arc, RwLock, atomic::AtomicU64},
         time::Duration,
     },
@@ -92,6 +104,75 @@ impl PeerAttestationConfig {
     }
 }
 
+/// Clients start to require server attestations this many slots after
+/// `enable_mldsa_server_attestation` activates (about a minute), so that
+/// servers whose root lags the client's already send them.
+pub const SERVER_ATTESTATION_GRACE_SLOTS: u64 = 150;
+
+/// What the QUIC paths need to send and check server attestations, while
+/// `enable_mldsa_server_attestation` is active.
+#[derive(Clone, Debug)]
+pub struct ServerAttestationConfig {
+    pub peer: PeerAttestationConfig,
+    /// The clients a server attests to: the staked identities of the
+    /// current and the next epoch. A superset of every client that checks
+    /// (those are anchored, so staked), so a client is not refused because
+    /// the server has not seen its gossip binding yet; and a bound on the
+    /// server's signing work (an unstaked client gets nothing).
+    pub attested_clients: HashSet<Pubkey>,
+    /// Whether this node, as a client, requires the attestations of anchored
+    /// servers (false during [`SERVER_ATTESTATION_GRACE_SLOTS`]).
+    pub enforce: bool,
+}
+
+impl ServerAttestationConfig {
+    /// This node's attestation, as the server of the session with `client`
+    /// whose exporter value is `exporter`: if `client` is staked and this
+    /// node's key is anchored.
+    pub fn server_attestation(&self, client: &Pubkey, exporter: &[u8; 32]) -> Option<Vec<u8>> {
+        if !self.attested_clients.contains(client) {
+            return None;
+        }
+        let key = self.peer.key.as_ref()?;
+        Some(
+            PeerAttestation::sign(
+                key,
+                &self.peer.genesis_hash,
+                PeerRole::Server,
+                self.peer.identity,
+                *client,
+                exporter,
+            )
+            .encode(),
+        )
+    }
+
+    /// Whether this node, as a client, must check `server`'s attestation:
+    /// past the grace period, this node's key is anchored, and so is the
+    /// server's.
+    pub fn requires_server_attestation(&self, server: &Pubkey) -> bool {
+        self.enforce && self.peer.key.is_some() && self.peer.expects(server)
+    }
+
+    /// Check the server attestation `bytes` received from `server` (the
+    /// identity of its certificate) on the session with `exporter`.
+    pub fn check_server_attestation(
+        &self,
+        server: &Pubkey,
+        exporter: &[u8; 32],
+        bytes: &[u8],
+    ) -> Result<(), AttestationError> {
+        PeerAttestation::decode(bytes)?.verify(
+            &self.peer.genesis_hash,
+            PeerRole::Server,
+            server,
+            &self.peer.identity,
+            exporter,
+            &self.peer.committee,
+        )
+    }
+}
+
 /// The result of waiting for a client's attestation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerAttestationOutcome {
@@ -116,6 +197,11 @@ pub struct MlDsaPeerAttestation {
     pub num_sent: AtomicU64,
     pub num_verified: AtomicU64,
     pub num_refused: AtomicU64,
+    /// Phase 3: server attestations (`enable_mldsa_server_attestation`).
+    server: RwLock<Option<Arc<ServerAttestationConfig>>>,
+    pub num_server_sent: AtomicU64,
+    pub num_server_verified: AtomicU64,
+    pub num_server_refused: AtomicU64,
 }
 
 impl MlDsaPeerAttestation {
@@ -133,6 +219,17 @@ impl MlDsaPeerAttestation {
         self.config.read().unwrap().is_some()
     }
 
+    /// Set the server attestation state; `None` while
+    /// `enable_mldsa_server_attestation` is off.
+    pub fn set_server(&self, config: Option<ServerAttestationConfig>) {
+        *self.server.write().unwrap() = config.map(Arc::new);
+    }
+
+    /// The server attestation state; `None` while its gate is off.
+    pub fn server_config(&self) -> Option<Arc<ServerAttestationConfig>> {
+        self.server.read().unwrap().clone()
+    }
+
     #[cfg(feature = "quic")]
     fn count(&self, outcome: &PeerAttestationOutcome) {
         use std::sync::atomic::Ordering;
@@ -143,6 +240,20 @@ impl MlDsaPeerAttestation {
             }
             PeerAttestationOutcome::Refused(_) => {
                 self.num_refused.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    fn count_server(&self, outcome: &PeerAttestationOutcome) {
+        use std::sync::atomic::Ordering;
+        match outcome {
+            PeerAttestationOutcome::NotRequired => {}
+            PeerAttestationOutcome::Verified => {
+                self.num_server_verified.fetch_add(1, Ordering::Relaxed);
+            }
+            PeerAttestationOutcome::Refused(_) => {
+                self.num_server_refused.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -216,6 +327,90 @@ pub mod quic {
         let outcome = receive(handle, connection, client, grant_stream).await;
         handle.count(&outcome);
         outcome
+    }
+
+    /// Server side (phase 3), right after the handshake and spawned off the
+    /// connection's path: send this node's server attestation to `client`
+    /// (the identity of the client's certificate) on one unidirectional
+    /// stream, if `enable_mldsa_server_attestation` is active, this node's
+    /// key is anchored and the client is staked. Bounded by
+    /// [`PEER_ATTESTATION_TIMEOUT`] (a client that grants no stream).
+    pub async fn send_server_attestation(
+        handle: &MlDsaPeerAttestation,
+        connection: &Connection,
+        client: &Pubkey,
+    ) -> bool {
+        let Some(config) = handle.server_config() else {
+            return false;
+        };
+        if !config.attested_clients.contains(client) || config.peer.key.is_none() {
+            return false;
+        }
+        let Some(exporter) = exporter(connection) else {
+            return false;
+        };
+        let Some(bytes) = config.server_attestation(client, &exporter) else {
+            return false;
+        };
+        let send = async {
+            let mut stream = connection.open_uni().await.ok()?;
+            stream.write_all(&bytes).await.ok()?;
+            stream.finish().ok()
+        };
+        let sent = matches!(timeout(PEER_ATTESTATION_TIMEOUT, send).await, Ok(Some(())));
+        if sent {
+            handle.num_server_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    /// Client side (phase 3), right after the handshake and **before
+    /// anything is sent**: if this node must check `server` (see
+    /// [`ServerAttestationConfig::requires_server_attestation`]), grant the
+    /// server one unidirectional stream, read it (at most
+    /// [`MAX_PEER_ATTESTATION_SIZE`] bytes, within
+    /// [`PEER_ATTESTATION_TIMEOUT`]) and verify it. On `Refused` the caller
+    /// closes the connection and sends nothing.
+    pub async fn receive_server_attestation(
+        handle: &MlDsaPeerAttestation,
+        connection: &Connection,
+        server: &Pubkey,
+    ) -> PeerAttestationOutcome {
+        let outcome = receive_server(handle, connection, server).await;
+        handle.count_server(&outcome);
+        outcome
+    }
+
+    async fn receive_server(
+        handle: &MlDsaPeerAttestation,
+        connection: &Connection,
+        server: &Pubkey,
+    ) -> PeerAttestationOutcome {
+        let Some(config) = handle.server_config() else {
+            return PeerAttestationOutcome::NotRequired;
+        };
+        if !config.requires_server_attestation(server) {
+            return PeerAttestationOutcome::NotRequired;
+        }
+        let Some(exporter) = exporter(connection) else {
+            return PeerAttestationOutcome::Refused("exporter");
+        };
+        // Clients accept no streams otherwise: grant the attestation's.
+        connection.set_max_concurrent_uni_streams(VarInt::from_u32(1));
+        let read = async {
+            let mut stream = connection.accept_uni().await.ok()?;
+            stream.read_to_end(MAX_PEER_ATTESTATION_SIZE).await.ok()
+        };
+        let bytes = timeout(PEER_ATTESTATION_TIMEOUT, read).await;
+        connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+        let Ok(Some(bytes)) = bytes else {
+            return PeerAttestationOutcome::Refused("missing");
+        };
+        match config.check_server_attestation(server, &exporter, &bytes) {
+            Ok(()) => PeerAttestationOutcome::Verified,
+            Err(AttestationError::Malformed(_)) => PeerAttestationOutcome::Refused("malformed"),
+            Err(_) => PeerAttestationOutcome::Refused("invalid"),
+        }
     }
 
     async fn receive(
@@ -324,6 +519,78 @@ mod tests {
     }
 
     #[test]
+    fn server_attestations_signed_for_staked_clients_and_checked() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 10]);
+        let (server, server_key) = keys.pop().unwrap();
+        let (client, client_key) = keys.pop().unwrap();
+        let session = [9u8; 32];
+        let config = |identity: Pubkey, key, enforce| ServerAttestationConfig {
+            peer: PeerAttestationConfig {
+                genesis_hash: G,
+                identity,
+                key,
+                committee: committee.clone(),
+            },
+            attested_clients: HashSet::from([client, server]),
+            enforce,
+        };
+        let server_config = config(server, Some(Arc::new(server_key)), true);
+        let client_config = config(client, Some(Arc::new(client_key)), true);
+        // Signed for a staked client only.
+        assert_eq!(
+            server_config.server_attestation(&Pubkey::new_unique(), &session),
+            None
+        );
+        let bytes = server_config.server_attestation(&client, &session).unwrap();
+        assert_eq!(bytes.len(), 2487);
+        assert!(client_config.requires_server_attestation(&server));
+        client_config
+            .check_server_attestation(&server, &session, &bytes)
+            .unwrap();
+        // Another session, another server, a client attestation in its place,
+        // another cluster: refused.
+        assert!(
+            client_config
+                .check_server_attestation(&server, &[1; 32], &bytes)
+                .is_err()
+        );
+        assert!(
+            client_config
+                .check_server_attestation(&client, &session, &bytes)
+                .is_err()
+        );
+        let client_attestation = client_config
+            .peer
+            .client_attestation(&server, &session)
+            .unwrap();
+        assert!(
+            server_config
+                .check_server_attestation(&client, &session, &client_attestation)
+                .is_err()
+        );
+        let mut other_cluster = client_config.clone();
+        other_cluster.peer.genesis_hash = [2; 32];
+        assert!(
+            other_cluster
+                .check_server_attestation(&server, &session, &bytes)
+                .is_err()
+        );
+        // Not required: during the grace period, of an unanchored server, or
+        // by a client without an anchored key.
+        assert!(
+            !config(client, client_config.peer.key.clone(), false)
+                .requires_server_attestation(&server)
+        );
+        assert!(!client_config.requires_server_attestation(&Pubkey::new_unique()));
+        assert!(!config(client, None, true).requires_server_attestation(&server));
+        // An unanchored server signs nothing.
+        assert_eq!(
+            config(server, None, true).server_attestation(&client, &session),
+            None
+        );
+    }
+
+    #[test]
     fn handle_is_off_by_default() {
         let handle = MlDsaPeerAttestation::default();
         assert!(!handle.is_active());
@@ -337,5 +604,6 @@ mod tests {
         assert!(handle.is_active());
         handle.set(None);
         assert!(handle.config().is_none());
+        assert!(handle.server_config().is_none());
     }
 }

@@ -260,6 +260,8 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_peer_attestation::ID,
     enable_mldsa_repair_sessions::ID,
     enable_mldsa_fec_signatures::ID,
+    enable_mlkem_hybrid_kex::ID,
+    enable_mldsa_server_attestation::ID,
 ];
 
 impl Default for FeatureSet {
@@ -2027,6 +2029,41 @@ pub mod enable_mldsa_fec_signatures {
     solana_pubkey::declare_id!("GCdSzhd1UpJp1UXbv8bdGbxwN3gv12hSyo9RPPQTpKvt");
 }
 
+pub mod enable_mlkem_hybrid_kex {
+    //! X1 (gap 8 of `docs/x1-pq`, phase 3, opt-in): the hybrid post-quantum
+    //! TLS 1.3 key exchange X25519MLKEM768 on the validator's QUIC endpoints.
+    //! Once active (read on the root bank by the ML-DSA identity service), a
+    //! node's QUIC clients offer X25519MLKEM768 first, with the X25519 share
+    //! as well, and its servers accept it (`solana_tls_utils::x1_hybrid_kex`,
+    //! ML-KEM-768 from AWS-LC, X25519 from rustls' ring provider). A peer
+    //! without it (gate off or an older binary) negotiates X25519 without a
+    //! retry. While inactive, the TLS handshake is the upstream one (X25519
+    //! only), byte for byte. No keys and no consensus state.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("81FBkZ99R3fULAPWFYEuejW2x8tLYkPRS32yMDfFUa23");
+}
+
+pub mod enable_mldsa_server_attestation {
+    //! X1 (gap 8 of `docs/x1-pq`, phase 3, opt-in): ML-DSA attestation of
+    //! QUIC *servers*. Once active (read on the root bank, with
+    //! `enable_mldsa_identity_binding`), a QUIC server (TPU, TPU forward,
+    //! TPU vote, Votor) whose ML-DSA identity key is anchored sends each
+    //! staked client, on one stream it opens right after the handshake, its
+    //! attestation of the session (`x1_mldsa_pq::attestation::PeerAttestation`,
+    //! role `Server`, over the TLS exporter and the genesis hash). A client
+    //! whose own key is anchored, connecting to an anchored server, waits for
+    //! it (at most 2 s) and verifies it against the server's anchored key
+    //! before it sends anything; without a valid attestation it closes the
+    //! connection (`tpu-client-next`, Votor). Clients start to require it
+    //! `SERVER_ATTESTATION_GRACE_SLOTS` after activation, so that servers
+    //! whose roots lag already send it. While inactive, nothing is sent or
+    //! expected.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("8PndGL8YZFtv5m3gpfvqDLQkjeWnSvh49H9obXrDV5tR");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3308,6 +3345,14 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_fec_signatures::id(),
             "X1: ML-DSA per-FEC-set shred signatures checked at ingest (gap 6 step 2, opt-in)",
+        ),
+        (
+            enable_mlkem_hybrid_kex::id(),
+            "X1: hybrid X25519MLKEM768 TLS key exchange on QUIC (opt-in)",
+        ),
+        (
+            enable_mldsa_server_attestation::id(),
+            "X1: QUIC servers attest to anchored clients with ML-DSA (opt-in)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

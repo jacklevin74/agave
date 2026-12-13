@@ -921,7 +921,8 @@ mod tests {
             enable_mldsa_anchor_authority, enable_mldsa_crds_attestation,
             enable_mldsa_fec_signatures, enable_mldsa_finality_checkpoints,
             enable_mldsa_peer_attestation, enable_mldsa_repair_sessions,
-            enable_mldsa_shred_equivocation_proofs, enforce_mldsa_identity_binding,
+            enable_mldsa_server_attestation, enable_mldsa_shred_equivocation_proofs,
+            enable_mlkem_hybrid_kex, enforce_mldsa_identity_binding,
             require_mldsa_identity_anchor, require_mldsa_rekey_signature,
             require_mldsa_stake_authority,
         };
@@ -940,6 +941,8 @@ mod tests {
                 enable_mldsa_peer_attestation::id(),
                 enable_mldsa_repair_sessions::id(),
                 enable_mldsa_fec_signatures::id(),
+                enable_mlkem_hybrid_kex::id(),
+                enable_mldsa_server_attestation::id(),
             ]
         );
         let all = FeatureSet::all_enabled();

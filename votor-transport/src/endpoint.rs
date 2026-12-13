@@ -981,6 +981,121 @@ mod tests {
         assert_eq!(server_handle.num_verified.load(Ordering::Relaxed), 1);
     }
 
+    /// X1 gap 8, phase 3 (`enable_mldsa_server_attestation`): an anchored
+    /// client sends to an anchored server only after verifying the server's
+    /// ML-DSA attestation of the session. A server holding the right Ed25519
+    /// key (a forged certificate) but not the anchored ML-DSA key, or one
+    /// that sends no attestation, receives nothing.
+    #[test]
+    fn test_x1_pq_mldsa_server_attestation_gates_sending() {
+        use {
+            std::collections::HashSet,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{PeerAttestationConfig, ServerAttestationConfig},
+            },
+        };
+        let rt = make_runtime_for_tests();
+        let genesis_hash = [9u8; 32];
+        let key = |seed: u8| {
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+        };
+        let server_keypair = Keypair::new();
+        let server_pk = server_keypair.pubkey();
+        let client_keypair = Keypair::new();
+        let client_pk = client_keypair.pubkey();
+        let (server_key, client_key) = (key(1), key(2));
+        let mut committee = Committee::new(3);
+        for (identity, key) in [(server_pk, &server_key), (client_pk, &client_key)] {
+            let vote = Pubkey::new_unique();
+            committee
+                .insert_anchored(
+                    identity,
+                    1,
+                    &AnchoredKey {
+                        vote_account: vote,
+                        level: key.level().as_u8(),
+                        commitment: anchor::anchor_commitment(key, &identity, &vote),
+                    },
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        let handle = |identity: Pubkey, key: Option<Arc<MlDsaIdentityKeypair>>| {
+            let handle = Arc::new(MlDsaPeerAttestation::default());
+            let peer = PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key,
+                committee: committee.clone(),
+            };
+            handle.set(Some(peer.clone()));
+            handle.set_server(Some(ServerAttestationConfig {
+                peer,
+                attested_clients: HashSet::from([server_pk, client_pk]),
+                enforce: true,
+            }));
+            handle
+        };
+        let spawn_server = |keypair: Keypair, attestation| {
+            Node::spawn_node_with_mldsa_peer_attestation(
+                &rt,
+                keypair,
+                HashMap::from([(client_pk, None)]),
+                HIGH_PPS,
+                vec![bind_to_localhost_unique().expect("bind server UDP")],
+                attestation,
+            )
+        };
+        let spawn_client = |server_addr| {
+            let client_handle = handle(client_pk, Some(client_key.clone()));
+            let client = Node::spawn_node_with_mldsa_peer_attestation(
+                &rt,
+                client_keypair.insecure_clone(),
+                peer_list_of(server_pk, server_addr),
+                HIGH_PPS,
+                vec![bind_to_localhost_unique().expect("bind client UDP")],
+                Some(client_handle.clone()),
+            );
+            (client, client_handle)
+        };
+
+        // The anchored server attests; the client verifies, then sends.
+        let server_handle = handle(server_pk, Some(server_key.clone()));
+        let server = spawn_server(server_keypair.insecure_clone(), Some(server_handle.clone()));
+        let (client, client_handle) = spawn_client(server.addr);
+        let payload = Bytes::from_static(b"to-attested-server");
+        send_until_received(&client, &payload, &server.ingress_receiver, |d| {
+            (d.peer_pubkey == client_pk && d.message == payload).then_some(())
+        })
+        .expect("an attested server never received the payload");
+        assert!(server_handle.num_server_sent.load(Ordering::Relaxed) >= 1);
+        assert!(client_handle.num_server_verified.load(Ordering::Relaxed) >= 1);
+        assert_eq!(client_handle.num_server_refused.load(Ordering::Relaxed), 0);
+        // The client's own attestation was verified by the server as well.
+        assert!(server_handle.num_verified.load(Ordering::Relaxed) >= 1);
+
+        // An impostor with the server's Ed25519 key and another ML-DSA key.
+        let impostor = spawn_server(
+            server_keypair.insecure_clone(),
+            Some(handle(server_pk, Some(key(7)))),
+        );
+        let (client, client_handle) = spawn_client(impostor.addr);
+        let payload = Bytes::from_static(b"to-impostor");
+        assert_not_delivered(&client, &payload, &impostor.ingress_receiver, 20);
+        assert!(client_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
+        assert_eq!(client_handle.num_server_verified.load(Ordering::Relaxed), 0);
+
+        // An impostor that sends no attestation at all.
+        let silent = spawn_server(server_keypair.insecure_clone(), None);
+        let (client, client_handle) = spawn_client(silent.addr);
+        let payload = Bytes::from_static(b"to-silent");
+        assert_not_delivered(&client, &payload, &silent.ingress_receiver, 30);
+        assert!(client_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
+    }
+
     #[test]
     fn test_unstaked_client_push_flag_gates_outbound_connections() {
         let rt = make_runtime_for_tests();

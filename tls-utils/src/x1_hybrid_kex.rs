@@ -1,0 +1,609 @@
+//! X1 gap 8, phase 3 (`enable_mlkem_hybrid_kex`, opt-in): the hybrid
+//! post-quantum TLS 1.3 key exchange X25519MLKEM768
+//! (draft-ietf-tls-ecdhe-mlkem, group `0x11EC`) on every QUIC endpoint that
+//! takes its crypto provider from [`crate::crypto_provider`] (TPU, TPU
+//! forward, TPU vote, Votor, `tpu-client-next`, the connection cache).
+//!
+//! # Why in-tree
+//!
+//! The tree's rustls (0.23.46) ships X25519MLKEM768 only in its `aws-lc-rs`
+//! provider; the tree uses the `ring` provider and has no `aws-lc-rs` crate.
+//! rustls' `SupportedKxGroup` / `ActiveKeyExchange` traits accept a custom
+//! group, and `aws-lc-sys` 0.47 (already linked for ML-DSA,
+//! `x1-mldsa-verify`) has ML-KEM-768 behind its EVP KEM API, so the group is
+//! assembled here: ML-KEM-768 from AWS-LC, X25519 from rustls' `ring`
+//! provider. Wire format and secret as in the draft (and as rustls'
+//! `aws-lc-rs` provider): client share `ek (1184) || x25519 (32)`, server
+//! share `ciphertext (1088) || x25519 (32)`, shared secret
+//! `mlkem_ss (32) || x25519_ss (32)`.
+//!
+//! # The gate, at run time
+//!
+//! Endpoints are built once, so the gate is a process-wide switch
+//! ([`set_enabled`], set from the root bank by the ML-DSA identity service)
+//! read at every handshake by the provider's two groups:
+//!
+//! 1. [`PREFERRED`]: X25519MLKEM768 while enabled, otherwise X25519 itself;
+//! 2. [`CLASSICAL_FALLBACK`]: X25519, usable only while enabled.
+//!
+//! **Off** (the default), the provider offers exactly one group, X25519,
+//! with one X25519 key share: the handshake is the one the upstream provider
+//! (`X25519` only) makes, byte for byte. **On**, a client offers
+//! `[X25519MLKEM768, X25519]` with both key shares (rustls sends the X25519
+//! component of the hybrid share for free), so a server without the gate or
+//! an older binary picks X25519 without a retry; a server with the gate
+//! picks X25519MLKEM768 (servers follow the client's order). A server
+//! completes whichever share it is given, decided by its length, so a gate
+//! flip in the middle of a handshake cannot mismatch.
+//!
+//! # Limits
+//!
+//! The hybrid ClientHello is about 1.5 kB: QUIC carries it in two Initial
+//! packets (each padded to 1,200 bytes), the server's reply grows by
+//! 1,088 bytes, within QUIC's 3x anti-amplification budget. No other packet
+//! changes.
+
+use {
+    rustls::{
+        Error, NamedGroup, PeerMisbehaved, ProtocolVersion,
+        crypto::{
+            ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup,
+            ring::kx_group::X25519,
+        },
+        ffdhe_groups::FfdheGroup,
+    },
+    std::sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+/// ML-KEM-768 encapsulation key (FIPS 203).
+pub const MLKEM768_ENCAPSULATION_KEY_LEN: usize = 1184;
+/// ML-KEM-768 ciphertext.
+pub const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+/// ML-KEM shared secret.
+pub const MLKEM_SHARED_SECRET_LEN: usize = 32;
+const X25519_LEN: usize = 32;
+/// The client's X25519MLKEM768 key share.
+pub const CLIENT_SHARE_LEN: usize = MLKEM768_ENCAPSULATION_KEY_LEN + X25519_LEN;
+/// The server's X25519MLKEM768 key share.
+pub const SERVER_SHARE_LEN: usize = MLKEM768_CIPHERTEXT_LEN + X25519_LEN;
+
+/// The process-wide switch (`enable_mlkem_hybrid_kex` on the root bank).
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static NUM_CLIENT_HYBRID: AtomicU64 = AtomicU64::new(0);
+static NUM_SERVER_HYBRID: AtomicU64 = AtomicU64::new(0);
+
+/// Set the switch; read at every handshake.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Handshakes completed with X25519MLKEM768 by this process, as a client
+/// and as a server.
+pub fn num_hybrid_handshakes() -> (u64, u64) {
+    (
+        NUM_CLIENT_HYBRID.load(Ordering::Relaxed),
+        NUM_SERVER_HYBRID.load(Ordering::Relaxed),
+    )
+}
+
+/// The provider's first group: X25519MLKEM768 while `switch` is on,
+/// otherwise X25519.
+#[derive(Debug)]
+pub struct Preferred {
+    switch: &'static AtomicBool,
+}
+
+/// X25519 after [`Preferred`], usable only while `switch` is on (then it is
+/// the classical fallback; otherwise [`Preferred`] is X25519 itself).
+#[derive(Debug)]
+pub struct ClassicalFallback {
+    switch: &'static AtomicBool,
+}
+
+pub static PREFERRED: &dyn SupportedKxGroup = &Preferred { switch: &ENABLED };
+pub static CLASSICAL_FALLBACK: &dyn SupportedKxGroup = &ClassicalFallback { switch: &ENABLED };
+
+/// The provider's key exchange groups, read from the process-wide switch.
+pub fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    vec![PREFERRED, CLASSICAL_FALLBACK]
+}
+
+/// The same groups read from another switch (tests of mixed clusters in one
+/// process). Leaks two small values per call.
+pub fn kx_groups_with_switch(switch: &'static AtomicBool) -> Vec<&'static dyn SupportedKxGroup> {
+    vec![
+        Box::leak(Box::new(Preferred { switch })),
+        Box::leak(Box::new(ClassicalFallback { switch })),
+    ]
+}
+
+impl SupportedKxGroup for Preferred {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        if !self.switch.load(Ordering::Relaxed) {
+            return X25519.start();
+        }
+        let classical = X25519.start()?;
+        let (decapsulation_key, encapsulation_key) =
+            mlkem::generate().ok_or_else(|| Error::General("ML-KEM-768 key generation".into()))?;
+        let mut pub_key = encapsulation_key;
+        pub_key.extend_from_slice(classical.pub_key());
+        Ok(Box::new(HybridClient {
+            classical,
+            decapsulation_key,
+            pub_key,
+        }))
+    }
+
+    fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        // The share decides, not the switch: the group was chosen by its
+        // name a moment ago, and the length says which it was.
+        if client_share.len() != CLIENT_SHARE_LEN {
+            return X25519.start_and_complete(client_share);
+        }
+        let (encapsulation_key, classical_share) =
+            client_share.split_at(MLKEM768_ENCAPSULATION_KEY_LEN);
+        let classical = X25519.start_and_complete(classical_share)?;
+        let (ciphertext, mlkem_secret) = mlkem::encapsulate(encapsulation_key)
+            .ok_or(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+        let mut pub_key = ciphertext;
+        pub_key.extend_from_slice(&classical.pub_key);
+        let mut secret = mlkem_secret.to_vec();
+        secret.extend_from_slice(classical.secret.secret_bytes());
+        NUM_SERVER_HYBRID.fetch_add(1, Ordering::Relaxed);
+        Ok(CompletedKeyExchange {
+            group: NamedGroup::X25519MLKEM768,
+            pub_key,
+            secret: SharedSecret::from(secret),
+        })
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> NamedGroup {
+        if self.switch.load(Ordering::Relaxed) {
+            NamedGroup::X25519MLKEM768
+        } else {
+            NamedGroup::X25519
+        }
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        // The hybrid is TLS 1.3 only (QUIC is TLS 1.3 only).
+        !self.switch.load(Ordering::Relaxed) || version == ProtocolVersion::TLSv1_3
+    }
+}
+
+impl SupportedKxGroup for ClassicalFallback {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        X25519.start()
+    }
+
+    fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        X25519.start_and_complete(peer_pub_key)
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::X25519
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        self.switch.load(Ordering::Relaxed) && X25519.usable_for_version(version)
+    }
+}
+
+/// A client's X25519MLKEM768 exchange in progress.
+struct HybridClient {
+    classical: Box<dyn ActiveKeyExchange>,
+    decapsulation_key: mlkem::DecapsulationKey,
+    pub_key: Vec<u8>,
+}
+
+impl ActiveKeyExchange for HybridClient {
+    fn complete(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, Error> {
+        if server_share.len() != SERVER_SHARE_LEN {
+            return Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare));
+        }
+        let (ciphertext, classical_share) = server_share.split_at(MLKEM768_CIPHERTEXT_LEN);
+        let mlkem_secret = self
+            .decapsulation_key
+            .decapsulate(ciphertext)
+            .ok_or(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+        let classical = self.classical.complete(classical_share)?;
+        let mut secret = mlkem_secret.to_vec();
+        secret.extend_from_slice(classical.secret_bytes());
+        NUM_CLIENT_HYBRID.fetch_add(1, Ordering::Relaxed);
+        Ok(SharedSecret::from(secret))
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((NamedGroup::X25519, self.classical.pub_key()))
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        server_share: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        self.classical.complete(server_share)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.pub_key
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
+}
+
+/// ML-KEM-768 through AWS-LC's EVP KEM API. All of this module's `unsafe`.
+mod mlkem {
+    use {
+        super::{MLKEM_SHARED_SECRET_LEN, MLKEM768_CIPHERTEXT_LEN, MLKEM768_ENCAPSULATION_KEY_LEN},
+        aws_lc_sys::{
+            EVP_PKEY, EVP_PKEY_CTX, EVP_PKEY_CTX_free, EVP_PKEY_CTX_kem_set_params,
+            EVP_PKEY_CTX_new, EVP_PKEY_CTX_new_id, EVP_PKEY_KEM, EVP_PKEY_decapsulate,
+            EVP_PKEY_encapsulate, EVP_PKEY_free, EVP_PKEY_get_raw_public_key,
+            EVP_PKEY_kem_new_raw_public_key, EVP_PKEY_keygen, EVP_PKEY_keygen_init, NID_MLKEM768,
+        },
+        std::ptr::null_mut,
+    };
+
+    /// Frees an `EVP_PKEY_CTX` on every path.
+    struct Ctx(*mut EVP_PKEY_CTX);
+
+    impl Drop for Ctx {
+        fn drop(&mut self) {
+            // SAFETY: owned, non-null (checked at construction), freed once.
+            unsafe { EVP_PKEY_CTX_free(self.0) }
+        }
+    }
+
+    /// An ML-KEM-768 decapsulation key, owned.
+    pub(super) struct DecapsulationKey(*mut EVP_PKEY);
+
+    // SAFETY: the key is only read (decapsulation) and only through `&self`
+    // of the one exchange that owns it; AWS-LC keys are safe to read from
+    // any thread.
+    unsafe impl Send for DecapsulationKey {}
+    unsafe impl Sync for DecapsulationKey {}
+
+    impl Drop for DecapsulationKey {
+        fn drop(&mut self) {
+            // SAFETY: owned, non-null (checked at construction), freed once.
+            unsafe { EVP_PKEY_free(self.0) }
+        }
+    }
+
+    /// A fresh key pair: the decapsulation key and the encapsulation key
+    /// bytes.
+    pub(super) fn generate() -> Option<(DecapsulationKey, Vec<u8>)> {
+        // SAFETY: every pointer is checked before use and freed by its
+        // owner; lengths are the buffers' own.
+        unsafe {
+            let ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_KEM, null_mut());
+            if ctx.is_null() {
+                return None;
+            }
+            let ctx = Ctx(ctx);
+            if EVP_PKEY_CTX_kem_set_params(ctx.0, NID_MLKEM768) != 1
+                || EVP_PKEY_keygen_init(ctx.0) != 1
+            {
+                return None;
+            }
+            let mut pkey: *mut EVP_PKEY = null_mut();
+            if EVP_PKEY_keygen(ctx.0, &mut pkey) != 1 || pkey.is_null() {
+                return None;
+            }
+            let key = DecapsulationKey(pkey);
+            let mut encapsulation_key = vec![0u8; MLKEM768_ENCAPSULATION_KEY_LEN];
+            let mut len = encapsulation_key.len();
+            if EVP_PKEY_get_raw_public_key(key.0, encapsulation_key.as_mut_ptr(), &mut len) != 1
+                || len != MLKEM768_ENCAPSULATION_KEY_LEN
+            {
+                return None;
+            }
+            Some((key, encapsulation_key))
+        }
+    }
+
+    impl DecapsulationKey {
+        pub(super) fn decapsulate(
+            &self,
+            ciphertext: &[u8],
+        ) -> Option<[u8; MLKEM_SHARED_SECRET_LEN]> {
+            if ciphertext.len() != MLKEM768_CIPHERTEXT_LEN {
+                return None;
+            }
+            // SAFETY: as in `generate`.
+            unsafe {
+                let ctx = EVP_PKEY_CTX_new(self.0, null_mut());
+                if ctx.is_null() {
+                    return None;
+                }
+                let ctx = Ctx(ctx);
+                let mut secret = [0u8; MLKEM_SHARED_SECRET_LEN];
+                let mut len = secret.len();
+                (EVP_PKEY_decapsulate(
+                    ctx.0,
+                    secret.as_mut_ptr(),
+                    &mut len,
+                    ciphertext.as_ptr(),
+                    ciphertext.len(),
+                ) == 1
+                    && len == MLKEM_SHARED_SECRET_LEN)
+                    .then_some(secret)
+            }
+        }
+    }
+
+    /// Encapsulate to `encapsulation_key`: the ciphertext and the secret.
+    /// `None` for a malformed key (FIPS 203 input check).
+    pub(super) fn encapsulate(
+        encapsulation_key: &[u8],
+    ) -> Option<(Vec<u8>, [u8; MLKEM_SHARED_SECRET_LEN])> {
+        if encapsulation_key.len() != MLKEM768_ENCAPSULATION_KEY_LEN {
+            return None;
+        }
+        // SAFETY: as in `generate`.
+        unsafe {
+            let pkey = EVP_PKEY_kem_new_raw_public_key(
+                NID_MLKEM768,
+                encapsulation_key.as_ptr(),
+                encapsulation_key.len(),
+            );
+            if pkey.is_null() {
+                return None;
+            }
+            let key = DecapsulationKey(pkey);
+            let ctx = EVP_PKEY_CTX_new(key.0, null_mut());
+            if ctx.is_null() {
+                return None;
+            }
+            let ctx = Ctx(ctx);
+            let mut ciphertext = vec![0u8; MLKEM768_CIPHERTEXT_LEN];
+            let mut ciphertext_len = ciphertext.len();
+            let mut secret = [0u8; MLKEM_SHARED_SECRET_LEN];
+            let mut secret_len = secret.len();
+            (EVP_PKEY_encapsulate(
+                ctx.0,
+                ciphertext.as_mut_ptr(),
+                &mut ciphertext_len,
+                secret.as_mut_ptr(),
+                &mut secret_len,
+            ) == 1
+                && ciphertext_len == MLKEM768_CIPHERTEXT_LEN
+                && secret_len == MLKEM_SHARED_SECRET_LEN)
+                .then_some((ciphertext, secret))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn mlkem768_round_trip() {
+            let (key, ek) = generate().unwrap();
+            assert_eq!(ek.len(), MLKEM768_ENCAPSULATION_KEY_LEN);
+            let (ct, secret) = encapsulate(&ek).unwrap();
+            assert_eq!(ct.len(), MLKEM768_CIPHERTEXT_LEN);
+            assert_eq!(key.decapsulate(&ct), Some(secret));
+            // Another ciphertext: implicit rejection, another secret.
+            let mut bad = ct.clone();
+            bad[0] ^= 1;
+            assert_ne!(key.decapsulate(&bad), Some(secret));
+            assert_eq!(key.decapsulate(&ct[1..]), None);
+            // A malformed encapsulation key (a coefficient >= q) fails the
+            // FIPS 203 modulus check.
+            assert_eq!(encapsulate(&[0xff; MLKEM768_ENCAPSULATION_KEY_LEN]), None);
+            assert_eq!(encapsulate(&ek[1..]), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{new_dummy_x509_certificate, tls_client_config_builder},
+        rustls::{
+            ClientConfig, ClientConnection, ServerConfig, ServerConnection,
+            client::danger::ServerCertVerifier, crypto::CryptoProvider, pki_types::ServerName,
+        },
+        solana_keypair::Keypair,
+        std::sync::Arc,
+    };
+
+    fn provider(switch: &'static AtomicBool) -> Arc<CryptoProvider> {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = kx_groups_with_switch(switch);
+        Arc::new(provider)
+    }
+
+    fn client_config(switch: &'static AtomicBool) -> Arc<ClientConfig> {
+        let verifier: Arc<dyn ServerCertVerifier> = crate::SkipServerVerification::new();
+        Arc::new(
+            ClientConfig::builder_with_provider(provider(switch))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth(),
+        )
+    }
+
+    fn server_config(switch: &'static AtomicBool) -> Arc<ServerConfig> {
+        let (cert, key) = new_dummy_x509_certificate(&Keypair::new());
+        Arc::new(
+            ServerConfig::builder_with_provider(provider(switch))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        )
+    }
+
+    /// A TLS 1.3 handshake in memory: the negotiated group, the size of the
+    /// ClientHello and both sides' exporter values.
+    fn handshake(
+        client: Arc<ClientConfig>,
+        server: Arc<ServerConfig>,
+    ) -> (NamedGroup, usize, [u8; 32], [u8; 32]) {
+        let mut client =
+            ClientConnection::new(client, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut server = ServerConnection::new(server).unwrap();
+        let mut client_hello_len = 0;
+        let mut buf = Vec::new();
+        for round in 0..8 {
+            buf.clear();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            if round == 0 {
+                client_hello_len = buf.len();
+            }
+            let mut read = &buf[..];
+            while !read.is_empty() {
+                server.read_tls(&mut read).unwrap();
+            }
+            server.process_new_packets().unwrap();
+            buf.clear();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            let mut read = &buf[..];
+            while !read.is_empty() {
+                client.read_tls(&mut read).unwrap();
+            }
+            client.process_new_packets().unwrap();
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let group = client.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            server.negotiated_key_exchange_group().unwrap().name(),
+            group
+        );
+        let mut client_exporter = [0u8; 32];
+        client
+            .export_keying_material(&mut client_exporter, b"x1-test", None)
+            .unwrap();
+        let mut server_exporter = [0u8; 32];
+        server
+            .export_keying_material(&mut server_exporter, b"x1-test", None)
+            .unwrap();
+        (group, client_hello_len, client_exporter, server_exporter)
+    }
+
+    static OFF: AtomicBool = AtomicBool::new(false);
+    static ON: AtomicBool = AtomicBool::new(true);
+
+    #[test]
+    fn hybrid_only_when_both_sides_enabled() {
+        // Both off: X25519, the upstream ClientHello.
+        let (group, off_hello, c, s) = handshake(client_config(&OFF), server_config(&OFF));
+        assert_eq!(group, NamedGroup::X25519);
+        assert_eq!(c, s);
+        // Both on: X25519MLKEM768, same keys on both sides.
+        let before = num_hybrid_handshakes();
+        let (group, on_hello, c, s) = handshake(client_config(&ON), server_config(&ON));
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(c, s);
+        let after = num_hybrid_handshakes();
+        assert!(after.0 > before.0 && after.1 > before.1);
+        // The hybrid ClientHello carries the 1,216-byte share and the free
+        // X25519 share.
+        assert!(on_hello >= off_hello + CLIENT_SHARE_LEN);
+        // Client on, server off (or older): X25519 from the free share, no
+        // retry.
+        let (group, _, c, s) = handshake(client_config(&ON), server_config(&OFF));
+        assert_eq!(group, NamedGroup::X25519);
+        assert_eq!(c, s);
+        // Client off, server on: X25519.
+        let (group, _, c, s) = handshake(client_config(&OFF), server_config(&ON));
+        assert_eq!(group, NamedGroup::X25519);
+        assert_eq!(c, s);
+    }
+
+    #[test]
+    fn off_provider_offers_only_x25519() {
+        let groups = kx_groups_with_switch(&OFF);
+        let usable: Vec<_> = groups
+            .iter()
+            .filter(|g| g.usable_for_version(ProtocolVersion::TLSv1_3))
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(usable, vec![NamedGroup::X25519]);
+        // The first group (the initial key share) is X25519.
+        let share = groups[0].start().unwrap();
+        assert_eq!(share.group(), NamedGroup::X25519);
+        assert_eq!(share.pub_key().len(), X25519_LEN);
+        assert!(share.hybrid_component().is_none());
+        let groups = kx_groups_with_switch(&ON);
+        let usable: Vec<_> = groups
+            .iter()
+            .filter(|g| g.usable_for_version(ProtocolVersion::TLSv1_3))
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(usable, vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
+        assert!(!groups[0].usable_for_version(ProtocolVersion::TLSv1_2));
+        let share = groups[0].start().unwrap();
+        assert_eq!(share.pub_key().len(), CLIENT_SHARE_LEN);
+        assert_eq!(share.hybrid_component().unwrap().0, NamedGroup::X25519);
+        // The default provider follows the process-wide switch, off.
+        assert!(!is_enabled());
+        assert_eq!(
+            crate::crypto_provider().kx_groups[0].name(),
+            NamedGroup::X25519
+        );
+        let _ = tls_client_config_builder();
+    }
+
+    #[test]
+    fn server_completes_by_share_length() {
+        // A hybrid share completes as the hybrid even if the switch read
+        // X25519 (a flip between the choice and the completion).
+        let client = kx_groups_with_switch(&ON)[0].start().unwrap();
+        let server = kx_groups_with_switch(&OFF)[0]
+            .start_and_complete(client.pub_key())
+            .unwrap();
+        assert_eq!(server.group, NamedGroup::X25519MLKEM768);
+        assert_eq!(server.pub_key.len(), SERVER_SHARE_LEN);
+        let secret = client.complete(&server.pub_key).unwrap();
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+        assert_eq!(
+            secret.secret_bytes().len(),
+            MLKEM_SHARED_SECRET_LEN + X25519_LEN
+        );
+        // A truncated server share is refused.
+        let client = kx_groups_with_switch(&ON)[0].start().unwrap();
+        assert!(client.complete(&server.pub_key[1..]).is_err());
+        // A forged ML-KEM part gives another secret (implicit rejection):
+        // the handshake then fails at Finished.
+        let client = kx_groups_with_switch(&ON)[0].start().unwrap();
+        let server = kx_groups_with_switch(&ON)[0]
+            .start_and_complete(client.pub_key())
+            .unwrap();
+        let mut forged = server.pub_key.clone();
+        forged[5] ^= 1;
+        let secret = client.complete(&forged).unwrap();
+        assert_ne!(secret.secret_bytes(), server.secret.secret_bytes());
+    }
+}

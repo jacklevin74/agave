@@ -69,7 +69,10 @@ use {
     x1_mldsa_pq::{
         attestation::{CrdsAttestation, CrdsKind, crds_value_hash},
         committee::Committee,
-        peer_attestation::{MlDsaPeerAttestation, PeerAttestationConfig},
+        peer_attestation::{
+            MlDsaPeerAttestation, PeerAttestationConfig, SERVER_ATTESTATION_GRACE_SLOTS,
+            ServerAttestationConfig,
+        },
         repair_session::MlDsaRepairSessions,
     },
     x1_mldsa_program::identity_anchor::{AnchorRecord, vote_account_node_identity},
@@ -149,6 +152,27 @@ fn report_counters(
         ("peer_sent", load(&peer_attestation.num_sent), i64),
         ("peer_verified", load(&peer_attestation.num_verified), i64),
         ("peer_refused", load(&peer_attestation.num_refused), i64),
+        ("server_sent", load(&peer_attestation.num_server_sent), i64),
+        (
+            "server_verified",
+            load(&peer_attestation.num_server_verified),
+            i64
+        ),
+        (
+            "server_refused",
+            load(&peer_attestation.num_server_refused),
+            i64
+        ),
+        (
+            "hybrid_kex_client",
+            solana_tls_utils::x1_hybrid_kex::num_hybrid_handshakes().0 as i64,
+            i64
+        ),
+        (
+            "hybrid_kex_server",
+            solana_tls_utils::x1_hybrid_kex::num_hybrid_handshakes().1 as i64,
+            i64
+        ),
         (
             "repair_grants_sent",
             load(&repair_sessions.num_grants_sent),
@@ -464,6 +488,48 @@ impl State {
         })
     }
 
+    /// Gap 8, phase 3: the server attestation state, while
+    /// `enable_mldsa_server_attestation` (activated at `activated_slot`) and
+    /// the binding gate are active. Servers attest to the staked identities
+    /// of this epoch and the next; clients require attestations
+    /// [`SERVER_ATTESTATION_GRACE_SLOTS`] after activation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn server_attestation_config(
+        &self,
+        active: bool,
+        activated_slot: Option<u64>,
+        root_slot: u64,
+        identity: Pubkey,
+        genesis_hash: [u8; 32],
+        staked_nodes: &HashMap<Pubkey, u64>,
+        next_epoch_staked_nodes: Option<&HashMap<Pubkey, u64>>,
+    ) -> Option<ServerAttestationConfig> {
+        let activated_slot = activated_slot.filter(|_| active)?;
+        let staked = |nodes: &HashMap<Pubkey, u64>| {
+            nodes
+                .iter()
+                .filter(|(_, stake)| **stake > 0)
+                .map(|(identity, _)| *identity)
+                .collect::<Vec<_>>()
+        };
+        let mut attested_clients: HashSet<Pubkey> = staked(staked_nodes).into_iter().collect();
+        if let Some(next) = next_epoch_staked_nodes {
+            attested_clients.extend(staked(next));
+        }
+        Some(ServerAttestationConfig {
+            peer: self.peer_attestation_config(
+                true,
+                identity,
+                genesis_hash,
+                staked_nodes
+                    .iter()
+                    .map(|(identity, stake)| (*identity, *stake)),
+            )?,
+            attested_clients,
+            enforce: root_slot >= activated_slot.saturating_add(SERVER_ATTESTATION_GRACE_SLOTS),
+        })
+    }
+
     /// Gap 7: sign and push this node's ContactInfo and SnapshotHashes
     /// whenever their content changes (and every refresh interval), with
     /// the key anchored for this identity only (peers check the anchor).
@@ -680,6 +746,35 @@ impl MlDsaIdentityService {
                                 .map(|(identity, stake)| (*identity, *stake)),
                         ),
                     );
+                    // Gap 8, phase 3: server attestations, under their own
+                    // gate (and the binding gate).
+                    let server_config = state.server_attestation_config(
+                        active,
+                        root_bank
+                            .feature_set
+                            .activated_slot(&feature_set::enable_mldsa_server_attestation::id()),
+                        root_bank.slot(),
+                        cluster_info.id(),
+                        root_bank.genesis_hash().to_bytes(),
+                        &staked_nodes,
+                        root_bank
+                            .epoch_staked_nodes(root_bank.epoch().saturating_add(1))
+                            .as_deref(),
+                    );
+                    let server_active = server_config.is_some();
+                    if server_active != peer_attestation.server_config().is_some() {
+                        info!("enable_mldsa_server_attestation active: {server_active}");
+                    }
+                    peer_attestation.set_server(server_config);
+                    // Gap 8, phase 3: the hybrid key exchange of every QUIC
+                    // endpoint (no keys: the gate alone).
+                    let hybrid_kex = root_bank
+                        .feature_set
+                        .is_active(&feature_set::enable_mlkem_hybrid_kex::id());
+                    if hybrid_kex != solana_tls_utils::x1_hybrid_kex::is_enabled() {
+                        info!("enable_mlkem_hybrid_kex active: {hybrid_kex}");
+                        solana_tls_utils::x1_hybrid_kex::set_enabled(hybrid_kex);
+                    }
                     // Gap 9: the repair sessions, the same state under their
                     // own gate.
                     let repair_active = active
@@ -701,7 +796,11 @@ impl MlDsaIdentityService {
                     );
                     // Review 2 nit: the gap 7, 8 and 9 counters as
                     // datapoints (only while one of the gates is active).
-                    if (attestation_active || peer_active || repair_active)
+                    if (attestation_active
+                        || peer_active
+                        || repair_active
+                        || server_active
+                        || hybrid_kex)
                         && last_report.elapsed() >= REPORT_INTERVAL
                     {
                         last_report = Instant::now();
@@ -1216,5 +1315,47 @@ mod tests {
             .unwrap();
         assert!(config.key.is_none());
         assert!(!config.expects(&node.pubkey()));
+    }
+
+    /// X1 gap 8, phase 3: the server attestation state exists only with
+    /// both gates, attests to this epoch's and the next epoch's staked
+    /// identities, and is enforced by clients after the grace period.
+    #[test]
+    fn server_attestation_config_follows_gate_and_grace() {
+        let node = Arc::new(Keypair::new());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let state = State::new(vec![key(Level::MlDsa44, 1)], cache);
+        let (staked, next, unstaked) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let current = HashMap::from([(node.pubkey(), 10), (staked, 5), (unstaked, 0)]);
+        let next_epoch = HashMap::from([(next, 7)]);
+        let config = |active, activated, root| {
+            state.server_attestation_config(
+                active,
+                activated,
+                root,
+                node.pubkey(),
+                [4; 32],
+                &current,
+                Some(&next_epoch),
+            )
+        };
+        assert!(config(true, None, 100).is_none());
+        assert!(config(false, Some(10), 100).is_none());
+        let in_grace = config(true, Some(10), 10 + SERVER_ATTESTATION_GRACE_SLOTS - 1).unwrap();
+        assert!(!in_grace.enforce);
+        let enforced = config(true, Some(10), 10 + SERVER_ATTESTATION_GRACE_SLOTS).unwrap();
+        assert!(enforced.enforce);
+        assert_eq!(
+            enforced.attested_clients,
+            HashSet::from([node.pubkey(), staked, next])
+        );
+        assert_eq!(enforced.peer.genesis_hash, [4; 32]);
+        // Not anchored: nothing to sign, no server attestation required.
+        assert!(enforced.peer.key.is_none());
+        assert!(!enforced.requires_server_attestation(&staked));
     }
 }

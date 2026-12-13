@@ -1,9 +1,14 @@
 # Gap 8: QUIC/TLS identities are Ed25519 (and the key exchange is X25519)
 
-Status: **implemented for the client side** (§5). An anchored client attests each QUIC connection, and servers give an
-anchored identity's stake (or admission) only with a valid attestation. Opt-in. Server attestation and the hybrid KEM
-are not done.
-Gate: `enable_mldsa_peer_attestation` (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE`).
+Status: **implemented, both directions, and the hybrid key exchange** (§5, §6, §7). Opt-in, three gates.
+* Client attestation (phase 2, §5): an anchored client attests each QUIC connection, and servers give an anchored
+  identity's stake (or admission) only with a valid attestation. Gate `enable_mldsa_peer_attestation`
+  (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE`).
+* Server attestation (phase 3, §6): an anchored server attests each session to staked clients; an anchored client sends
+  nothing to an anchored server before verifying it. Gate `enable_mldsa_server_attestation`
+  (`8PndGL8YZFtv5m3gpfvqDLQkjeWnSvh49H9obXrDV5tR`).
+* Hybrid key exchange X25519MLKEM768 (phase 3, §7) on every QUIC endpoint. Gate `enable_mlkem_hybrid_kex`
+  (`81FBkZ99R3fULAPWFYEuejW2x8tLYkPRS32yMDfFUa23`).
 
 ## 1. What is open
 
@@ -50,8 +55,7 @@ Gate: `enable_mldsa_peer_attestation` (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7
 2. Wiring: `streamer/src/nonblocking/quic.rs` connection setup (server: expect the attestation before stake QoS is
    granted); `tpu-client-next` and the Votor transport client (send after connect). Exporter via
    `quinn::Connection::export_keying_material`.
-3. Option B (hybrid KEM) as a separate step: switch the TLS provider to aws-lc-rs and offer X25519MLKEM768. That is a
-   transport-only change: no feature gate needed (negotiated), but it must be rolled out to all nodes.
+3. Option B (hybrid KEM) as a separate step. Done in phase 3 without switching providers (§7), behind its own gate.
 
 ## 5. Implementation (phase 2)
 
@@ -103,9 +107,8 @@ bytes, within 2 s). The client's other streams wait: the server grants no other 
 A man in the middle cannot forward an attestation: the two sessions have different exporters.
 
 **Not covered (documented).**
-* Server attestation (client verifies the server). A forged server can still receive a client's transactions or votes
-  (drop them). It cannot impersonate the client.
-* The hybrid KEM (option B, confidentiality).
+* Server attestation (client verifies the server): phase 3, §6.
+* The hybrid KEM (option B, confidentiality): phase 3, §7.
 * Clients other than tpu-client-next and the Votor transport (the legacy connection cache, hence `--vote-use-quic`).
 * The attestation stream is recognized by position (first stream), not by content. An unwired anchored client loses
   its first stream, as above. A self-identifying stream that the server could hand back to the packet path when it is
@@ -131,3 +134,116 @@ A man in the middle cannot forward an attestation: the two sessions have differe
 * `agave-votor-transport` `test_x1_pq_mldsa_peer_attestation_gates_admission`: A attests and delivers; B without and
   C with another key are refused.
 * `solana-core` `mldsa_identity_service::tests::peer_attestation_config_uses_anchored_keys`.
+
+## 6. Server attestation (phase 3)
+
+Gate `enable_mldsa_server_attestation`, opt-in, read on the root bank with the binding gate.
+
+**State.** The ML-DSA identity service also sets `MlDsaPeerAttestation::set_server(ServerAttestationConfig)`:
+* the same peer state as §5 (genesis hash, identity, the node's anchored key or none, the committee);
+* `attested_clients`: the staked identities of the current and the next epoch;
+* `enforce`: true once the root is `SERVER_ATTESTATION_GRACE_SLOTS` (150, about a minute) past the gate's activation
+  slot, so that servers whose roots lag already send attestations when clients start to require them.
+
+**Wire.** Right after the handshake a server whose key is anchored opens one unidirectional stream to a client in
+`attested_clients` and writes `PeerAttestation` (role `Server`, its identity, the client's identity, the session
+exporter, the genesis hash): 2,487 bytes at ML-DSA-44, 4,694 at ML-DSA-87. It is sent off the connection's path
+(spawned, bounded by 2 s), so it never delays the server's own handling.
+
+**Clients.** A client whose key is anchored (`requires_server_attestation`: enforcing, own key anchored, server in the
+committee) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
+within 2 s) and verifies it against the server's anchored key, **before it sends anything**:
+* `tpu-client-next` (`ConnectionWorker::create_connection`): a refused attestation closes the connection
+  (`x1_server_attestation`) and the worker retries (up to `max_reconnect_attempts`); no transaction is sent;
+* Votor transport client (`connect`): a refused attestation closes the connection (`INVALID_IDENTITY`) and counts a
+  failed connect; no vote is sent. The check runs after the handshake's own timeout.
+
+**Servers that send it.** TPU, TPU-forward, TPU-vote (`streamer::nonblocking::quic::setup_connection`) and the Votor
+transport server (`wait_for_complete_handshake`).
+
+**Rules and liveness.**
+* Only anchored clients check, and only anchored servers. Unanchored nodes, wallets and RPC clients are unchanged.
+* Servers attest to every staked client (this epoch or the next), a superset of the anchored clients, so a client is
+  not refused because the server has not yet seen its gossip binding. Signing is bounded to staked clients: an unstaked
+  client (or an attacker opening connections) makes the server sign nothing. Cost: one ML-DSA sign per connection from
+  a staked client (connections are long-lived).
+* A refused server gets nothing from anchored clients until it attests: an anchored validator that restarted without
+  `--mldsa-identity`, or whose on-chain anchor no longer matches its key, receives no transactions from anchored
+  forwarders and no votes from anchored validators. That is the protection (the client cannot tell it from an
+  impostor). Activation precondition: anchored validators run their anchored key (README activation plan).
+* Views can still disagree for a moment (epoch boundary, a new anchor): the client retries; the next connection
+  succeeds once the server's root catches up.
+* The legacy connection cache (`--vote-use-quic` TowerBFT votes) does not check.
+
+**What it closes.** A quantum attacker that forges an anchored validator's Ed25519 certificate can no longer pose as
+its server: anchored clients send it no transactions (it cannot drop or delay them as that leader) and no votes.
+
+**Tests (phase 3).**
+* `x1-mldsa-pq` `server_attestations_signed_for_staked_clients_and_checked`: signed for staked clients only; another
+  session, another server, a client attestation in its place, another cluster: refused; not required during the
+  grace period, of an unanchored server, or without an own anchored key.
+* `solana-streamer` `test_quic_server_mldsa_server_attestation`, real QUIC against the TPU server: verified (then a
+  transaction), another ML-DSA key refused, an unstaked client gets none.
+* `agave-votor-transport` `test_x1_pq_mldsa_server_attestation_gates_sending`: the anchored server receives the
+  client's datagrams (both directions attested); an impostor with the server's Ed25519 key and another ML-DSA key, and
+  one that sends no attestation, receive nothing.
+* `solana-tpu-client-next` `test_x1_mldsa_server_attestation_checked_before_sending`: the scheduler delivers to an
+  attested leader; to a leader signing with another key it delivers no transaction.
+* `solana-core` `server_attestation_config_follows_gate_and_grace`.
+
+## 7. Hybrid key exchange X25519MLKEM768 (phase 3)
+
+Gate `enable_mlkem_hybrid_kex`, opt-in. It needs no keys.
+
+**Versions and why in-tree.** The tree pins `rustls` 0.23.46 with the `ring` provider only, `quinn` (anza-quinn)
+0.11.12-vendor.2 / quinn-proto 0.11.19-vendor.2, and `aws-lc-sys` =0.47.0 (no `aws-lc-rs`). rustls 0.23.46 has
+X25519MLKEM768 only in its `aws-lc-rs` provider. Enabling that would add `aws-lc-rs` (a new crate, not in the lock
+file) and change every endpoint's provider. Instead `solana_tls_utils::x1_hybrid_kex` implements the group through
+rustls' public `SupportedKxGroup` / `ActiveKeyExchange` traits:
+* ML-KEM-768 from AWS-LC's EVP KEM API (`aws-lc-sys`, already linked for ML-DSA): `EVP_PKEY_keygen` with
+  `NID_MLKEM768`, `EVP_PKEY_encapsulate`, `EVP_PKEY_decapsulate`;
+* X25519 from rustls' `ring` provider;
+* the draft-ietf-tls-ecdhe-mlkem layout (as rustls' own): client share `ek (1,184) || x25519 (32)`, server share
+  `ciphertext (1,088) || x25519 (32)`, secret `mlkem (32) || x25519 (32)`; group `0x11EC`.
+
+**Gate at run time.** QUIC endpoints are built once, so `crypto_provider()` lists two groups that read a process-wide
+switch at every handshake (`x1_hybrid_kex::set_enabled`, set every second by the ML-DSA identity service from the root
+bank):
+1. `PREFERRED`: X25519MLKEM768 while on, otherwise X25519 itself;
+2. `CLASSICAL_FALLBACK`: X25519, usable only while on.
+* **Off** (default): one group, X25519, one X25519 key share: the upstream handshake, byte for byte.
+* **On**: the client offers `[X25519MLKEM768, X25519]` with both key shares (rustls adds the X25519 component of the
+  hybrid share). A server with the gate picks the hybrid (rustls servers follow the client's order); a server without
+  it, or an older binary, picks X25519 from the second share, without a HelloRetryRequest. A server completes the
+  share it is given by its length, so a gate flip between the group choice and the completion cannot mismatch.
+* The switch is process-wide: every QUIC endpoint of the node (TPU, TPU-forward, TPU-vote, Votor, tpu-client-next,
+  the legacy connection cache; repair and turbine use UDP in this tree).
+
+**Sizes and limits.** The hybrid ClientHello is about 1.5 kB (the 1,216-byte share and the 32-byte X25519 share), so
+QUIC carries it in two Initial packets of 1,200 bytes; the server's flight grows by 1,088 bytes, inside QUIC's 3x
+anti-amplification budget for those two packets. Nothing after the handshake changes (MTU, streams, datagrams).
+Cost: one ML-KEM-768 key generation and decapsulation per client handshake, one encapsulation per server handshake
+(tens of microseconds each).
+
+**What it closes.** Harvest-now-decrypt-later of QUIC traffic between upgraded nodes (option B of §2): the session keys
+also depend on ML-KEM. Authentication is §5 and §6.
+
+**Rollout.** Safe in any order: negotiated per connection, and peers without it fall back to X25519. Activate after
+most validators upgraded only to get the benefit.
+
+**Upgrade plan.** When the tree moves to a rustls with a `ring`-independent default provider (or adds `aws-lc-rs`),
+replace the in-tree group by rustls' `X25519MLKEM768` and keep the switch wrapper. Interoperability with other TLS
+stacks is by construction of the draft layout; the tests check both sides of this implementation, not a foreign one.
+
+**Tests (phase 3).**
+* `solana-tls-utils` `x1_hybrid_kex::mlkem::tests::mlkem768_round_trip`: sizes, round trip, implicit rejection of a
+  tampered ciphertext, a malformed encapsulation key refused (FIPS 203 modulus check).
+* `x1_hybrid_kex::tests::hybrid_only_when_both_sides_enabled` (rustls in memory, both sides): off/off X25519; on/on
+  X25519MLKEM768 with equal exporters; on/off and off/on X25519; the hybrid ClientHello carries the 1,216-byte share.
+* `off_provider_offers_only_x25519`: off, exactly one usable group (X25519) and an X25519 initial share; on, the hybrid
+  first, TLS 1.3 only.
+* `server_completes_by_share_length`: a flip between choice and completion; a truncated server share refused; a forged
+  ML-KEM ciphertext gives another secret.
+* `solana-tls-utils` `tests/x1_hybrid_kex_quic.rs`, real QUIC (quinn) with the validator's TLS configuration: off,
+  X25519; on, X25519MLKEM768 on both sides (counters) and a 5,000-byte stream delivered; off again, X25519.
+

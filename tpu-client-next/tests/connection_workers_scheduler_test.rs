@@ -1103,3 +1103,126 @@ async fn test_large_transaction_limit_stop_is_resent_5000() {
 async fn test_large_transaction_limit_stop_is_resent_8192() {
     run_large_transaction_limit_resend(8_192).await;
 }
+
+/// X1 gap 8, phase 3 (`enable_mldsa_server_attestation`): an anchored
+/// client sends transactions to an anchored leader only after verifying the
+/// leader's ML-DSA attestation of the session. A leader that signs with
+/// another ML-DSA key (a quantum attacker holding the leader's Ed25519 key)
+/// receives no transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_x1_mldsa_server_attestation_checked_before_sending() {
+    use {
+        solana_tls_utils::get_remote_pubkey,
+        std::collections::HashSet,
+        x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+        x1_mldsa_pq::{
+            committee::Committee,
+            peer_attestation::{
+                MlDsaPeerAttestation, PeerAttestationConfig, ServerAttestationConfig,
+            },
+        },
+    };
+    let client_keypair = Keypair::new();
+    let client = client_keypair.pubkey();
+    let run = |server_signs_with: u8| {
+        let client_keypair = client_keypair.insecure_clone();
+        async move {
+            let staked_nodes = StakedNodes::new(
+                Arc::new(HashMap::from([(client, 100_000)])),
+                HashMap::<Pubkey, u64>::default(),
+            );
+            let server_handle = Arc::new(MlDsaPeerAttestation::default());
+            let SpawnTestServerResult {
+                join_handle: server_join,
+                receiver,
+                server_address,
+                stats: _stats,
+                cancel,
+            } = setup_quic_server(
+                Some(staked_nodes),
+                QuicStreamerConfig {
+                    mldsa_peer_attestation: Some(server_handle.clone()),
+                    ..QuicStreamerConfig::default_for_tests()
+                },
+                SwQosConfig::default(),
+            );
+            let conn = make_client_endpoint(&server_address, None).await;
+            let server = get_remote_pubkey(&conn).unwrap();
+            conn.close(0u32.into(), b"done");
+            let key = |seed: u8| {
+                Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+            };
+            let mut committee = Committee::new(200_000);
+            for (identity, key) in [(server, key(1)), (client, key(2))] {
+                let vote = Pubkey::new_unique();
+                committee
+                    .insert_anchored(
+                        identity,
+                        100_000,
+                        &AnchoredKey {
+                            vote_account: vote,
+                            level: key.level().as_u8(),
+                            commitment: anchor::anchor_commitment(&key, &identity, &vote),
+                        },
+                        key.level(),
+                        Arc::new(key.public_key().to_vec()),
+                    )
+                    .unwrap();
+            }
+            let config = |identity, key| ServerAttestationConfig {
+                peer: PeerAttestationConfig {
+                    genesis_hash: [3; 32],
+                    identity,
+                    key: Some(key),
+                    committee: committee.clone(),
+                },
+                attested_clients: HashSet::from([client]),
+                enforce: true,
+            };
+            server_handle.set_server(Some(config(server, key(server_signs_with))));
+            let client_handle = Arc::new(MlDsaPeerAttestation::default());
+            client_handle.set_server(Some(config(client, key(2))));
+
+            let SpawnTransactionGenerator {
+                transaction_receiver,
+                transaction_sender_shutdown,
+                ..
+            } = spawn_transaction_sender(1, 20, Duration::from_millis(10));
+            let mut config = test_config(Some(client_keypair));
+            config.mldsa_peer_attestation = Some(client_handle.clone());
+            let (update_identity_sender, update_identity_receiver) = watch::channel(None);
+            let scheduler_cancel = CancellationToken::new();
+            let scheduler = ConnectionWorkersScheduler::new(
+                create_pinned_leader_updater(server_address),
+                transaction_receiver,
+                update_identity_receiver,
+                scheduler_cancel.clone(),
+            );
+            let scheduler = tokio::spawn(scheduler.run(config));
+            let received = count_received_packets_for(receiver, 1, Duration::from_secs(4)).await;
+            transaction_sender_shutdown.await;
+            scheduler_cancel.cancel();
+            let _ = scheduler.await;
+            drop(update_identity_sender);
+            cancel.cancel();
+            server_join.await.unwrap();
+            (received, server_handle, client_handle)
+        }
+    };
+
+    // The anchored key: verified, then the transactions go through.
+    let (received, server_handle, client_handle) = run(1).await;
+    assert!(
+        received > 0,
+        "no transaction delivered to an attested leader"
+    );
+    assert!(server_handle.num_server_sent.load(Ordering::Relaxed) >= 1);
+    assert!(client_handle.num_server_verified.load(Ordering::Relaxed) >= 1);
+    assert_eq!(client_handle.num_server_refused.load(Ordering::Relaxed), 0);
+
+    // Another ML-DSA key: refused, nothing sent.
+    let (received, _, client_handle) = run(9).await;
+    assert_eq!(received, 0, "a transaction reached an unattested leader");
+    assert!(client_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
+    assert_eq!(client_handle.num_server_verified.load(Ordering::Relaxed), 0);
+}

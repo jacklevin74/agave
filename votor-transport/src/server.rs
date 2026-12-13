@@ -28,7 +28,10 @@ use {
         time::{Instant, MissedTickBehavior, interval, sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
-    x1_mldsa_pq::peer_attestation::{MlDsaPeerAttestation, quic::receive_client_attestation},
+    x1_mldsa_pq::peer_attestation::{
+        MlDsaPeerAttestation,
+        quic::{receive_client_attestation, send_server_attestation},
+    },
 };
 
 /// Tracks resource use by one peer
@@ -265,6 +268,17 @@ async fn wait_for_complete_handshake(
         record_server_error(&Error::InvalidIdentity(remote_addr), &stats);
         return;
     };
+    // X1 gap 8, phase 3: this server's ML-DSA attestation to a staked
+    // client (`enable_mldsa_server_attestation`), off the handshake path;
+    // the client reads it before it sends.
+    if let Some(handle) = &mldsa_peer_attestation
+        && handle.server_config().is_some()
+    {
+        let (handle, connection) = (handle.clone(), connection.clone());
+        tokio::spawn(async move {
+            send_server_attestation(&handle, &connection, &peer).await;
+        });
+    }
     // X1 gap 8: an anchored client is admitted only with its ML-DSA client
     // attestation (one stream granted, read within the attestation timeout).
     if let Some(handle) = &mldsa_peer_attestation {

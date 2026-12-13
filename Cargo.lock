@@ -11388,11 +11388,13 @@ name = "solana-tls-utils"
 version = "4.5.0"
 dependencies = [
  "anza-quinn",
+ "aws-lc-sys",
  "rustls",
  "rustls-webpki",
  "solana-keypair",
  "solana-pubkey 4.4.0",
  "solana-signer",
+ "tokio",
 ]
 
 [[package]]
@@ -11512,6 +11514,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util 0.7.19",
  "tracing",
+ "x1-mldsa-identity",
  "x1-mldsa-pq",
 ]
 

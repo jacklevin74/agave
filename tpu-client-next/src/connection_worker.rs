@@ -24,7 +24,10 @@ use {
         time::{Duration, sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
-    x1_mldsa_pq::peer_attestation::{MlDsaPeerAttestation, quic::send_client_attestation},
+    x1_mldsa_pq::peer_attestation::{
+        MlDsaPeerAttestation,
+        quic::{receive_server_attestation, send_client_attestation},
+    },
 };
 
 /// The maximum connection handshake timeout for QUIC connections.
@@ -472,6 +475,26 @@ impl ConnectionWorker {
                 );
                 match res {
                     Ok(Ok(connection)) => {
+                        // X1 gap 8, phase 3: an anchored leader's ML-DSA
+                        // attestation of this session, checked before any
+                        // transaction is sent; without it, no connection.
+                        if let Some(handle) = &self.mldsa_peer_attestation
+                            && let Some(server) = get_remote_pubkey(&connection)
+                        {
+                            let outcome =
+                                receive_server_attestation(handle, &connection, &server).await;
+                            if outcome.is_refused() {
+                                warn!(
+                                    "ML-DSA server attestation of {} ({server}) refused: \
+                                     {outcome:?}",
+                                    self.peer
+                                );
+                                connection.close(0u32.into(), b"x1_server_attestation");
+                                self.connection =
+                                    ConnectionState::Retry(retries_attempt.saturating_add(1));
+                                return;
+                            }
+                        }
                         // X1 gap 8: the attestation goes on the first stream,
                         // before any transaction.
                         if let Some(handle) = &self.mldsa_peer_attestation

@@ -47,7 +47,7 @@ use {
         time::{sleep, timeout},
     },
     tokio_util::{sync::CancellationToken, task::TaskTracker},
-    x1_mldsa_pq::peer_attestation::quic::receive_client_attestation,
+    x1_mldsa_pq::peer_attestation::quic::{receive_client_attestation, send_server_attestation},
 };
 
 pub const DEFAULT_WAIT_FOR_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -640,6 +640,20 @@ async fn setup_connection<Q, C>(
                 }
 
                 stats.total_new_connections.fetch_add(1, Ordering::Relaxed);
+
+                // X1 gap 8, phase 3: this server's ML-DSA attestation to a
+                // staked client (`enable_mldsa_server_attestation`), off the
+                // connection's path; the client reads it before it sends.
+                if let (Some(handle), Some(client)) = (
+                    &server_params.mldsa_peer_attestation,
+                    get_remote_pubkey(&new_connection),
+                ) && handle.server_config().is_some()
+                {
+                    let (handle, connection) = (handle.clone(), new_connection.clone());
+                    tokio::spawn(async move {
+                        send_server_attestation(&handle, &connection, &client).await;
+                    });
+                }
 
                 // X1 gap 8: an anchored identity's stake only with its
                 // ML-DSA client attestation (read off the first stream).
@@ -3134,6 +3148,129 @@ pub mod test {
         assert_eq!(limited(), 1);
         assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
         assert!(client_connection.close_reason().is_none());
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
+    /// X1 gap 8, phase 3 (`enable_mldsa_server_attestation`): the TPU
+    /// server sends a staked client its ML-DSA attestation of the session on
+    /// a stream it opens; the client verifies it against the server's
+    /// anchored key. Another key (a forged Ed25519 certificate) or an
+    /// unstaked client: nothing valid, the client refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_quic_server_mldsa_server_attestation() {
+        use {
+            solana_tls_utils::get_remote_pubkey,
+            std::collections::HashSet,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{
+                    MlDsaPeerAttestation, PeerAttestationConfig, PeerAttestationOutcome,
+                    ServerAttestationConfig, quic::receive_server_attestation,
+                },
+            },
+        };
+        agave_logger::setup();
+        let client_keypair = Keypair::new();
+        let client = client_keypair.pubkey();
+        let staked_nodes = StakedNodes::new(
+            Arc::new(HashMap::from([(client, 100_000)])),
+            HashMap::<Pubkey, u64>::default(),
+        );
+        let handle = Arc::new(MlDsaPeerAttestation::default());
+        let SpawnTestServerResult {
+            join_handle,
+            receiver: _receiver,
+            server_address,
+            stats: _stats,
+            cancel,
+        } = setup_quic_server(
+            Some(staked_nodes),
+            QuicStreamerConfig {
+                mldsa_peer_attestation: Some(handle.clone()),
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+        // Gate off: nothing sent (and learn the server's identity).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        conn.close(0u32.into(), b"done");
+
+        let key = |seed: u8| {
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+        };
+        let (server_key, client_key) = (key(1), key(2));
+        let mut committee = Committee::new(200_000);
+        for (identity, key) in [(server, &server_key), (client, &client_key)] {
+            let vote = Pubkey::new_unique();
+            committee
+                .insert_anchored(
+                    identity,
+                    100_000,
+                    &AnchoredKey {
+                        vote_account: vote,
+                        level: key.level().as_u8(),
+                        commitment: anchor::anchor_commitment(key, &identity, &vote),
+                    },
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        let genesis_hash = [5u8; 32];
+        let config = |identity, key| ServerAttestationConfig {
+            peer: PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key: Some(key),
+                committee: committee.clone(),
+            },
+            attested_clients: HashSet::from([client]),
+            enforce: true,
+        };
+        handle.set_server(Some(config(server, server_key.clone())));
+        let client_handle = MlDsaPeerAttestation::default();
+        client_handle.set_server(Some(config(client, client_key.clone())));
+
+        // Verified, and the connection carries a transaction afterwards.
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert_eq!(
+            receive_server_attestation(&client_handle, &conn, &server).await,
+            PeerAttestationOutcome::Verified
+        );
+        assert_eq!(handle.num_server_sent.load(Ordering::Relaxed), 1);
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&[7u8; 200]).await.unwrap();
+        stream.finish().unwrap();
+        conn.close(0u32.into(), b"done");
+
+        // The server signs with another ML-DSA key: refused.
+        handle.set_server(Some(config(server, key(3))));
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert_eq!(
+            receive_server_attestation(&client_handle, &conn, &server).await,
+            PeerAttestationOutcome::Refused("invalid")
+        );
+        conn.close(0u32.into(), b"done");
+
+        // No attestation for an unstaked client (bounded signing): a client
+        // that requires one refuses.
+        handle.set_server(Some(config(server, server_key.clone())));
+        let other_keypair = Keypair::new();
+        let other_handle = MlDsaPeerAttestation::default();
+        other_handle.set_server(Some(config(other_keypair.pubkey(), client_key)));
+        let conn = make_client_endpoint(&server_address, Some(&other_keypair)).await;
+        assert_eq!(
+            receive_server_attestation(&other_handle, &conn, &server).await,
+            PeerAttestationOutcome::Refused("missing")
+        );
+        assert_eq!(handle.num_server_sent.load(Ordering::Relaxed), 2);
+        conn.close(0u32.into(), b"done");
+        assert_eq!(client_handle.num_server_verified.load(Ordering::Relaxed), 1);
+        assert_eq!(client_handle.num_server_refused.load(Ordering::Relaxed), 1);
 
         cancel.cancel();
         join_handle.await.unwrap();
