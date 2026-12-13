@@ -7163,6 +7163,8 @@ impl Bank {
             bank.hashes_per_tick(),
             bank.partitioned_rewards_stake_account_stores_per_block,
         ));
+        // As in the production constructors: fixed from the bank's starting state.
+        bank.alpenglow_genesis_reached = bank.compute_alpenglow_genesis_reached();
 
         bank
     }
