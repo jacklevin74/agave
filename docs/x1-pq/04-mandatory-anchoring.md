@@ -78,27 +78,40 @@ anchors itself:
   * ledger: `test_x1_genesis_anchor_writer_anchors_slot_one`. On a genesis with the anchor and the opt-in gates,
     the slot-1 bank finds the leader anchored and `check_leader_anchored` passes; another leader is refused.
 
-**Identity changes forfeit leader slots** (review S2).
+**Identity changes keep the scheduled leader slots** (review S2, closed in phase 2).
 * Replay looks the anchor up by the vote account's **current** node identity in the parent bank. The slot's leader,
   however, comes from the epoch's fixed leader schedule.
-* `UpdateValidatorIdentity`, authorized by the anchored key (`OP_CHANGE_IDENTITY`), retires the record. From then on
-  no vote account has the old identity with an active anchor, so the old identity's remaining scheduled slots are
-  dead under the gate. That is the rest of the epoch and, as the schedule is fixed one epoch ahead, possibly the next.
-* The new identity has no slots until the schedule picks it up, and needs a new anchor (`OP_SET`) before then.
-* Before this gate the same case only fell back to "any valid record accepted".
-* Operator procedure:
-  * change identity right after an epoch boundary, and expect to lose the leader slots of that epoch and the next;
-  * anchor the new identity (`OP_SET`) immediately after the change.
-  * For a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby. Do not
-    switch to a second identity.
-* Keeping a retired record valid for the old identity's already-scheduled slots would remove this cost. It is a
-  follow-up and is not implemented.
+* `UpdateValidatorIdentity`, authorized by the anchored key (`OP_CHANGE_IDENTITY`), retires the record. Afterwards no
+  vote account has the old identity with an active anchor, but the old identity keeps scheduled slots for the rest of
+  the epoch and, as the schedule is fixed one epoch ahead, possibly the next.
+* **Rule** (`blockstore_processor::leader_identity_anchors`, under this gate only): when no vote account holds an
+  active anchor for the leader, the earliest *retired* record made for the leader anchors its slots
+  (`AnchorRecord::retired_for_identity`).
+  * The retired record keeps its key, level and commitment. The commitment binds that key to the old identity and the
+    vote account, so only the holder of the same ML-DSA key can produce those slots. The broadcast signer picks it up
+    through the same lookup.
+  * The old identity's slots stay producible until the schedule turns over, instead of being dead.
+  * An active record for the identity always takes precedence, as before.
+  * Without this gate the leader stays unanchored after the change, as before.
+* **Bounded by the schedule:** the old identity has slots only while stake still points to it. A retired record never
+  gives anyone else a slot: an attacker can only produce slots for which it holds the anchored ML-DSA key.
+* **Operator procedure:**
+  * keep a node running as the old identity, with the same `--mldsa-identity` key file, until the schedule turns over
+    (or accept missing those slots);
+  * anchor the new identity (`OP_SET`) right after the change, before the schedule picks it up.
+  * For a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby.
+* Not covered: the gossip binding and gap 6/7/8/9 consumers treat the old identity as unanchored once its record is
+  retired (they use active records only). That is acceptable for an identity on its way out.
+* Test: ledger `test_x1_identity_change_keeps_scheduled_slots_under_the_gate`:
+  * with the gate, the retired record anchors the old identity and `check_leader_anchored` passes;
+  * without the gate, the old identity is unanchored;
+  * an active record for the identity takes precedence.
 
 ## 4. Residual risks
 
 * **Before activation, the anchor-first race is still open** for accounts whose withdrawer is Ed25519. Operators
   should move to an ML-DSA withdrawer and anchor early.
-* **Identity change:** the forfeited leader slots of §3 above.
+* **Identity change:** the old identity's remaining slots need a node still running it with the same ML-DSA key (§3).
 * **A cluster restart** with `ledger-tool create-snapshot --remove-account/...` that rebuilds vote accounts erases
   anchors (audit X5). With this gate active the restarted cluster would halt until leaders re-anchor. Procedure:
   keep vote accounts (do not wipe), or deactivate the gate in the restart snapshot.

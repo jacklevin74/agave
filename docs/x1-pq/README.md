@@ -72,22 +72,37 @@ epoch boundary, after checking its precondition.
    binding while anchoring is still voluntary. Precondition: most stake runs with `--mldsa-identity`. It becomes
    redundant after step 5.
 5. **`require_mldsa_stake_authority`** (gap 2, stake). Precondition: stake authorities have moved to native ML-DSA
-   addresses or PDAs. Scan stake accounts with on-curve authorities by stake weight; accounts left on Ed25519 are
-   frozen until gap 5's re-key path (doc 02 §4).
-6. **`require_mldsa_identity_anchor`** (gap 4). Preconditions:
+   addresses or PDAs. Scan stake accounts with on-curve authorities by stake weight. Accounts left on Ed25519 move with
+   gap 5's re-key path (step 6); without it they are frozen (doc 02 §4).
+6. **Gap 5 re-key: `enable_mldsa_account_rekey`, then a registration window, then `require_mldsa_rekey_signature`.**
+   * `enable_mldsa_account_rekey` loads the re-key program and lets a registered Ed25519 address sign with its
+     committed ML-DSA key. Precondition: wallet / CLI support for `register` and `build_v1_rekeyed_transaction`.
+   * Registration window, with no gate: holders of Ed25519 addresses register (`register`, signed by the Ed25519 key)
+     while Ed25519 is still trusted.
+   * `require_mldsa_rekey_signature` is the sunset. Registration closes, and a registered address needs its ML-DSA
+     authorization. Precondition: the window is over (doc 05 §7).
+7. **`require_mldsa_identity_anchor`** (gap 4). Preconditions:
    * `enable_mldsa_slot_signatures` is active; without it only the `OP_SET` half runs;
    * **every** leader in the schedules of the activation epoch and the next is anchored, otherwise its slots are dead.
 
-   From then on, a validator that changes its node identity forfeits its scheduled leader slots until the schedule
-   turns over (doc 04 §3, with the operator procedure).
-7. **Prototype gates (1, 5, 6, 7, 8, 9).** Activated once their wiring lands, each with its own precondition (see the
-   docs). None of them is read by code in this PR.
-   * Their ids are already in `FEATURE_NAMES`, so dev genesis and `all_enabled` turn them on, which is harmless while
-     nothing reads them.
-   * **Do not activate them on a real cluster before their wiring release.** Otherwise the behaviour would switch at
-     the binary upgrade rather than at an epoch boundary. If one is activated by mistake, the wiring PR must issue a
-     new id.
-8. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
+   A validator that changes its node identity keeps the old identity's already-scheduled slots: its retired record
+   still anchors them, with the same ML-DSA key (review S2, doc 04 §3). The new identity needs an `OP_SET` before the
+   schedule picks it up.
+8. **Network and consensus gates (gaps 1, 6, 7, 8, 9).** Each is read by code in this branch and is opt-in. Every one
+   needs `enable_mldsa_identity_binding` and anchored validators. Preconditions:
+   * `enable_mldsa_finality_checkpoints` (gap 1): at least 60 % of all epoch stake is anchored and runs
+     `--mldsa-identity`, the checkpoint threshold (doc 01 §4).
+   * `enable_mldsa_shred_equivocation_proofs` (gap 6): anchored leaders run `--mldsa-identity` (their slot signatures
+     are the proofs). Then a duplicate-slot mark against an anchored leader needs an ML-DSA proof (doc 06 §6, liveness
+     trade-off).
+   * `enable_mldsa_crds_attestation` (gap 7), `enable_mldsa_peer_attestation` (gap 8), `enable_mldsa_repair_sessions`
+     (gap 9) change wire formats: a new gossip value, a first QUIC stream, a repair envelope. **Every** validator must
+     run a binary that knows them before activation. Activate gap 8 after most anchored validators upgraded, since
+     anchored clients that do not attest lose their stake QoS (doc 08 §5).
+   * The ids were declared in PR #3 as prototypes. **Do not activate any of them before this wiring release.**
+     Otherwise the behaviour would switch at the binary upgrade rather than at an epoch boundary. If one was activated
+     by mistake, issue a new id.
+9. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
 
 New X1 clusters can start with the gates at genesis:
 * `solana-genesis --mldsa-identity-anchor VOTE_PUBKEY:PUBLIC_KEY_FILE` (one per genesis vote account);

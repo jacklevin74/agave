@@ -342,6 +342,15 @@ impl AnchorRecord {
             .filter(|r| !r.retired && r.node_identity == *node_identity)
     }
 
+    /// The record if it is a retired record made for `node_identity` (the
+    /// vote account's node identity has since changed, or was pointed back).
+    /// Its commitment still binds the key to `node_identity` and the vote
+    /// account (review S2: the old identity's already-scheduled slots).
+    pub fn retired_for_identity(data: &[u8], node_identity: &Pubkey) -> Option<Self> {
+        Self::from_vote_account_data(data)
+            .filter(|r| r.retired && r.node_identity == *node_identity)
+    }
+
     /// The record after an authorized authority change
     /// (`enable_mldsa_anchor_authority`): sequence + 1, nothing else.
     pub fn bump(self) -> Self {

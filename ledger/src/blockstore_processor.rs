@@ -1701,6 +1701,15 @@ pub fn mldsa_slot_signatures_active(bank: &Bank) -> bool {
 ///   earliest anchored account, if any, then takes over.
 /// * **Before any anchor exists** for the leader the result is empty: the
 ///   leader is unanchored and its slots need no signature.
+/// * **After an identity change** (review S2, with
+///   `require_mldsa_identity_anchor` only): when no vote account holds an
+///   active anchor for the leader, the earliest *retired* record made for it
+///   anchors its slots. A record is retired by the node identity change its
+///   anchored key authorized, and its commitment still binds that key to the
+///   old identity, so the old identity's already-scheduled slots (until the
+///   leader schedule turns over) stay producible with the same ML-DSA key
+///   instead of being dead under the gate. Without the gate the leader stays
+///   unanchored, as before. An active record always takes precedence.
 pub fn leader_identity_anchors(
     bank: &Bank,
     leader: &Pubkey,
@@ -1709,17 +1718,37 @@ pub fn leader_identity_anchors(
     let Some(parent) = bank.parent() else {
         return Vec::new();
     };
-    parent
-        .vote_accounts()
-        .iter()
-        .filter(|(_, (_, account))| account.node_pubkey() == leader)
-        .filter_map(|(address, (_, account))| {
-            AnchorRecord::for_identity(account.account().data(), leader)
+    let vote_accounts = parent.vote_accounts();
+    let earliest = |records: &mut dyn Iterator<Item = (Pubkey, AnchorRecord)>| {
+        records
+            .min_by_key(|(address, record)| (record.anchored_slot, *address))
+            .map(|(address, record)| vec![(address, record.level, record.commitment)])
+    };
+    let active = earliest(
+        &mut vote_accounts
+            .iter()
+            .filter(|(_, (_, account))| account.node_pubkey() == leader)
+            .filter_map(|(address, (_, account))| {
+                AnchorRecord::for_identity(account.account().data(), leader)
+                    .map(|record| (*address, record))
+            }),
+    );
+    if let Some(active) = active {
+        return active;
+    }
+    if !bank
+        .feature_set
+        .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
+    {
+        return Vec::new();
+    }
+    earliest(
+        &mut vote_accounts.iter().filter_map(|(address, (_, account))| {
+            AnchorRecord::retired_for_identity(account.account().data(), leader)
                 .map(|record| (*address, record))
-        })
-        .min_by_key(|(address, record)| (record.anchored_slot, *address))
-        .map(|(address, record)| vec![(address, record.level, record.commitment)])
-        .unwrap_or_default()
+        }),
+    )
+    .unwrap_or_default()
 }
 
 /// X1: replay's ML-DSA slot signature check for a full slot (see
@@ -3898,6 +3927,93 @@ pub mod tests {
                 ),
                 Err(SlotSignatureError::Unanchored)
             );
+        }
+
+        /// Phase 2 (review S2): under `require_mldsa_identity_anchor`, an
+        /// identity change no longer kills the old identity's scheduled
+        /// slots: with no active anchor left for it, its retired record (made
+        /// for it, same key) anchors them. Without the gate, unanchored as
+        /// before; an active record for the identity takes precedence.
+        #[test]
+        fn test_x1_identity_change_keeps_scheduled_slots_under_the_gate() {
+            use crate::shred::mldsa_slot_root::check_leader_anchored;
+            let a = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[7; 32]).unwrap();
+            let x = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[8; 32]).unwrap();
+            for gate in [true, false] {
+                let leader = Keypair::new();
+                let keypairs = [
+                    ValidatorVoteKeypairs::new(
+                        leader.insecure_clone(),
+                        Keypair::new(),
+                        Keypair::new(),
+                    ),
+                    ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()),
+                ];
+                let (vote, other) = (
+                    keypairs[0].vote_keypair.pubkey(),
+                    keypairs[1].vote_keypair.pubkey(),
+                );
+                let GenesisConfigInfo {
+                    mut genesis_config, ..
+                } = create_genesis_config_with_vote_accounts(
+                    1_000_000 * LAMPORTS_PER_SOL,
+                    &keypairs,
+                    vec![1_000 * LAMPORTS_PER_SOL, 1_000 * LAMPORTS_PER_SOL],
+                );
+                solana_runtime::genesis_utils::anchor_genesis_vote_account(
+                    &mut genesis_config,
+                    &vote,
+                    a.level().as_u8(),
+                    a.public_key(),
+                )
+                .unwrap();
+                if gate {
+                    solana_runtime::genesis_utils::activate_x1_pq_features(&mut genesis_config);
+                }
+                let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+                let expected = vec![(vote, 87, anchor_commitment(&a, &leader.pubkey(), &vote))];
+                // The anchored key authorizes a change of `vote` to a new
+                // identity: the record is retired.
+                let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+                let mut account = bank1.get_account(&vote).unwrap();
+                let retired = AnchorRecord::from_vote_account_data(account.data())
+                    .unwrap()
+                    .retire();
+                account.data_as_mut_slice()[4..36].copy_from_slice(Pubkey::new_unique().as_ref());
+                account.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&retired.encode());
+                bank1.store_account(&vote, &account);
+                bank1.freeze();
+                let bank1 = Arc::new(bank1);
+                let bank2 = Bank::new_from_parent(bank1.clone(), SlotLeader::default(), 2);
+                let anchors = leader_identity_anchors(&bank2, &leader.pubkey());
+                if gate {
+                    assert_eq!(anchors, expected);
+                    assert_eq!(check_leader_anchored(true, &anchors), Ok(()));
+                } else {
+                    assert_eq!(anchors, vec![]);
+                    continue;
+                }
+                // An active anchor for the old identity (another vote account
+                // pointed to it and anchored) takes precedence.
+                let mut account = bank2.get_account(&other).unwrap();
+                account.data_as_mut_slice()[4..36].copy_from_slice(leader.pubkey().as_ref());
+                let record = AnchorRecord {
+                    level: x.level().as_u8(),
+                    retired: false,
+                    sequence: 1,
+                    anchored_slot: 2,
+                    node_identity: leader.pubkey(),
+                    commitment: anchor_commitment(&x, &leader.pubkey(), &other),
+                };
+                account.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.encode());
+                bank2.store_account(&other, &account);
+                bank2.freeze();
+                let bank3 = Bank::new_from_parent(Arc::new(bank2), SlotLeader::default(), 3);
+                assert_eq!(
+                    leader_identity_anchors(&bank3, &leader.pubkey()),
+                    vec![(other, 87, anchor_commitment(&x, &leader.pubkey(), &other))]
+                );
+            }
         }
 
         /// Delay boundary. A set executed in block c: c itself (D - 1 = 0
