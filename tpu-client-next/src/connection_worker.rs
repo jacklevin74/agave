@@ -475,14 +475,19 @@ impl ConnectionWorker {
                 );
                 match res {
                     Ok(Ok(connection)) => {
-                        // X1 gap 8, phase 3: an anchored leader's ML-DSA
-                        // attestation of this session, checked before any
-                        // transaction is sent; without it, no connection.
+                        // X1 gap 8: this node's attestation goes on the first
+                        // stream, and an anchored leader's ML-DSA attestation
+                        // of this session is checked, both before any
+                        // transaction. They run together (review 3 nit): the
+                        // server's wait for ours started at the handshake and
+                        // must not also wait out ours for the server's.
                         if let Some(handle) = &self.mldsa_peer_attestation
                             && let Some(server) = get_remote_pubkey(&connection)
                         {
-                            let outcome =
-                                receive_server_attestation(handle, &connection, &server).await;
+                            let (sent, outcome) = tokio::join!(
+                                send_client_attestation(handle, &connection, &server),
+                                receive_server_attestation(handle, &connection, &server),
+                            );
                             if outcome.is_refused() {
                                 warn!(
                                     "ML-DSA server attestation of {} ({server}) refused: \
@@ -494,15 +499,9 @@ impl ConnectionWorker {
                                     ConnectionState::Retry(retries_attempt.saturating_add(1));
                                 return;
                             }
-                        }
-                        // X1 gap 8: the attestation goes on the first stream,
-                        // before any transaction.
-                        if let Some(handle) = &self.mldsa_peer_attestation
-                            && let Some(server) = get_remote_pubkey(&connection)
-                            && !send_client_attestation(handle, &connection, &server).await
-                            && handle.is_active()
-                        {
-                            debug!("ML-DSA peer attestation not sent to {}", self.peer);
+                            if !sent && handle.is_active() {
+                                debug!("ML-DSA peer attestation not sent to {}", self.peer);
+                            }
                         }
                         self.last_congestion_events = 0;
                         self.connection = ConnectionState::Active(connection);

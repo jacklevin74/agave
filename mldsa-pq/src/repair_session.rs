@@ -721,6 +721,9 @@ pub struct ServerSessions {
     /// Phase 3: `(requester, address)` with a pong, and its expiry.
     ponged: HashMap<(Pubkey, IpAddr), u64>,
     ponged_order: VecDeque<((Pubkey, IpAddr), u64)>,
+    /// The latest pong expiry per address (any requester): reassemblers of
+    /// addresses with a live pong are evicted last (review 3 nit).
+    ponged_ips: HashMap<IpAddr, u64>,
     /// Phase 3: outstanding ML-DSA pings: token and send time.
     pings: HashMap<(Pubkey, IpAddr), ([u8; 32], u64)>,
     pings_order: VecDeque<(Pubkey, IpAddr)>,
@@ -761,6 +764,11 @@ impl ServerSessions {
     /// Phase 3: record that `requester` answered a repair ping from `ip`.
     pub fn record_pong(&mut self, requester: Pubkey, ip: IpAddr, now_ms: u64) {
         let expiry = now_ms.saturating_add(PONG_LIFETIME_MS);
+        let ip_expiry = self.ponged_ips.entry(ip).or_default();
+        *ip_expiry = (*ip_expiry).max(expiry);
+        if self.ponged_ips.len() > MAX_PONGED {
+            self.ponged_ips.retain(|_, expiry| now_ms < *expiry);
+        }
         self.ponged.insert((requester, ip), expiry);
         self.ponged_order.push_back(((requester, ip), expiry));
         while self.ponged.len() > MAX_PONGED || self.ponged_order.len() > 2 * MAX_PONGED {
@@ -889,7 +897,7 @@ impl ServerSessions {
         token: &mut dyn FnMut() -> [u8; 32],
     ) -> Option<Intake> {
         let ip = source.ip();
-        let assembled = self.reassemble(ip, packet)?;
+        let assembled = self.reassemble(ip, packet, now_ms)?;
         if assembled.first() == Some(&KIND_PONG) {
             if !gating {
                 return Some(Intake::Pong(Err(SessionError::UnmatchedPong)));
@@ -928,15 +936,27 @@ impl ServerSessions {
         Some(Intake::Grant(result))
     }
 
-    /// One fragment into the reassembler of `source` (oldest source evicted
-    /// past [`MAX_GRANT_SOURCES`]); the message once whole.
-    fn reassemble(&mut self, source: IpAddr, packet: &[u8]) -> Option<Vec<u8>> {
+    /// One fragment into the reassembler of `source`; the message once
+    /// whole. Past [`MAX_GRANT_SOURCES`] the oldest source without a live
+    /// pong is evicted (the oldest of all if every source has one), so a
+    /// flood from spoofed addresses cannot push out a ponged requester's
+    /// partial grant (review 3 nit).
+    fn reassemble(&mut self, source: IpAddr, packet: &[u8], now_ms: u64) -> Option<Vec<u8>> {
         if !self.reassemblers.contains_key(&source) {
             while self.reassemblers.len() >= MAX_GRANT_SOURCES {
-                let Some(oldest) = self.sources.pop_front() else {
+                let unponged = self.sources.iter().position(|ip| {
+                    !self
+                        .ponged_ips
+                        .get(ip)
+                        .is_some_and(|expiry| now_ms < *expiry)
+                });
+                let Some(evicted) = unponged
+                    .and_then(|index| self.sources.remove(index))
+                    .or_else(|| self.sources.pop_front())
+                else {
                     break;
                 };
-                self.reassemblers.remove(&oldest);
+                self.reassemblers.remove(&evicted);
             }
             self.sources.push_back(source);
             self.reassemblers.insert(source, Reassembler::new(2));
@@ -1622,6 +1642,42 @@ mod tests {
         }
         assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
         assert_eq!(serving.num_grants_over_budget.load(Ordering::Relaxed), 0);
+    }
+
+    /// Review 3 nit: with the reassembler table full, a new source evicts
+    /// the oldest source without a pong, not a ponged requester's partial
+    /// grant.
+    #[test]
+    fn reassembler_eviction_spares_ponged_sources() {
+        let mut server = ServerSessions::default();
+        let ponged = IpAddr::from([10, 0, 0, 1]);
+        let requester = Pubkey::new_unique();
+        server.record_pong(requester, ponged, 0);
+        let grant = vec![1u8; 2_500];
+        let fragments = fragment::fragment(&grant, fragment::PACKET_MTU).unwrap();
+        assert!(fragments.len() > 1);
+        // The ponged source is the oldest, with a partial grant.
+        assert_eq!(server.reassemble(ponged, &fragments[0], 1), None);
+        for i in 0..(MAX_GRANT_SOURCES as u32 + 10) {
+            let ip = IpAddr::from((0x2000_0000 + i).to_be_bytes());
+            assert_eq!(server.reassemble(ip, &fragments[0], 1), None);
+        }
+        assert_eq!(server.reassemblers.len(), MAX_GRANT_SOURCES);
+        assert!(server.reassemblers.contains_key(&ponged));
+        // Its grant still completes.
+        let mut whole = None;
+        for f in &fragments[1..] {
+            whole = server.reassemble(ponged, f, 2);
+        }
+        assert_eq!(whole, Some(grant));
+        // Once the pong has expired, it is evicted like any other.
+        let expired = PONG_LIFETIME_MS + 1;
+        assert_eq!(server.reassemble(ponged, &fragments[0], expired), None);
+        for i in 0..(MAX_GRANT_SOURCES as u32) {
+            let ip = IpAddr::from((0x3000_0000 + i).to_be_bytes());
+            server.reassemble(ip, &fragments[0], expired);
+        }
+        assert!(!server.reassemblers.contains_key(&ponged));
     }
 
     /// Wiring: a requester's wrapped requests and grant, as the server sees

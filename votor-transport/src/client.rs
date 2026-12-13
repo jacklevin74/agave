@@ -85,27 +85,32 @@ async fn connect(
     match timeout(HANDSHAKE_TIMEOUT, attempt).await {
         Ok(Ok(connection)) => {
             if let Some(handle) = mldsa_peer_attestation {
+                // X1 gap 8: this node's ML-DSA client attestation, on the
+                // one stream the server grants an anchored client. Sent off
+                // the handshake path: a server that does not expect it
+                // grants no stream and the send times out on its own. Sent
+                // first (review 3 nit): the server's wait for it started at
+                // the handshake, so it must not also wait out ours for the
+                // server's attestation below. It binds this session only,
+                // so sending it before the server is verified gives an
+                // impostor nothing it can use elsewhere.
+                if handle.is_active() {
+                    let (handle, connection) = (handle.clone(), connection.clone());
+                    tokio::spawn(async move {
+                        if !send_client_attestation(&handle, &connection, &peer).await {
+                            debug!("ML-DSA peer attestation not sent to {peer}");
+                        }
+                    });
+                }
                 // X1 gap 8, phase 3: an anchored server's ML-DSA attestation
-                // of this session, checked before anything is sent (its own
-                // timeout, after the handshake's).
+                // of this session, checked before any datagram is sent (its
+                // own timeout, after the handshake's).
                 let outcome = receive_server_attestation(&handle, &connection, &peer).await;
                 if outcome.is_refused() {
                     warn!("ML-DSA server attestation of ({peer}, {addr}) refused: {outcome:?}");
                     close_codes::INVALID_IDENTITY.close(&connection);
                     stats.connect_failed.fetch_add(1, Ordering::Relaxed);
                     return Err(peer);
-                }
-                // X1 gap 8: this node's ML-DSA client attestation, on the
-                // one stream the server grants an anchored client. Sent off
-                // the handshake path: a server that does not expect it
-                // grants no stream and the send times out on its own.
-                if handle.is_active() {
-                    let connection = connection.clone();
-                    tokio::spawn(async move {
-                        if !send_client_attestation(&handle, &connection, &peer).await {
-                            debug!("ML-DSA peer attestation not sent to {peer}");
-                        }
-                    });
                 }
             }
             Ok((peer, connection))

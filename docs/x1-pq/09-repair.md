@@ -107,7 +107,9 @@ requester passes every cheap check:
   (replay, table full, server, expiry, lifetime, committee member, level) run first and cost no verification;
 * past the budget, grants are refused unverified (`num_grants_over_budget`). The repair listen thread's ML-DSA work is
   bounded;
-* partial grants are reassembled per source IP, at most 1,024 sources, and the oldest source is evicted first;
+* partial grants are reassembled per source IP, at most 1,024 sources; past that the oldest source without a live
+  pong is evicted first (the oldest of all only if every source has one), so a spoofed flood cannot push out a
+  ponged requester's partial grant (review 3 nit);
 * the requester signs a new session's grant without holding its session lock.
 
 **Not covered (documented).**
@@ -126,7 +128,9 @@ requester passes every cheap check:
 * `x1-mldsa-pq` `repair_session::tests::grant_flood_is_bounded`:
   * 138 forged grants in one second: 128 verified and refused, 10 refused unverified;
   * the honest grant in the same second is over budget, and the next second it is accepted;
-  * reassemblers are evicted oldest first.
+  * reassemblers are evicted oldest first;
+* `repair_session::tests::reassembler_eviction_spares_ponged_sources` (review 3 nit): with the table full of new
+  sources, the ponged source's partial grant survives and completes; once its pong expires it is evicted.
 * `x1-mldsa-pq` `repair_session::tests::requester_and_server_sessions_over_the_wire`:
   * gate off;
   * no token;

@@ -160,6 +160,11 @@ within 2 s) and verifies it against the server's anchored key, **before it sends
 * Votor transport client (`connect`): a refused attestation closes the connection (`INVALID_IDENTITY`) and counts a
   failed connect; no vote is sent. The check runs after the handshake's own timeout.
 
+Both clients start sending their own client attestation (§5) before, or while, they wait for the server's
+(review 3 nit): the server's 2 s wait for the client's attestation starts at the handshake, so a client that first
+waited up to 2 s for the server's could miss it. The client attestation binds this session only, so sending it before
+the server is verified gives an impostor nothing to reuse.
+
 **Who is never refused (review 3 S2).** An anchored client that is not staked in the current or the next epoch does
 not require server attestations: honest servers attest to staked clients only (bounding their signing work), so it
 would otherwise refuse every server. An unanchored client never requires them. A server more than an epoch behind
@@ -252,6 +257,10 @@ stacks is by construction of the draft layout; the tests check both sides of thi
   X25519MLKEM768 with equal exporters; on/off and off/on X25519; the hybrid ClientHello carries the 1,216-byte share.
 * `off_provider_offers_only_x25519`: off, exactly one usable group (X25519) and an X25519 initial share; on, the hybrid
   first, TLS 1.3 only.
+* `off_client_hello_is_upstream_byte_for_byte` (review 3 nit): the switched-off ClientHello equals the ClientHello of
+  the ring provider restricted to X25519 (upstream's `crypto_provider`) byte for byte, once the per-connection random
+  values (random, session id, key share) are zeroed and the extensions sorted (rustls shuffles their order per
+  connection); so does the process-wide provider; the switched-on one differs.
 * `server_completes_by_share_length`: a flip between choice and completion; a truncated server share refused; a forged
   ML-KEM ciphertext gives another secret.
 * `solana-tls-utils` `tests/x1_hybrid_kex_quic.rs`, real QUIC (quinn) with the validator's TLS configuration: off,

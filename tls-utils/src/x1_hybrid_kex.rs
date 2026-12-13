@@ -435,9 +435,13 @@ mod tests {
     }
 
     fn client_config(switch: &'static AtomicBool) -> Arc<ClientConfig> {
+        client_config_with_provider(provider(switch))
+    }
+
+    fn client_config_with_provider(provider: Arc<CryptoProvider>) -> Arc<ClientConfig> {
         let verifier: Arc<dyn ServerCertVerifier> = crate::SkipServerVerification::new();
         Arc::new(
-            ClientConfig::builder_with_provider(provider(switch))
+            ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .dangerous()
@@ -574,6 +578,92 @@ mod tests {
             NamedGroup::X25519
         );
         let _ = tls_client_config_builder();
+    }
+
+    /// The first flight of a client with `config`: the ClientHello record.
+    fn client_hello(config: Arc<ClientConfig>) -> Vec<u8> {
+        let mut client =
+            ClientConnection::new(config, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut buf).unwrap();
+        }
+        buf
+    }
+
+    /// `hello` (one TLS record holding a ClientHello) with its per-connection
+    /// random values zeroed (the random, the legacy session id, every key
+    /// share's public key) and its extensions sorted by type (rustls
+    /// shuffles their order for every connection). What is left is what a
+    /// peer or an observer sees: versions, cipher suites, every extension's
+    /// bytes, groups, sizes.
+    fn mask_client_hello(mut hello: Vec<u8>) -> Vec<u8> {
+        fn u16_at(b: &[u8], i: usize) -> usize {
+            usize::from(u16::from_be_bytes([b[i], b[i + 1]]))
+        }
+        assert_eq!(hello[0], 22, "handshake record");
+        assert_eq!(hello[5], 1, "ClientHello");
+        // Record header 5, handshake header 4, legacy_version 2.
+        let mut i = 5 + 4 + 2;
+        hello[i..i + 32].fill(0);
+        i += 32;
+        let session_id_len = usize::from(hello[i]);
+        hello[i + 1..i + 1 + session_id_len].fill(0);
+        i += 1 + session_id_len;
+        i += 2 + u16_at(&hello, i); // cipher suites
+        i += 1 + usize::from(hello[i]); // compression methods
+        let end = i + 2 + u16_at(&hello, i);
+        assert_eq!(end, hello.len());
+        i += 2;
+        let extensions_start = i;
+        let mut extensions = Vec::new();
+        while i < end {
+            let (kind, len) = (u16_at(&hello, i), u16_at(&hello, i + 2));
+            let body = i + 4;
+            if kind == 0x0033 {
+                // key_share: client_shares<2>, each group(2) key<2>.
+                let mut j = body + 2;
+                while j < body + len {
+                    let key_len = u16_at(&hello, j + 2);
+                    hello[j + 4..j + 4 + key_len].fill(0);
+                    j += 4 + key_len;
+                }
+            }
+            extensions.push(hello[i..body + len].to_vec());
+            i = body + len;
+        }
+        assert_eq!(i, end);
+        extensions.sort();
+        hello.truncate(extensions_start);
+        hello.extend(extensions.concat());
+        hello
+    }
+
+    /// Review 3 nit: with the switch off, the ClientHello is byte for byte
+    /// upstream's (the ring provider restricted to X25519, as
+    /// `crypto_provider` was before X1), once the per-connection random
+    /// values are masked; switched on, it is not.
+    #[test]
+    fn off_client_hello_is_upstream_byte_for_byte() {
+        let upstream = {
+            let mut provider = rustls::crypto::ring::default_provider();
+            provider
+                .kx_groups
+                .retain(|kx| kx.name() == NamedGroup::X25519);
+            Arc::new(provider)
+        };
+        let upstream_hello = mask_client_hello(client_hello(client_config_with_provider(upstream)));
+        let off_hello = mask_client_hello(client_hello(client_config(&OFF)));
+        assert_eq!(off_hello, upstream_hello);
+        // The masking leaves the comparison meaningful: the hybrid hello
+        // still differs.
+        let on_hello = mask_client_hello(client_hello(client_config(&ON)));
+        assert_ne!(on_hello, upstream_hello);
+        // The process-wide provider (switch off) is upstream's too.
+        let default_hello = mask_client_hello(client_hello(client_config_with_provider(Arc::new(
+            crate::crypto_provider(),
+        ))));
+        assert_eq!(default_hello, upstream_hello);
     }
 
     #[test]
