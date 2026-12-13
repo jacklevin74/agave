@@ -801,7 +801,7 @@ impl PqCheckpointState {
     }
 
     fn halt(&self, why: &str) {
-        if self.status.halt() {
+        if self.status.halt_with_reason(why) {
             error!(
                 "X1 PQ finality HALTED: {why}. BLS finality disagrees with the ML-DSA \
                  checkpoints: treat every slot after the last PQ-finalized one as unsafe"

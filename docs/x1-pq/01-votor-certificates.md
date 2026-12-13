@@ -197,6 +197,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      * a certified checkpoint that differs from the rooted one;
      * two certificates for one interval.
      PQ finality then stops for good (`is_halted`), with an error log and an `x1-pq-finality-halted` datapoint.
+   * **The halt survives a restart (review 3 S1).** The first halt writes `x1-pq-finality-halted` in the ledger
+     directory (reason, PQ-finalized and finalized slots). While that file exists the validator refuses to start,
+     with an error naming it. Without it, a restart cleared the halt, and enforcement started again at the new root,
+     which no certificate covers, so `finalized` moved to an uncertified slot. The operator investigates (the chain
+     this node rooted disagrees with a certified ML-DSA checkpoint), then deletes the file; PQ finality then restarts
+     at the root of that start (as after any restart, below). A halt does not stop the running node, which keeps
+     rooting; only a restart needs the operator.
    * A single voter's two votes for one interval are counted as evidence (`evidence_count`, error log and datapoint).
    * Rooting itself keeps following BLS: liveness is unchanged, and PQ finality is the later, stronger level.
 
@@ -324,10 +331,14 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   no commitment returns the value at the finalized slot; scans are refused (`-32090`); `getLatestBlockhash` without
   a commitment returns the root's blockhash, with `finalized` the finalized bank's; past the bound `getBalance` at
   `finalized` returns `-32090` (not 0) while `getSlot` still answers; enforcement off: as upstream.
+* `solana-runtime` `x1_pq_finality::tests::halt_is_persisted_and_refuses_restart` (review 3 S1): the first halt writes
+  the marker with its reason and slots, a second does not; the start check refuses while the marker exists and passes
+  once it is deleted.
 
 **Not done (later work).**
 * Certificates are not stored in blockstore or snapshots. A restarted node starts enforcing at its restart root and
-  becomes PQ-final again from the next checkpoint it roots (§6, item 9); the halt flag is not persisted.
+  becomes PQ-final again from the next checkpoint it roots (§6, item 9). The halt is persisted (marker file, review
+  3 S1); the PQ-finalized slot itself is not.
 * There is no separate "PQ-finalized" RPC commitment level: `finalized` itself is capped while the gate is active.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
 * **Evidence across a restart is not evidence.** After a cluster restart that rolls back past a checkpoint, honest

@@ -1808,8 +1808,10 @@ pub mod enable_mldsa_finality_checkpoints {
     //! subscriptions) and the SnapshotHashes the node advertises are capped
     //! at the bank of the latest PQ-final checkpoint
     //! (`solana_runtime::x1_pq_finality`), and stop for good when a
-    //! certified checkpoint contradicts the rooted chain (halt). Rooting
-    //! keeps following BLS (liveness). `finalized` then trails the root by up
+    //! certified checkpoint contradicts the rooted chain (halt; recorded in
+    //! the ledger directory, and the validator refuses to restart until the
+    //! operator deletes the marker, review 3 S1). Rooting keeps following
+    //! BLS (liveness). `finalized` then trails the root by up
     //! to an interval: account reads at it are served from the kept bank
     //! with accounts cleaning held at its slot (at most 2,700 slots; then, or
     //! after a halt, they are refused, never answered from later state),

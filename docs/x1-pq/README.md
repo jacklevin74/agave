@@ -105,6 +105,8 @@ epoch boundary, after checking its precondition.
      must pass `confirmed`. `getLatestBlockhash`, `isBlockhashValid`, `getFeeForMessage`, `simulateTransaction` and
      `sendTransaction` preflight without a commitment use the root bank, so default clients still land transactions;
      with an explicit `finalized` the blockhash is usually expired.
+     **Halt** (review 3 S1): a halt is recorded in the ledger directory (`x1-pq-finality-halted`); the validator then
+     refuses to restart until the operator has investigated and deleted that file. The running node keeps rooting.
    * `enable_mldsa_shred_equivocation_proofs` (gap 6): anchored leaders run `--mldsa-identity` (their slot signatures
      are the proofs). Then a duplicate-slot mark against an anchored leader needs an ML-DSA proof (doc 06 §6, liveness
      trade-off).

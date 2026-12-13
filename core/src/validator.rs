@@ -911,6 +911,10 @@ impl Validator {
             info!("entrypoint: {cluster_entrypoint:?}");
         }
 
+        // X1 gap 1 (review 3 S1): PQ finality halted before this restart.
+        solana_runtime::x1_pq_finality::check_halt_marker(ledger_path)
+            .map_err(|err| anyhow!(err))?;
+
         if !ledger_path.is_dir() {
             return Err(anyhow!(
                 "ledger directory does not exist or is not accessible: {ledger_path:?}"
@@ -1117,8 +1121,14 @@ impl Validator {
             .cloned();
         let enable_gossip_push = true;
         // X1 gap 1: the node's PQ finality, enforced while
-        // `enable_mldsa_finality_checkpoints` is active and Votor roots.
-        let x1_pq_finality = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        // `enable_mldsa_finality_checkpoints` is active and Votor roots. A
+        // halt is recorded in the ledger directory (review 3 S1); the start
+        // check above refuses while that marker exists.
+        let x1_pq_finality = Arc::new(
+            solana_runtime::x1_pq_finality::PqFinalityStatus::with_halt_marker(
+                solana_runtime::x1_pq_finality::halt_marker_path(ledger_path),
+            ),
+        );
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
             starting_snapshot_hashes,

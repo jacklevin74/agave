@@ -38,16 +38,58 @@
 //! Account scans never see a bank's own slot below the root (they read the
 //! latest roots), so RPC refuses scans through the kept bank. See
 //! `docs/x1-pq/01-votor-certificates.md` section 6.
+//!
+//! A halt survives a restart (review 3 S1): the kept bank is lost on
+//! restart, and enforcement would start again at the new root, which no
+//! certificate covers. With a marker path ([`PqFinalityStatus::with_halt_marker`],
+//! the ledger directory's [`HALT_MARKER_FILE`]), the first halt writes the
+//! marker, and the validator refuses to start while it exists
+//! ([`check_halt_marker`]) until the operator has investigated and deleted
+//! it.
 
 pub use solana_accounts_db::accounts_db::CleanRootPin;
 use {
     crate::bank::Bank,
+    log::error,
     solana_clock::Slot,
-    std::sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+    std::{
+        path::{Path, PathBuf},
+        sync::{
+            Arc, Mutex, RwLock,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
     },
 };
+
+/// The file in the ledger directory that records a PQ finality halt
+/// (review 3 S1).
+pub const HALT_MARKER_FILE: &str = "x1-pq-finality-halted";
+
+/// The halt marker of the ledger at `ledger_path`.
+pub fn halt_marker_path(ledger_path: &Path) -> PathBuf {
+    ledger_path.join(HALT_MARKER_FILE)
+}
+
+/// At validator start: refuse while the ledger's halt marker exists. PQ
+/// finality halted on this node (a certified ML-DSA checkpoint contradicted
+/// its rooted chain); a restart would otherwise clear the halt and report
+/// an uncertified root as `finalized`.
+pub fn check_halt_marker(ledger_path: &Path) -> Result<(), String> {
+    let marker = halt_marker_path(ledger_path);
+    if !marker.exists() {
+        return Ok(());
+    }
+    let contents = std::fs::read_to_string(&marker).unwrap_or_default();
+    Err(format!(
+        "X1 PQ finality halted on this node before the restart ({}): {}. The rooted chain \
+         disagrees with a certified ML-DSA checkpoint: treat every slot after the last \
+         PQ-finalized one as unsafe. Investigate, then delete {} to start again (PQ finality \
+         then restarts at the new root).",
+        marker.display(),
+        contents.trim().replace('\n', "; "),
+        marker.display(),
+    ))
+}
 
 /// How far below the root the finalized bank's account state is kept
 /// readable: three checkpoint intervals (`pq_checkpoint::CHECKPOINT_INTERVAL`,
@@ -88,9 +130,19 @@ pub struct PqFinalityStatus {
     /// finalized one (see the module documentation). Locked after
     /// `finalized_bank`.
     state_pin: Mutex<Option<Arc<CleanRootPin>>>,
+    /// Where the first halt is recorded (review 3 S1), if anywhere.
+    halt_marker: Option<PathBuf>,
 }
 
 impl PqFinalityStatus {
+    /// A status whose first halt writes `marker` (see [`check_halt_marker`]).
+    pub fn with_halt_marker(marker: PathBuf) -> Self {
+        Self {
+            halt_marker: Some(marker),
+            ..Self::default()
+        }
+    }
+
     /// The highest slot that is final against a quantum attacker: a
     /// certified checkpoint of this node's rooted chain.
     pub fn pq_finalized_slot(&self) -> Option<Slot> {
@@ -242,7 +294,33 @@ impl PqFinalityStatus {
 
     /// Halt PQ finality. Returns whether this call halted it.
     pub fn halt(&self) -> bool {
-        !self.halted.swap(true, Ordering::AcqRel)
+        self.halt_with_reason("")
+    }
+
+    /// Halt PQ finality for `why`; the first halt writes the halt marker.
+    /// Returns whether this call halted it.
+    pub fn halt_with_reason(&self, why: &str) -> bool {
+        if self.halted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(marker) = &self.halt_marker {
+            let contents = format!(
+                "reason: {why}\npq_finalized_slot: {:?}\nfinalized_slot: {:?}\n",
+                self.pq_finalized_slot(),
+                self.finalized_bank
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|bank| bank.slot()),
+            );
+            if let Err(err) = std::fs::write(marker, contents) {
+                error!(
+                    "X1 PQ finality halted, but the halt marker {} could not be written: {err}",
+                    marker.display()
+                );
+            }
+        }
+        true
     }
 
     /// Count one piece of equivocation evidence.
@@ -382,6 +460,7 @@ mod tests {
         // Halted: nothing moves any more.
         assert!(pq.halt());
         assert!(!pq.halt());
+        assert!(pq.halt_marker.is_none());
         assert!(!pq.record_pq_final(20));
         assert!(!pq.advance(child(&bank9, 20)));
         assert_eq!(pq.cap_finalized(40), 9);
@@ -391,5 +470,26 @@ mod tests {
         assert_eq!(pq.cap_finalized(40), 40);
         pq.add_evidence();
         assert_eq!(pq.evidence_count(), 1);
+    }
+
+    /// Review 3 S1: the first halt writes the ledger's halt marker, and the
+    /// validator start check refuses while it exists.
+    #[test]
+    fn halt_is_persisted_and_refuses_restart() {
+        let ledger = tempfile::tempdir().unwrap();
+        assert_eq!(check_halt_marker(ledger.path()), Ok(()));
+        let pq = PqFinalityStatus::with_halt_marker(halt_marker_path(ledger.path()));
+        assert!(pq.record_pq_final(900));
+        assert!(pq.halt_with_reason("certified checkpoint is not the rooted one"));
+        let contents = std::fs::read_to_string(halt_marker_path(ledger.path())).unwrap();
+        assert!(contents.contains("certified checkpoint is not the rooted one"));
+        assert!(contents.contains("pq_finalized_slot: Some(900)"));
+        assert!(!pq.halt_with_reason("again"));
+        let err = check_halt_marker(ledger.path()).unwrap_err();
+        assert!(err.contains("certified checkpoint is not the rooted one"));
+        assert!(err.contains(HALT_MARKER_FILE));
+        // The operator's action: deleting the marker.
+        std::fs::remove_file(halt_marker_path(ledger.path())).unwrap();
+        assert_eq!(check_halt_marker(ledger.path()), Ok(()));
     }
 }
