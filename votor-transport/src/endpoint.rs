@@ -1315,10 +1315,9 @@ mod tests {
         const SLOT: Duration = Duration::from_millis(200);
         const SLOTS: usize = 15;
         const BLS_PER_SLOT: usize = 6;
-        // 2 datagrams every slot: the 10 per second cap.
+        // 2 datagrams every slot: the 10 per second cap. (One signature of 3
+        // datagrams for each of 200 FEC sets would be 600 per slot.)
         const FEC_DATAGRAMS: usize = 2;
-        const FEC_EVERY: usize = 1;
-        assert!(200 * FEC_DATAGRAMS > VOTOR_PPS);
         let rt = make_runtime_for_tests();
         let leader_keypair = Keypair::new();
         let receiver = Node::spawn_node(
@@ -1354,10 +1353,8 @@ mod tests {
                 bls_sent.insert(payload.clone());
                 leader.send(&payload);
             }
-            if slot % FEC_EVERY == 0 {
-                for i in 0..FEC_DATAGRAMS {
-                    leader.send(&Bytes::from(vec![0xfe; 1_150 + i]));
-                }
+            for i in 0..FEC_DATAGRAMS {
+                leader.send(&Bytes::from(vec![0xfe; 1_150 + i]));
             }
             std::thread::sleep(SLOT);
         }

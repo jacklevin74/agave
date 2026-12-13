@@ -192,7 +192,7 @@ its server: anchored clients send it no transactions (it cannot drop or delay th
   grace period, of an unanchored server, without an own anchored key, or by an anchored client that is not staked
   (review 3 S2).
 * `solana-streamer` `test_quic_server_mldsa_server_attestation`, real QUIC against the TPU server: verified (then a
-  transaction), another ML-DSA key refused, an unstaked client gets none.
+  transaction), another ML-DSA key refused, an unstaked client gets none and, anchored, does not require one (review 3 S2).
 * `agave-votor-transport` `test_x1_pq_mldsa_server_attestation_gates_sending`: the anchored server receives the
   client's datagrams (both directions attested); an impostor with the server's Ed25519 key and another ML-DSA key, and
   one that sends no attestation, receive nothing.

@@ -3256,8 +3256,9 @@ pub mod test {
         );
         conn.close(0u32.into(), b"done");
 
-        // No attestation for an unstaked client (bounded signing): a client
-        // that requires one refuses.
+        // No attestation for an unstaked client (bounded signing), and an
+        // anchored but unstaked client does not require one, so it does not
+        // refuse the honest server (review 3 S2).
         handle.set_server(Some(config(server, server_key.clone())));
         let other_keypair = Keypair::new();
         let other_handle = MlDsaPeerAttestation::default();
@@ -3265,7 +3266,7 @@ pub mod test {
         let conn = make_client_endpoint(&server_address, Some(&other_keypair)).await;
         assert_eq!(
             receive_server_attestation(&other_handle, &conn, &server).await,
-            PeerAttestationOutcome::Refused("missing")
+            PeerAttestationOutcome::NotRequired
         );
         assert_eq!(handle.num_server_sent.load(Ordering::Relaxed), 2);
         conn.close(0u32.into(), b"done");

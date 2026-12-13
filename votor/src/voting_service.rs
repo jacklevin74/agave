@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn test_x1_fec_signature_budget_within_votor_rate_limit() {
         use crate::pq_checkpoint::MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND;
-        assert!(MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND * 2 <= STANDSTILL_REFRESH_BATCH_SIZE);
+        const { assert!(MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND * 2 <= STANDSTILL_REFRESH_BATCH_SIZE) };
         let limit = votor_rate_limit_pps();
         // The rate `agave-votor-transport`'s
         // `test_x1_fec_signature_traffic_within_votor_budget` runs at.
