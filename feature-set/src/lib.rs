@@ -1809,8 +1809,14 @@ pub mod enable_mldsa_finality_checkpoints {
     //! at the bank of the latest PQ-final checkpoint
     //! (`solana_runtime::x1_pq_finality`), and stop for good when a
     //! certified checkpoint contradicts the rooted chain (halt). Rooting
-    //! keeps following BLS (liveness). A node that missed an interval's
-    //! votes asks its Votor peers for them (rate-limited catch-up). Inactive,
+    //! keeps following BLS (liveness). `finalized` then trails the root by up
+    //! to an interval: account reads at it are served from the kept bank
+    //! with accounts cleaning held at its slot (at most 2,700 slots; then, or
+    //! after a halt, they are refused, never answered from later state),
+    //! scans at it are refused, and blockhash and transaction methods called
+    //! without a commitment use the root bank (review 3 M1). A node that
+    //! missed an interval's votes asks its Votor peers for them
+    //! (rate-limited catch-up). Inactive,
     //! nothing is signed or sent, fragments are dropped as malformed and
     //! `finalized` follows the root, as today. Opt-in
     //! (`X1_OPT_IN_FEATURES`). See `docs/x1-pq/01-votor-certificates.md`.

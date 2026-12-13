@@ -1,5 +1,5 @@
 use {
-    crate::bank::Bank,
+    crate::{bank::Bank, x1_pq_finality::FinalizedState},
     serde::{Deserialize, Serialize},
     solana_clock::Slot,
     solana_commitment_config::CommitmentLevel,
@@ -53,9 +53,9 @@ pub struct BlockCommitmentCache {
     total_stake: u64,
     /// X1 gap 1 (enforced PQ finality): the bank at
     /// `highest_super_majority_root` when that slot is below the node root,
-    /// where `BankForks` no longer holds it. See
-    /// [`crate::x1_pq_finality`].
-    x1_finalized_bank: Option<Arc<Bank>>,
+    /// where `BankForks` no longer holds it, with the pin that keeps its
+    /// account state readable. See [`crate::x1_pq_finality`].
+    x1_finalized: Option<FinalizedState>,
 }
 
 impl std::fmt::Debug for BlockCommitmentCache {
@@ -82,7 +82,7 @@ impl BlockCommitmentCache {
             block_commitment,
             commitment_slots,
             total_stake,
-            x1_finalized_bank: None,
+            x1_finalized: None,
         }
     }
 
@@ -186,7 +186,7 @@ impl BlockCommitmentCache {
                 highest_confirmed_slot: root,
                 highest_super_majority_root: root,
             },
-            x1_finalized_bank: None,
+            x1_finalized: None,
         }
     }
 
@@ -206,18 +206,24 @@ impl BlockCommitmentCache {
         self.commitment_slots.highest_super_majority_root = root;
     }
 
-    /// X1 gap 1: the bank `finalized` stands at, kept when it is below the
-    /// node root (`None` otherwise).
-    pub fn set_x1_finalized_bank(&mut self, bank: Option<Arc<Bank>>) {
-        self.x1_finalized_bank = bank;
+    /// X1 gap 1: the bank `finalized` stands at and its state pin, kept
+    /// when it is below the node root (`None` otherwise).
+    pub fn set_x1_finalized_state(&mut self, state: Option<FinalizedState>) {
+        self.x1_finalized = state;
     }
 
     /// X1 gap 1: the bank at `slot` if it is the finalized bank kept below
     /// the node root (`BankForks` has pruned it).
     pub fn x1_finalized_bank(&self, slot: Slot) -> Option<Arc<Bank>> {
-        self.x1_finalized_bank
+        self.x1_finalized_state(slot).map(|state| state.bank)
+    }
+
+    /// X1 gap 1: [`Self::x1_finalized_bank`] with the pin that keeps its
+    /// account state readable (`None` inside once that state may be gone).
+    pub fn x1_finalized_state(&self, slot: Slot) -> Option<FinalizedState> {
+        self.x1_finalized
             .as_ref()
-            .filter(|bank| bank.slot() == slot)
+            .filter(|state| state.bank.slot() == slot)
             .cloned()
     }
 

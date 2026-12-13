@@ -97,6 +97,14 @@ epoch boundary, after checking its precondition.
      `--mldsa-identity`, the checkpoint threshold (doc 01 §4). The gate is enforced: below the threshold RPC
      `finalized` and the advertised snapshots stop advancing (blocks still root). RPC and snapshot-serving nodes
      should keep enough incremental snapshot archives to cover one interval (900 slots), doc 01 §6 item 8.
+     **Client-facing effect** (review 3 M1): `finalized`, RPC's default commitment, stands 0 to ~900 slots behind the
+     root. Account reads at `finalized` return the state as of that slot (accounts cleaning is held there, up to
+     2,700 slots, which costs storage for the superseded account versions). Scans at `finalized`
+     (`getProgramAccounts`, token-account queries, `getLargestAccounts`, `getSupply`) are refused with error
+     `-32090`, as are account reads once the hold has lapsed (no certificate for 2,700 slots, or halted): such clients
+     must pass `confirmed`. `getLatestBlockhash`, `isBlockhashValid`, `getFeeForMessage`, `simulateTransaction` and
+     `sendTransaction` preflight without a commitment use the root bank, so default clients still land transactions;
+     with an explicit `finalized` the blockhash is usually expired.
    * `enable_mldsa_shred_equivocation_proofs` (gap 6): anchored leaders run `--mldsa-identity` (their slot signatures
      are the proofs). Then a duplicate-slot mark against an anchored leader needs an ML-DSA proof (doc 06 §6, liveness
      trade-off).

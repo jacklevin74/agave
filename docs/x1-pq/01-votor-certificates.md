@@ -222,8 +222,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 7. **Enforcement (phase 3, review 2 M2 option 1).** `solana_runtime::x1_pq_finality::PqFinalityStatus` is created by
    the validator and shared by the checkpoint service (which advances it), the commitment service, RPC and snapshot
    gossip; `Tvu::x1_pq_finality` hands it out.
-   * **When.** Enforcement starts with the first root advance Votor reports under the gate, at the root of that
-     moment: the node's own replayed ledger, which it trusts as it trusts its starting state in every other respect
+   * **When.** Enforcement starts with the first root advance Votor reports under the gate, at that new root's own
+     bank (review 3 nit: not the shared root bank, which can be one root behind): the node's own replayed ledger, which it trusts as it trusts its starting state in every other respect
      (at gate activation there are no checkpoints before it). It ends if the gate is no longer active on the root bank.
      A node still on TowerBFT never enforces.
    * **`finalized`.** On every Votor root, `AggregateCommitmentService` sets `highest_super_majority_root` to the
@@ -237,15 +237,43 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
    (900 slots and a few seconds at the default interval), and `BankForks` prunes every bank below its root (Votor roots
    with `highest_super_majority_root = root`). So:
    * the event handler sends the bank of each rooted checkpoint along with the checkpoint, the service keeps those of
-     the intervals in its window (one bank per interval, about four, not the range up to the root), and hands the
-     certified one to `PqFinalityStatus::advance`;
+     the intervals in its window (one bank per interval, at most two: the current and the previous interval, not the
+     range up to the root), and hands the certified one to `PqFinalityStatus::advance`;
    * the commitment cache keeps that bank next to `highest_super_majority_root` while it is below the root
-     (`BlockCommitmentCache::x1_finalized_bank`); RPC (`JsonRpcRequestProcessor::bank`) and subscriptions (account,
-     program, signature, logs, block) use it when `BankForks` no longer has the slot, so RPC never reports a
-     `finalized` slot above the PQ-finalized one and never falls back to the root for it;
-   * reads through that bank follow upstream's rules for a bank below the root (RPC already serves banks between the
-     cluster-confirmed root and the node's root under TowerBFT): the slot, its block, bank hash, blockhash and
-     status-cache entries are exact; account reads may reflect later rooted writes;
+     (`BlockCommitmentCache::x1_finalized_state`); RPC (`JsonRpcRequestProcessor::bank`) and subscriptions use it, so
+     RPC never reports a `finalized` slot above the PQ-finalized one and never falls back to the root for it;
+   * **account state below the root (review 3 M1).** Through that bank the slot, its block, bank hash, blockhash
+     queue and status-cache entries are exact. Account state is not, on its own: an account read looks up the
+     entries of the bank's ancestors and the roots at or below them, and accounts cleaning (every 60 s, on the root)
+     drops every rooted entry older than an account's newest one at or below the clean root. Once cleaning passes the
+     finalized slot, an account written since then reads as missing (0 lamports). Upstream has no bank in that
+     position (TowerBFT keeps banks down to the super-majority root, and cleaning never passes it). So:
+     * `PqFinalityStatus` holds a `CleanRootPin` at the finalized slot (`AccountsDb::try_pin_clean_root`). Cleaning,
+       and the cleaning done while flushing the accounts write cache, stop there, the same mechanism that protects an
+       ongoing scan (`ScanTracker::ongoing_scan_roots`). A pin is only granted if no clean root above the slot has
+       been handed out yet (`ScanTracker::clamp_clean_root` records the highest one under the same lock), so a granted
+       pin proves the state is complete. The pin moves with `finalized` (the previous pin, at or below the new slot,
+       guarantees the new one is granted);
+     * the hold is bounded: `MAX_PINNED_STATE_SLOTS` = 2,700 slots (three intervals, so one missed certification does
+       not lose it). Past that the pin moves to the root (a checkpoint rooted from then on keeps its state; the
+       finalized bank's state is reported unavailable), or, while halted, is released. Cost: storage keeps the
+       superseded versions of accounts written in the last ≤ 2,700 slots until they are cleaned;
+     * RPC account reads at `finalized` through the kept bank (`getAccountInfo`, `getMultipleAccounts`, `getBalance`,
+       `getTokenAccountBalance`, `getTokenSupply`, and `simulateTransaction`, `sendTransaction` preflight and
+       `getFeeForMessage` with an explicit `finalized`) hold the pin while reading and return the state as of the
+       finalized slot. Once the state is unavailable they return error `-32090`
+       (`X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE`), never a missing account;
+     * index scans read the latest roots, never a bank's own slot below the root, so scans at `finalized` through the
+       kept bank are refused with the same error (`getProgramAccounts`, `getTokenAccountsByOwner`,
+       `getTokenAccountsByDelegate`, `getTokenLargestAccounts`; `getLargestAccounts` and `getSupply` with a
+       `ScanError`). Clients that need them pass `confirmed`;
+     * account and program subscriptions at `finalized` read through the kept bank under its pin (skipped once its
+       state is unavailable); signature, logs and block subscriptions read the bank's own records and are exact;
+   * **clients that pass no commitment (review 3 M1 (b)).** `finalized` stands 0 to ~900 slots behind the root, so
+     its blockhash is usually past the 150-slot maximum age. `getLatestBlockhash`, `isBlockhashValid`,
+     `getFeeForMessage`, `simulateTransaction` and `sendTransaction` preflight called *without* a commitment are
+     served from the root bank while `finalized` is the kept bank (a blockhash is not a finality claim). With an
+     explicit `finalized` they use the finalized bank, as asked;
    * SnapshotHashes advertise an archive only while it is on disk. If the incremental archive at or below the finalized
      slot has been purged (`--maximum-incremental-snapshots-to-retain`), the full snapshot is advertised alone; keep
      enough incremental archives to cover one checkpoint interval.
@@ -277,13 +305,23 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   * `catch_up_is_rate_limited`: per-peer and global answer limits, requests per checkpoint, newer checkpoint replaces
     the older, none after a halt;
   * `service_end_to_end`: the services enforce from the first root advance.
-* `solana-runtime`, `x1_pq_finality::caps_finalized_only_while_enforced`.
+* `solana-runtime`, `x1_pq_finality::caps_finalized_only_while_enforced`, and
+  `finalized_state_readable_after_clean` (review 3 M1): with later rooted writes, a flush and a clean on the root,
+  the finalized bank reads the state as of its slot, also after advancing; past the bound the state is reported
+  unavailable (and indeed reads 0 after the next clean); halted, the pin is released.
+* `solana-accounts-db`, `test_x1_pinned_clean_root_keeps_state`: a pinned root keeps its state through a flush with
+  cleaning and a clean past it; unpinned, the next clean removes it; a slot below a handed-out clean root cannot be
+  pinned.
 * `solana-core`, `test_x1_alpenglow_finalized_capped_at_pq_finality`: the commitment cache caps `finalized`, keeps
   the bank below the root, holds on halt and follows the root again when enforcement ends.
 * `solana-core`, `x1_snapshot_hashes_held_at_pq_finality`: SnapshotHashes held above the finalized slot, released
   when PQ finality reaches them, the full alone once the incremental is purged, frozen on halt, released when
   enforcement ends.
-* `solana-rpc`, `test_x1_finalized_bank_below_root`: `getSlot`/`bank(finalized)` serve the kept bank below the root.
+* `solana-rpc`, `test_x1_finalized_bank_below_root` (review 3 M1): gate on, the chain rooted past the kept
+  finalized bank, an account written after it, a flush and a clean on the root: `getBalance` at `finalized` and with
+  no commitment returns the value at the finalized slot; scans are refused (`-32090`); `getLatestBlockhash` without
+  a commitment returns the root's blockhash, with `finalized` the finalized bank's; past the bound `getBalance` at
+  `finalized` returns `-32090` (not 0) while `getSlot` still answers; enforcement off: as upstream.
 
 **Not done (later work).**
 * Certificates are not stored in blockstore or snapshots. A restarted node starts enforcing at its restart root and

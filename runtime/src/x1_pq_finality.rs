@@ -22,21 +22,54 @@
 //! an interval plus the certification time, and `BankForks` prunes every
 //! bank below its root. The checkpoint service therefore keeps the bank of
 //! each recent rooted checkpoint (one bank per interval, not the range up
-//! to the root) and hands the certified one here. Reads through a bank
-//! below the root follow upstream's rules for such banks (RPC already
-//! serves banks between the cluster-confirmed root and the node's root):
-//! the slot, its block, hash, blockhash and status-cache entries are exact;
-//! account reads may reflect later rooted writes. See
+//! to the root) and hands the certified one here. Through such a bank the
+//! slot, its block, hash, blockhash queue and status-cache entries are
+//! exact. Its account state is exact only while accounts cleaning is held
+//! at its slot: an account read looks up the entries of the bank's
+//! ancestors and the roots at or below them, and cleaning drops every
+//! rooted entry older than an account's newest one at or below the clean
+//! root, so once cleaning passes the slot an account written since reads as
+//! missing. This status therefore holds a [`CleanRootPin`] at the finalized
+//! slot (cleaning stops there, as for an ongoing scan), moved with it,
+//! for at most [`MAX_PINNED_STATE_SLOTS`] behind the root; past that (no
+//! certificate for that long, or halted) the pin is released or moved to
+//! the root, and [`PqFinalityStatus::finalized_state`] reports the state
+//! as unavailable (RPC then refuses account reads at `finalized`).
+//! Account scans never see a bank's own slot below the root (they read the
+//! latest roots), so RPC refuses scans through the kept bank. See
 //! `docs/x1-pq/01-votor-certificates.md` section 6.
 
+pub use solana_accounts_db::accounts_db::CleanRootPin;
 use {
     crate::bank::Bank,
     solana_clock::Slot,
     std::sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+/// How far below the root the finalized bank's account state is kept
+/// readable: three checkpoint intervals (`pq_checkpoint::CHECKPOINT_INTERVAL`,
+/// 900 slots), so one missed certification does not lose it. Accounts
+/// cleaning holds back by up to this many slots while enforced.
+pub const MAX_PINNED_STATE_SLOTS: Slot = 2_700;
+
+/// The finalized bank kept below the root, and the pin that keeps its
+/// account state readable (`None` once that state may be gone).
+#[derive(Clone, Debug)]
+pub struct FinalizedState {
+    pub bank: Arc<Bank>,
+    pub state_pin: Option<Arc<CleanRootPin>>,
+}
+
+fn pin_state(bank: &Bank) -> Option<Arc<CleanRootPin>> {
+    bank.rc
+        .accounts
+        .accounts_db
+        .try_pin_clean_root(bank.slot())
+        .map(Arc::new)
+}
 
 /// See the module documentation. Off (not enforced) by default: every
 /// consumer then behaves as upstream.
@@ -51,6 +84,10 @@ pub struct PqFinalityStatus {
     /// checkpoint bank this node holds, or the root when enforcement
     /// started).
     finalized_bank: RwLock<Option<Arc<Bank>>>,
+    /// While enforced: holds accounts cleaning at a slot at or below the
+    /// finalized one (see the module documentation). Locked after
+    /// `finalized_bank`.
+    state_pin: Mutex<Option<Arc<CleanRootPin>>>,
 }
 
 impl PqFinalityStatus {
@@ -84,6 +121,32 @@ impl PqFinalityStatus {
         self.finalized_bank.read().unwrap().clone()
     }
 
+    /// While enforced: the finalized bank and, while its account state is
+    /// readable, the pin that keeps it so (hold it while reading).
+    pub fn finalized_state(&self) -> Option<FinalizedState> {
+        if !self.is_enforced() {
+            return None;
+        }
+        let finalized_bank = self.finalized_bank.read().unwrap();
+        let bank = finalized_bank.as_ref()?.clone();
+        let state_pin = self
+            .state_pin
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|pin| pin.slot() == bank.slot());
+        Some(FinalizedState { bank, state_pin })
+    }
+
+    /// The slot accounts cleaning is held at, if any.
+    pub fn pinned_slot(&self) -> Option<Slot> {
+        self.state_pin
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|pin| pin.slot())
+    }
+
     /// While enforced: the slot `finalized` stands at.
     pub fn finalized_slot(&self) -> Option<Slot> {
         self.finalized_bank().map(|bank| bank.slot())
@@ -98,7 +161,9 @@ impl PqFinalityStatus {
     }
 
     /// Start (or keep) enforcing. The first time, `finalized` starts at
-    /// `root_bank`. Returns whether enforcement started now.
+    /// `root_bank`, which must be the current root (its account state is
+    /// then still complete and is pinned). Returns whether enforcement
+    /// started now.
     pub fn start_enforcing(&self, root_bank: &Arc<Bank>) -> bool {
         if self.is_enforced() {
             return false;
@@ -106,16 +171,42 @@ impl PqFinalityStatus {
         let mut finalized_bank = self.finalized_bank.write().unwrap();
         if finalized_bank.is_none() {
             *finalized_bank = Some(root_bank.clone());
+            *self.state_pin.lock().unwrap() = pin_state(root_bank);
         }
         self.enforced.store(true, Ordering::Release);
         true
     }
 
     /// Stop enforcing (the gate is no longer active): `finalized` follows
-    /// the root again.
+    /// the root again, and cleaning is no longer held.
     pub fn stop_enforcing(&self) {
         self.enforced.store(false, Ordering::Release);
         *self.finalized_bank.write().unwrap() = None;
+        *self.state_pin.lock().unwrap() = None;
+    }
+
+    /// The node rooted `root_bank`: bound how long cleaning is held. Once
+    /// the pin is more than [`MAX_PINNED_STATE_SLOTS`] behind the root (or
+    /// there is none), it moves to the root, so a checkpoint rooted from
+    /// now on keeps its state; while halted it is released instead
+    /// (`finalized` cannot move any more).
+    pub fn on_root(&self, root_bank: &Bank) {
+        if !self.is_enforced() {
+            return;
+        }
+        let _finalized_bank = self.finalized_bank.read().unwrap();
+        let mut state_pin = self.state_pin.lock().unwrap();
+        let within_bound = state_pin.as_ref().is_some_and(|pin| {
+            root_bank.slot().saturating_sub(pin.slot()) <= MAX_PINNED_STATE_SLOTS
+        });
+        if within_bound {
+            return;
+        }
+        *state_pin = if self.is_halted() {
+            None
+        } else {
+            pin_state(root_bank)
+        };
     }
 
     /// A checkpoint at `slot` is PQ-final. Returns whether the PQ-finalized
@@ -140,6 +231,11 @@ impl PqFinalityStatus {
         {
             return false;
         }
+        // Pinning succeeds while no clean has passed the slot, which the
+        // previous pin (at or below it) guarantees.
+        if let Some(pin) = pin_state(&bank) {
+            *self.state_pin.lock().unwrap() = Some(pin);
+        }
         *finalized_bank = Some(bank);
         true
     }
@@ -160,7 +256,94 @@ mod tests {
     use {
         super::*,
         crate::{bank::SlotLeader, genesis_utils::create_genesis_config},
+        solana_account::AccountSharedData,
+        solana_pubkey::Pubkey,
     };
+
+    /// Review 3 M1: the finalized bank below the root reads the account
+    /// state as of its slot after cleaning has run on later roots, while the
+    /// pin holds; past the bound the state is reported unavailable.
+    #[test]
+    fn finalized_state_readable_after_clean() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::default();
+        let child = |parent: &Arc<Bank>, slot| {
+            Arc::new(Bank::new_from_parent(
+                parent.clone(),
+                SlotLeader::default(),
+                slot,
+            ))
+        };
+        let root = |bank: &Arc<Bank>| {
+            bank.freeze();
+            bank.squash();
+        };
+        let bank1 = child(&bank0, 1);
+        bank1.store_account(&key, &AccountSharedData::new(10, 0, &owner));
+        root(&bank1);
+        let pq = PqFinalityStatus::default();
+        assert!(pq.start_enforcing(&bank1));
+        assert_eq!(pq.pinned_slot(), Some(1));
+        let write_and_root = |parent: &Arc<Bank>, slot, lamports| {
+            let bank = child(parent, slot);
+            bank.store_account(&key, &AccountSharedData::new(lamports, 0, &owner));
+            root(&bank);
+            bank.force_flush_accounts_cache();
+            bank.clean_accounts();
+            pq.on_root(&bank);
+            bank
+        };
+        let mut banks = vec![bank1.clone()];
+        for slot in 2..=4 {
+            let bank = write_and_root(banks.last().unwrap(), slot, 10 + slot);
+            banks.push(bank);
+        }
+        let mut tip = banks.last().unwrap().clone();
+        // Cleaned up to slot 3, held at 1: the finalized bank still reads 10.
+        let state = pq.finalized_state().unwrap();
+        assert_eq!(state.bank.slot(), 1);
+        assert!(state.state_pin.is_some());
+        assert_eq!(state.bank.get_balance(&key), 10);
+        assert_eq!(tip.get_balance(&key), 14);
+        // (A reader's copy of the pin holds cleaning too: release it.)
+        drop(state);
+        // A PQ-final checkpoint at 3 (rooted, held by the pin at 1): reads 13.
+        let bank3 = banks[2].clone();
+        assert_eq!(bank3.slot(), 3);
+        assert!(pq.advance(bank3));
+        assert_eq!(pq.pinned_slot(), Some(3));
+        tip = write_and_root(&tip, 5, 15);
+        let state = pq.finalized_state().unwrap();
+        assert_eq!((state.bank.slot(), state.bank.get_balance(&key)), (3, 13));
+        assert!(state.state_pin.is_some());
+        drop(state);
+        // No certificate for longer than the bound: the pin moves to the
+        // root and the finalized bank's state is reported unavailable (after
+        // the next clean it no longer reads 13).
+        let far = 3 + MAX_PINNED_STATE_SLOTS + 1;
+        tip = write_and_root(&tip, far, 20);
+        assert_eq!(pq.pinned_slot(), Some(far));
+        let state = pq.finalized_state().unwrap();
+        assert_eq!(state.bank.slot(), 3);
+        assert!(state.state_pin.is_none());
+        tip = write_and_root(&tip, far + 1, 21);
+        assert_eq!(state.bank.get_balance(&key), 0);
+        // A checkpoint rooted after the move is pinned again on advance.
+        assert!(pq.advance(tip.clone()));
+        assert!(pq.finalized_state().unwrap().state_pin.is_some());
+        // Halted: past the bound the pin is released, not moved.
+        assert!(pq.halt());
+        tip = write_and_root(&tip, far + 2 + MAX_PINNED_STATE_SLOTS, 22);
+        assert_eq!(pq.pinned_slot(), None);
+        assert!(pq.finalized_state().unwrap().state_pin.is_none());
+        // Gate off: nothing held.
+        pq.stop_enforcing();
+        assert!(pq.finalized_state().is_none());
+        assert_eq!(pq.pinned_slot(), None);
+        drop(tip);
+    }
 
     #[test]
     fn caps_finalized_only_while_enforced() {

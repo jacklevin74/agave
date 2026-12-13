@@ -153,6 +153,9 @@ pub struct PqRooted {
     /// sender has none, as in tests): `finalized` moves to it once the
     /// checkpoint is PQ-final.
     pub banks: Vec<Arc<Bank>>,
+    /// The bank of `root` (`None` in tests): enforcement starts there, and
+    /// the finalized state's accounts-cleaning hold is bounded against it.
+    pub root_bank: Option<Arc<Bank>>,
 }
 
 impl PartialEq for PqRooted {
@@ -164,6 +167,8 @@ impl PartialEq for PqRooted {
                 .iter()
                 .map(|b| b.slot())
                 .eq(other.banks.iter().map(|b| b.slot()))
+            && self.root_bank.as_ref().map(|b| b.slot())
+                == other.root_bank.as_ref().map(|b| b.slot())
     }
 }
 
@@ -901,13 +906,18 @@ impl PqCheckpointService {
                 recv(rooted_receiver) -> rooted => {
                     let Ok(rooted) = rooted else { break };
                     // The event handler only sends while the gate is active.
-                    if status.start_enforcing(&root_bank) {
+                    // Enforcement starts at the new root's own bank (the
+                    // shared root bank can be one root behind): its account
+                    // state is still complete there, and is pinned.
+                    let new_root_bank = rooted.root_bank.clone().unwrap_or_else(|| root_bank.clone());
+                    if status.start_enforcing(&new_root_bank) {
                         info!(
                             "X1 PQ finality enforced from slot {}: finalized follows \
                              ML-DSA checkpoint certificates",
-                            root_bank.slot()
+                            new_root_bank.slot()
                         );
                     }
+                    status.on_root(&new_root_bank);
                     send(state.on_rooted(&rooted, &me, &keys, &mut committee_for));
                 }
                 recv(fec_sign_receiver) -> own => {
@@ -1202,6 +1212,7 @@ mod tests {
                     root,
                     checkpoints: vec![checkpoint],
                     banks: bank.into_iter().collect(),
+                    root_bank: None,
                 },
                 &self.validators[i].identity,
                 std::slice::from_ref(&self.validators[i].key),
@@ -1420,6 +1431,7 @@ mod tests {
                 root: 6,
                 checkpoints: vec![c],
                 banks: vec![],
+                root_bank: None,
             },
             &Pubkey::new_unique(),
             &[],
@@ -1885,6 +1897,7 @@ mod tests {
                     root: 6,
                     checkpoints: vec![c],
                     banks: vec![],
+                    root_bank: None,
                 })
                 .unwrap();
         }

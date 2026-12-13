@@ -1020,6 +1020,7 @@ impl EventHandler {
                         root: new_root.slot,
                         checkpoints,
                         banks,
+                        root_bank: Some(bank.clone()),
                     },
                 )
             })
@@ -2153,14 +2154,13 @@ mod tests {
         assert_eq!(test_context.bank_forks.read().unwrap().root(), 1);
         if gate {
             // Slot 1 crosses no checkpoint interval boundary.
+            let rooted = receiver.try_recv().unwrap();
             assert_eq!(
-                receiver.try_recv().unwrap(),
-                pq_checkpoint::PqRooted {
-                    root: 1,
-                    checkpoints: vec![],
-                    banks: vec![],
-                }
+                (rooted.root, rooted.checkpoints, rooted.banks.len()),
+                (1, vec![], 0)
             );
+            // The new root's own bank: enforcement starts there.
+            assert_eq!(rooted.root_bank.map(|bank| bank.slot()), Some(1));
         } else {
             assert!(receiver.try_recv().is_err());
         }

@@ -223,11 +223,11 @@ impl AggregateCommitmentService {
                 // started at), never above it and never while halted.
                 let finalized = pq_finality.map_or(slot, |pq| pq.cap_finalized(slot));
                 w_block_commitment_cache.set_highest_super_majority_root(finalized);
-                w_block_commitment_cache.set_x1_finalized_bank(
+                w_block_commitment_cache.set_x1_finalized_state(
                     (finalized < slot)
-                        .then(|| pq_finality.and_then(PqFinalityStatus::finalized_bank))
+                        .then(|| pq_finality.and_then(PqFinalityStatus::finalized_state))
                         .flatten()
-                        .filter(|bank| bank.slot() == finalized),
+                        .filter(|state| state.bank.slot() == finalized),
                 );
             }
         }
