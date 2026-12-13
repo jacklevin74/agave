@@ -32,7 +32,12 @@ Together: every block needs a valid ML-DSA record by an anchored key, and no anc
 ## 3. Requirements and migration
 
 The gate needs `enable_mldsa_slot_signatures` and `enable_mldsa_identity_anchor`, plus `enable_mldsa_accounts` for
-the ML-DSA withdrawer. Steps in order:
+the ML-DSA withdrawer.
+* **The replay half runs only under `enable_mldsa_slot_signatures`**: `check_mldsa_slot_signature` returns early
+  without it.
+* Activating this gate without slot signatures silently enforces only the `OP_SET` half. Never activate it alone.
+
+Steps in order:
 
 1. Each validator moves its vote account's withdrawer to a native ML-DSA account (`VoteAuthorize::Withdrawer`, Ed25519,
    **before** a quantum adversary exists). After that, with `enable_mldsa_anchor_authority` (gap 2) and an anchor,
@@ -48,13 +53,39 @@ the ML-DSA withdrawer. Steps in order:
 5. Activate `require_mldsa_identity_anchor` at an epoch boundary.
 
 Existing clusters see no change until the gate is activated. Dev clusters and the upstream test suites keep the
-unanchored behaviour (opt-in gate). A new X1 cluster can activate it at genesis
-(`solana_runtime::genesis_utils::activate_x1_pq_features`) once its genesis vote accounts hold anchors.
+unanchored behaviour (opt-in gate).
+
+**Genesis activation is not supported yet** (review S1).
+* `activate_x1_pq_features` only creates the feature accounts. Nothing in `solana-genesis` or `genesis_utils` writes
+  an `AnchorRecord` into a genesis vote account or sets an ML-DSA withdrawer.
+* An anchor can otherwise only be written by a transaction in a block. With this gate active at genesis, every slot
+  is then dead from slot 1 on, and the cluster never starts.
+* Until a genesis anchor writer exists (an `AnchorRecord` with anchored slot 0 for a given ML-DSA public key, plus a
+  `solana-genesis` option and a test that slot 1 passes `check_leader_anchored`), a new cluster starts without this
+  gate and activates it at an epoch boundary once its leaders have anchored.
+* `activate_x1_pq_features` remains usable for the other opt-in gates and for tests.
+
+**Identity changes forfeit leader slots** (review S2).
+* Replay looks the anchor up by the vote account's **current** node identity in the parent bank. The slot's leader,
+  however, comes from the epoch's fixed leader schedule.
+* `UpdateValidatorIdentity`, authorized by the anchored key (`OP_CHANGE_IDENTITY`), retires the record. From then on
+  no vote account has the old identity with an active anchor, so the old identity's remaining scheduled slots are
+  dead under the gate. That is the rest of the epoch and, as the schedule is fixed one epoch ahead, possibly the next.
+* The new identity has no slots until the schedule picks it up, and needs a new anchor (`OP_SET`) before then.
+* Before this gate the same case only fell back to "any valid record accepted".
+* Operator procedure:
+  * change identity right after an epoch boundary, and expect to lose the leader slots of that epoch and the next;
+  * anchor the new identity (`OP_SET`) immediately after the change.
+  * For a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby. Do not
+    switch to a second identity.
+* Keeping a retired record valid for the old identity's already-scheduled slots would remove this cost. It is a
+  follow-up and is not implemented.
 
 ## 4. Residual risks
 
 * **Before activation, the anchor-first race is still open** for accounts whose withdrawer is Ed25519. Operators
   should move to an ML-DSA withdrawer and anchor early.
+* **Identity change:** the forfeited leader slots of §3 above.
 * **A cluster restart** with `ledger-tool create-snapshot --remove-account/...` that rebuilds vote accounts erases
   anchors (audit X5). With this gate active the restarted cluster would halt until leaders re-anchor. Procedure:
   keep vote accounts (do not wipe), or deactivate the gate in the restart snapshot.

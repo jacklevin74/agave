@@ -29,8 +29,18 @@ replacements, and stay.
 Not changed by this gate:
 
 * Transaction signatures (Ed25519) and vote/BLS paths. Those are gaps 1, 5 and 6.
-* `curve25519` / `alt_bn128` syscalls: group arithmetic, not signature verifiers. Programs can still build classical
-  signature checks from them. That is the program's choice and a quantum risk documented for program authors.
+* The curve syscalls stay on. They are group arithmetic and pairings, not signature verifiers.
+  * `curve25519` and BLS12-381: `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul`,
+    `sol_curve_decompress` and **`sol_curve_pairing_map`** (`syscalls/src/lib.rs`, "Elliptic Curve Operations"). With
+    the pairing map a program can verify BLS signatures on chain.
+  * `alt_bn128` (BN254): `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`.
+  * They remain because they are general-purpose (ZK proofs, confidential transfers, light clients), and turning them
+    off would break programs that do not verify signatures.
+  * **On-chain verifiers built from them stay forgeable by a quantum attacker.** That covers BLS signature checks,
+    Groth16 and other BN254/BLS12-381 SNARK verifiers, and Ed25519 checks built from curve25519 arithmetic. The name
+    `disable_classical_signature_verifiers` covers only the three precompiles and `sol_secp256k1_recover`. Programs
+    that rely on pairing-based or discrete-log verifiers must move to `sol_mldsa_verify` or a hash-based or STARK
+    verifier; this is a documented risk for program authors.
 
 ## 3. Migration plan
 

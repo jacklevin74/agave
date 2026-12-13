@@ -319,7 +319,19 @@ pub(crate) fn is_authority_change(instruction: &VoteInstruction, balance: u64) -
         | VoteInstruction::UpdateCommissionBps { .. }
         | VoteInstruction::UpdateCommissionCollector(_) => true,
         VoteInstruction::Withdraw(lamports) => *lamports != balance,
-        _ => false,
+        // Listed, not `_`: a new vote instruction must be classified here.
+        VoteInstruction::InitializeAccount(_)
+        | VoteInstruction::InitializeAccountV2(_)
+        | VoteInstruction::Vote(_)
+        | VoteInstruction::VoteSwitch(..)
+        | VoteInstruction::UpdateVoteState(_)
+        | VoteInstruction::UpdateVoteStateSwitch(..)
+        | VoteInstruction::CompactUpdateVoteState(_)
+        | VoteInstruction::CompactUpdateVoteStateSwitch(..)
+        | VoteInstruction::TowerSync(_)
+        | VoteInstruction::TowerSyncSwitch(..)
+        | VoteInstruction::UpdateValidatorIdentity
+        | VoteInstruction::DepositDelegatorRewards { .. } => false,
     }
 }
 

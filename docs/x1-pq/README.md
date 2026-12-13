@@ -69,14 +69,25 @@ epoch boundary, after checking its precondition.
 4. **`enforce_mldsa_identity_binding`** (A). Optional transition step: protects unanchored leaders that publish a
    binding while anchoring is still voluntary. Precondition: most stake runs with `--mldsa-identity`. It becomes
    redundant after step 5.
-5. **`require_mldsa_identity_anchor`** (gap 4). Precondition: **every** leader in the schedules of the activation epoch
-   and the next is anchored, otherwise its slots are dead.
+5. **`require_mldsa_identity_anchor`** (gap 4). Preconditions:
+   * `enable_mldsa_slot_signatures` is active; without it only the `OP_SET` half runs;
+   * **every** leader in the schedules of the activation epoch and the next is anchored, otherwise its slots are dead.
+
+   From then on, a validator that changes its node identity forfeits its scheduled leader slots until the schedule
+   turns over (doc 04 §3, with the operator procedure).
 6. **Prototype gates (1, 5, 6, 7, 8, 9).** Activated once their wiring lands, each with its own precondition (see the
    docs). None of them is read by code in this PR.
+   * Their ids are already in `FEATURE_NAMES`, so dev genesis and `all_enabled` turn them on, which is harmless while
+     nothing reads them.
+   * **Do not activate them on a real cluster before their wiring release.** Otherwise the behaviour would switch at
+     the binary upgrade rather than at an epoch boundary. If one is activated by mistake, the wiring PR must issue a
+     new id.
 7. **`disable_classical_signature_verifiers`** (gap 10). Last, after a long public notice and a program inventory.
 
-New X1 clusters can start with steps 1–5 at genesis (`activate_x1_pq_features` on a genesis whose vote accounts already
-hold anchors with ML-DSA withdrawers).
+New X1 clusters can start with steps 1–4 at genesis. **`require_mldsa_identity_anchor` cannot be activated at genesis
+yet**: no genesis helper writes anchor records into genesis vote accounts, so every slot would be dead (doc 04 §3,
+review S1). Start without it and activate it at an epoch boundary once the leaders have anchored.
+`activate_x1_pq_features` activates all three opt-in gates and is meant for tests until that helper exists.
 
 ## Tests
 

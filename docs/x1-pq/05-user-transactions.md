@@ -53,6 +53,11 @@ The record is registered while Ed25519 is still safe, so it is trustworthy.
   for A, verified against the commitment (same auth instruction format, scheme tag + key, which opens the
   commitment);
 * **record absent** → governance policy: unchanged, or refused after a long notice period.
+* **Registration closes at the sunset.**
+  * Registering a re-key record needs A's Ed25519 signature. After the sunset that signature is forgeable, so a forger
+    could register its own commitment for every unprotected address and take it over.
+  * The sunset gate therefore also refuses new `RekeyRecord` registrations.
+  * Replacing an existing record by its committed ML-DSA key stays allowed.
 
 `x1_mldsa_pq::rekey::authorize_ed25519_signer` is the rule, prototyped as a pure function with tests:
 

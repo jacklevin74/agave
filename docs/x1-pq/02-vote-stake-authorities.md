@@ -62,6 +62,9 @@ the anchored key.
 **What remains.**
 * An account that was **not** anchored when the attacker arrived is still open. Gap 4 makes anchoring mandatory and
   closes the anchor-first race for new accounts.
+* **The window after `UpdateValidatorIdentity`.** The anchored key authorizes the change (`OP_CHANGE_IDENTITY`), but
+  the change then retires the record. Until the next `OP_SET` the account is Ed25519-only again: no anchored key is
+  needed for authority changes. Anchor the new identity (`OP_SET`) immediately after the change.
 * The Ed25519 withdrawer is still one of the two factors. Operators can make it PQ too by setting it to a **native
   ML-DSA address** (`enable_mldsa_accounts`). The vote program only checks the signer flag, and the runtime sets that
   flag for an ML-DSA signer of a v1 transaction.
