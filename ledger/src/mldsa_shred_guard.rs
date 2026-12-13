@@ -17,6 +17,14 @@
 //! it holds; a forged version fails it, the slot is dead then, and
 //! Alpenglow repairs the certified block by block id.
 //!
+//! A slot kept alive is recorded as **suspect** ([`MlDsaShredGuard::is_suspect`]).
+//! Block-id repair treats a suspect slot like a dead one (review 2 M1):
+//! when a forged shred was stored first, the honest shreds of its FEC set
+//! are refused, so the slot never becomes full and replay never reaches the
+//! slot signature check; without this, upstream's invariant that turbine
+//! plus eager repair either fills the slot or marks it dead would not hold,
+//! and `FetchBlock` for the certified block would wait forever.
+//!
 //! The rule is lifted for a slot once an **ML-DSA equivocation proof**
 //! (`x1_mldsa_pq::slot_equivocation::MlDsaEquivocationProof`) is held:
 //! two slot signatures by the anchored key over different roots of the
@@ -36,7 +44,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     std::{
-        collections::{BTreeMap, HashMap},
+        collections::{BTreeMap, BTreeSet, HashMap},
         sync::{
             Arc, Mutex, RwLock,
             atomic::{AtomicU64, Ordering},
@@ -103,6 +111,8 @@ pub struct MlDsaShredGuard {
     /// Root slot + 1 of the last [`Self::set_root`] (0: never).
     last_root: AtomicU64,
     evidence: Mutex<BTreeMap<Slot, SlotEvidence>>,
+    /// Slots kept alive at least once (see [`Self::is_suspect`]).
+    suspect: Mutex<BTreeSet<Slot>>,
     num_kept_alive: AtomicU64,
 }
 
@@ -127,6 +137,21 @@ impl MlDsaShredGuard {
         *self.context.write().unwrap() = context;
         let mut evidence = self.evidence.lock().unwrap();
         *evidence = evidence.split_off(&root);
+        drop(evidence);
+        let mut suspect = self.suspect.lock().unwrap();
+        *suspect = suspect.split_off(&root.saturating_add(1));
+        let num_suspect = suspect.len();
+        drop(suspect);
+        datapoint_info!(
+            "x1_mldsa_shred_guard",
+            ("root", root, i64),
+            (
+                "num_kept_alive",
+                self.num_kept_alive.swap(0, Ordering::Relaxed),
+                i64
+            ),
+            ("num_suspect", num_suspect, i64),
+        );
     }
 
     /// Whether insertion must **not** mark `slot` dead for an invalid or
@@ -148,8 +173,22 @@ impl MlDsaShredGuard {
             == DuplicateDecision::KeepAsSuspect;
         if keep {
             self.num_kept_alive.fetch_add(1, Ordering::Relaxed);
+            let mut suspect = self.suspect.lock().unwrap();
+            suspect.insert(slot);
+            while suspect.len() > MAX_TRACKED_SLOTS {
+                suspect.pop_first();
+            }
         }
         keep
+    }
+
+    /// Whether insertion kept `slot` alive at least once (an invalid or
+    /// conflicting shred of it was not allowed to mark it dead) since the
+    /// root passed below it. Block-id repair starts repair of the certified
+    /// block for a suspect slot as it does for a dead one: the version held
+    /// may never complete.
+    pub fn is_suspect(&self, slot: Slot) -> bool {
+        self.suspect.lock().unwrap().contains(&slot)
     }
 
     /// Record a slot signature replay **verified** against the leader's
@@ -211,7 +250,8 @@ impl MlDsaShredGuard {
             .and_then(|entry| entry.proof.clone())
     }
 
-    /// Number of insert-time dead markings skipped so far (metrics).
+    /// Number of insert-time dead markings skipped since the last root
+    /// update (reported then as a datapoint).
     pub fn num_kept_alive(&self) -> u64 {
         self.num_kept_alive.load(Ordering::Relaxed)
     }
@@ -302,6 +342,8 @@ mod tests {
         // The root itself and older slots: never.
         assert!(!guard.keeps_alive(0));
         assert_eq!(guard.num_kept_alive(), u64::from(keep));
+        assert_eq!(guard.is_suspect(5), keep);
+        assert!(!guard.is_suspect(0));
     }
 
     #[test]
@@ -347,8 +389,11 @@ mod tests {
             f.cache.slot_leader_at(6, Some(&f.bank)).unwrap(),
             6,
         ));
+        assert!(guard.is_suspect(5) && guard.is_suspect(6));
         guard.set_root(&child, &f.cache);
         assert!(!guard.has_proof(5));
+        // Suspect slots at or below the root are dropped.
+        assert!(!guard.is_suspect(5) && !guard.is_suspect(6));
     }
 
     /// Insertion: a conflicting shred for an anchored leader's slot stores

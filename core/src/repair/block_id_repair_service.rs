@@ -752,7 +752,13 @@ impl BlockIdRepairService {
                 // Note: we require the invariant that Turbine + Eager repair will either:
                 // - Eventually fill in all shreds for a slot (slot_meta.is_full()) resulting in the DMR calculation
                 // - Mark the slot as dead
-                if blockstore.is_dead(block.slot) {
+                // X1 gap 6: or keep it alive as suspect (an anchored leader's
+                // slot that held an invalid or conflicting shred under
+                // `enable_mldsa_shred_equivocation_proofs`; it may never
+                // fill), which is repaired like a dead slot.
+                if blockstore.is_dead(block.slot)
+                    || blockstore.mldsa_shred_guard().is_suspect(block.slot)
+                {
                     info!(
                         "{my_pubkey}: FetchBlock: slot {} is dead, starting repair for \
                          block_id={:?}",
@@ -1956,6 +1962,80 @@ mod tests {
             slot,
             block_id: new_block_id
         }));
+    }
+
+    /// X1 review 2 M1: under `enable_mldsa_shred_equivocation_proofs`, a
+    /// forged shred stored first for an anchored leader's slot makes the
+    /// honest shreds of its FEC set invalid; the slot is neither full nor
+    /// dead. `FetchBlock` for the certified block must still start repair
+    /// (the slot is suspect), not wait for turbine forever. A partial slot
+    /// that saw no conflict keeps waiting, as upstream.
+    #[test]
+    fn test_x1_suspect_slot_starts_block_id_repair() {
+        use {
+            solana_ledger::{
+                blockstore::make_many_slot_entries, leader_schedule_cache::LeaderScheduleCache,
+            },
+            solana_runtime::genesis_utils::{
+                activate_feature, anchor_genesis_vote_account, create_genesis_config_with_leader,
+            },
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
+        };
+        let leader = Pubkey::new_unique();
+        let info = create_genesis_config_with_leader(1_000_000_000_000, &leader, 1_000_000_000);
+        let mut genesis_config = info.genesis_config;
+        let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[7; 32]).unwrap();
+        anchor_genesis_vote_account(
+            &mut genesis_config,
+            &info.voting_keypair.pubkey(),
+            44,
+            key.public_key(),
+        )
+        .unwrap();
+        activate_feature(
+            &mut genesis_config,
+            agave_feature_set::enable_mldsa_shred_equivocation_proofs::id(),
+        );
+        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        let cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        blockstore.mldsa_shred_guard().set_root(&bank, &cache);
+        let (requested_blocks, my_pubkey) = (HashSet::new(), Pubkey::new_unique());
+        let decide = |slot| {
+            BlockIdRepairService::decide_pending_repair_event(
+                &my_pubkey,
+                RepairEvent::FetchBlock {
+                    block: Block {
+                        slot,
+                        // The certified block (not the one turbine holds).
+                        block_id: BlockId::new_unique(),
+                    },
+                },
+                0,
+                &blockstore,
+                &requested_blocks,
+            )
+            .unwrap()
+        };
+        // Slot 5: a forged shred first, then the honest slot.
+        let (honest, _) = make_many_slot_entries(5, 1, 10);
+        let forged = make_many_slot_entries(5, 1, 10).0.swap_remove(0);
+        blockstore.insert_shreds(vec![forged], false).unwrap();
+        blockstore.insert_shreds(honest, false).unwrap();
+        assert!(!blockstore.is_dead(5));
+        assert!(!blockstore.meta(5).unwrap().unwrap().is_full());
+        assert!(blockstore.mldsa_shred_guard().is_suspect(5));
+        assert!(matches!(
+            decide(5),
+            PendingRepairDecision::Act(RepairAction::StartRepair { .. })
+        ));
+        // Slot 7: partial, no conflict: turbine is still in progress.
+        let (mut partial, _) = make_many_slot_entries(7, 1, 10);
+        partial.truncate(1);
+        blockstore.insert_shreds(partial, false).unwrap();
+        assert!(!blockstore.mldsa_shred_guard().is_suspect(7));
+        assert!(matches!(decide(7), PendingRepairDecision::KeepPending));
     }
 
     #[test]

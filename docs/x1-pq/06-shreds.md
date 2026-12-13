@@ -102,6 +102,16 @@ them. This needs a wire-format change (a new shred variant or a payload type in 
   signature covers the root of the whole block, known only at its end. So there is no per-shred ML-DSA check at ingest,
   and nothing to stop retransmitting in this step. Dropping unverified shreds before retransmit is step 2
   (checkpointed per-FEC-set signatures). It needs a shred wire-format change and its own gate.
+* **Suspect slots and block-id repair** (review 2 M1).
+  * Upstream relies on an invariant: turbine plus eager repair either fills a slot or marks it dead, and `FetchBlock`
+    starts block-id repair only for a dead slot or a full slot with another block id.
+  * Under the gate a forged shred stored first makes the honest shreds of its FEC set invalid. The slot then never
+    fills, and replay never reaches the ML-DSA slot signature check.
+  * So every slot that `keeps_alive` spares is recorded as **suspect** (`MlDsaShredGuard::is_suspect`; bounded, pruned
+    at the root). `BlockIdRepairService` starts repair of the certified block for a suspect slot as for a dead one.
+    Replay then switches to the repaired version (`switch_block_from_alternate`), which purges the forged shreds.
+  * Replay still does not treat a suspect slot as dead.
+  * A `x1_mldsa_shred_guard` datapoint per root reports the dead marks skipped and the suspect slots held.
 
 **Not done.**
 * Proofs are not transported. Gossip would need about 9.4 KB at ML-DSA-87, more than a CRDS value, so chunking is
@@ -110,8 +120,8 @@ them. This needs a wire-format change (a new shred variant or a payload type in 
 * No slashing submission.
 
 **Liveness trade-off.** A leader that really equivocates with Ed25519-signed shreds no longer gets its slot marked dead
-at insertion. Votor's timeouts skip the slot instead, or the certified version is repaired by block id. That is slower
-than upstream's immediate dead mark, but a forger can no longer kill any slot with one shred.
+at insertion. Votor's timeouts skip the slot instead, or the certified version is repaired by block id (the slot is
+suspect). That is slower than upstream's immediate dead mark, but a forger can no longer kill any slot with one shred.
 
 **Tests.**
 * `solana-ledger`, `mldsa_shred_guard::tests`:
@@ -122,3 +132,7 @@ than upstream's immediate dead mark, but a forger can no longer kill any slot wi
 * `blockstore_processor::tests::test_x1_replay_records_slot_signatures_for_equivocation_proofs`: replay records the
   verified signature (gate on, anchored), and nothing without the gate or for an unanchored leader.
 * `solana-core` `window_service` tests pass unchanged.
+* `solana-core` `block_id_repair_service::tests::test_x1_suspect_slot_starts_block_id_repair` (review 2 M1):
+  * gate on, anchored leader, forged shred inserted first and the honest slot after it: the slot is neither dead nor
+    full but suspect, and `FetchBlock` for the certified block yields `StartRepair`;
+  * a partial slot without a conflict stays `KeepPending`.
