@@ -16103,8 +16103,8 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
         bank.store_account(id, &feature::create_account(&Feature::default(), 42));
     }
     bank.compute_and_apply_new_feature_activations();
-    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
-    let bank = new_from_parent_with_fork_next_slot(bank, _bank_forks.as_ref());
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
     assert_eq!(
         bank.feature_set
             .is_active(&feature_set::require_mldsa_identity_anchor::id()),

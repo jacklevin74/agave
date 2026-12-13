@@ -3384,7 +3384,7 @@ pub mod test {
         wait_for(|| staked() == 2).await;
         let batch = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(batch.len(), 1);
-        assert_eq!(batch.get(0).unwrap().meta().size, 200);
+        assert_eq!(batch.first().unwrap().meta().size, 200);
         assert_eq!(handle.num_verified.load(Ordering::Relaxed), 1);
         conn.close(0u32.into(), b"done");
 
