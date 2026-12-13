@@ -182,8 +182,7 @@ fn require_mldsa_withdrawer(
         return Ok(());
     }
     if withdrawer.is_on_curve()
-        || invoke_context.get_stack_height()
-            != solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT
+        || invoke_context.get_stack_height() != solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT
     {
         return Err(InstructionError::IncorrectAuthority);
     }
@@ -349,7 +348,11 @@ pub(crate) fn authorize_authority_change(
         return Ok(());
     };
     let keys = (0..instruction_context.get_number_of_instruction_accounts())
-        .map(|index| instruction_context.get_key_of_instruction_account(index).copied())
+        .map(|index| {
+            instruction_context
+                .get_key_of_instruction_account(index)
+                .copied()
+        })
         .collect::<Result<Vec<Pubkey>, InstructionError>>()?;
     let subject = authority_subject(instruction_context.get_instruction_data(), keys.iter());
     let vote_pubkey = *vote_account.get_key();

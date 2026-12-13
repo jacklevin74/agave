@@ -680,7 +680,8 @@ mod tests {
         let GenerateVoteTxResult::Vote(message) = generate(&mut voting_context) else {
             panic!("expected a vote");
         };
-        let payload = get_vote_payload_to_sign(vote, voting_context.cluster_info.my_shred_version());
+        let payload =
+            get_vote_payload_to_sign(vote, voting_context.cluster_info.my_shred_version());
         assert!(on_chain_bls.verify(&message.signature, &payload).is_ok());
         // The configured key never collides with a voter pubkey entry.
         assert_ne!(

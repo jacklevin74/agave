@@ -939,13 +939,19 @@ mod tests {
         let ix = Instruction::new_with_bytes(
             VOTE_PROGRAM_ID,
             &[1, 2, 3],
-            vec![AccountMeta::new(a, false), AccountMeta::new_readonly(b, true)],
+            vec![
+                AccountMeta::new(a, false),
+                AccountMeta::new_readonly(b, true),
+            ],
         );
         let message = authority_message(&[7; 32], &a, &record, &ix);
         assert_eq!(message[1], OP_AUTHORITY);
         assert_eq!(&message[99..131], &base);
         // The position is the record's; a bump changes the message.
-        assert_ne!(message, authority_message(&[7; 32], &a, &record.bump(), &ix));
+        assert_ne!(
+            message,
+            authority_message(&[7; 32], &a, &record.bump(), &ix)
+        );
         assert_eq!(record.bump().sequence, 4);
         assert_eq!(record.bump().anchored_slot, 9);
     }

@@ -1769,7 +1769,6 @@ pub mod enable_mldsa_slot_signatures {
     solana_pubkey::declare_id!("36uSbzAU1zyGFgWkkUSeoKo1QcDsfLJfyDmgSZmCBm5u");
 }
 
-
 pub mod enable_mldsa_finality_checkpoints {
     //! X1 (prototype, gap 1 of `docs/x1-pq`): post-quantum finality
     //! checkpoints. Every `CHECKPOINT_INTERVAL` slots each staked validator
