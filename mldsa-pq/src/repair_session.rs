@@ -628,25 +628,56 @@ const MAX_GRANT_SOURCES: usize = 1_024;
 /// as unstaked until a later grant gets through.
 pub const MAX_GRANT_VERIFICATIONS_PER_SECOND: u32 = 128;
 
-/// The per-second grant verification budget.
-#[derive(Debug, Default)]
+/// Review 3 S3: ML-DSA pings a server signs, plus the pongs it verifies,
+/// per second. A budget of their own: grants from unverified sources
+/// trigger pings, and a flood of them must not use up the verifications of
+/// grants from addresses that already answered a ping.
+pub const MAX_PINGS_PER_SECOND: u32 = 64;
+
+/// A per-second signing or verification budget.
+#[derive(Debug)]
 struct GrantBudget {
+    limit: u32,
     second: u64,
     used: u32,
 }
 
+impl Default for GrantBudget {
+    fn default() -> Self {
+        Self::with_limit(MAX_GRANT_VERIFICATIONS_PER_SECOND)
+    }
+}
+
 impl GrantBudget {
+    fn with_limit(limit: u32) -> Self {
+        Self {
+            limit,
+            second: 0,
+            used: 0,
+        }
+    }
+
     fn take(&mut self, now_ms: u64) -> bool {
         let second = now_ms / 1_000;
         if second != self.second {
             self.second = second;
             self.used = 0;
         }
-        if self.used >= MAX_GRANT_VERIFICATIONS_PER_SECOND {
+        if self.used >= self.limit {
             return false;
         }
         self.used = self.used.saturating_add(1);
         true
+    }
+}
+
+/// The budget of pings and pongs ([`MAX_PINGS_PER_SECOND`]).
+#[derive(Debug)]
+struct PingBudget(GrantBudget);
+
+impl Default for PingBudget {
+    fn default() -> Self {
+        Self(GrantBudget::with_limit(MAX_PINGS_PER_SECOND))
     }
 }
 
@@ -683,7 +714,10 @@ pub struct ServerSessions {
     reassemblers: HashMap<IpAddr, Reassembler>,
     /// Sources in the order their reassembler was created (oldest first).
     sources: VecDeque<IpAddr>,
+    /// Verifications of grants (from ponged addresses with gating).
     budget: GrantBudget,
+    /// Review 3 S3: pings signed and pongs verified, apart from `budget`.
+    ping_budget: PingBudget,
     /// Phase 3: `(requester, address)` with a pong, and its expiry.
     ponged: HashMap<(Pubkey, IpAddr), u64>,
     ponged_order: VecDeque<((Pubkey, IpAddr), u64)>,
@@ -754,7 +788,7 @@ impl ServerSessions {
 
     /// Phase 3: ping `requester` at `source` (signed by this server's
     /// anchored key), at most once per [`PING_INTERVAL_MS`] and within the
-    /// verification budget (a signature costs about as much).
+    /// ping budget ([`MAX_PINGS_PER_SECOND`], not the grant budget).
     fn ping(
         &mut self,
         config: &PeerAttestationConfig,
@@ -775,7 +809,9 @@ impl ServerSessions {
             return false;
         }
         // Room for a whole ping (4 packets at ML-DSA-87) first.
-        if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS || !self.budget.take(now_ms) {
+        if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS
+            || !self.ping_budget.0.take(now_ms)
+        {
             return false;
         }
         let token = token();
@@ -826,13 +862,15 @@ impl ServerSessions {
             .committee
             .get(&pong.requester)
             .ok_or(SessionError::UnknownRequester)?;
-        if !self.budget.take(now_ms) {
+        if !self.ping_budget.0.take(now_ms) {
             return Err(SessionError::OverBudget);
         }
+        // One verification per ping, whatever its outcome: a bad pong
+        // cannot be replayed against the budget.
+        self.pings.remove(&pair);
         if !pong.verify(&config.genesis_hash, member.level, &member.public_key) {
             return Err(SessionError::InvalidPong);
         }
-        self.pings.remove(&pair);
         self.record_pong(pong.requester, source, now_ms);
         Ok(pong.requester)
     }
@@ -1530,12 +1568,13 @@ mod tests {
 
     /// Review 2 S3, with ping gating: a flood of forged grants naming an
     /// anchored requester from spoofed sources costs no grant verification,
-    /// and the pings it triggers are bounded by the per-second budget.
+    /// and the pings it triggers are bounded by the per-second ping budget,
+    /// which leaves the grant budget to ponged requesters (review 3 S3).
     #[test]
     fn grant_flood_with_ping_gating_is_bounded() {
         let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
         let (server, server_key) = keys.pop().unwrap();
-        let (requester, _) = keys.pop().unwrap();
+        let (requester, requester_key) = keys.pop().unwrap();
         let forger = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[99; 32]).unwrap();
         let serving = MlDsaRepairSessions::default();
         serving.set(Some(PeerAttestationConfig {
@@ -1559,8 +1598,30 @@ mod tests {
         assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 0);
         assert_eq!(serving.num_grants_refused.load(Ordering::Relaxed), 0);
         let pings = serving.num_pings_sent.load(Ordering::Relaxed);
-        assert!(pings > 0 && pings <= u64::from(MAX_GRANT_VERIFICATIONS_PER_SECOND));
+        assert!(pings > 0 && pings <= u64::from(MAX_PINGS_PER_SECOND));
         assert!(serving.take_outbox().len() <= MAX_OUTBOX_PACKETS);
+        // Review 3 S3: the same second, the flood continues and an honest
+        // requester whose address answered a ping still gets its grant
+        // verified and accepted: pings have a budget of their own.
+        let honest_source = SocketAddr::new(IpAddr::from([10, 0, 0, 1]), 8_000);
+        serving.record_pong(&requester, honest_source.ip(), 5_000);
+        for i in 1_000..1_200u32 {
+            let chain = SessionChain::new([(i % 251) as u8; 32], 10);
+            let grant =
+                SessionGrant::sign(&forger, &GENESIS, requester, server, &chain, 10_000).encode();
+            let source = SocketAddr::new(IpAddr::from((i + 1).to_be_bytes()), 1);
+            for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(source, &f, 5_100, &mut token);
+            }
+        }
+        let chain = SessionChain::new([7; 32], 10);
+        let grant = SessionGrant::sign(&requester_key, &GENESIS, requester, server, &chain, 10_000)
+            .encode();
+        for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(honest_source, &f, 5_200, &mut token);
+        }
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_over_budget.load(Ordering::Relaxed), 0);
     }
 
     /// Wiring: a requester's wrapped requests and grant, as the server sees

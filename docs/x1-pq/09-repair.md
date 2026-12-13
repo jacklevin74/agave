@@ -169,14 +169,17 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
 **Flow.**
 1. A grant arrives from an address without a pong: refused unverified. If the server's key is anchored, it signs a
    `RepairPing` to the grant's requester and queues it for the grant's source address (the requester's grant socket):
-   at most one per requester and address every 2 s, within the grant verification budget (128 per second, shared with
-   grant and pong verifications), at most 256 queued packets. `run_listen` sends the queue from the repair socket.
+   at most one per requester and address every 2 s, within the ping budget (`MAX_PINGS_PER_SECOND`, 64 per second,
+   shared with pong verifications only), at most 256 queued packets. Review 3 S3: pings first shared the 128 grant
+   verifications per second, so a flood of unponged grants also starved honest, ponged requesters' grants; the
+   grant budget is now spent only on grants from addresses with a pong. `run_listen` sends the queue from the repair socket.
 2. The requester polls its grant socket (non-blocking) on its request path (`x1_answer_pings`, 16 packets per poll). A
    ping is answered only if it names this requester, is at most 30 s old, comes from a server the requester has a
    session with, verifies against that server's anchored key, and fits the requester's budget (32 verifications per
    second). The answer is the `RepairPong` and the session's grant, sent back to the ping's source.
 3. The server checks the pong (an outstanding ping to that requester and IP, the same token, at most 10 s old, the
-   budget, the requester's anchored key), records the pong for that IP, and then verifies the grant.
+   ping budget, the requester's anchored key; the ping is spent by the check, so a bad pong is not replayed against
+   the budget), records the pong for that IP, and then verifies the grant.
 
 **Liveness.** A server without an anchored key sends no ML-DSA ping; the requester's Ed25519 pong (the server pings a
 new requester at its first request, as upstream) lets its grants in, including the resend at request 32. Until a
@@ -203,7 +206,8 @@ ping cache.
   grant accepted, tokens authenticate; stray, foreign and forged pings unanswered; a pong by another key refused; a
   late pong unmatched; an Ed25519 pong lets grants in from its address only; pongs expire.
 * `repair_session::tests::grant_flood_with_ping_gating_is_bounded`: 1,000 forged grants from spoofed sources: no grant
-  verified, pings within the per-second budget, the queue bounded.
+  verified, pings within the per-second ping budget, the queue bounded; during the same flood an honest requester
+  with a pong from its address gets its grant verified and accepted (review 3 S3).
 * `solana-core` `serve_repair::tests::test_x1_mldsa_repair_ping_gating`, real UDP sockets: the grant is refused and
   the ML-DSA ping goes to the requester's grant socket; the requester's next request answers it; the server accepts
   pong and grant; the next token keeps the stake; an Ed25519 pong verified by `decode_requests_with_tokens` lets a
