@@ -33,6 +33,21 @@
 //!    forged on one side (or 20 % of the stake equivocated): the PQ-finalized
 //!    slot stops for good and the node alerts. Rooting itself keeps
 //!    following BLS (liveness); PQ finality is the later, stronger level.
+//! 6. **Enforcement.** While the gate is active and Votor roots, the
+//!    `finalized` commitment (RPC, subscriptions) and the SnapshotHashes a
+//!    node advertises are capped at the bank of the latest PQ-final
+//!    checkpoint, and stop for good when PQ finality halts (see
+//!    [`solana_runtime::x1_pq_finality`]). The service keeps the bank of
+//!    each recent rooted checkpoint, since `BankForks` prunes below the
+//!    root.
+//! 7. **Catch-up.** A node that restarted, or missed the votes of an
+//!    interval (votes are re-sent only [`RESENDS`] times, and certificates
+//!    of more than a handful of signers are not transported), asks its Votor
+//!    peers for the newest rooted checkpoint it has no certificate for with a
+//!    one-datagram request ([`PqObject::Request`]); each peer answers with its
+//!    own signed vote for that interval, unicast. Both sides are rate-limited
+//!    ([`CATCH_UP_RETRY`], [`MAX_CATCH_UP_REQUESTS`],
+//!    [`ANSWER_INTERVAL_PER_SOURCE`], [`MAX_ANSWERS_PER_SECOND`]).
 //!
 //! See `docs/x1-pq/01-votor-certificates.md`.
 
@@ -50,7 +65,7 @@ use {
         collections::{BTreeMap, HashMap},
         sync::{
             Arc, RwLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
@@ -88,8 +103,25 @@ const COMMITTEE_REFRESH: Duration = Duration::from_secs(30);
 /// Capacity of the datagram channel from the BLS sigverifier.
 pub const PQ_DATAGRAM_CHANNEL_SIZE: usize = 4_096;
 
+/// Own votes kept to answer catch-up requests, in intervals (about 16
+/// hours at the default interval).
+const RETAINED_VOTES: u64 = 64;
+/// A node asks for the votes of its newest uncertified rooted checkpoint
+/// this long after rooting it (the live votes usually certify it before),
+/// and again after the same delay while it stays uncertified.
+pub const CATCH_UP_RETRY: Duration = Duration::from_secs(10);
+/// Requests per checkpoint.
+pub const MAX_CATCH_UP_REQUESTS: u8 = 30;
+/// A peer's requests are answered at most this often.
+pub const ANSWER_INTERVAL_PER_SOURCE: Duration = Duration::from_secs(2);
+/// Answers (own votes) sent per second, all peers together.
+pub const MAX_ANSWERS_PER_SECOND: u32 = 64;
+
 const KIND_VOTE: u8 = 1;
 const KIND_CERTIFICATE: u8 = 2;
+const KIND_REQUEST: u8 = 3;
+
+pub use solana_runtime::x1_pq_finality::PqFinalityStatus;
 
 /// Whether `enable_mldsa_finality_checkpoints` is active on `bank` (read on
 /// the root bank by every caller).
@@ -99,11 +131,29 @@ pub fn is_active(bank: &Bank) -> bool {
 }
 
 /// A root advance, and the checkpoints it finalized (ascending).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PqRooted {
     pub root: Slot,
     pub checkpoints: Vec<Checkpoint>,
+    /// The bank of each checkpoint, in the same order (empty where the
+    /// sender has none, as in tests): `finalized` moves to it once the
+    /// checkpoint is PQ-final.
+    pub banks: Vec<Arc<Bank>>,
 }
+
+impl PartialEq for PqRooted {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.checkpoints == other.checkpoints
+            && self
+                .banks
+                .iter()
+                .map(|b| b.slot())
+                .eq(other.banks.iter().map(|b| b.slot()))
+    }
+}
+
+impl Eq for PqRooted {}
 
 /// The checkpoints that rooting `new_root` on top of `old_root` finalizes:
 /// for every interval `k` with `old_root < k * interval <= new_root`, the
@@ -111,6 +161,18 @@ pub struct PqRooted {
 /// before the root is set, while the banks between the two roots are still
 /// linked to `new_root`.
 pub fn rooted_checkpoints(old_root: Slot, new_root: &Arc<Bank>, interval: u64) -> Vec<Checkpoint> {
+    rooted_checkpoint_banks(old_root, new_root, interval)
+        .into_iter()
+        .map(|(checkpoint, _)| checkpoint)
+        .collect()
+}
+
+/// [`rooted_checkpoints`] with the bank of each checkpoint.
+pub fn rooted_checkpoint_banks(
+    old_root: Slot,
+    new_root: &Arc<Bank>,
+    interval: u64,
+) -> Vec<(Checkpoint, Arc<Bank>)> {
     let (Some(first), Some(last)) = (
         old_root.checked_div(interval).map(|k| k.saturating_add(1)),
         new_root.slot().checked_div(interval),
@@ -134,12 +196,15 @@ pub fn rooted_checkpoints(old_root: Slot, new_root: &Arc<Bank>, interval: u64) -
         .filter_map(|k| {
             let start = k.checked_mul(interval)?;
             let bank = chain.iter().find(|b| b.slot() >= start)?;
-            Some(Checkpoint {
-                interval_index: k,
-                slot: bank.slot(),
-                block_id: *bank.block_id()?.as_bytes(),
-                bank_hash: bank.hash().to_bytes(),
-            })
+            Some((
+                Checkpoint {
+                    interval_index: k,
+                    slot: bank.slot(),
+                    block_id: *bank.block_id()?.as_bytes(),
+                    bank_hash: bank.hash().to_bytes(),
+                },
+                bank.clone(),
+            ))
         })
         .collect()
 }
@@ -149,6 +214,12 @@ pub fn rooted_checkpoints(old_root: Slot, new_root: &Arc<Bank>, interval: u64) -
 pub enum PqObject {
     Vote(CheckpointVote),
     Certificate(CheckpointCertificate),
+    /// Catch-up: "send me your vote for this interval". Unsigned: its only
+    /// effect is a rate-limited answer to the authenticated QUIC peer that
+    /// sent it.
+    Request {
+        interval_index: u64,
+    },
 }
 
 impl PqObject {
@@ -156,6 +227,9 @@ impl PqObject {
         let (kind, body) = match self {
             Self::Vote(vote) => (KIND_VOTE, vote.encode()),
             Self::Certificate(certificate) => (KIND_CERTIFICATE, certificate.encode()),
+            Self::Request { interval_index } => {
+                (KIND_REQUEST, interval_index.to_le_bytes().to_vec())
+            }
         };
         let mut out = Vec::with_capacity(body.len().saturating_add(1));
         out.push(kind);
@@ -169,6 +243,11 @@ impl PqObject {
             Some((&KIND_CERTIFICATE, rest)) => {
                 CheckpointCertificate::decode(rest).map(Self::Certificate)
             }
+            Some((&KIND_REQUEST, rest)) => <[u8; 8]>::try_from(rest)
+                .map(|k| Self::Request {
+                    interval_index: u64::from_le_bytes(k),
+                })
+                .map_err(|_| FinalityError::Malformed("request length")),
             _ => Err(FinalityError::Malformed("object kind")),
         }
     }
@@ -205,32 +284,21 @@ impl PqIngress {
     }
 }
 
-/// The PQ-finalized slot and the alarms, shared with the rest of the node.
-#[derive(Debug, Default)]
-pub struct PqFinalityStatus {
-    /// 0 until the first checkpoint is PQ-final.
-    pq_finalized_slot: AtomicU64,
-    halted: AtomicBool,
-    evidence: AtomicU64,
+/// Where an object goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PqSend {
+    /// To every Votor peer.
+    All(PqObject),
+    /// To one peer (a catch-up answer).
+    To(Pubkey, PqObject),
 }
 
-impl PqFinalityStatus {
-    /// The highest slot that is final against a quantum attacker: a
-    /// certified checkpoint of this node's rooted chain.
-    pub fn pq_finalized_slot(&self) -> Option<Slot> {
-        Some(self.pq_finalized_slot.load(Ordering::Acquire)).filter(|s| *s != 0)
-    }
-
-    /// Whether a certified checkpoint conflicted with the rooted chain (or
-    /// with another certificate): PQ finality has stopped.
-    pub fn is_halted(&self) -> bool {
-        self.halted.load(Ordering::Acquire)
-    }
-
-    /// Checkpoint equivocations seen (slashable evidence).
-    pub fn evidence_count(&self) -> u64 {
-        self.evidence.load(Ordering::Relaxed)
-    }
+/// The newest rooted checkpoint without a certificate, and the catch-up
+/// requests made for it.
+struct CatchUp {
+    interval_index: u64,
+    next_request: Instant,
+    requests: u8,
 }
 
 /// The checkpoint logic, without threads or I/O.
@@ -241,26 +309,46 @@ pub struct PqCheckpointState {
     tracker: PqFinalityTracker,
     /// This node's rooted checkpoint of each interval.
     own: BTreeMap<u64, Checkpoint>,
+    /// The bank of each own checkpoint (when the root advance carried it).
+    own_banks: BTreeMap<u64, Arc<Bank>>,
     /// Certified checkpoints, by interval.
     certified: BTreeMap<u64, Checkpoint>,
     /// Own votes still to be re-sent.
     my_votes: BTreeMap<u64, (PqObject, u8)>,
+    /// Own votes kept to answer catch-up requests.
+    served: BTreeMap<u64, PqObject>,
+    catch_up: Option<CatchUp>,
+    answered: HashMap<Pubkey, Instant>,
+    answer_budget: (Instant, u32),
     failures: HashMap<Pubkey, u32>,
     status: Arc<PqFinalityStatus>,
 }
 
 impl PqCheckpointState {
     pub fn new(interval: u64, genesis_hash: [u8; 32]) -> Self {
+        Self::with_status(interval, genesis_hash, Arc::default())
+    }
+
+    pub fn with_status(
+        interval: u64,
+        genesis_hash: [u8; 32],
+        status: Arc<PqFinalityStatus>,
+    ) -> Self {
         Self {
             interval,
             genesis_hash,
             aggregator: CheckpointAggregator::new(interval, AGGREGATOR_WINDOW),
             tracker: PqFinalityTracker::default(),
             own: BTreeMap::new(),
+            own_banks: BTreeMap::new(),
             certified: BTreeMap::new(),
             my_votes: BTreeMap::new(),
+            served: BTreeMap::new(),
+            catch_up: None,
+            answered: HashMap::new(),
+            answer_budget: (Instant::now(), 0),
             failures: HashMap::new(),
-            status: Arc::default(),
+            status,
         }
     }
 
@@ -286,14 +374,29 @@ impl PqCheckpointState {
             .max(1);
         self.aggregator.purge_below(lowest);
         self.own.retain(|k, _| *k >= lowest);
+        self.own_banks.retain(|k, _| *k >= lowest);
         self.my_votes.retain(|k, _| *k >= lowest);
+        self.certified.retain(|k, _| *k >= lowest);
+        self.served
+            .retain(|k, _| k.saturating_add(RETAINED_VOTES) >= lowest);
         let mut out = Vec::new();
-        for checkpoint in &rooted.checkpoints {
+        for (i, checkpoint) in rooted.checkpoints.iter().enumerate() {
             self.failures.clear();
             let k = checkpoint.interval_index;
             self.own.insert(k, *checkpoint);
+            if let Some(bank) = rooted.banks.get(i) {
+                self.own_banks.insert(k, bank.clone());
+            }
             if let Some(certified) = self.certified.get(&k).copied() {
                 self.check_against_own(certified);
+            } else if self.catch_up.as_ref().is_none_or(|c| c.interval_index < k) {
+                self.catch_up = Some(CatchUp {
+                    interval_index: k,
+                    next_request: Instant::now()
+                        .checked_add(CATCH_UP_RETRY)
+                        .unwrap_or_else(Instant::now),
+                    requests: 0,
+                });
             }
             let Some(committee) = committee_for(checkpoint.slot) else {
                 continue;
@@ -309,6 +412,7 @@ impl PqCheckpointState {
             let vote = CheckpointVote::sign(key, &self.genesis_hash, *checkpoint, *identity);
             self.my_votes
                 .insert(k, (PqObject::Vote(vote.clone()), RESENDS));
+            self.served.insert(k, PqObject::Vote(vote.clone()));
             out.push(PqObject::Vote(vote.clone()));
             if let Ok(Some(certificate)) = self.add_vote(vote, &committee) {
                 out.push(certificate);
@@ -318,13 +422,13 @@ impl PqCheckpointState {
     }
 
     /// A whole object from `source`. Returns what to send on (a certificate
-    /// this vote completed).
+    /// this vote completed, or the answer to a catch-up request).
     pub fn on_object(
         &mut self,
         source: Pubkey,
         bytes: &[u8],
         mut committee_for: impl FnMut(Slot) -> Option<Arc<Committee>>,
-    ) -> Result<Option<PqObject>, FinalityError> {
+    ) -> Result<Option<PqSend>, FinalityError> {
         if self
             .failures
             .get(&source)
@@ -336,11 +440,14 @@ impl PqCheckpointState {
             PqObject::Vote(vote) => {
                 let committee = committee_for(vote.checkpoint.slot)
                     .ok_or(FinalityError::UnknownSigner(vote.voter))?;
-                self.add_vote(vote, &committee)
+                Ok(self.add_vote(vote, &committee)?.map(PqSend::All))
             }
             PqObject::Certificate(certificate) => {
                 self.verify_certificate(&certificate, &mut committee_for)?;
                 Ok(None)
+            }
+            PqObject::Request { interval_index } => {
+                Ok(self.answer(source, interval_index, Instant::now()))
             }
         });
         match &result {
@@ -351,6 +458,57 @@ impl PqCheckpointState {
             }
         }
         result
+    }
+
+    /// Catch-up, answering side: this node's own vote for `interval_index`,
+    /// for `source` only, within the per-peer and global rate limits.
+    fn answer(&mut self, source: Pubkey, interval_index: u64, now: Instant) -> Option<PqSend> {
+        let vote = self.served.get(&interval_index)?;
+        if self
+            .answered
+            .get(&source)
+            .is_some_and(|at| now.saturating_duration_since(*at) < ANSWER_INTERVAL_PER_SOURCE)
+        {
+            return None;
+        }
+        let (window, count) = &mut self.answer_budget;
+        if now.saturating_duration_since(*window) >= Duration::from_secs(1) {
+            *window = now;
+            *count = 0;
+        }
+        if *count >= MAX_ANSWERS_PER_SECOND {
+            return None;
+        }
+        *count = count.saturating_add(1);
+        if self.answered.len() >= MAX_SOURCES {
+            self.answered
+                .retain(|_, at| now.saturating_duration_since(*at) < ANSWER_INTERVAL_PER_SOURCE);
+        }
+        if self.answered.len() >= MAX_SOURCES {
+            return None;
+        }
+        self.answered.insert(source, now);
+        Some(PqSend::To(source, vote.clone()))
+    }
+
+    /// Catch-up, asking side: a request for the votes of the newest rooted
+    /// checkpoint that has no certificate yet, when one is due at `now`.
+    pub fn catch_up(&mut self, now: Instant) -> Option<PqObject> {
+        let catch_up = self.catch_up.as_mut()?;
+        let k = catch_up.interval_index;
+        if self.certified.contains_key(&k)
+            || self.status.is_halted()
+            || catch_up.requests >= MAX_CATCH_UP_REQUESTS
+        {
+            self.catch_up = None;
+            return None;
+        }
+        if now < catch_up.next_request {
+            return None;
+        }
+        catch_up.requests = catch_up.requests.saturating_add(1);
+        catch_up.next_request = now.checked_add(CATCH_UP_RETRY).unwrap_or(now);
+        Some(PqObject::Request { interval_index: k })
     }
 
     /// Own votes to send again (each at most [`RESENDS`] times).
@@ -403,7 +561,7 @@ impl PqCheckpointState {
                 Ok(object.datagrams().is_some().then_some(object))
             }
             AggregatorEvent::Equivocation(evidence) => {
-                self.status.evidence.fetch_add(1, Ordering::Relaxed);
+                self.status.add_evidence();
                 error!(
                     "X1 PQ finality: {} signed two checkpoints for interval {}: {:?} and {:?}",
                     evidence.first.voter,
@@ -444,22 +602,20 @@ impl PqCheckpointState {
         match self.own.get(&certified.interval_index) {
             None => {}
             Some(own) if *own == certified => {
-                if !self.status.is_halted() {
-                    let previous = self
-                        .status
-                        .pq_finalized_slot
-                        .fetch_max(certified.slot, Ordering::AcqRel);
-                    if certified.slot > previous {
-                        info!(
-                            "X1 PQ finality: slot {} PQ-finalized (interval {})",
-                            certified.slot, certified.interval_index
-                        );
-                        datapoint_info!(
-                            "x1-pq-finality",
-                            ("pq_finalized_slot", certified.slot, i64),
-                            ("interval_index", certified.interval_index, i64),
-                        );
-                    }
+                if self.status.record_pq_final(certified.slot) {
+                    info!(
+                        "X1 PQ finality: slot {} PQ-finalized (interval {})",
+                        certified.slot, certified.interval_index
+                    );
+                    datapoint_info!(
+                        "x1-pq-finality",
+                        ("pq_finalized_slot", certified.slot, i64),
+                        ("interval_index", certified.interval_index, i64),
+                    );
+                }
+                // Enforced: `finalized` moves to the checkpoint's bank.
+                if let Some(bank) = self.own_banks.get(&certified.interval_index) {
+                    self.status.advance(bank.clone());
                 }
             }
             Some(own) => {
@@ -472,7 +628,7 @@ impl PqCheckpointState {
     }
 
     fn halt(&self, why: &str) {
-        if !self.status.halted.swap(true, Ordering::AcqRel) {
+        if self.status.halt() {
             error!(
                 "X1 PQ finality HALTED: {why}. BLS finality disagrees with the ML-DSA \
                  checkpoints: treat every slot after the last PQ-finalized one as unsafe"
@@ -532,6 +688,9 @@ pub struct PqCheckpointServiceConfig {
     pub egress: mpsc::Sender<EgressMessage>,
     pub rooted_receiver: Receiver<PqRooted>,
     pub datagram_receiver: Receiver<Datagram>,
+    /// Shared with the commitment service and snapshot gossip, which cap
+    /// `finalized` and SnapshotHashes at it while it is enforced.
+    pub status: Arc<PqFinalityStatus>,
 }
 
 /// The thread that runs [`PqCheckpointState`] on Votor's traffic.
@@ -543,8 +702,8 @@ pub struct PqCheckpointService {
 impl PqCheckpointService {
     pub fn new(config: PqCheckpointServiceConfig) -> Self {
         let genesis_hash = config.sharable_banks.root().genesis_hash().to_bytes();
-        let state = PqCheckpointState::new(config.interval, genesis_hash);
-        let status = state.status().clone();
+        let status = config.status.clone();
+        let state = PqCheckpointState::with_status(config.interval, genesis_hash, status.clone());
         let thread = Builder::new()
             .name("solVotorPqCkpt".to_string())
             .spawn(move || Self::run(config, state))
@@ -570,17 +729,31 @@ impl PqCheckpointService {
             egress,
             rooted_receiver,
             datagram_receiver,
+            status,
         } = config;
         let mut ingress = PqIngress::default();
         let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
         let mut last_resend = Instant::now();
-        let send = |objects: Vec<PqObject>| {
-            for datagram in objects.iter().filter_map(PqObject::datagrams).flatten() {
-                if egress.try_send(EgressMessage::Broadcast(datagram)).is_err() {
+        let send_one = |send: PqSend| {
+            let (peer, object) = match send {
+                PqSend::All(object) => (None, object),
+                PqSend::To(peer, object) => (Some(peer), object),
+            };
+            for message in object.datagrams().into_iter().flatten() {
+                let message = match peer {
+                    None => EgressMessage::Broadcast(message),
+                    Some(peer) => EgressMessage::Unicast { peer, message },
+                };
+                if egress.try_send(message).is_err() {
                     warn!(
                         "X1 PQ finality: Votor egress full or closed, checkpoint fragment dropped"
                     );
                 }
+            }
+        };
+        let send = |objects: Vec<PqObject>| {
+            for object in objects {
+                send_one(PqSend::All(object));
             }
         };
         let my_keys = || {
@@ -615,10 +788,23 @@ impl PqCheckpointService {
                 committees.insert(epoch, (Instant::now(), committee.clone()));
                 Some(committee)
             };
+            // Enforcement follows the gate: it starts with the first root
+            // advance Votor reports under the gate (at the root then), and
+            // ends if the gate is no longer active on the root bank.
+            if status.is_enforced() && !is_active(&root_bank) {
+                status.stop_enforcing();
+            }
             crossbeam_channel::select! {
                 recv(rooted_receiver) -> rooted => {
                     let Ok(rooted) = rooted else { break };
                     // The event handler only sends while the gate is active.
+                    if status.start_enforcing(&root_bank) {
+                        info!(
+                            "X1 PQ finality enforced from slot {}: finalized follows \
+                             ML-DSA checkpoint certificates",
+                            root_bank.slot()
+                        );
+                    }
                     send(state.on_rooted(&rooted, &me, &keys, &mut committee_for));
                 }
                 recv(datagram_receiver) -> datagram => {
@@ -628,7 +814,7 @@ impl PqCheckpointService {
                     }
                     if let Some(object) = ingress.insert(peer_pubkey, &message) {
                         match state.on_object(peer_pubkey, &object, &mut committee_for) {
-                            Ok(Some(certificate)) => send(vec![certificate]),
+                            Ok(Some(out)) => send_one(out),
                             Ok(None) => {}
                             Err(err) => debug!(
                                 "X1 PQ finality: object from {peer_pubkey} refused: {err:?}"
@@ -641,6 +827,9 @@ impl PqCheckpointService {
             if last_resend.elapsed() >= RESEND_INTERVAL {
                 last_resend = Instant::now();
                 send(state.resend());
+            }
+            if let Some(request) = state.catch_up(Instant::now()) {
+                send(vec![request]);
             }
         }
     }
@@ -825,6 +1014,8 @@ mod tests {
         states: Vec<PqCheckpointState>,
         ingress: Vec<PqIngress>,
         committee: Arc<Committee>,
+        /// Validators that receive nothing (offline, or missed the votes).
+        offline: Vec<bool>,
     }
 
     impl Network {
@@ -836,16 +1027,28 @@ mod tests {
                     .map(|_| PqCheckpointState::new(INTERVAL, GENESIS))
                     .collect(),
                 ingress: (0..n).map(|_| PqIngress::default()).collect(),
+                offline: vec![false; usize::from(n)],
                 validators,
             }
         }
 
         fn root(&mut self, i: usize, root: Slot, checkpoint: Checkpoint) -> Vec<PqObject> {
+            self.root_bank(i, root, checkpoint, None)
+        }
+
+        fn root_bank(
+            &mut self,
+            i: usize,
+            root: Slot,
+            checkpoint: Checkpoint,
+            bank: Option<Arc<Bank>>,
+        ) -> Vec<PqObject> {
             let committee = self.committee.clone();
             self.states[i].on_rooted(
                 &PqRooted {
                     root,
                     checkpoints: vec![checkpoint],
+                    banks: bank.into_iter().collect(),
                 },
                 &self.validators[i].identity,
                 std::slice::from_ref(&self.validators[i].key),
@@ -856,15 +1059,36 @@ mod tests {
         /// Deliver `objects` from `from` to every other validator, and what
         /// they produce in turn, until nothing is left.
         fn deliver(&mut self, from: usize, objects: Vec<PqObject>) {
-            let mut queue: Vec<(usize, Bytes)> = objects
-                .iter()
-                .flat_map(|o| o.datagrams().unwrap().into_iter().rev())
-                .map(|d| (from, d))
-                .collect();
+            self.deliver_sends(from, objects.into_iter().map(PqSend::All).collect());
+        }
+
+        /// Returns the number of datagrams sent.
+        fn deliver_sends(&mut self, from: usize, sends: Vec<PqSend>) -> usize {
+            let mut sent = 0;
+            let mut queue: Vec<(usize, Option<Pubkey>, Bytes)> = vec![];
+            let enqueue = |queue: &mut Vec<_>, from: usize, send: PqSend| {
+                let (to, object) = match send {
+                    PqSend::All(object) => (None, object),
+                    PqSend::To(to, object) => (Some(to), object),
+                };
+                for d in object.datagrams().unwrap().into_iter().rev() {
+                    assert!(d.len() <= VOTOR_FRAGMENT_MTU && d.len() < PACKET_MTU);
+                    queue.push((from, to, d));
+                }
+            };
+            for send in sends {
+                enqueue(&mut queue, from, send);
+            }
             while !queue.is_empty() {
-                let (from, datagram) = queue.remove(0);
+                let (from, only, datagram) = queue.remove(0);
+                sent += 1;
                 let source = self.validators[from].identity;
                 for to in (0..self.states.len()).filter(|to| *to != from) {
+                    if self.offline[to]
+                        || only.is_some_and(|only| only != self.validators[to].identity)
+                    {
+                        continue;
+                    }
                     let Some(object) = self.ingress[to].insert(source, &datagram) else {
                         continue;
                     };
@@ -872,10 +1096,11 @@ mod tests {
                     if let Ok(Some(out)) =
                         self.states[to].on_object(source, &object, |_| Some(committee.clone()))
                     {
-                        queue.extend(out.datagrams().unwrap().into_iter().map(|d| (to, d)));
+                        enqueue(&mut queue, to, out);
                     }
                 }
             }
+            sent
         }
 
         fn pq_finalized(&self, i: usize) -> Option<Slot> {
@@ -1041,6 +1266,7 @@ mod tests {
             &PqRooted {
                 root: 6,
                 checkpoints: vec![c],
+                banks: vec![],
             },
             &Pubkey::new_unique(),
             &[],
@@ -1063,6 +1289,207 @@ mod tests {
             Ok(None)
         );
         assert!(node.certified.is_empty());
+    }
+
+    fn bank_chain(slots: &[Slot]) -> Vec<Arc<Bank>> {
+        let genesis = create_genesis_config(1_000_000_000);
+        let mut banks = vec![Arc::new(Bank::new_for_tests(&genesis.genesis_config))];
+        for slot in slots {
+            let parent = banks.last().unwrap().clone();
+            banks.push(Arc::new(Bank::new_from_parent(
+                parent,
+                SlotLeader::default(),
+                *slot,
+            )));
+        }
+        banks
+    }
+
+    /// Gate on: `finalized` stays at the last PQ-final checkpoint (here the
+    /// root enforcement started at) while the root moves past a checkpoint
+    /// without a certificate, advances once the certificate is in, and
+    /// stops for good when PQ finality halts. Gate off: as upstream.
+    #[test]
+    fn enforced_finality_follows_certificates() {
+        let banks = bank_chain(&[5, 9, 13]);
+        let (bank0, bank5, bank9, bank13) = (&banks[0], &banks[1], &banks[2], &banks[3]);
+        let mut net = Network::new(4);
+        for state in &net.states {
+            assert!(state.status().start_enforcing(bank0));
+        }
+        let finalized =
+            |net: &Network, i: usize, root: Slot| net.states[i].status().cap_finalized(root);
+        let c1 = checkpoint(1, 5, 3);
+        // Two of four sign: rooted past the checkpoint, no certificate.
+        for i in 0..2 {
+            let objects = net.root_bank(i, 6, c1, Some(bank5.clone()));
+            net.deliver(i, objects);
+        }
+        for i in 0..4 {
+            assert_eq!(finalized(&net, i, 6), 0, "validator {i}");
+            assert_eq!(net.pq_finalized(i), None);
+        }
+        // The third vote completes the certificate.
+        let objects = net.root_bank(2, 6, c1, Some(bank5.clone()));
+        net.deliver(2, objects);
+        for i in 0..3 {
+            assert_eq!(finalized(&net, i, 6), 5, "validator {i}");
+            assert_eq!(net.states[i].status().finalized_bank().unwrap().slot(), 5);
+        }
+        // 3 holds the certificate but has not rooted the checkpoint.
+        assert_eq!(finalized(&net, 3, 6), 0);
+        let objects = net.root_bank(3, 6, c1, Some(bank5.clone()));
+        net.deliver(3, objects);
+        assert_eq!(finalized(&net, 3, 6), 5);
+
+        // Validator 0's BLS finality was forged at interval 2: the certified
+        // checkpoint is not its rooted one. It halts and `finalized` stops.
+        let honest = checkpoint(2, 9, 5);
+        let forged = checkpoint(2, 9, 6);
+        let objects = net.root_bank(0, 10, forged, Some(bank9.clone()));
+        net.deliver(0, objects);
+        for i in 1..4 {
+            let objects = net.root_bank(i, 10, honest, Some(bank9.clone()));
+            net.deliver(i, objects);
+        }
+        assert!(net.states[0].status().is_halted());
+        assert_eq!(finalized(&net, 0, 10), 5);
+        for i in 1..4 {
+            assert_eq!(finalized(&net, i, 10), 9, "validator {i}");
+        }
+        // Later certificates do not move the halted node.
+        let c3 = checkpoint(3, 13, 7);
+        for i in 0..4 {
+            let objects = net.root_bank(i, 14, c3, Some(bank13.clone()));
+            net.deliver(i, objects);
+        }
+        assert_eq!(finalized(&net, 0, 14), 5);
+        assert_eq!(net.pq_finalized(0), Some(5));
+        assert_eq!(finalized(&net, 1, 14), 13);
+
+        // Gate off (never enforced): the same certificates leave
+        // `finalized` at the root, as upstream.
+        let mut net = Network::new(4);
+        for i in 0..4 {
+            let objects = net.root_bank(i, 6, c1, Some(bank5.clone()));
+            net.deliver(i, objects);
+        }
+        for i in 0..4 {
+            assert!(!net.states[i].status().is_enforced());
+            assert_eq!(net.pq_finalized(i), Some(5));
+            assert_eq!(finalized(&net, i, 6), 6);
+            assert!(net.states[i].status().finalized_bank().is_none());
+        }
+    }
+
+    /// A node that was offline while an interval was certified (and then
+    /// restarted with a fresh state) roots the checkpoint after the live
+    /// votes and their re-sends are over. Its catch-up request (one
+    /// datagram) brings each peer's vote, unicast, and it certifies.
+    #[test]
+    fn late_restarted_node_catches_up() {
+        let banks = bank_chain(&[5]);
+        let mut net = Network::new(4);
+        net.offline[3] = true;
+        let c = checkpoint(1, 5, 3);
+        for i in 0..3 {
+            let objects = net.root(i, 6, c);
+            net.deliver(i, objects);
+            assert!(net.states[i].catch_up(Instant::now()).is_none());
+        }
+        for i in 0..3 {
+            assert_eq!(net.pq_finalized(i), Some(5));
+            while !net.states[i].resend().is_empty() {}
+        }
+        net.offline[3] = false;
+        net.states[3] = PqCheckpointState::new(INTERVAL, GENESIS);
+        net.ingress[3] = PqIngress::default();
+        assert!(net.states[3].status().start_enforcing(&banks[0]));
+        let objects = net.root_bank(3, 6, c, Some(banks[1].clone()));
+        net.deliver(3, objects);
+        assert_eq!(net.pq_finalized(3), None);
+        assert_eq!(net.states[3].status().cap_finalized(6), 0);
+
+        let now = Instant::now();
+        assert!(
+            net.states[3].catch_up(now).is_none(),
+            "not before the delay"
+        );
+        let request = net.states[3].catch_up(now + CATCH_UP_RETRY).unwrap();
+        assert_eq!(request, PqObject::Request { interval_index: 1 });
+        let datagrams = request.datagrams().unwrap();
+        assert_eq!(datagrams.len(), 1);
+        assert_eq!(datagrams[0].len(), fragment::HEADER_SIZE + 9);
+        assert!(datagrams[0].len() <= VOTOR_FRAGMENT_MTU && datagrams[0].len() < PACKET_MTU);
+        assert_eq!(PqObject::decode(&request.encode()).unwrap(), request);
+        // The request, three unicast votes (3 fragments each at ML-DSA-44)
+        // and the certificate 3 builds.
+        let sent = net.deliver_sends(3, vec![PqSend::All(request)]);
+        assert!(sent > 3 * 3, "{sent}");
+        assert_eq!(net.pq_finalized(3), Some(5));
+        assert_eq!(net.states[3].status().cap_finalized(6), 5);
+        assert!(!net.states[3].status().is_halted());
+        // Certified: no more requests.
+        assert!(net.states[3].catch_up(now + CATCH_UP_RETRY * 10).is_none());
+    }
+
+    #[test]
+    fn catch_up_is_rate_limited() {
+        let mut net = Network::new(4);
+        let c = checkpoint(1, 5, 3);
+        net.root(0, 6, c);
+        let requester = Pubkey::new_unique();
+        let now = Instant::now();
+        let state = &mut net.states[0];
+        // Unknown interval: nothing to answer.
+        assert!(state.answer(requester, 2, now).is_none());
+        assert!(matches!(
+            state.answer(requester, 1, now),
+            Some(PqSend::To(to, PqObject::Vote(_))) if to == requester
+        ));
+        // Once per ANSWER_INTERVAL_PER_SOURCE per peer.
+        assert!(state.answer(requester, 1, now).is_none());
+        assert!(
+            state
+                .answer(requester, 1, now + ANSWER_INTERVAL_PER_SOURCE)
+                .is_some()
+        );
+        // At most MAX_ANSWERS_PER_SECOND in all.
+        let later = now + Duration::from_secs(10);
+        for _ in 0..MAX_ANSWERS_PER_SECOND {
+            assert!(state.answer(Pubkey::new_unique(), 1, later).is_some());
+        }
+        assert!(state.answer(Pubkey::new_unique(), 1, later).is_none());
+        assert!(
+            state
+                .answer(Pubkey::new_unique(), 1, later + Duration::from_secs(1))
+                .is_some()
+        );
+
+        // The asking side: at most MAX_CATCH_UP_REQUESTS per checkpoint,
+        // CATCH_UP_RETRY apart.
+        let mut net = Network::new(4);
+        net.root(0, 6, c);
+        let state = &mut net.states[0];
+        let mut at = now;
+        let mut requests = 0;
+        for _ in 0..(u32::from(MAX_CATCH_UP_REQUESTS) * 2) {
+            at += CATCH_UP_RETRY;
+            if state.catch_up(at).is_some() {
+                requests += 1;
+                assert!(state.catch_up(at).is_none());
+            }
+        }
+        assert_eq!(requests, MAX_CATCH_UP_REQUESTS);
+        // A newer rooted checkpoint replaces it; halted asks nothing.
+        net.root(0, 10, checkpoint(2, 9, 5));
+        let state = &mut net.states[0];
+        assert_eq!(
+            state.catch_up(at + CATCH_UP_RETRY * 2),
+            Some(PqObject::Request { interval_index: 2 })
+        );
+        state.halt("test");
+        assert!(state.catch_up(at + CATCH_UP_RETRY * 4).is_none());
     }
 
     #[test]
@@ -1173,6 +1600,7 @@ mod tests {
                 egress,
                 rooted_receiver,
                 datagram_receiver,
+                status: Arc::default(),
             }));
             rooted_senders.push(rooted_sender);
             datagram_senders.push(datagram_sender);
@@ -1184,6 +1612,7 @@ mod tests {
                 .send(PqRooted {
                     root: 6,
                     checkpoints: vec![c],
+                    banks: vec![],
                 })
                 .unwrap();
         }
@@ -1195,7 +1624,9 @@ mod tests {
         {
             assert!(Instant::now() < deadline, "no PQ finality: {fragments:?}");
             for i in 0..2 {
-                while let Ok(EgressMessage::Broadcast(message)) = egresses[i].try_recv() {
+                while let Ok(egress) = egresses[i].try_recv() {
+                    let (EgressMessage::Broadcast(message)
+                    | EgressMessage::Unicast { message, .. }) = egress;
                     assert!(message.len() <= VOTOR_FRAGMENT_MTU);
                     fragments[i] += 1;
                     datagram_senders[1 - i]
@@ -1212,6 +1643,10 @@ mod tests {
         for service in &services {
             assert_eq!(service.status().pq_finalized_slot(), Some(5));
             assert!(!service.status().is_halted());
+            // Enforced from the first root advance (at the genesis root:
+            // the root advance carried no bank for the checkpoint).
+            assert!(service.status().is_enforced());
+            assert_eq!(service.status().finalized_slot(), Some(0));
         }
         // Each sent its vote (3 fragments at ML-DSA-44).
         assert!(fragments.iter().all(|f| *f >= 3), "{fragments:?}");

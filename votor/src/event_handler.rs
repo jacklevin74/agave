@@ -1007,16 +1007,19 @@ impl EventHandler {
         let x1_pq_rooted = rctx.x1_pq_rooted_sender.as_ref().and_then(|sender| {
             let bank = bank_forks_r.get(new_root.slot)?;
             pq_checkpoint::is_active(&bank).then(|| {
-                let checkpoints = pq_checkpoint::rooted_checkpoints(
+                let (checkpoints, banks) = pq_checkpoint::rooted_checkpoint_banks(
                     old_root,
                     &bank,
                     pq_checkpoint::CHECKPOINT_INTERVAL,
-                );
+                )
+                .into_iter()
+                .unzip();
                 (
                     sender,
                     pq_checkpoint::PqRooted {
                         root: new_root.slot,
                         checkpoints,
+                        banks,
                     },
                 )
             })
@@ -2155,6 +2158,7 @@ mod tests {
                 pq_checkpoint::PqRooted {
                     root: 1,
                     checkpoints: vec![],
+                    banks: vec![],
                 }
             );
         } else {

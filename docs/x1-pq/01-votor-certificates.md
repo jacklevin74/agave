@@ -92,10 +92,10 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
    broadcast whole. Storing certificates and carrying their hash in a block footer are later work (§6).
 4. **PQ-final:** a BLS-finalized block is final against a quantum attacker once a certified checkpoint at or after it
    descends from it (`PqFinalityTracker::covers`).
-   * Rooting does **not** wait for it: `BankForks::set_root`, snapshots and RPC `finalized` keep following BLS
-     finality, which stays the liveness path (see §6, item 6).
-   * PQ-finality is an additional, later commitment level ("PQ-finalized"). Exchanges, bridges and snapshot bootstrap
-     opt into it. That level is not exposed yet: the implementation is observe-only (§6).
+   * Rooting does **not** wait for it: `BankForks::set_root` keeps following BLS finality, which stays the liveness
+     path (see §6, item 6).
+   * With the gate on, the `finalized` commitment (RPC, signature statuses, subscriptions) and the snapshots a node
+     advertises follow PQ finality instead: they stop at the latest PQ-final checkpoint (§6, items 7 to 9).
    * With the gate off nothing changes.
 5. **Evidence:**
    * two valid checkpoint votes by one validator for one interval (`CheckpointEquivocation`), or
@@ -149,7 +149,7 @@ signature list in `CheckpointCertificate` without changing votes or keys.
 * `x1-mldsa-identity`: the new `PQ_*` contexts and `sign_protocol_message`, which refuses the binding, slot and anchor
   contexts. `mldsa-cli sign` refuses the new contexts through `IDENTITY_SIGNING_CONTEXTS`.
 
-## 6. Implementation (phase 2)
+## 6. Implementation (phases 2 and 3)
 
 The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 
@@ -219,27 +219,76 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   without it, they are dropped. Never banned, never sent to the BLS pool.
 * `agave-votor-transport`: `test_x1_pq_checkpoint_fragments_fit_votor_datagrams`.
 
-**Observe-only: finality does not require a certificate yet** (review 2 M2). The gate signs, transports, verifies and
-aggregates checkpoints and tracks the PQ-finalized slot (`PqFinalityStatus`). Nothing outside the service reads it:
-* rooting, snapshots, SnapshotHashes and RPC `finalized` behave exactly as with the gate off;
-* a forged BLS finalization is detected (a conflicting certificate sets the halt flag, logs `x1-pq-finality-halted`
-  and counts evidence), not prevented.
+7. **Enforcement (phase 3, review 2 M2 option 1).** `solana_runtime::x1_pq_finality::PqFinalityStatus` is created by
+   the validator and shared by the checkpoint service (which advances it), the commitment service, RPC and snapshot
+   gossip; `Tvu::x1_pq_finality` hands it out.
+   * **When.** Enforcement starts with the first root advance Votor reports under the gate, at the root of that
+     moment: the node's own replayed ledger, which it trusts as it trusts its starting state in every other respect
+     (at gate activation there are no checkpoints before it). It ends if the gate is no longer active on the root bank.
+     A node still on TowerBFT never enforces.
+   * **`finalized`.** On every Votor root, `AggregateCommitmentService` sets `highest_super_majority_root` to the
+     slot of the *finalized bank* instead of the root: the bank of the latest checkpoint that is PQ-final (certified
+     and on this node's rooted chain), or the root enforcement started at. It never passes the PQ-finalized slot,
+     never moves back, and never moves after a halt. `processed`, `confirmed` and the root keep following Votor.
+   * **SnapshotHashes.** `SnapshotGossipManager` advertises only snapshots at or below the finalized slot. Newer
+     archives are still made and kept, and are held until PQ finality reaches them; after a halt nothing newer is
+     advertised. The hold re-checks every second.
+8. **The bank below the root.** The finalized slot trails the root by up to an interval plus the certification time
+   (900 slots and a few seconds at the default interval), and `BankForks` prunes every bank below its root (Votor roots
+   with `highest_super_majority_root = root`). So:
+   * the event handler sends the bank of each rooted checkpoint along with the checkpoint, the service keeps those of
+     the intervals in its window (one bank per interval, about four, not the range up to the root), and hands the
+     certified one to `PqFinalityStatus::advance`;
+   * the commitment cache keeps that bank next to `highest_super_majority_root` while it is below the root
+     (`BlockCommitmentCache::x1_finalized_bank`); RPC (`JsonRpcRequestProcessor::bank`) and subscriptions (account,
+     program, signature, logs, block) use it when `BankForks` no longer has the slot, so RPC never reports a
+     `finalized` slot above the PQ-finalized one and never falls back to the root for it;
+   * reads through that bank follow upstream's rules for a bank below the root (RPC already serves banks between the
+     cluster-confirmed root and the node's root under TowerBFT): the slot, its block, bank hash, blockhash and
+     status-cache entries are exact; account reads may reflect later rooted writes;
+   * SnapshotHashes advertise an archive only while it is on disk. If the incremental archive at or below the finalized
+     slot has been purged (`--maximum-incremental-snapshots-to-retain`), the full snapshot is advertised alone; keep
+     enough incremental archives to cover one checkpoint interval.
+9. **Catch-up.** A node that restarted, or missed an interval's votes (own votes are re-sent only 3 times, and
+   certificates above 7 ML-DSA-44 signers are not transported), would never certify that interval, and its
+   `finalized` would stall. Now:
+   * the node remembers the newest rooted checkpoint it holds no certificate for. `CATCH_UP_RETRY` (10 s) after
+     rooting it, and every 10 s after that, up to `MAX_CATCH_UP_REQUESTS` (30) times, it broadcasts a
+     `PqObject::Request { interval_index }` (kind 3, 8-byte body: one fragment of 34 B);
+   * a peer answers with its own signed vote for that interval, unicast (`EgressMessage::Unicast`) to the
+     QUIC-authenticated sender. Each node keeps its own votes of the last 64 intervals for this. Answers are limited to
+     one per peer per 2 s (`ANSWER_INTERVAL_PER_SOURCE`) and 64 per second in all (`MAX_ANSWERS_PER_SECOND`), and the
+     request is unsigned because its only effect is that bounded answer;
+   * the requester aggregates the answers like live votes, builds the certificate and becomes PQ-final. Only the
+     newest uncertified checkpoint is requested: certifying it moves `finalized` past every older one.
+   * A restarted node starts enforcing at its restart root (above) and catches up from the next checkpoint it roots.
+   * Restart equivocation: votes are kept in memory only, so after a cluster restart that rolls back past a checkpoint
+     no node can serve a vote it signed before the restart. Nodes that did not restart could; the aggregator then logs
+     the two votes as evidence, which is not evidence (below).
 
-So the gate does not meet "finality requires a checkpoint certificate". Enforcing it (capping RPC `finalized` and the
-advertised snapshot slot at the PQ-finalized slot, stopping both on halt) needs, first:
-* certificate catch-up, so that a node that restarts or misses the votes can still certify an interval. Own votes are
-  re-sent only 3 times, and certificates above `MAX_FRAGMENTS` are not transported, so without catch-up such a node
-  never certifies that interval and its `finalized` would stall for good;
-* keeping or rebuilding the bank at the PQ-finalized slot, which is up to about 900 slots below the root, where
-  `BankForks` has already pruned it. RPC cannot serve a `finalized` bank there today.
-
-Until then the gate is an early-warning system. Treat this as part of gap 1 still open.
+**Tests (phase 3).**
+* `agave-votor`, `pq_checkpoint`:
+  * `enforced_finality_follows_certificates`: gate on, rooted past a checkpoint with 2 of 4 votes → `finalized` stays
+    at the start root; the third vote → `finalized` moves to the checkpoint bank; a node whose BLS finality was forged
+    halts and stays at its last PQ-final slot while the others advance; gate off → `finalized` follows the root;
+  * `late_restarted_node_catches_up`: a node offline during an interval and restarted with a fresh state roots the
+    checkpoint after the votes and their re-sends are over; its one-datagram request brings three unicast votes and it
+    becomes PQ-final; no further requests;
+  * `catch_up_is_rate_limited`: per-peer and global answer limits, requests per checkpoint, newer checkpoint replaces
+    the older, none after a halt;
+  * `service_end_to_end`: the services enforce from the first root advance.
+* `solana-runtime`, `x1_pq_finality::caps_finalized_only_while_enforced`.
+* `solana-core`, `test_x1_alpenglow_finalized_capped_at_pq_finality`: the commitment cache caps `finalized`, keeps
+  the bank below the root, holds on halt and follows the root again when enforcement ends.
+* `solana-core`, `x1_snapshot_hashes_held_at_pq_finality`: SnapshotHashes held above the finalized slot, released
+  when PQ finality reaches them, the full alone once the incremental is purged, frozen on halt, released when
+  enforcement ends.
+* `solana-rpc`, `test_x1_finalized_bank_below_root`: `getSlot`/`bank(finalized)` serve the kept bank below the root.
 
 **Not done (later work).**
-* Enforcement (above).
-* Certificates are not stored in blockstore or snapshots, and catching-up nodes get no certificate over repair. A
-  restarted node becomes PQ-final again from the next checkpoint.
-* There is no RPC commitment level yet: `PqFinalityStatus` is a node-local handle plus metrics.
+* Certificates are not stored in blockstore or snapshots. A restarted node starts enforcing at its restart root and
+  becomes PQ-final again from the next checkpoint it roots (§6, item 9); the halt flag is not persisted.
+* There is no separate "PQ-finalized" RPC commitment level: `finalized` itself is capped while the gate is active.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
 * **Evidence across a restart is not evidence.** After a cluster restart that rolls back past a checkpoint, honest
   validators sign a second checkpoint for the same interval, and the aggregator logs that as equivocation. Any future

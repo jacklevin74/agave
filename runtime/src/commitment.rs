@@ -1,9 +1,10 @@
 use {
+    crate::bank::Bank,
     serde::{Deserialize, Serialize},
     solana_clock::Slot,
     solana_commitment_config::CommitmentLevel,
     solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY,
-    std::collections::HashMap,
+    std::{collections::HashMap, sync::Arc},
 };
 
 pub const VOTE_THRESHOLD_SIZE: f64 = 2f64 / 3f64;
@@ -50,6 +51,11 @@ pub struct BlockCommitmentCache {
     commitment_slots: CommitmentSlots,
     /// Total stake active during the bank's epoch
     total_stake: u64,
+    /// X1 gap 1 (enforced PQ finality): the bank at
+    /// `highest_super_majority_root` when that slot is below the node root,
+    /// where `BankForks` no longer holds it. See
+    /// [`crate::x1_pq_finality`].
+    x1_finalized_bank: Option<Arc<Bank>>,
 }
 
 impl std::fmt::Debug for BlockCommitmentCache {
@@ -76,6 +82,7 @@ impl BlockCommitmentCache {
             block_commitment,
             commitment_slots,
             total_stake,
+            x1_finalized_bank: None,
         }
     }
 
@@ -179,6 +186,7 @@ impl BlockCommitmentCache {
                 highest_confirmed_slot: root,
                 highest_super_majority_root: root,
             },
+            x1_finalized_bank: None,
         }
     }
 
@@ -196,6 +204,21 @@ impl BlockCommitmentCache {
 
     pub fn set_highest_super_majority_root(&mut self, root: Slot) {
         self.commitment_slots.highest_super_majority_root = root;
+    }
+
+    /// X1 gap 1: the bank `finalized` stands at, kept when it is below the
+    /// node root (`None` otherwise).
+    pub fn set_x1_finalized_bank(&mut self, bank: Option<Arc<Bank>>) {
+        self.x1_finalized_bank = bank;
+    }
+
+    /// X1 gap 1: the bank at `slot` if it is the finalized bank kept below
+    /// the node root (`BankForks` has pruned it).
+    pub fn x1_finalized_bank(&self, slot: Slot) -> Option<Arc<Bank>> {
+        self.x1_finalized_bank
+            .as_ref()
+            .filter(|bank| bank.slot() == slot)
+            .cloned()
     }
 
     pub fn initialize_slots(&mut self, slot: Slot, root: Slot) {

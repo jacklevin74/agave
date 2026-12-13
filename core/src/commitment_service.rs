@@ -13,6 +13,7 @@ use {
     solana_runtime::{
         bank::Bank,
         commitment::{BlockCommitment, BlockCommitmentCache, CommitmentSlots, VOTE_THRESHOLD_SIZE},
+        x1_pq_finality::PqFinalityStatus,
     },
     std::{
         cmp::max,
@@ -77,6 +78,21 @@ impl AggregateCommitmentService {
         Sender<AlpenglowCommitmentAggregationData>,
         Self,
     ) {
+        Self::new_with_pq_finality(exit, block_commitment_cache, subscriptions, None)
+    }
+
+    /// [`Self::new`], with X1 gap 1: while `pq_finality` is enforced, the
+    /// `finalized` commitment Votor's roots set is capped at it.
+    pub fn new_with_pq_finality(
+        exit: Arc<AtomicBool>,
+        block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
+        subscriptions: Option<Arc<RpcSubscriptions>>,
+        pq_finality: Option<Arc<PqFinalityStatus>>,
+    ) -> (
+        Sender<TowerCommitmentAggregationData>,
+        Sender<AlpenglowCommitmentAggregationData>,
+        Self,
+    ) {
         let (sender, receiver): (
             Sender<TowerCommitmentAggregationData>,
             Receiver<TowerCommitmentAggregationData>,
@@ -106,6 +122,7 @@ impl AggregateCommitmentService {
                                 &ag_receiver,
                                 &block_commitment_cache,
                                 subscriptions.as_deref(),
+                                pq_finality.as_deref(),
                                 &exit,
                             ) {
                                 break;
@@ -122,6 +139,7 @@ impl AggregateCommitmentService {
         ag_receiver: &Receiver<AlpenglowCommitmentAggregationData>,
         block_commitment_cache: &RwLock<BlockCommitmentCache>,
         rpc_subscriptions: Option<&RpcSubscriptions>,
+        pq_finality: Option<&PqFinalityStatus>,
         exit: &AtomicBool,
     ) -> Result<(), RecvTimeoutError> {
         loop {
@@ -147,6 +165,7 @@ impl AggregateCommitmentService {
                         block_commitment_cache,
                         data.commitment_type,
                         data.slot,
+                        pq_finality,
                     )
                 }
                 default(Duration::from_secs(1)) => continue
@@ -185,6 +204,7 @@ impl AggregateCommitmentService {
         block_commitment_cache: &RwLock<BlockCommitmentCache>,
         update_type: AlpenglowCommitmentType,
         slot: Slot,
+        pq_finality: Option<&PqFinalityStatus>,
     ) -> CommitmentSlots {
         let mut w_block_commitment_cache = block_commitment_cache.write().unwrap();
 
@@ -198,7 +218,17 @@ impl AggregateCommitmentService {
                 // Once votor selects a finalized bank as root, set all of these values.
                 w_block_commitment_cache.set_highest_confirmed_slot(slot);
                 w_block_commitment_cache.set_root(slot);
-                w_block_commitment_cache.set_highest_super_majority_root(slot);
+                // X1 gap 1: while enforced, `finalized` is the bank of the
+                // latest PQ-final checkpoint (or the root enforcement
+                // started at), never above it and never while halted.
+                let finalized = pq_finality.map_or(slot, |pq| pq.cap_finalized(slot));
+                w_block_commitment_cache.set_highest_super_majority_root(finalized);
+                w_block_commitment_cache.set_x1_finalized_bank(
+                    (finalized < slot)
+                        .then(|| pq_finality.and_then(PqFinalityStatus::finalized_bank))
+                        .flatten()
+                        .filter(|bank| bank.slot() == finalized),
+                );
             }
         }
         w_block_commitment_cache.commitment_slots()
@@ -344,6 +374,61 @@ mod tests {
             VoteStateVersions, handler::VoteStateHandler, process_slot_vote_unchecked,
         },
     };
+
+    /// X1 gap 1: Votor's roots set `finalized` to the root (gate off, or
+    /// not enforced), or cap it at the PQ-finalized bank, which the cache
+    /// keeps for RPC while it is below the root.
+    #[test]
+    fn test_x1_alpenglow_finalized_capped_at_pq_finality() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+        let bank5 = Arc::new(Bank::new_from_parent(
+            bank0.clone(),
+            SlotLeader::default(),
+            5,
+        ));
+        let cache = RwLock::new(BlockCommitmentCache::default());
+        let rooted = |slot, pq: Option<&PqFinalityStatus>| {
+            AggregateCommitmentService::alpenglow_update_commitment_cache(
+                &cache,
+                AlpenglowCommitmentType::Rooted,
+                slot,
+                pq,
+            )
+        };
+        // No PQ finality, or not enforced: as upstream.
+        assert_eq!(rooted(3, None).highest_super_majority_root, 3);
+        let pq = PqFinalityStatus::default();
+        assert_eq!(rooted(4, Some(&pq)).highest_super_majority_root, 4);
+        assert!(cache.read().unwrap().x1_finalized_bank(4).is_none());
+        // Enforced from root 0: roots past it leave `finalized` at 0.
+        pq.start_enforcing(&bank0);
+        let slots = rooted(10, Some(&pq));
+        assert_eq!(slots.root, 10);
+        assert_eq!(slots.highest_confirmed_slot, 10);
+        assert_eq!(slots.highest_super_majority_root, 0);
+        assert_eq!(cache.read().unwrap().highest_super_majority_root(), 0);
+        assert_eq!(
+            cache.read().unwrap().x1_finalized_bank(0).unwrap().slot(),
+            0
+        );
+        // A PQ-final checkpoint at 5: `finalized` moves there, with its bank.
+        assert!(pq.record_pq_final(5));
+        assert!(pq.advance(bank5));
+        assert_eq!(rooted(11, Some(&pq)).highest_super_majority_root, 5);
+        assert_eq!(
+            cache.read().unwrap().x1_finalized_bank(5).unwrap().slot(),
+            5
+        );
+        assert!(cache.read().unwrap().x1_finalized_bank(11).is_none());
+        // Halted: it stays.
+        pq.halt();
+        assert_eq!(rooted(20, Some(&pq)).highest_super_majority_root, 5);
+        // Enforcement ends (gate off): the root again, nothing kept.
+        pq.stop_enforcing();
+        assert_eq!(rooted(21, Some(&pq)).highest_super_majority_root, 21);
+        assert!(cache.read().unwrap().x1_finalized_bank(5).is_none());
+    }
 
     #[test]
     fn test_get_highest_super_majority_root() {

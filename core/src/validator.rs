@@ -1116,6 +1116,9 @@ impl Validator {
             .get(SnapshotPackagerService::NAME)
             .cloned();
         let enable_gossip_push = true;
+        // X1 gap 1: the node's PQ finality, enforced while
+        // `enable_mldsa_finality_checkpoints` is active and Votor roots.
+        let x1_pq_finality = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
             starting_snapshot_hashes,
@@ -1125,6 +1128,7 @@ impl Validator {
             snapshot_controller.clone(),
             enable_gossip_push,
             config.snapshot_packager_niceness_adj,
+            Some(x1_pq_finality.clone()),
         );
         let snapshot_request_handler = SnapshotRequestHandler {
             snapshot_controller: snapshot_controller.clone(),
@@ -1835,6 +1839,7 @@ impl Validator {
                 mldsa_identity_cache: Some(mldsa_identity_cache),
                 mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
                 mldsa_repair_sessions: Some(mldsa_repair_sessions.clone()),
+                x1_pq_finality,
             },
             &max_slots,
             block_metadata_notifier,

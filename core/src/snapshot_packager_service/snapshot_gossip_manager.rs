@@ -8,26 +8,74 @@ use {
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_hash::Hash,
-    std::sync::Arc,
+    solana_runtime::x1_pq_finality::PqFinalityStatus,
+    std::{
+        collections::{HashSet, VecDeque},
+        sync::Arc,
+    },
 };
 
 /// Manage pushing snapshot hash information to gossip
 pub struct SnapshotGossipManager {
     cluster_info: Arc<ClusterInfo>,
     latest_snapshot_hashes: Option<LatestSnapshotHashes>,
+    /// X1 gap 1: SnapshotHashes held at the PQ-finalized slot.
+    x1_hold: Option<X1SnapshotHold>,
+}
+
+/// The snapshot archives on disk: full slots, and (base slot, slot) of the
+/// incremental ones.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetainedArchives {
+    pub full: HashSet<Slot>,
+    pub incremental: HashSet<(Slot, Slot)>,
+}
+
+pub type RetainedArchivesFn = Box<dyn Fn() -> RetainedArchives + Send>;
+
+/// Full snapshots held back, at most.
+const MAX_HELD_FULL: usize = 8;
+/// Incremental snapshots held back, at most.
+const MAX_HELD_INCREMENTAL: usize = 64;
+
+/// X1 gap 1 (`enable_mldsa_finality_checkpoints`, enforced): while PQ
+/// finality is enforced, the node advertises only snapshots at or below the
+/// slot `finalized` stands at (the latest PQ-final checkpoint), and only
+/// while their archive is still on disk. Newer snapshots are held until PQ
+/// finality reaches them; while PQ finality is halted nothing newer is
+/// advertised. A held incremental whose archive was purged
+/// (`--maximum-incremental-snapshots-to-retain`) is skipped, and the full
+/// snapshot alone is advertised.
+struct X1SnapshotHold {
+    pq_finality: Arc<PqFinalityStatus>,
+    retained: RetainedArchivesFn,
+    full: VecDeque<FullSnapshotHash>,
+    /// (base slot, hash)
+    incremental: VecDeque<(Slot, IncrementalSnapshotHash)>,
 }
 
 impl SnapshotGossipManager {
     /// Construct a new SnapshotGossipManager and push any
-    /// starting snapshot hashes to the cluster via CRDS
+    /// starting snapshot hashes to the cluster via CRDS.
+    ///
+    /// X1 gap 1: with `pq_finality`, SnapshotHashes are held at the
+    /// PQ-finalized slot while it is enforced. The starting snapshot (the
+    /// node's own) is advertised as before.
     #[must_use]
-    pub fn new(
+    pub fn new_with_pq_finality(
         cluster_info: Arc<ClusterInfo>,
         starting_snapshot_hashes: Option<StartingSnapshotHashes>,
+        pq_finality: Option<(Arc<PqFinalityStatus>, RetainedArchivesFn)>,
     ) -> Self {
         let mut this = SnapshotGossipManager {
             cluster_info,
             latest_snapshot_hashes: None,
+            x1_hold: pq_finality.map(|(pq_finality, retained)| X1SnapshotHold {
+                pq_finality,
+                retained,
+                full: VecDeque::new(),
+                incremental: VecDeque::new(),
+            }),
         };
         if let Some(starting_snapshot_hashes) = starting_snapshot_hashes {
             this.push_starting_snapshot_hashes(starting_snapshot_hashes);
@@ -71,8 +119,86 @@ impl SnapshotGossipManager {
 
     /// Push new full snapshot hash to the cluster via CRDS
     fn push_full_snapshot_hash(&mut self, full_snapshot_hash: FullSnapshotHash) {
+        if let Some(hold) = self.x1_hold.as_mut()
+            && hold.pq_finality.is_enforced()
+        {
+            if hold.full.len() >= MAX_HELD_FULL {
+                hold.full.pop_front();
+            }
+            hold.full.push_back(full_snapshot_hash);
+            self.x1_refresh();
+            return;
+        }
         self.update_latest_full_snapshot_hash(full_snapshot_hash);
         self.push_latest_snapshot_hashes_to_cluster();
+    }
+
+    /// X1 gap 1: advertise the newest held snapshot that PQ finality now
+    /// covers and whose archive is on disk (or, once enforcement ends, the
+    /// newest held one). Called after every new snapshot and periodically.
+    pub fn x1_refresh(&mut self) {
+        let Some(hold) = self.x1_hold.as_mut() else {
+            return;
+        };
+        let current = self.latest_snapshot_hashes;
+        let Some(cap) = hold.pq_finality.finalized_slot() else {
+            // Not enforced (any more): advertise what is held, as upstream.
+            if hold.full.is_empty() && hold.incremental.is_empty() {
+                return;
+            }
+            let Some(full) = hold.full.back().copied().or(current.map(|c| c.full)) else {
+                return;
+            };
+            let incremental = hold
+                .incremental
+                .iter()
+                .rev()
+                .find(|(base, _)| *base == full.0.0)
+                .map(|(_, hash)| *hash);
+            hold.full.clear();
+            hold.incremental.clear();
+            let latest = LatestSnapshotHashes { full, incremental };
+            if current != Some(latest) {
+                self.latest_snapshot_hashes = Some(latest);
+                self.push_latest_snapshot_hashes_to_cluster();
+            }
+            return;
+        };
+        if hold.full.is_empty() && hold.incremental.is_empty() && current.is_none() {
+            return;
+        }
+        let retained = (hold.retained)();
+        let fulls = current
+            .map(|c| c.full)
+            .into_iter()
+            .chain(hold.full.iter().copied());
+        let Some(full) = fulls
+            .filter(|f| f.0.0 <= cap && retained.full.contains(&f.0.0))
+            .max_by_key(|f| f.0.0)
+        else {
+            return;
+        };
+        let incrementals = current
+            .and_then(|c| c.incremental.map(|i| (c.full.0.0, i)))
+            .into_iter()
+            .chain(hold.incremental.iter().copied());
+        let incremental = incrementals
+            .filter(|(base, i)| {
+                *base == full.0.0 && i.0.0 <= cap && retained.incremental.contains(&(*base, i.0.0))
+            })
+            .max_by_key(|(_, i)| i.0.0)
+            .map(|(_, i)| i);
+        let chosen = LatestSnapshotHashes { full, incremental };
+        // Forget what can no longer be chosen.
+        hold.full.retain(|f| f.0.0 > full.0.0);
+        let chosen_incremental = incremental.map_or(0, |i| i.0.0);
+        hold.incremental.retain(|(base, i)| {
+            *base > full.0.0 || (*base == full.0.0 && i.0.0 > chosen_incremental)
+        });
+        if current != Some(chosen) {
+            self.latest_snapshot_hashes = Some(chosen);
+            self.push_latest_snapshot_hashes_to_cluster();
+        }
     }
 
     /// Push new incremental snapshot hash to the cluster via CRDS
@@ -81,6 +207,17 @@ impl SnapshotGossipManager {
         incremental_snapshot_hash: IncrementalSnapshotHash,
         base_slot: Slot,
     ) {
+        if let Some(hold) = self.x1_hold.as_mut()
+            && (hold.pq_finality.is_enforced() || !hold.full.is_empty())
+        {
+            if hold.incremental.len() >= MAX_HELD_INCREMENTAL {
+                hold.incremental.pop_front();
+            }
+            hold.incremental
+                .push_back((base_slot, incremental_snapshot_hash));
+            self.x1_refresh();
+            return;
+        }
         self.update_latest_incremental_snapshot_hash(incremental_snapshot_hash, base_slot);
         self.push_latest_snapshot_hashes_to_cluster();
     }
@@ -165,5 +302,119 @@ impl AsSnapshotHash for FullSnapshotHash {
 impl AsSnapshotHash for IncrementalSnapshotHash {
     fn as_snapshot_hash(&self) -> &(Slot, SnapshotHash) {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        solana_gossip::contact_info::ContactInfo,
+        solana_keypair::Keypair,
+        solana_net_utils::SocketAddrSpace,
+        solana_runtime::{bank::Bank, genesis_utils::create_genesis_config},
+        solana_signer::Signer,
+        solana_time_utils::timestamp,
+        std::sync::Mutex,
+    };
+
+    fn full(slot: Slot) -> (Slot, SnapshotHash) {
+        (slot, SnapshotHash(Hash::new_from_array([slot as u8; 32])))
+    }
+
+    /// X1 gap 1: while PQ finality is enforced, the node advertises the
+    /// newest snapshot at or below the PQ-finalized slot whose archive is
+    /// on disk; newer ones wait for PQ finality; a halt holds them.
+    #[test]
+    fn x1_snapshot_hashes_held_at_pq_finality() {
+        let keypair = Arc::new(Keypair::new());
+        let me = keypair.pubkey();
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&me, timestamp()),
+            keypair,
+            SocketAddrSpace::Unspecified,
+        ));
+        let advertised = |manager: &SnapshotGossipManager| {
+            manager.latest_snapshot_hashes.map(|latest| {
+                (
+                    latest.full.0.0,
+                    latest.incremental.iter().map(|i| i.0.0).collect::<Vec<_>>(),
+                )
+            })
+        };
+        let pq = Arc::new(PqFinalityStatus::default());
+        let retained = Arc::new(Mutex::new(RetainedArchives::default()));
+        let on_disk = retained.clone();
+        let mut manager = SnapshotGossipManager::new_with_pq_finality(
+            cluster_info.clone(),
+            None,
+            Some((
+                pq.clone(),
+                Box::new(move || on_disk.lock().unwrap().clone()),
+            )),
+        );
+        let incremental = SnapshotKind::Archive(SnapshotArchiveKind::Incremental(100));
+        let full_kind = SnapshotKind::Archive(SnapshotArchiveKind::Full);
+        let keep = |full: &[Slot], incremental: &[(Slot, Slot)]| {
+            *retained.lock().unwrap() = RetainedArchives {
+                full: full.iter().copied().collect(),
+                incremental: incremental.iter().copied().collect(),
+            };
+        };
+        // Not enforced: as upstream.
+        keep(&[100], &[]);
+        manager.push_snapshot_hash(full_kind, full(100));
+        assert_eq!(advertised(&manager), Some((100, vec![])));
+
+        // Enforced from root 120 (finalized = 120).
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let bank = |slot| {
+            Arc::new(Bank::new_from_parent(
+                bank0.clone(),
+                solana_runtime::bank::SlotLeader::default(),
+                slot,
+            ))
+        };
+        assert!(pq.start_enforcing(&bank(120)));
+        keep(&[100], &[(100, 110), (100, 150), (100, 200)]);
+        manager.push_snapshot_hash(incremental, full(110));
+        assert_eq!(advertised(&manager), Some((100, vec![110])));
+        // Above the PQ-finalized slot: held.
+        manager.push_snapshot_hash(incremental, full(150));
+        manager.push_snapshot_hash(incremental, full(200));
+        assert_eq!(advertised(&manager), Some((100, vec![110])));
+        // PQ finality reaches 160: 150 is advertised, 200 still held.
+        assert!(pq.record_pq_final(160));
+        assert!(pq.advance(bank(160)));
+        manager.x1_refresh();
+        assert_eq!(advertised(&manager), Some((100, vec![150])));
+        // A new full snapshot above the PQ-finalized slot waits too.
+        keep(&[100, 300], &[(100, 150), (100, 200)]);
+        manager.push_snapshot_hash(full_kind, full(300));
+        assert_eq!(advertised(&manager), Some((100, vec![150])));
+        // 150's archive is purged before PQ finality moves: the full alone.
+        keep(&[100, 300], &[(100, 200)]);
+        manager.x1_refresh();
+        assert_eq!(advertised(&manager), Some((100, vec![])));
+        // Halted: nothing newer is advertised.
+        pq.halt();
+        assert!(!pq.advance(bank(400)));
+        manager.x1_refresh();
+        assert_eq!(advertised(&manager), Some((100, vec![])));
+        // Enforcement ends (gate off): the newest held, as upstream.
+        pq.stop_enforcing();
+        manager.x1_refresh();
+        assert_eq!(advertised(&manager), Some((300, vec![])));
+        // And it reached CRDS.
+        cluster_info.flush_push_queue();
+        assert_eq!(
+            cluster_info
+                .get_snapshot_hashes_for_node(&me)
+                .unwrap()
+                .full
+                .0,
+            300
+        );
     }
 }

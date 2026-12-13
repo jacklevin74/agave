@@ -399,11 +399,11 @@ impl JsonRpcRequestProcessor {
             return bank;
         }
 
-        let slot = self
-            .block_commitment_cache
-            .read()
-            .unwrap()
-            .slot_with_commitment(commitment.commitment);
+        let (slot, x1_finalized_bank) = {
+            let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+            let slot = block_commitment_cache.slot_with_commitment(commitment.commitment);
+            (slot, block_commitment_cache.x1_finalized_bank(slot))
+        };
 
         match commitment.commitment {
             CommitmentLevel::Processed => {
@@ -416,24 +416,29 @@ impl JsonRpcRequestProcessor {
         };
 
         let r_bank_forks = self.bank_forks.read().unwrap();
-        r_bank_forks.get(slot).unwrap_or_else(|| {
-            // We log a warning instead of returning an error, because all known error cases
-            // are due to known bugs that should be fixed instead.
-            //
-            // The slot may not be found as a result of a known bug in snapshot creation, where
-            // the bank at the given slot was not included in the snapshot.
-            // Also, it may occur after an old bank has been purged from BankForks and a new
-            // BlockCommitmentCache has not yet arrived. To make this case impossible,
-            // BlockCommitmentCache should hold an `Arc<Bank>` everywhere it currently holds
-            // a slot.
-            //
-            // For more information, see https://github.com/solana-labs/solana/issues/11078
-            warn!(
-                "Bank with {:?} not found at slot: {:?}",
-                commitment.commitment, slot
-            );
-            r_bank_forks.root_bank()
-        })
+        // X1 gap 1 (enforced PQ finality): `finalized` may stand below the
+        // root, at a bank BankForks has pruned and the commitment cache kept.
+        r_bank_forks
+            .get(slot)
+            .or(x1_finalized_bank)
+            .unwrap_or_else(|| {
+                // We log a warning instead of returning an error, because all known error cases
+                // are due to known bugs that should be fixed instead.
+                //
+                // The slot may not be found as a result of a known bug in snapshot creation, where
+                // the bank at the given slot was not included in the snapshot.
+                // Also, it may occur after an old bank has been purged from BankForks and a new
+                // BlockCommitmentCache has not yet arrived. To make this case impossible,
+                // BlockCommitmentCache should hold an `Arc<Bank>` everywhere it currently holds
+                // a slot.
+                //
+                // For more information, see https://github.com/solana-labs/solana/issues/11078
+                warn!(
+                    "Bank with {:?} not found at slot: {:?}",
+                    commitment.commitment, slot
+                );
+                r_bank_forks.root_bank()
+            })
     }
 
     fn genesis_creation_time(&self) -> UnixTimestamp {
@@ -6045,6 +6050,66 @@ pub mod tests {
             String::from("Invalid limit; max 720"),
         );
         assert_eq!(response, expected);
+    }
+
+    /// X1 gap 1 (enforced PQ finality): `finalized` may stand below the
+    /// root, at a bank BankForks has pruned; RPC serves it from the
+    /// commitment cache instead of falling back to the root.
+    #[test]
+    fn test_x1_finalized_bank_below_root() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(1_000_000_000);
+        let processor = JsonRpcRequestProcessor::new_from_bank(
+            Bank::new_for_tests(&genesis_config),
+            SocketAddrSpace::Unspecified,
+        );
+        let mut parent = processor.bank_forks.read().unwrap().root_bank();
+        let mut banks = vec![];
+        for slot in 1..=3 {
+            let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+            parent = processor
+                .bank_forks
+                .write()
+                .unwrap()
+                .insert(bank)
+                .clone_without_scheduler();
+            banks.push(parent.clone());
+        }
+        processor
+            .bank_forks
+            .write()
+            .unwrap()
+            .set_root(3, None, None);
+        assert!(processor.bank_forks.read().unwrap().get(1).is_none());
+        let finalized = || {
+            processor
+                .get_slot(RpcContextConfig {
+                    commitment: Some(CommitmentConfig::finalized()),
+                    min_context_slot: None,
+                })
+                .unwrap()
+        };
+        {
+            let mut cache = processor.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(3, 3);
+            cache.set_highest_super_majority_root(1);
+        }
+        // Without the kept bank: upstream's fallback to the root.
+        assert_eq!(finalized(), 3);
+        processor
+            .block_commitment_cache
+            .write()
+            .unwrap()
+            .set_x1_finalized_bank(Some(banks[0].clone()));
+        assert_eq!(finalized(), 1);
+        assert_eq!(
+            processor.bank(Some(CommitmentConfig::finalized())).slot(),
+            1
+        );
+        // Other commitments are unaffected.
+        assert_eq!(
+            processor.bank(Some(CommitmentConfig::processed())).slot(),
+            3
+        );
     }
 
     #[test]

@@ -169,6 +169,10 @@ pub struct TvuConfig {
     /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
     /// sessions, for its repair requests.
     pub mldsa_repair_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
+    /// X1 gap 1 (`enable_mldsa_finality_checkpoints`): the node's PQ
+    /// finality, shared with snapshot gossip. The checkpoint service
+    /// advances it; the commitment service caps `finalized` at it.
+    pub x1_pq_finality: Arc<agave_votor::pq_checkpoint::PqFinalityStatus>,
 }
 
 impl Default for TvuConfig {
@@ -190,6 +194,7 @@ impl Default for TvuConfig {
             mldsa_identity_cache: None,
             mldsa_peer_attestation: None,
             mldsa_repair_sessions: None,
+            x1_pq_finality: Arc::default(),
         }
     }
 }
@@ -537,10 +542,11 @@ impl Tvu {
         let (bls_sender, bls_receiver) = bounded(MAX_BLS_MESSAGES_TO_SEND);
 
         let (lockouts_sender, votor_commitment_sender, commitment_service) =
-            AggregateCommitmentService::new(
+            AggregateCommitmentService::new_with_pq_finality(
                 exit.clone(),
                 block_commitment_cache.clone(),
                 rpc_subscriptions.clone(),
+                Some(tvu_config.x1_pq_finality.clone()),
             );
         let (own_votes_sender, own_votes_receiver) =
             EvictingSender::new_bounded(MAX_ALPENGLOW_PACKET_NUM);
@@ -664,6 +670,7 @@ impl Tvu {
             egress: votor_egress.clone(),
             rooted_receiver: x1_pq_rooted_receiver,
             datagram_receiver: x1_pq_datagram_receiver,
+            status: tvu_config.x1_pq_finality.clone(),
         });
 
         let bls_voting_service = BLSVotingService::new(
@@ -728,6 +735,12 @@ impl Tvu {
             votor_transport_endpoint: endpoint,
             votor_transport_runtime: votor_runtime,
         })
+    }
+
+    /// X1 gap 1: the node's PQ finality (the slot `finalized` is capped at
+    /// while `enable_mldsa_finality_checkpoints` is enforced).
+    pub fn x1_pq_finality(&self) -> &Arc<agave_votor::pq_checkpoint::PqFinalityStatus> {
+        self.x1_pq_checkpoint_service.status()
     }
 
     pub fn join(mut self) -> thread::Result<()> {

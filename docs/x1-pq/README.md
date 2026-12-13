@@ -15,7 +15,7 @@ Status key:
 
 | # | gap | status | gate | doc | code |
 |---|---|---|---|---|---|
-| 1 | Votor BLS certificates | signing, transport and aggregation implemented (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake; signed on rooting, fragmented over Votor QUIC datagrams, verified, PQ-finalized slot; opt-in). **Not enforced:** nothing reads the PQ-finalized slot; rooting, snapshots and RPC `finalized` follow BLS (doc 01 §6) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `votor/src/pq_checkpoint.rs`, `x1_mldsa_pq::{committee, finality, fragment}` |
+| 1 | Votor BLS certificates | implemented and **enforced** (hybrid: ML-DSA finality checkpoints every 900 slots, 60 % stake; signed on rooting, fragmented over Votor QUIC datagrams, verified; opt-in). While active, RPC `finalized` and advertised SnapshotHashes stop at the latest PQ-final checkpoint and freeze on a halt; rooting follows BLS; rate-limited catch-up for nodes that missed the votes (doc 01 §6, items 7 to 9) | `enable_mldsa_finality_checkpoints` | [01](01-votor-certificates.md) | `votor/src/pq_checkpoint.rs`, `x1_mldsa_pq::{committee, finality, fragment}` |
 | 2 | Vote / stake authorities not anchor-gated | implemented: vote program (anchored key); stake (program runtime: no Ed25519 stake authority, top-level or CPI) | `enable_mldsa_anchor_authority`, `require_mldsa_stake_authority` | [02](02-vote-stake-authorities.md) | `programs/vote/src/mldsa_identity_anchor.rs`, `program-runtime/src/x1_stake_authority.rs` |
 | 3 | BLS key derived from the Ed25519 voter signature | implemented (`--authorized-voter-bls-keypair`; no gate, local) | — | [03](03-bls-key-derivation.md) | `votor/src/voting_utils.rs` |
 | 4 | Optional anchoring, anchor-first lockout | implemented (opt-in gate) | `require_mldsa_identity_anchor` | [04](04-mandatory-anchoring.md) | `ledger` replay rule, vote program `OP_SET` |
@@ -94,7 +94,9 @@ epoch boundary, after checking its precondition.
    (`enable_mldsa_identity_binding`). Gap 6 needs `enable_mldsa_slot_signatures` instead: its proofs are slot
    signatures. Preconditions:
    * `enable_mldsa_finality_checkpoints` (gap 1): at least 60 % of all epoch stake is anchored and runs
-     `--mldsa-identity`, the checkpoint threshold (doc 01 §4).
+     `--mldsa-identity`, the checkpoint threshold (doc 01 §4). The gate is enforced: below the threshold RPC
+     `finalized` and the advertised snapshots stop advancing (blocks still root). RPC and snapshot-serving nodes
+     should keep enough incremental snapshot archives to cover one interval (900 slots), doc 01 §6 item 8.
    * `enable_mldsa_shred_equivocation_proofs` (gap 6): anchored leaders run `--mldsa-identity` (their slot signatures
      are the proofs). Then a duplicate-slot mark against an anchored leader needs an ML-DSA proof (doc 06 §6, liveness
      trade-off).

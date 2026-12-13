@@ -1799,12 +1799,17 @@ pub mod enable_mldsa_finality_checkpoints {
     //! per peer, verifies votes and certificates against the anchored
     //! committee and advances the PQ-finalized slot only for a certified
     //! checkpoint on its own rooted chain (`agave_votor::pq_checkpoint`).
-    //! **Observe-only** (review 2 M2): nothing reads the PQ-finalized slot
-    //! yet. Rooting, snapshots and RPC `finalized` keep following BLS
-    //! finality; a forged BLS finalization is reported (log, datapoint, halt
-    //! flag), not prevented. Inactive, nothing is signed or sent and fragments are dropped as
-    //! malformed, as today. Opt-in (`X1_OPT_IN_FEATURES`). See
-    //! `docs/x1-pq/01-votor-certificates.md`.
+    //! **Enforced** (phase 3, review 2 M2 option 1): while active and Votor
+    //! roots, the `finalized` commitment (RPC, signature statuses,
+    //! subscriptions) and the SnapshotHashes the node advertises are capped
+    //! at the bank of the latest PQ-final checkpoint
+    //! (`solana_runtime::x1_pq_finality`), and stop for good when a
+    //! certified checkpoint contradicts the rooted chain (halt). Rooting
+    //! keeps following BLS (liveness). A node that missed an interval's
+    //! votes asks its Votor peers for them (rate-limited catch-up). Inactive,
+    //! nothing is signed or sent, fragments are dropped as malformed and
+    //! `finalized` follows the root, as today. Opt-in
+    //! (`X1_OPT_IN_FEATURES`). See `docs/x1-pq/01-votor-certificates.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5");
