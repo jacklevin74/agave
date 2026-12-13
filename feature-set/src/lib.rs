@@ -93,6 +93,7 @@ pub struct FeatureSnapshot {
     pub enable_mldsa_identity_anchor: bool,
     pub enable_mldsa_anchor_authority: bool,
     pub require_mldsa_identity_anchor: bool,
+    pub disable_classical_signature_verifiers: bool,
 }
 
 impl FeatureSnapshot {
@@ -222,6 +223,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             enable_mldsa_identity_anchor: is_active(&enable_mldsa_identity_anchor::ID),
             enable_mldsa_anchor_authority: is_active(&enable_mldsa_anchor_authority::ID),
             require_mldsa_identity_anchor: is_active(&require_mldsa_identity_anchor::ID),
+            disable_classical_signature_verifiers: is_active(
+                &disable_classical_signature_verifiers::ID,
+            ),
         }
     }
 }
@@ -239,7 +243,10 @@ pub struct FeatureSet {
 /// dev genesis (`solana_runtime::genesis_utils::activate_all_features`) leave
 /// them inactive; X1 genesis activates them explicitly
 /// (`genesis_utils::activate_x1_pq_features`).
-pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[require_mldsa_identity_anchor::ID];
+pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
+    require_mldsa_identity_anchor::ID,
+    disable_classical_signature_verifiers::ID,
+];
 
 impl Default for FeatureSet {
     fn default() -> Self {
@@ -405,6 +412,7 @@ impl FeatureSet {
             enable_mldsa_identity_anchor: snapshot.enable_mldsa_identity_anchor,
             enable_mldsa_anchor_authority: snapshot.enable_mldsa_anchor_authority,
             require_mldsa_identity_anchor: snapshot.require_mldsa_identity_anchor,
+            disable_classical_signature_verifiers: snapshot.disable_classical_signature_verifiers,
         }
     }
 }
@@ -1881,6 +1889,20 @@ pub mod enable_mldsa_repair_sessions {
     solana_pubkey::declare_id!("9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr");
 }
 
+pub mod disable_classical_signature_verifiers {
+    //! X1 (gap 10 of `docs/x1-pq`): the classical signature verifiers available
+    //! to programs are turned off: the ed25519, secp256k1 and secp256r1
+    //! precompiles are no longer precompiles (an instruction to one fails) and
+    //! `sol_secp256k1_recover` is no longer registered. The ML-DSA precompile,
+    //! the ML-DSA account auth and `sol_mldsa_verify` remain. Breaking for
+    //! programs that use them, by design: an opt-in gate
+    //! (`X1_OPT_IN_FEATURES`), left off by `FeatureSet::all_enabled` and dev
+    //! genesis. See `docs/x1-pq/10-classical-precompiles.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("D1dApkwM4FkcxB49h4M75f7XLnR9sXQwiGUXVA7snQnX");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3142,6 +3164,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_repair_sessions::id(),
             "X1 (prototype): ML-DSA-granted hash-chain repair sessions",
+        ),
+        (
+            disable_classical_signature_verifiers::id(),
+            "X1: turn off the ed25519, secp256k1 and secp256r1 precompiles and sol_secp256k1_recover",
         ),
         (
             define_ltds_fee_only_semantics::id(),

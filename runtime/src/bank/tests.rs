@@ -16181,3 +16181,50 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
     let record = anchor_record(&bank, &vote2).unwrap();
     assert_eq!(record.node_identity, node_pk);
 }
+
+/// X1 `disable_classical_signature_verifiers` (gap 10 of `docs/x1-pq`):
+/// with the gate a valid ed25519 precompile instruction no longer verifies
+/// as a precompile: the transaction fails instead of passing. Dev genesis
+/// (`activate_all_features`) leaves the gate off.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_disable_classical_signature_verifiers(gate: bool) {
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_leader(1_000_000_000, &Pubkey::new_unique(), 42);
+    activate_all_features(&mut genesis_config);
+    let id = feature_set::disable_classical_signature_verifiers::id();
+    assert!(!genesis_config.accounts.contains_key(&id));
+    if gate {
+        crate::genesis_utils::activate_feature(&mut genesis_config, id);
+    }
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    assert_eq!(bank.feature_set.is_active(&id), gate);
+    let keypair = Keypair::new();
+    let signature = keypair.sign_message(b"hello");
+    let instruction = solana_ed25519_program::new_ed25519_instruction_with_signature(
+        b"hello",
+        signature.as_array(),
+        &keypair.pubkey().to_bytes(),
+    );
+    let tx = Transaction::new_signed_with_payer(
+        &[instruction],
+        Some(&mint_keypair.pubkey()),
+        &[&mint_keypair],
+        bank.last_blockhash(),
+    );
+    let result = bank.process_transaction(&tx);
+    if gate {
+        assert_eq!(
+            result,
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::UnsupportedProgramId
+            ))
+        );
+    } else {
+        assert_eq!(result, Ok(()));
+    }
+}

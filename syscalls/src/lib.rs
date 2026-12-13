@@ -329,6 +329,7 @@ pub fn create_program_runtime_environment(
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
     let enable_mldsa_verify_syscall = feature_set.enable_mldsa_verify_syscall;
+    let disable_classical_signature_verifiers = feature_set.disable_classical_signature_verifiers;
     let min_sbpf_version =
         if !feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution {
             SBPFVersion::V0
@@ -382,8 +383,13 @@ pub fn create_program_runtime_environment(
     // Keccak256
     SyscallHash::<Keccak256Hasher>::register(&mut result, "sol_keccak256")?;
 
-    // Secp256k1 Recover
-    SyscallSecp256k1Recover::register(&mut result, "sol_secp256k1_recover")?;
+    // Secp256k1 Recover (X1: until disable_classical_signature_verifiers)
+    register_feature_gated_function!(
+        result,
+        !disable_classical_signature_verifiers,
+        "sol_secp256k1_recover",
+        SyscallSecp256k1Recover
+    )?;
 
     // Blake3
     register_feature_gated_function!(
@@ -4178,6 +4184,34 @@ mod tests {
         };
         assert!(lookup(true));
         assert!(!lookup(false));
+    }
+
+    /// X1 `disable_classical_signature_verifiers` (gap 10): the gate
+    /// unregisters `sol_secp256k1_recover`; `sol_mldsa_verify` stays.
+    #[test]
+    fn secp256k1_recover_unregistered_by_the_disable_gate() {
+        use solana_sbpf::program::BuiltinProgram;
+        let lookup = |disabled: bool, name: &[u8]| {
+            let feature_set = SVMFeatureSet {
+                disable_classical_signature_verifiers: disabled,
+                ..SVMFeatureSet::all_enabled()
+            };
+            let environment = create_program_runtime_environment(
+                &feature_set,
+                &SVMTransactionExecutionBudget::default(),
+                true,
+                false,
+            )
+            .unwrap();
+            let loader: &BuiltinProgram<InvokeContext> = &environment;
+            loader
+                .get_function_registry()
+                .lookup_by_name(name)
+                .is_some()
+        };
+        assert!(lookup(false, b"sol_secp256k1_recover"));
+        assert!(!lookup(true, b"sol_secp256k1_recover"));
+        assert!(lookup(true, b"sol_mldsa_verify"));
     }
 
     #[test]

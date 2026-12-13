@@ -57,6 +57,7 @@ pub struct SVMFeatureSet {
     pub enable_mldsa_identity_anchor: bool,
     pub enable_mldsa_anchor_authority: bool,
     pub require_mldsa_identity_anchor: bool,
+    pub disable_classical_signature_verifiers: bool,
 }
 
 impl SVMFeatureSet {
@@ -119,6 +120,7 @@ impl SVMFeatureSet {
             // X1 opt-in gate (`agave_feature_set::X1_OPT_IN_FEATURES`): off,
             // as in `FeatureSet::all_enabled`.
             require_mldsa_identity_anchor: false,
+            disable_classical_signature_verifiers: false,
         }
     }
 }
