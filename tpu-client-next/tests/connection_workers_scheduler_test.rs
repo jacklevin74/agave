@@ -67,6 +67,7 @@ fn test_config(stake_identity: Option<Keypair>) -> ConnectionWorkersSchedulerCon
             connect: 1,
         },
         override_initial_congestion_window: None,
+        mldsa_peer_attestation: None,
     }
 }
 

@@ -24,6 +24,7 @@ use {
     thiserror::Error,
     tokio::sync::{mpsc, watch},
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
 };
 
 /// The [`ConnectionWorkersScheduler`] sends transactions from the provided
@@ -100,6 +101,12 @@ pub struct ConnectionWorkersSchedulerConfig {
     /// Override the initial congestion window size in bytes. If `None`, uses
     /// INITIAL_CONGESTION_WINDOW as the default.
     pub override_initial_congestion_window: Option<u64>,
+
+    /// X1 gap 8 (`enable_mldsa_peer_attestation`): the node's ML-DSA peer
+    /// attestation state; with an anchored key every connection first
+    /// carries the node's client attestation. `None` for clients that are
+    /// not validators.
+    pub mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 /// The [`BindTarget`] enum defines how the UDP socket should be bound:
@@ -218,6 +225,7 @@ impl ConnectionWorkersScheduler {
             max_reconnect_attempts,
             leaders_fanout,
             override_initial_congestion_window: initial_congestion_window,
+            mldsa_peer_attestation,
         }: ConnectionWorkersSchedulerConfig,
         broadcaster: Box<dyn WorkersBroadcaster>,
     ) -> Result<Arc<SendTransactionStats>, ConnectionWorkersSchedulerError> {
@@ -232,6 +240,7 @@ impl ConnectionWorkersScheduler {
 
         debug!("Client endpoint bind address: {:?}", endpoint.local_addr());
         let mut workers = WorkersCache::new(num_connections, cancel.clone());
+        workers.set_mldsa_peer_attestation(mldsa_peer_attestation);
 
         let mut last_error = None;
         // flag to ensure that the section handling

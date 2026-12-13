@@ -1,8 +1,9 @@
 # Gap 8: QUIC/TLS identities are Ed25519 (and the key exchange is X25519)
 
-Status: **design**, plus a **prototype** of an ML-DSA peer attestation over the TLS exporter
-(`x1_mldsa_pq::attestation::PeerAttestation`, tests).
-Gate: `enable_mldsa_peer_attestation` (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE`). Declared, not read.
+Status: **implemented for the client side** (§5). An anchored client attests each QUIC connection, and servers give an
+anchored identity's stake (or admission) only with a valid attestation. Opt-in. Server attestation and the hybrid KEM
+are not done.
+Gate: `enable_mldsa_peer_attestation` (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE`).
 
 ## 1. What is open
 
@@ -51,3 +52,70 @@ Gate: `enable_mldsa_peer_attestation` (`8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7
    `quinn::Connection::export_keying_material`.
 3. Option B (hybrid KEM) as a separate step: switch the TLS provider to aws-lc-rs and offer X25519MLKEM768. That is a
    transport-only change: no feature gate needed (negotiated), but it must be rolled out to all nodes.
+
+## 5. Implementation (phase 2)
+
+**State.**
+* `x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation` is one shared handle per node.
+* The ML-DSA identity service sets it from the root bank every second, while the gate and the binding gate are active.
+  It holds the genesis hash, the node's identity, the node's ML-DSA key if it is the anchored one, and the committee of
+  staked identities whose gossip binding opens their anchor (`Committee::from_identity_cache`).
+* `None` while the gate is off: nothing is sent or expected.
+
+**Wire.**
+* The client opens one unidirectional stream right after the handshake and writes `PeerAttestation` (role `Client`): 2,487
+  bytes at ML-DSA-44, 4,694 at ML-DSA-87.
+* It signs the genesis hash and the 32-byte exporter `EXPORTER-x1-mldsa-peer-v1`. The exporter is never sent.
+* It sends nothing else on that stream, and only if it has an anchored key.
+
+**Servers.** If the certificate's identity is in the committee, the server grants that one stream and reads it (≤ 4,694
+bytes, within 2 s). The client's other streams wait: the server grants no other stream until then.
+* TPU, TPU-forward (`streamer::nonblocking::quic::setup_connection`, `QuicStreamerConfig::mldsa_peer_attestation`):
+  * a verified attestation keeps the normal context;
+  * a missing or invalid one gives the connection the context of an unknown identity (unstaked QoS, or refused where
+    unstaked connections are refused, such as TPU-forward with `--tpu-max-fwd-unstaked-connections 0`).
+* TPU-vote (SimpleQos): a missing or invalid attestation is refused (staked only).
+* Votor transport (`votor-transport/src/server.rs`, `wait_for_complete_handshake`): a missing or invalid attestation
+  closes the connection with `INVALID_IDENTITY`; it is never admitted.
+* Unanchored peers are unchanged.
+
+**Clients.**
+* `tpu-client-next` (`ConnectionWorker::create_connection`, via `ConnectionWorkersSchedulerConfig::mldsa_peer_attestation`,
+  set by the forwarding stage) sends it before its first transaction.
+* The Votor transport client (`connect`) sends it off the handshake path. A server that does not expect it grants no
+  stream, and the send times out on its own.
+* Other clients (the legacy connection cache, RPC clients, wallets) do not send it. That is unchanged for unstaked
+  clients. An anchored validator that sends through them gets unstaked QoS once the gate is active.
+
+**What it closes.** A quantum attacker that forges an anchored validator's Ed25519 certificate:
+* no longer gets its stake-weighted QoS on TPU and TPU-forward;
+* is not admitted to TPU-vote or the Votor transport, so it cannot get the validator banned by sending invalid votes in
+  its name.
+
+A man in the middle cannot forward an attestation: the two sessions have different exporters.
+
+**Not covered (documented).**
+* Server attestation (client verifies the server). A forged server can still receive a client's transactions or votes
+  (drop them). It cannot impersonate the client.
+* The hybrid KEM (option B, confidentiality).
+* Clients other than tpu-client-next and the Votor transport.
+* Views can disagree for a moment (the client sees its anchor, the server has not received the binding yet). Then the
+  attestation stream reaches the TPU as one invalid transaction and is dropped by sigverify.
+* A client that does not know it is expected loses its first transaction on an expecting server. That happens only
+  with an anchored identity on an outdated binary, which the activation precondition (all validators upgraded) rules
+  out.
+* Cost: a server holds a handshake slot (Votor: one of `max_inflight_handshakes`) for up to 2 s per anchored client that
+  does not attest.
+
+**Tests.**
+* `x1-mldsa-pq` `peer_attestation::tests`: sign and check, another session, another identity, another cluster,
+  truncated, sizes.
+* `solana-streamer` `test_quic_server_mldsa_peer_attestation`, real QUIC:
+  * gate off: staked;
+  * attested: staked, and the following transaction is delivered alone;
+  * missing: unstaked;
+  * another ML-DSA key: unstaked;
+  * unanchored client: not asked.
+* `agave-votor-transport` `test_x1_pq_mldsa_peer_attestation_gates_admission`: A attests and delivers; B without and
+  C with another key are refused.
+* `solana-core` `mldsa_identity_service::tests::peer_attestation_config_uses_anchored_keys`.

@@ -666,6 +666,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-identity",
  "x1-mldsa-pq",
 ]
 
@@ -11018,6 +11019,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -11509,6 +11512,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util 0.7.19",
  "tracing",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -13845,8 +13849,10 @@ dependencies = [
 name = "x1-mldsa-pq"
 version = "4.5.0"
 dependencies = [
+ "anza-quinn",
  "solana-pubkey 4.4.0",
  "solana-sha256-hasher",
+ "tokio",
  "x1-mldsa-identity",
  "x1-mldsa-program",
  "x1-mldsa-verify",

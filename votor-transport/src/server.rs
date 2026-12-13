@@ -28,6 +28,7 @@ use {
         time::{Instant, MissedTickBehavior, interval, sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::{MlDsaPeerAttestation, quic::receive_client_attestation},
 };
 
 /// Tracks resource use by one peer
@@ -102,6 +103,9 @@ pub(crate) struct AcceptLoop {
     handshake_rate_limiter: TokenBucket,
     /// Bounds the number of in-flight handshakes for this endpoint.
     max_inflight_handshakes: usize,
+    /// X1 gap 8: anchored clients are admitted only with their ML-DSA
+    /// client attestation.
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 impl AcceptLoop {
@@ -122,7 +126,18 @@ impl AcceptLoop {
             socket_addr_space,
             handshake_rate_limiter,
             max_inflight_handshakes,
+            mldsa_peer_attestation: None,
         }
+    }
+
+    /// X1 gap 8: admit anchored clients only with their ML-DSA client
+    /// attestation.
+    pub(crate) fn with_mldsa_peer_attestation(
+        mut self,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+    ) -> Self {
+        self.mldsa_peer_attestation = mldsa_peer_attestation;
+        self
     }
 
     pub(crate) async fn run(self) {
@@ -134,6 +149,7 @@ impl AcceptLoop {
             socket_addr_space,
             handshake_rate_limiter,
             max_inflight_handshakes,
+            mldsa_peer_attestation,
         } = self;
 
         // Timer to reopen the admission of Incoming from Endpoint after limiter was exhausted.
@@ -212,6 +228,7 @@ impl AcceptLoop {
                         connecting,
                         events_sender.clone(),
                         stats.clone(),
+                        mldsa_peer_attestation.clone(),
                     ));
                 }
             }
@@ -225,6 +242,7 @@ async fn wait_for_complete_handshake(
     connecting: Connecting,
     events_sender: mpsc::Sender<InboundConnectionEvent>,
     stats: Arc<ServerStats>,
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 ) {
     let connection = match timeout(HANDSHAKE_TIMEOUT, connecting).await {
         Ok(Ok(connection)) => {
@@ -247,6 +265,17 @@ async fn wait_for_complete_handshake(
         record_server_error(&Error::InvalidIdentity(remote_addr), &stats);
         return;
     };
+    // X1 gap 8: an anchored client is admitted only with its ML-DSA client
+    // attestation (one stream granted, read within the attestation timeout).
+    if let Some(handle) = &mldsa_peer_attestation {
+        let outcome = receive_client_attestation(handle, &connection, &peer, true).await;
+        if outcome.is_refused() {
+            warn!("ML-DSA peer attestation of {peer} ({remote_addr}) refused: {outcome:?}");
+            close_codes::INVALID_IDENTITY.close(&connection);
+            record_server_error(&Error::InvalidIdentity(remote_addr), &stats);
+            return;
+        }
+    }
     let _ = events_sender
         .send(InboundConnectionEvent::Accepted { peer, connection })
         .await;

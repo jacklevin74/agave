@@ -293,6 +293,48 @@ impl PeerAttestation {
         }
     }
 
+    /// Wire size of an attestation at `level`: `version || role || identity
+    /// || peer || level || signature` (2,487 bytes at ML-DSA-44, 4,694 at
+    /// ML-DSA-87; the signed exporter and genesis hash are not sent).
+    pub const fn encoded_size(level: Level) -> usize {
+        67usize.saturating_add(level.signature_size())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::encoded_size(self.level));
+        out.push(ATTESTATION_VERSION);
+        out.push(self.role as u8);
+        out.extend_from_slice(self.identity.as_ref());
+        out.extend_from_slice(self.peer.as_ref());
+        out.push(self.level.as_u8());
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, AttestationError> {
+        if bytes.len() < 67 || bytes[0] != ATTESTATION_VERSION {
+            return Err(AttestationError::Malformed("header"));
+        }
+        let role = match bytes[1] {
+            1 => PeerRole::Client,
+            2 => PeerRole::Server,
+            _ => return Err(AttestationError::Malformed("role")),
+        };
+        let level = identity_level(bytes[66]).ok_or(AttestationError::Malformed("level"))?;
+        if bytes.len() != Self::encoded_size(level) {
+            return Err(AttestationError::Malformed("length"));
+        }
+        Ok(Self {
+            role,
+            identity: Pubkey::try_from(&bytes[2..34])
+                .map_err(|_| AttestationError::Malformed("identity"))?,
+            peer: Pubkey::try_from(&bytes[34..66])
+                .map_err(|_| AttestationError::Malformed("peer"))?,
+            level,
+            signature: bytes[67..].to_vec(),
+        })
+    }
+
     /// Verify on the receiving side: `expected_identity` is the identity in
     /// the peer's TLS certificate, `me` this node's identity, `exporter`
     /// this side's exporter value of the same session.

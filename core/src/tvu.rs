@@ -163,6 +163,9 @@ pub struct TvuConfig {
     /// leaders' slot signatures against it (`enforce_mldsa_identity_binding`).
     pub mldsa_identity_cache:
         Option<Arc<RwLock<crate::mldsa_identity_service::MlDsaIdentityCache>>>,
+    /// X1 gap 8 (`enable_mldsa_peer_attestation`): the node's ML-DSA peer
+    /// attestation state, for the Votor transport.
+    pub mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
 }
 
 impl Default for TvuConfig {
@@ -182,6 +185,7 @@ impl Default for TvuConfig {
             replay_arena: None,
             authorized_voter_bls_keypairs: Vec::new(),
             mldsa_identity_cache: None,
+            mldsa_peer_attestation: None,
         }
     }
 }
@@ -337,7 +341,7 @@ impl Tvu {
             votor_peer_overrides,
             migration_status.clone(),
         );
-        let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn(
+        let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn_with_mldsa_peer_attestation(
             &votor_rt_handle,
             &cluster_info.keypair(),
             votor_server_sockets,
@@ -347,6 +351,7 @@ impl Tvu {
             *cluster_info.socket_addr_space(),
             votor_rate_limit_pps(),
             cancel,
+            tvu_config.mldsa_peer_attestation.clone(),
         )
         .map_err(|e| format!("alpenglow endpoint: {e:?}"))?;
         {

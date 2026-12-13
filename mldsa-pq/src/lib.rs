@@ -20,6 +20,9 @@
 //! * [`attestation`] (gaps 7 and 8, `enable_mldsa_crds_attestation`,
 //!   `enable_mldsa_peer_attestation`): ML-DSA attestations of gossip values
 //!   and of QUIC/TLS sessions (over the TLS exporter).
+//! * [`peer_attestation`] (gap 8): the shared state the QUIC servers and
+//!   clients use to send and check [`attestation::PeerAttestation`]s, and,
+//!   with the `quic` feature, the quinn side of it.
 //! * [`rekey`] (gap 5, `enable_mldsa_account_rekey`): the rule for an
 //!   Ed25519 address that committed to an ML-DSA key.
 //! * [`repair_session`] (gap 9, `enable_mldsa_repair_sessions`): one ML-DSA
@@ -33,6 +36,7 @@ pub mod attestation;
 pub mod committee;
 pub mod finality;
 pub mod fragment;
+pub mod peer_attestation;
 pub mod rekey;
 pub mod repair_session;
 pub mod slot_equivocation;

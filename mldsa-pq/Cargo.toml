@@ -13,12 +13,18 @@ publish = false
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+# The quinn side of the gap 8 peer attestation (`peer_attestation::quic`).
+quic = ["dep:quinn", "dep:tokio"]
+
 [dependencies]
+quinn = { workspace = true, optional = true }
 solana-pubkey = { workspace = true }
 solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 x1-mldsa-identity = { workspace = true }
 x1-mldsa-program = { workspace = true }
 x1-mldsa-verify = { workspace = true }
+tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
 solana-pubkey = { workspace = true, features = ["std", "rand"] }

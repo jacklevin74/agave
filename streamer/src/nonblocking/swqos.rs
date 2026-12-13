@@ -341,6 +341,21 @@ impl QosController<SwQosConnectionContext> for SwQos {
         )
     }
 
+    fn build_unattested_connection_context(
+        &self,
+        connection: &Connection,
+    ) -> SwQosConnectionContext {
+        SwQosConnectionContext {
+            peer_type: ConnectionPeerType::Unstaked,
+            total_stake: 0,
+            remote_pubkey: None,
+            in_staked_table: false,
+            remote_address: connection.remote_address(),
+            stream_counter: None,
+            last_update: Arc::new(AtomicU64::new(timing::timestamp())),
+        }
+    }
+
     fn has_sufficient_stake(&self, context: &SwQosConnectionContext) -> bool {
         has_sufficient_stake(context, &self.staked_nodes)
     }

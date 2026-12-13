@@ -24,6 +24,7 @@ use {
         time::{MissedTickBehavior, interval, timeout},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::{MlDsaPeerAttestation, quic::send_client_attestation},
 };
 
 /// How often the outbound loop reconciles its connection table against the
@@ -66,6 +67,7 @@ async fn connect(
     peer: Pubkey,
     addr: SocketAddr,
     stats: Arc<ClientStats>,
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 ) -> HandshakeOutcome {
     let attempt = async {
         let server_name = socket_addr_to_quic_server_name(addr);
@@ -74,6 +76,20 @@ async fn connect(
         if attested != peer {
             close_codes::INVALID_IDENTITY.close(&connection);
             return Err(Error::InvalidIdentity(addr));
+        }
+        // X1 gap 8: this node's ML-DSA client attestation, on the one
+        // stream the server grants an anchored client. Sent off the
+        // handshake path: a server that does not expect it grants no stream
+        // and the send times out on its own.
+        if let Some(handle) = mldsa_peer_attestation
+            && handle.is_active()
+        {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                if !send_client_attestation(&handle, &connection, &peer).await {
+                    debug!("ML-DSA peer attestation not sent to {peer}");
+                }
+            });
         }
         Ok(connection)
     };
@@ -109,6 +125,8 @@ pub(crate) struct OutboundLoop {
     cancel: CancellationToken,
     stats: Arc<ClientStats>,
     max_datagrams_per_second_per_peer: usize,
+    /// X1 gap 8: attest new connections with the node's ML-DSA key.
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 impl OutboundLoop {
@@ -133,7 +151,17 @@ impl OutboundLoop {
             cancel,
             stats: Arc::default(),
             max_datagrams_per_second_per_peer,
+            mldsa_peer_attestation: None,
         }
+    }
+
+    /// X1 gap 8: attest new connections with the node's ML-DSA key.
+    pub(crate) fn with_mldsa_peer_attestation(
+        mut self,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+    ) -> Self {
+        self.mldsa_peer_attestation = mldsa_peer_attestation;
+        self
     }
 
     pub(crate) async fn run(mut self) {
@@ -329,6 +357,7 @@ impl OutboundLoop {
                     *peer,
                     *addr,
                     self.stats.clone(),
+                    self.mldsa_peer_attestation.clone(),
                 ));
                 self.peer_state.insert(*peer, PeerState::Connecting);
             }

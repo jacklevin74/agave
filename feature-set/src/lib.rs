@@ -257,6 +257,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     require_mldsa_rekey_signature::ID,
     enable_mldsa_shred_equivocation_proofs::ID,
     enable_mldsa_crds_attestation::ID,
+    enable_mldsa_peer_attestation::ID,
 ];
 
 impl Default for FeatureSet {
@@ -1892,13 +1893,16 @@ pub mod enable_mldsa_crds_attestation {
 }
 
 pub mod enable_mldsa_peer_attestation {
-    //! X1 (gap 8 of `docs/x1-pq`, prototype): after the TLS 1.3 handshake each
-    //! side of a QUIC connection (TPU, TPU-forward, TPU-vote, Votor transport)
-    //! sends an ML-DSA signature by its anchored identity key over the session's
-    //! TLS exporter value; stake QoS and vote-transport admission of an anchored
-    //! identity require it. Prototyped in
-    //! `x1_mldsa_pq::attestation::PeerAttestation`. Declared only: nothing reads
-    //! this gate yet. See `docs/x1-pq/08-quic-tls.md`.
+    //! X1 (gap 8 of `docs/x1-pq`, opt-in): after the TLS 1.3 handshake the
+    //! client of a QUIC connection (TPU, TPU-forward, TPU-vote, Votor transport)
+    //! sends, on its first stream, an ML-DSA signature by its anchored identity
+    //! key over the session's TLS exporter value
+    //! (`x1_mldsa_pq::peer_attestation`); a server gives an anchored identity's
+    //! connection its stake (TPU, TPU-forward) or admits it (TPU-vote, Votor
+    //! transport) only with a valid one. Read on the root bank by the ML-DSA
+    //! identity service (needs `enable_mldsa_identity_binding`). Activate once
+    //! every validator runs a binary that sends it. See
+    //! `docs/x1-pq/08-quic-tls.md`.
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE");
@@ -3243,7 +3247,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_peer_attestation::id(),
-            "X1 (prototype): ML-DSA peer attestation over the TLS exporter of QUIC connections",
+            "X1: ML-DSA peer attestation over the TLS exporter of QUIC connections",
         ),
         (
             enable_mldsa_repair_sessions::id(),

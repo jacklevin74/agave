@@ -22,7 +22,7 @@ Status key:
 | 5 | User transactions / fee payers on Ed25519 | implemented: re-key program (register / replace commitments), re-key auth entries verified by sigverify, sunset check in the bank (no fee on refusal); opt-in | `enable_mldsa_account_rekey`, `require_mldsa_rekey_signature` | [05](05-user-transactions.md) | `programs/mldsa-rekey`, `x1_mldsa_account`, `Bank::check_rekeyed_signers` |
 | 6 | Shreds: Ed25519 at ingest, ML-DSA at replay | step 1 implemented: no insert-time dead mark for an anchored leader's slot without an ML-DSA equivocation proof; replay builds proofs from verified slot signatures; opt-in. Step 2 (ML-DSA at ingest, retransmit filter) design only | `enable_mldsa_shred_equivocation_proofs` | [06](06-shreds.md) | `ledger/src/mldsa_shred_guard.rs`, `x1_mldsa_pq::slot_equivocation` |
 | 7 | Gossip CRDS | implemented: anchored validators attest ContactInfo / SnapshotHashes (chunked gossip values); gossip inserts those values of anchored origins only with a verified attestation; opt-in (new gossip value type) | `enable_mldsa_crds_attestation` | [07](07-gossip-crds.md) | `gossip/src/mldsa_crds_attestation.rs`, `core/src/mldsa_identity_service.rs` |
-| 8 | QUIC/TLS identities | design + prototyped TLS-exporter peer attestation | `enable_mldsa_peer_attestation` | [08](08-quic-tls.md) | `x1_mldsa_pq::attestation` |
+| 8 | QUIC/TLS identities | implemented (client side): an anchored client attests each QUIC connection over the TLS exporter; TPU / TPU-forward give its stake, TPU-vote and the Votor transport admit it, only with a valid attestation; opt-in. Server attestation and hybrid KEM: not done | `enable_mldsa_peer_attestation` | [08](08-quic-tls.md) | `x1_mldsa_pq::peer_attestation`, `streamer/src/nonblocking/quic.rs`, `votor-transport/src/{server,client}.rs`, `tpu-client-next/src/connection_worker.rs` |
 | 9 | Repair / ping-pong | design + prototyped hash-chain repair sessions | `enable_mldsa_repair_sessions` | [09](09-repair.md) | `x1_mldsa_pq::repair_session` |
 | 10 | Always-on classical precompiles / syscalls | implemented (opt-in gate) | `disable_classical_signature_verifiers` | [10](10-classical-precompiles.md) | `precompiles`, `syscalls` |
 | A | Gossip binding unused by consensus | implemented (replay checks unanchored leaders' slot signer against the binding) | `enforce_mldsa_identity_binding` | [A](A-binding-in-consensus.md) | `core` replay, `MlDsaIdentityCache::check_slot_signer` |
@@ -41,7 +41,7 @@ The new gates. Keypairs are held off-repo by the X1 dev team.
 | `require_mldsa_rekey_signature` | `BjWf6tnYETv5X6ohbpVLFuTtL51VnntniWTZkEiXVX7X` | **opt-in** (restrictive: re-key sunset) |
 | `enable_mldsa_shred_equivocation_proofs` | `ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4` | **opt-in** (changes when slots are marked dead) |
 | `enable_mldsa_crds_attestation` | `4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt` | **opt-in** (new gossip value type; refuses unattested values) |
-| `enable_mldsa_peer_attestation` | `8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE` | declared (prototype) |
+| `enable_mldsa_peer_attestation` | `8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE` | **opt-in** (anchored QUIC clients must attest) |
 | `enable_mldsa_repair_sessions` | `9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr` | declared (prototype) |
 | `disable_classical_signature_verifiers` | `D1dApkwM4FkcxB49h4M75f7XLnR9sXQwiGUXVA7snQnX` | **opt-in** (breaking for programs) |
 | `enforce_mldsa_identity_binding` | `FfQwGNwncEPGCZ3Pytv7y8U4T3WnmVeJboTh6AZD2HTJ` | **opt-in** (restrictive, local) |

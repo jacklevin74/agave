@@ -180,6 +180,7 @@ use {
     thiserror::Error,
     tokio::{runtime::Runtime as TokioRuntime, sync::mpsc},
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
 };
 
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
@@ -1615,6 +1616,11 @@ impl Validator {
         // X1: one binding cache, filled by the identity service and read by
         // replay (`enforce_mldsa_identity_binding`, correction A).
         let mldsa_identity_cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        // X1 gap 8: the ML-DSA peer attestation state of the TPU, TPU-forward
+        // and TPU-vote servers, the forwarding client and the Votor
+        // transport, kept by the identity service (`None` while
+        // `enable_mldsa_peer_attestation` is off).
+        let mldsa_peer_attestation = Arc::new(MlDsaPeerAttestation::default());
         let mldsa_identity_service = MlDsaIdentityService::new(
             cluster_info.clone(),
             bank_forks.clone(),
@@ -1625,6 +1631,7 @@ impl Validator {
                 .cloned()
                 .collect(),
             mldsa_identity_cache.clone(),
+            mldsa_peer_attestation.clone(),
             exit.clone(),
         );
         let serve_repair = {
@@ -1815,6 +1822,7 @@ impl Validator {
                 replay_arena,
                 authorized_voter_bls_keypairs: config.authorized_voter_bls_keypairs.clone(),
                 mldsa_identity_cache: Some(mldsa_identity_cache),
+                mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
             },
             &max_slots,
             block_metadata_notifier,
@@ -1858,6 +1866,7 @@ impl Validator {
                 runtime_handle: runtime_handle.clone(),
                 cancel: cancel.clone(),
                 node_multihoming: node_multihoming.clone(),
+                mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
             }
         };
         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
@@ -1905,9 +1914,15 @@ impl Validator {
             &staked_nodes,
             config.staked_nodes_overrides.clone(),
             banking_channels,
-            tpu_quic_server_config,
-            tpu_fwd_quic_server_config,
-            vote_quic_server_config,
+            with_mldsa_peer_attestation(tpu_quic_server_config, &mldsa_peer_attestation),
+            with_mldsa_peer_attestation(tpu_fwd_quic_server_config, &mldsa_peer_attestation),
+            SimpleQosQuicStreamerConfig {
+                quic_streamer_config: QuicStreamerConfig {
+                    mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
+                    ..vote_quic_server_config.quic_streamer_config
+                },
+                ..vote_quic_server_config
+            },
             prioritization_fee_cache,
             tpu_sigverify_threads,
             config.block_production_method.clone(),
@@ -3401,6 +3416,21 @@ fn scheduler_bindings_transaction_size_warning() -> Option<String> {
              Run without --enable-scheduler-bindings to include them."
         )
     })
+}
+
+/// X1 gap 8: a TPU server config whose anchored clients must attest their
+/// connections with their ML-DSA identity key.
+fn with_mldsa_peer_attestation(
+    config: SwQosQuicStreamerConfig,
+    mldsa_peer_attestation: &Arc<MlDsaPeerAttestation>,
+) -> SwQosQuicStreamerConfig {
+    SwQosQuicStreamerConfig {
+        quic_streamer_config: QuicStreamerConfig {
+            mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
+            ..config.quic_streamer_config
+        },
+        ..config
+    }
 }
 
 #[cfg(test)]

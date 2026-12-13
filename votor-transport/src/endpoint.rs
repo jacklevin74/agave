@@ -30,6 +30,7 @@ use {
         time::{Instant, timeout_at},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
 };
 
 pub(crate) const ENDPOINT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -89,6 +90,7 @@ impl QuicDatagramEndpoint {
     /// `socket_addr_space` controls which remote addresses may start an inbound
     /// handshake.
     /// `cancel` controls when the endpoint should terminate.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         runtime: &Handle,
         keypair: &Keypair,
@@ -99,6 +101,37 @@ impl QuicDatagramEndpoint {
         socket_addr_space: SocketAddrSpace,
         max_datagrams_per_second_per_peer: usize,
         cancel: CancellationToken,
+    ) -> Result<(mpsc::Sender<EgressMessage>, Self), Error> {
+        Self::spawn_with_mldsa_peer_attestation(
+            runtime,
+            keypair,
+            inbound_sockets,
+            outbound_socket,
+            inbound_datagrams,
+            peer_list,
+            socket_addr_space,
+            max_datagrams_per_second_per_peer,
+            cancel,
+            None,
+        )
+    }
+
+    /// [`Self::spawn`] with the node's ML-DSA peer attestation state (X1 gap
+    /// 8, `enable_mldsa_peer_attestation`): outbound connections carry this
+    /// node's client attestation, inbound connections of anchored peers are
+    /// admitted only with theirs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_mldsa_peer_attestation(
+        runtime: &Handle,
+        keypair: &Keypair,
+        inbound_sockets: Vec<QuicSocket>,
+        outbound_socket: QuicSocket,
+        inbound_datagrams: Sender<Datagram>,
+        peer_list: PeerListReceiver,
+        socket_addr_space: SocketAddrSpace,
+        max_datagrams_per_second_per_peer: usize,
+        cancel: CancellationToken,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
     ) -> Result<(mpsc::Sender<EgressMessage>, Self), Error> {
         assert!(!inbound_sockets.is_empty(), "Must have sockets provided");
         assert!(
@@ -157,7 +190,8 @@ impl QuicDatagramEndpoint {
             peer_list.clone(),
             cancel.clone(),
             max_datagrams_per_second_per_peer,
-        );
+        )
+        .with_mldsa_peer_attestation(mldsa_peer_attestation.clone());
         task_handles.spawn_on(outbound.run(), runtime);
 
         // Inbound event channel allows the accept loops to forward authenticated
@@ -190,7 +224,8 @@ impl QuicDatagramEndpoint {
                     socket_addr_space,
                     rate_limiter.clone(),
                     max_inflight_handshakes,
-                );
+                )
+                .with_mldsa_peer_attestation(mldsa_peer_attestation.clone());
                 task_handles.spawn_on(accept.run(), runtime);
             }
         }
@@ -402,7 +437,7 @@ pub fn stub_ban_channel_for_tests(capacity: usize) -> (BanSender, mpsc::Receiver
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use {
-        super::{BanSender, Datagram, EgressMessage, QuicDatagramEndpoint},
+        super::{BanSender, Datagram, EgressMessage, MlDsaPeerAttestation, QuicDatagramEndpoint},
         crate::{
             METRICS_INTERVAL, PeerList, PeerListSender,
             client::{HANDSHAKE_TIMEOUT as CLIENT_HANDSHAKE_TIMEOUT, RECONCILE_INTERVAL},
@@ -520,6 +555,26 @@ mod tests {
             max_pps: usize,
             inbound_sockets: Vec<UdpSocket>,
         ) -> Node {
+            Node::spawn_node_with_mldsa_peer_attestation(
+                rt,
+                keypair,
+                peer_list,
+                max_pps,
+                inbound_sockets,
+                None,
+            )
+        }
+
+        /// As [`spawn_node_with_sockets`], with an ML-DSA peer attestation
+        /// state (X1 gap 8).
+        fn spawn_node_with_mldsa_peer_attestation(
+            rt: &Runtime,
+            keypair: Keypair,
+            peer_list: HashMap<Pubkey, Option<SocketAddr>>,
+            max_pps: usize,
+            inbound_sockets: Vec<UdpSocket>,
+            mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+        ) -> Node {
             let cancel = CancellationToken::new();
             let addr = inbound_sockets[0]
                 .local_addr()
@@ -533,7 +588,7 @@ mod tests {
                 peers: peer_list,
                 push_enabled: true,
             }));
-            let (egress, endpoint) = QuicDatagramEndpoint::spawn(
+            let (egress, endpoint) = QuicDatagramEndpoint::spawn_with_mldsa_peer_attestation(
                 rt.handle(),
                 &keypair,
                 inbound_sockets
@@ -546,6 +601,7 @@ mod tests {
                 SocketAddrSpace::Unspecified,
                 max_pps,
                 cancel,
+                mldsa_peer_attestation,
             )
             .expect("QuicDatagramEndpoint::spawn");
             let ban_sender = endpoint.ban_sender();
@@ -834,6 +890,95 @@ mod tests {
                 > 0,
             "unadmitted peer B's handshake should have been rejected (unauthorized)"
         );
+    }
+
+    /// X1 gap 8: with `enable_mldsa_peer_attestation`, the server admits an
+    /// anchored client only with its ML-DSA client attestation: A attests
+    /// and delivers; B (no attestation) and C (attested by another ML-DSA
+    /// key, as a quantum attacker holding C's Ed25519 key would) are refused.
+    #[test]
+    fn test_x1_pq_mldsa_peer_attestation_gates_admission() {
+        use {
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{committee::Committee, peer_attestation::PeerAttestationConfig},
+        };
+        let rt = make_runtime_for_tests();
+        let genesis_hash = [9u8; 32];
+        let key = |seed: u8| {
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+        };
+        let (keypair_a, keypair_b, keypair_c) = (Keypair::new(), Keypair::new(), Keypair::new());
+        let (pubkey_a, pubkey_b, pubkey_c) =
+            (keypair_a.pubkey(), keypair_b.pubkey(), keypair_c.pubkey());
+        let (key_a, key_b, key_c) = (key(1), key(2), key(3));
+        let mut committee = Committee::new(3);
+        for (identity, key) in [(pubkey_a, &key_a), (pubkey_b, &key_b), (pubkey_c, &key_c)] {
+            let vote = Pubkey::new_unique();
+            committee
+                .insert_anchored(
+                    identity,
+                    1,
+                    &AnchoredKey {
+                        vote_account: vote,
+                        level: key.level().as_u8(),
+                        commitment: anchor::anchor_commitment(key, &identity, &vote),
+                    },
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        let handle = |identity: Pubkey, key: Option<Arc<MlDsaIdentityKeypair>>| {
+            let handle = Arc::new(MlDsaPeerAttestation::default());
+            handle.set(Some(PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key,
+                committee: committee.clone(),
+            }));
+            handle
+        };
+        let server_keypair = Keypair::new();
+        let server_pk = server_keypair.pubkey();
+        let server_handle = handle(server_pk, None);
+        let server = Node::spawn_node_with_mldsa_peer_attestation(
+            &rt,
+            server_keypair,
+            [pubkey_a, pubkey_b, pubkey_c]
+                .into_iter()
+                .map(|pk| (pk, None))
+                .collect(),
+            HIGH_PPS,
+            vec![bind_to_localhost_unique().expect("bind server UDP")],
+            Some(server_handle.clone()),
+        );
+        let client = |keypair: Keypair, attestation: Option<Arc<MlDsaPeerAttestation>>| {
+            Node::spawn_node_with_mldsa_peer_attestation(
+                &rt,
+                keypair,
+                peer_list_of(server_pk, server.addr),
+                HIGH_PPS,
+                vec![bind_to_localhost_unique().expect("bind server UDP")],
+                attestation,
+            )
+        };
+        let client_a = client(keypair_a, Some(handle(pubkey_a, Some(key_a))));
+        let payload_a = Bytes::from_static(b"hello-from-A");
+        send_until_received(&client_a, &payload_a, &server.ingress_receiver, |d| {
+            (d.peer_pubkey == pubkey_a && d.message == payload_a).then_some(())
+        })
+        .expect("server never received payload from attested peer A");
+        assert_eq!(server_handle.num_verified.load(Ordering::Relaxed), 1);
+        drain_backlog(&server.ingress_receiver);
+
+        let client_b = client(keypair_b, None);
+        let client_c = client(keypair_c, Some(handle(pubkey_c, Some(key(4)))));
+        let payload_b = Bytes::from_static(b"hello-from-B");
+        let payload_c = Bytes::from_static(b"hello-from-C");
+        assert_not_delivered(&client_b, &payload_b, &server.ingress_receiver, 20);
+        assert_not_delivered(&client_c, &payload_c, &server.ingress_receiver, 20);
+        assert!(server_handle.num_refused.load(Ordering::Relaxed) >= 2);
+        assert_eq!(server_handle.num_verified.load(Ordering::Relaxed), 1);
     }
 
     #[test]

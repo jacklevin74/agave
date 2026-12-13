@@ -14,7 +14,7 @@ use {
     solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_measure::measure::Measure,
     solana_streamer::nonblocking::quic::STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT,
-    solana_tls_utils::socket_addr_to_quic_server_name,
+    solana_tls_utils::{get_remote_pubkey, socket_addr_to_quic_server_name},
     std::{
         net::SocketAddr,
         sync::{Arc, atomic::Ordering},
@@ -24,6 +24,7 @@ use {
         time::{Duration, sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::{MlDsaPeerAttestation, quic::send_client_attestation},
 };
 
 /// The maximum connection handshake timeout for QUIC connections.
@@ -167,6 +168,9 @@ pub(crate) struct ConnectionWorker {
     /// once their back-off has passed.
     resend_sender: mpsc::Sender<Resend>,
     resend_receiver: mpsc::Receiver<Resend>,
+    /// X1 gap 8: the node's ML-DSA peer attestation state; with an anchored
+    /// key, each new connection first carries this node's client attestation.
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 impl Drop for ConnectionWorker {
@@ -213,9 +217,18 @@ impl ConnectionWorker {
             cancel: cancel.clone(),
             resend_sender,
             resend_receiver,
+            mldsa_peer_attestation: None,
         };
 
         (this, cancel)
+    }
+
+    /// X1 gap 8: attest new connections with the node's ML-DSA key.
+    pub(crate) fn set_mldsa_peer_attestation(
+        &mut self,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+    ) {
+        self.mldsa_peer_attestation = mldsa_peer_attestation;
     }
 
     /// Starts the main loop of the [`ConnectionWorker`].
@@ -459,6 +472,15 @@ impl ConnectionWorker {
                 );
                 match res {
                     Ok(Ok(connection)) => {
+                        // X1 gap 8: the attestation goes on the first stream,
+                        // before any transaction.
+                        if let Some(handle) = &self.mldsa_peer_attestation
+                            && let Some(server) = get_remote_pubkey(&connection)
+                            && !send_client_attestation(handle, &connection, &server).await
+                            && handle.is_active()
+                        {
+                            debug!("ML-DSA peer attestation not sent to {}", self.peer);
+                        }
                         self.last_congestion_events = 0;
                         self.connection = ConnectionState::Active(connection);
                     }

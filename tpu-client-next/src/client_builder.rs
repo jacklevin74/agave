@@ -226,6 +226,7 @@ impl ClientBuilder {
                 send: self.leader_send_fanout,
             },
             override_initial_congestion_window: self.override_initial_congestion_window,
+            mldsa_peer_attestation: None,
         };
 
         let scheduler = ConnectionWorkersScheduler::new(

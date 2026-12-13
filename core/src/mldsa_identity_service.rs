@@ -21,6 +21,13 @@
 //! anchored keys, and hands them to gossip, which then only accepts their
 //! attested values (`solana_gossip::mldsa_crds_attestation`).
 //!
+//! X1 gap 8 (`enable_mldsa_peer_attestation`, opt-in): it also keeps the
+//! node's ML-DSA peer attestation state
+//! (`x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation`): the genesis
+//! hash, this node's anchored key and the committee of anchored peers, read
+//! by the QUIC servers and clients (TPU, TPU-forward, TPU-vote, forwarding,
+//! Votor transport).
+//!
 //! Once `enable_mldsa_identity_anchor` is active, it also loads the on-chain
 //! identity anchors (commitments in the vote accounts,
 //! `x1_mldsa_program::identity_anchor`) from the root bank whenever they
@@ -54,7 +61,11 @@ use {
         CacheUpdate, IdentityError, MlDsaIdentityBinding, cache::AnchoredKey, short_key,
         short_pubkey,
     },
-    x1_mldsa_pq::attestation::{CrdsAttestation, CrdsKind, crds_value_hash},
+    x1_mldsa_pq::{
+        attestation::{CrdsAttestation, CrdsKind, crds_value_hash},
+        committee::Committee,
+        peer_attestation::{MlDsaPeerAttestation, PeerAttestationConfig},
+    },
     x1_mldsa_program::identity_anchor::{AnchorRecord, vote_account_node_identity},
 };
 
@@ -359,6 +370,35 @@ impl State {
         }
     }
 
+    /// This node's key anchored on chain for `identity`, if any.
+    fn own_anchored_key(&self, identity: &Pubkey) -> Option<Arc<MlDsaIdentityKeypair>> {
+        let key = self.keys.get(self.publish_index(identity))?;
+        self.anchors
+            .get(identity)?
+            .iter()
+            .any(|a| a.matches(identity, key.level(), key.public_key()))
+            .then(|| key.clone())
+    }
+
+    /// Gap 8: the peer attestation state while `active`
+    /// (`enable_mldsa_peer_attestation` and the binding gate): this node's
+    /// anchored key, and the committee of the staked identities whose
+    /// gossip binding opens their on-chain anchor.
+    pub(crate) fn peer_attestation_config(
+        &self,
+        active: bool,
+        identity: Pubkey,
+        genesis_hash: [u8; 32],
+        staked_nodes: impl IntoIterator<Item = (Pubkey, u64)>,
+    ) -> Option<PeerAttestationConfig> {
+        active.then(|| PeerAttestationConfig {
+            genesis_hash,
+            identity,
+            key: self.own_anchored_key(&identity),
+            committee: Committee::from_identity_cache(staked_nodes, &self.cache.read().unwrap()),
+        })
+    }
+
     /// Gap 7: sign and push this node's ContactInfo and SnapshotHashes
     /// whenever their content changes (and every refresh interval), with
     /// the key anchored for this identity only (peers check the anchor).
@@ -369,17 +409,9 @@ impl State {
         now: Instant,
     ) {
         let identity = cluster_info.id();
-        let Some(key) = self.keys.get(self.publish_index(&identity)).cloned() else {
+        let Some(key) = self.own_anchored_key(&identity) else {
             return;
         };
-        let anchored = self.anchors.get(&identity).is_some_and(|anchors| {
-            anchors
-                .iter()
-                .any(|a| a.matches(&identity, key.level(), key.public_key()))
-        });
-        if !anchored {
-            return;
-        }
         for kind in ATTESTED_KINDS {
             let Some(content) = cluster_info.own_mldsa_attested_content(kind) else {
                 continue;
@@ -519,6 +551,7 @@ impl MlDsaIdentityService {
         bank_forks: Arc<RwLock<BankForks>>,
         keys: Vec<Arc<MlDsaIdentityKeypair>>,
         cache: Arc<RwLock<MlDsaIdentityCache>>,
+        peer_attestation: Arc<MlDsaPeerAttestation>,
         exit: Arc<AtomicBool>,
     ) -> Self {
         let mut state = State::new(keys, cache);
@@ -560,6 +593,26 @@ impl MlDsaIdentityService {
                             staked.get(identity).is_some_and(|stake| *stake > 0)
                         });
                     }
+                    // Gap 8: the peer attestation state of the QUIC paths
+                    // (it needs the binding gate: peers' keys come from it).
+                    let peer_active = active
+                        && root_bank
+                            .feature_set
+                            .is_active(&feature_set::enable_mldsa_peer_attestation::id());
+                    if peer_active != peer_attestation.is_active() {
+                        info!("enable_mldsa_peer_attestation active: {peer_active}");
+                    }
+                    peer_attestation.set(
+                        state.peer_attestation_config(
+                            peer_active,
+                            cluster_info.id(),
+                            root_bank.genesis_hash().to_bytes(),
+                            root_bank
+                                .current_epoch_staked_nodes()
+                                .iter()
+                                .map(|(identity, stake)| (*identity, *stake)),
+                        ),
+                    );
                     thread::sleep(POLL_INTERVAL);
                 }
             })
@@ -1009,5 +1062,65 @@ mod tests {
             })
             .collect();
         assert_eq!(receive(&genesis, fake_values), None);
+    }
+
+    /// X1 gap 8: the peer attestation state carries this node's key only
+    /// while it is the anchored one, and the committee holds the staked
+    /// identities whose binding opens their anchor.
+    #[test]
+    fn peer_attestation_config_uses_anchored_keys() {
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let own = key(Level::MlDsa44, 1);
+        let mut state = State::new(vec![own.clone()], cache);
+        let t0 = Instant::now();
+        state.run_once(&cluster_info, true, t0);
+        cluster_info.flush_push_queue();
+        state.run_once(&cluster_info, true, t0);
+        let staked = || [(node.pubkey(), 10), (Pubkey::new_unique(), 5)];
+        let genesis = [3u8; 32];
+        assert!(
+            state
+                .peer_attestation_config(false, node.pubkey(), genesis, staked())
+                .is_none()
+        );
+        // Not anchored: nothing sent, nothing expected.
+        let config = state
+            .peer_attestation_config(true, node.pubkey(), genesis, staked())
+            .unwrap();
+        assert!(config.key.is_none());
+        assert!(!config.expects(&node.pubkey()));
+        // Anchored.
+        let vote = Pubkey::new_unique();
+        let anchor = |k: &MlDsaIdentityKeypair| {
+            HashMap::from([(
+                node.pubkey(),
+                vec![AnchoredKey {
+                    vote_account: vote,
+                    level: k.level().as_u8(),
+                    commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                        k,
+                        &node.pubkey(),
+                        &vote,
+                    ),
+                }],
+            )])
+        };
+        state.update_anchors(&cluster_info, anchor(&own));
+        let config = state
+            .peer_attestation_config(true, node.pubkey(), genesis, staked())
+            .unwrap();
+        assert_eq!(config.key.as_ref().unwrap().public_key(), own.public_key());
+        assert!(config.expects(&node.pubkey()));
+        assert_eq!(config.committee.total_stake(), 15);
+        assert_eq!(config.genesis_hash, genesis);
+        // Anchored to another key: this one is neither used nor trusted.
+        state.update_anchors(&cluster_info, anchor(&key(Level::MlDsa44, 2)));
+        let config = state
+            .peer_attestation_config(true, node.pubkey(), genesis, staked())
+            .unwrap();
+        assert!(config.key.is_none());
+        assert!(!config.expects(&node.pubkey()));
     }
 }
