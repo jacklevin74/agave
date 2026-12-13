@@ -172,6 +172,21 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             ),
     )
     .arg(
+        Arg::with_name("authorized_voter_bls_keypairs")
+            .long("authorized-voter-bls-keypair")
+            .value_name("KEYFILE")
+            .takes_value(true)
+            .multiple(true)
+            .requires("vote_account")
+            .help(
+                "X1: BLS voting keypair file (solana-bls-signatures JSON keypair), independent of \
+                 any Ed25519 key. Votor signs with the one whose public key is the vote account's \
+                 on-chain BLS key, before it derives one from an --authorized-voter keypair. \
+                 Register its public key with `Authorize` (VoterWithBLS). May be specified \
+                 multiple times.",
+            ),
+    )
+    .arg(
         Arg::with_name("authorized_voter_keypairs")
             .long("authorized-voter")
             .value_name("KEYPAIR")

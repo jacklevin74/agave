@@ -131,6 +131,34 @@ pub(crate) struct VotingContext {
     pub(crate) consensus_metrics_sender: ConsensusMetricsEventSender,
 }
 
+/// X1 (gap 3 of `docs/x1-pq`): the key under which a BLS keypair loaded
+/// from a file (`--authorized-voter-bls-keypair`) is kept in the BLS keypair
+/// map, next to the keypairs derived from authorized voters (keyed by the
+/// voter's pubkey). SHA-256 of a domain tag and the BLS public key, so it
+/// never collides with a voter pubkey.
+pub fn configured_bls_keypair_key(bls_keypair: &BLSKeypair) -> Pubkey {
+    Pubkey::new_from_array(
+        solana_sha256_hasher::hashv(&[
+            b"x1-configured-bls-keypair",
+            &bls_keypair.public.to_bytes_compressed(),
+        ])
+        .to_bytes(),
+    )
+}
+
+/// X1 (gap 3): a BLS keypair map seeded with the configured BLS keypairs
+/// (independent of any Ed25519 key). [`generate_vote_tx`] signs with a
+/// configured keypair whose public key is the vote account's on-chain BLS
+/// key before it derives one from an authorized voter.
+pub fn bls_keypairs_with_configured(
+    configured: &[Arc<BLSKeypair>],
+) -> HashMap<Pubkey, Arc<BLSKeypair>> {
+    configured
+        .iter()
+        .map(|keypair| (configured_bls_keypair_key(keypair), keypair.clone()))
+        .collect()
+}
+
 fn get_or_insert_bls_keypair(
     derived_bls_keypairs: &mut HashMap<Pubkey, Arc<BLSKeypair>>,
     authorized_voter_keypair: &Keypair,
@@ -203,7 +231,14 @@ pub fn generate_vote_tx(
         return GenerateVoteTxResult::HotSpare;
     }
 
-    let Some(bls_keypair) =
+    // X1 (gap 3): a held keypair (configured from a file, or derived
+    // earlier) that matches the on-chain BLS key; else derive one from the
+    // authorized voters (upstream).
+    let held = derived_bls_keypairs
+        .values()
+        .find(|keypair| &keypair.public == expected_bls_pubkey)
+        .cloned();
+    let Some(bls_keypair) = held.or_else(|| {
         authorized_voter_keypairs
             .read()
             .unwrap()
@@ -214,7 +249,7 @@ pub fn generate_vote_tx(
                         .unwrap_or_else(|e| panic!("Failed to derive my own BLS keypair: {e}"));
                 (&bls_keypair.public == expected_bls_pubkey).then_some(bls_keypair)
             })
-    else {
+    }) else {
         warn!(
             "No authorized voter keypair matches rank-map BLS key for vote account \
              {vote_account_pubkey}. Unable to vote"
@@ -595,6 +630,62 @@ mod tests {
             insert_vote_and_create_bls_message(vote, &mut voting_context)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    /// X1 (gap 3 of docs/x1-pq): a BLS keypair loaded from a file signs the
+    /// votes even when no authorized voter's Ed25519 key derives it.
+    #[test]
+    fn test_configured_bls_keypair_without_derivation() {
+        let (own_vote_sender, _own_vote_receiver) = EvictingSender::new_bounded(1024);
+        let validator_keypairs = (0..10)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect::<Vec<_>>();
+        let my_index = 0;
+        let (mut voting_context, _reward_votes_receiver) =
+            setup_voting_context_and_bank_forks(own_vote_sender, &validator_keypairs, my_index);
+        // The on-chain BLS key (genesis) as a standalone keypair file would
+        // hold it.
+        let on_chain_bls = Arc::new(
+            BLSKeypair::derive_from_signer(
+                &validator_keypairs[my_index].vote_keypair,
+                BLS_KEYPAIR_DERIVE_SEED,
+            )
+            .unwrap(),
+        );
+        // The authorized voter is now an unrelated Ed25519 key: deriving
+        // from it gives another BLS key, so the node cannot vote...
+        voting_context.authorized_voter_keypairs =
+            Arc::new(RwLock::new(vec![Arc::new(Keypair::new())]));
+        let vote = Vote::new_skip_vote(5);
+        let generate = |context: &mut VotingContext| {
+            generate_vote_tx(
+                vote,
+                &context.sharable_banks.root(),
+                context.vote_account_pubkey,
+                context.cluster_info.my_shred_version(),
+                &context.identity_keypair,
+                &context.authorized_voter_keypairs,
+                context.wait_to_vote_slot,
+                &mut context.derived_bls_keypairs,
+            )
+        };
+        assert!(matches!(
+            generate(&mut voting_context),
+            GenerateVoteTxResult::NonVoting
+        ));
+        // ... until the BLS keypair is configured.
+        voting_context.derived_bls_keypairs =
+            bls_keypairs_with_configured(std::slice::from_ref(&on_chain_bls));
+        let GenerateVoteTxResult::Vote(message) = generate(&mut voting_context) else {
+            panic!("expected a vote");
+        };
+        let payload = get_vote_payload_to_sign(vote, voting_context.cluster_info.my_shred_version());
+        assert!(on_chain_bls.verify(&message.signature, &payload).is_ok());
+        // The configured key never collides with a voter pubkey entry.
+        assert_ne!(
+            configured_bls_keypair_key(&on_chain_bls),
+            validator_keypairs[my_index].vote_keypair.pubkey()
         );
     }
 

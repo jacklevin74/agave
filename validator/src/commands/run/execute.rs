@@ -329,6 +329,17 @@ pub fn execute(
         .map(|path| solana_core::mldsa_identity_service::load_identity_key(Path::new(path)))
         .transpose()?;
 
+    // X1 (gap 3 of docs/x1-pq): BLS voting keypairs from files.
+    let authorized_voter_bls_keypairs = matches
+        .values_of("authorized_voter_bls_keypairs")
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            solana_bls_signatures::keypair::Keypair::read_json_file(path)
+                .map(Arc::new)
+                .map_err(|err| format!("BLS keypair {path}: {err}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let authorized_voter_keypairs = keypairs_of(matches, "authorized_voter_keypairs")
         .map(|keypairs| keypairs.into_iter().map(Arc::new).collect())
         .unwrap_or_else(|| vec![Arc::new(keypair_of(matches, "identity").expect("identity"))]);
@@ -621,6 +632,7 @@ pub fn execute(
         ),
         mldsa_identity,
         mldsa_identity_next,
+        authorized_voter_bls_keypairs,
     };
 
     storage::prepare(

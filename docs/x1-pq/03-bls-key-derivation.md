@@ -1,0 +1,59 @@
+# Gap 3: the BLS voting key is derived from an Ed25519 signature
+
+Status: **implemented** as an operator opt-in (`--authorized-voter-bls-keypair`), with a votor unit test. **There is no
+feature gate. See "Why no feature gate".**
+
+## 1. What was open
+
+`votor/src/voting_utils.rs` derived the BLS secret key with
+`BLSKeypair::derive_from_signer(authorized_voter, b"alpenglow")`: a KDF over the Ed25519 signature of a fixed seed.
+Anyone who can forge that Ed25519 signature can compute it. Ed25519 signatures are deterministic, so a quantum attacker
+who recovers the authorized voter's Ed25519 secret key from its public key (on chain in the vote account) gets the BLS
+secret key with no BLS cryptanalysis at all. That is a second route into gap 1, open even if BLS12-381 itself were
+safe.
+
+## 2. Change
+
+* New validator flag `--authorized-voter-bls-keypair <KEYFILE>`, repeatable. It takes a `solana-bls-signatures` JSON
+  keypair file (`BLSKeypair::read_json_file`), checked at start-up.
+* Plumbing: `ValidatorConfig.authorized_voter_bls_keypairs` → `TvuConfig` → `VotorConfig` and `ReplayStageConfig`.
+* The votor `VotingContext` BLS keypair map is seeded with these keypairs (`voting_utils::bls_keypairs_with_configured`).
+  They are keyed by `SHA-256("x1-configured-bls-keypair" || compressed BLS pubkey)`, so they can never collide with
+  the voter-pubkey keys of derived entries.
+* `generate_vote_tx` first looks for a **held** keypair whose public key is the vote account's on-chain BLS key, and
+  only then derives one from the authorized voters, as upstream does. The Alpenglow genesis vote (replay stage) uses
+  the same map.
+* Without the flag nothing changes: the map starts empty and every key is derived as before.
+
+Test: `votor::voting_utils::tests::test_configured_bls_keypair_without_derivation`. The authorized voter is an
+unrelated Ed25519 key, so derivation gives the wrong BLS key and the node is `NonVoting`. With the on-chain BLS key
+configured from "a file" the node votes, and the signature verifies under that key.
+
+## 3. Migration for an operator
+
+1. Generate a fresh BLS keypair from the OS RNG, **not** from any Ed25519 key, and keep it like the vote authority:
+   0600, off the box when possible. `solana-bls-signatures` writes the JSON format (`Keypair::new()` +
+   `write_json_file_secret`). An `mldsa-cli bls-keygen` wrapper is a planned follow-up.
+2. Register it on the vote account with `Authorize(VoterWithBLS)`, carrying the new BLS public key and its PoP
+   (`create_bls_proof_of_possession(vote_account, &keypair)`), signed by the current authorized voter or withdrawer.
+   With gap 2 active, an anchored account also needs the anchored ML-DSA key
+   (`authority_change_authorization`). The stock `solana vote-authorize-voter-checked` still derives the BLS key from
+   the new voter. A `--bls-keypair` option for it is a follow-up; until then build the instruction with
+   `vote_instruction::authorize_checked(..., VoteAuthorize::VoterWithBLS(..))`.
+3. Restart the validator with `--authorized-voter-bls-keypair <file>`. Keep `--authorized-voter` as before: the
+   node still needs an authorized voter to be a voting node.
+
+## 4. Why no feature gate
+
+The derivation is local key management. It never enters a block, a vote's wire format or any consensus rule: the
+cluster only sees the BLS public key in the vote account and BLS signatures under it. A feature gate would also not
+help an operator, because switching to a new BLS key needs an on-chain `VoterWithBLS` either way. The safe default is
+"off" (no flag), which is the upstream behaviour.
+
+## 5. Limits
+
+* This does **not** make votes post-quantum. The BLS public key is on chain and Shor recovers the BLS secret key from
+  it directly. It only closes the cheaper Ed25519→BLS route and makes the BLS key independent, so it can be rotated
+  without touching the Ed25519 voter. Gap 1 is the real fix.
+* Genesis still writes BLS keys without a PoP (`genesis/src/main.rs:277-287`), and `solana-test-validator` still
+  derives keys. Both are operator inputs.

@@ -76,6 +76,7 @@ use {
     crossbeam_channel::{Receiver, Sender},
     parking_lot::RwLock as PlRwLock,
     smallvec::SmallVec,
+    solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_keypair::Keypair,
@@ -89,7 +90,6 @@ use {
     solana_streamer::evicting_sender::EvictingSender,
     solana_validator_exit::Exit,
     std::{
-        collections::HashMap,
         sync::{Arc, RwLock, atomic::AtomicBool},
         thread::{self, JoinHandle},
         time::Duration,
@@ -128,6 +128,10 @@ pub struct VotorConfig {
 
     // Shared state
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files
+    /// (`--authorized-voter-bls-keypair`), used before keypairs derived from
+    /// the authorized voters' Ed25519 signatures.
+    pub authorized_voter_bls_keypairs: Vec<Arc<BLSKeypair>>,
     pub blockstore: Arc<Blockstore>,
     pub bank_forks: Arc<RwLock<BankForks>>,
     pub cluster_info: Arc<ClusterInfo>,
@@ -187,6 +191,7 @@ impl Votor {
             vote_history,
             vote_history_storage,
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs,
             blockstore,
             bank_forks,
             cluster_info,
@@ -240,7 +245,9 @@ impl Votor {
             identity_keypair,
             authorized_voter_keypairs,
             vote_history_storage,
-            derived_bls_keypairs: HashMap::new(),
+            derived_bls_keypairs: crate::voting_utils::bls_keypairs_with_configured(
+                &authorized_voter_bls_keypairs,
+            ),
             own_vote_sender,
             own_reward_sender: own_reward_aggregates_sender,
             bls_sender: bls_sender.clone(),

@@ -153,6 +153,9 @@ pub struct TvuConfig {
     pub turbine_xdp_sender: Option<TurbineXdpSender>,
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files
+    /// (`--authorized-voter-bls-keypair`).
+    pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
 }
 
 impl Default for TvuConfig {
@@ -170,6 +173,7 @@ impl Default for TvuConfig {
             turbine_xdp_sender: None,
             repair_xdp_sender: None,
             replay_arena: None,
+            authorized_voter_bls_keypairs: Vec::new(),
         }
     }
 }
@@ -523,6 +527,7 @@ impl Tvu {
             vote_history_storage: vote_history_storage.clone(),
             generated_cert_types,
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            authorized_voter_bls_keypairs: tvu_config.authorized_voter_bls_keypairs.clone(),
             blockstore: blockstore.clone(),
             bank_forks: bank_forks.clone(),
             cluster_info: cluster_info.clone(),
@@ -589,6 +594,7 @@ impl Tvu {
         let replay_stage_config = ReplayStageConfig {
             vote_account: *vote_account,
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs: tvu_config.authorized_voter_bls_keypairs.clone(),
             exit: exit.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             block_commitment_cache,

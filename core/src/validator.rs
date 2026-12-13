@@ -420,6 +420,12 @@ pub struct ValidatorConfig {
     /// (`--mldsa-identity-next`). The broadcast stage signs each slot with
     /// whichever of the two keys is anchored for it.
     pub mldsa_identity_next: Option<Arc<crate::mldsa_identity_service::MlDsaIdentityKeypair>>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS voting keypairs loaded from files
+    /// (`--authorized-voter-bls-keypair`), independent of the authorized
+    /// voters' Ed25519 keys. Votor signs with the one whose public key is
+    /// the vote account's on-chain BLS key, before it derives one from an
+    /// authorized voter (upstream).
+    pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
 }
 
 impl ValidatorConfig {
@@ -504,6 +510,7 @@ impl ValidatorConfig {
             snapshot_packager_niceness_adj: 0,
             mldsa_identity: None,
             mldsa_identity_next: None,
+            authorized_voter_bls_keypairs: Vec::new(),
         }
     }
 
@@ -1803,6 +1810,7 @@ impl Validator {
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
                 replay_arena,
+                authorized_voter_bls_keypairs: config.authorized_voter_bls_keypairs.clone(),
             },
             &max_slots,
             block_metadata_notifier,

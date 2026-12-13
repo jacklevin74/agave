@@ -441,6 +441,9 @@ impl PartitionInfo {
 pub struct ReplayStageConfig {
     pub vote_account: Pubkey,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files, for the
+    /// Alpenglow genesis vote (see `VotorConfig`).
+    pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
     pub exit: Arc<AtomicBool>,
     pub leader_schedule_cache: Arc<LeaderScheduleCache>,
     pub block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
@@ -765,6 +768,7 @@ impl ReplayStage {
         let ReplayStageConfig {
             vote_account,
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs,
             exit,
             leader_schedule_cache,
             block_commitment_cache,
@@ -1304,6 +1308,7 @@ impl ReplayStage {
                             vote_account,
                             &identity_keypair,
                             &authorized_voter_keypairs,
+                            &authorized_voter_bls_keypairs,
                             &own_votes_sender,
                             &bls_sender,
                         )
@@ -1842,6 +1847,7 @@ impl ReplayStage {
         vote_account: Pubkey,
         identity_keypair: &Arc<Keypair>,
         authorized_voter_keypairs: &Arc<std::sync::RwLock<Vec<Arc<Keypair>>>>,
+        authorized_voter_bls_keypairs: &[Arc<solana_bls_signatures::keypair::Keypair>],
         own_vote_sender: &EvictingSender<VoteMessage>,
         bls_sender: &Sender<BLSOp>,
     ) -> bool {
@@ -1859,7 +1865,7 @@ impl ReplayStage {
             identity_keypair,
             authorized_voter_keypairs,
             None,
-            &mut HashMap::new(),
+            &mut voting_utils::bls_keypairs_with_configured(authorized_voter_bls_keypairs),
         ) {
             GenerateVoteTxResult::Vote(vote_msg) => {
                 // Send vote to ConsensusPool and rest of cluster
