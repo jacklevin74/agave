@@ -1,8 +1,12 @@
 # Gap 9: repair requests and ping/pong are Ed25519
 
-Status: **implemented** (§5). An anchored requester's repair requests carry ML-DSA-granted session tokens, and servers
-give an anchored requester's request its stake only with a valid token. Opt-in. Ping/pong is unchanged.
-Gate: `enable_mldsa_repair_sessions` (`9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr`).
+Status: **implemented** (§5, §6). Opt-in, two gates.
+* Sessions (phase 2, §5): an anchored requester's repair requests carry ML-DSA-granted session tokens, and servers give
+  an anchored requester's request its stake only with a valid token. Gate `enable_mldsa_repair_sessions`
+  (`9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr`).
+* ML-DSA ping/pong and ping gating (phase 3, §6): a server verifies a session grant only from an address where its
+  requester answered a repair ping (the Ed25519 pong or an ML-DSA ping/pong). Gate `enable_mldsa_repair_ping`
+  (`25LZQmV8Lt9QzADA9rJkw1Y3VsQomUzAVXkDLaMcaJjQ`).
 
 ## 1. What is open
 
@@ -109,11 +113,10 @@ requester passes every cheap check:
 **Not covered (documented).**
 * **A grant flood degrades priority, not service.** A sustained flood uses up the verification budget. Honest grants
   are then refused until a later one gets through, and their requesters are served as unstaked meanwhile. Spoofed
-  sources can also evict honest partial grants. Accepting grants only from addresses that answered the repair ping
-  would stop spoofing, but the grant is sent from a socket of its own (not the repair socket the ping cache knows).
-  That is later work.
-* Ping/pong stays Ed25519. A forged pong only lets the attacker receive responses at its own address, at unstaked
-  priority.
+  sources can also evict honest partial grants. Phase 3 (§6) accepts grants only from addresses that answered the
+  repair ping.
+* Ping/pong stays Ed25519 for requests. A forged pong only lets the attacker receive responses at its own address, at
+  unstaked priority. Phase 3 (§6) adds the ML-DSA ping/pong for grants.
 * A lost grant (and its resend) costs at most one session of unstaked priority. Reordered requests beyond the token
   order are served as unstaked, not dropped.
 * A token observed in flight buys one request at the requester's priority. It carries no data integrity.
@@ -139,3 +142,69 @@ requester passes every cheap check:
   * the server keeps stake and whitelisting with the token, and serves as unstaked a replayed token and a request
     without a token;
   * gate off on either side behaves as upstream.
+
+## 6. ML-DSA ping/pong and ping gating (phase 3)
+
+Gate `enable_mldsa_repair_ping`, opt-in, with `enable_mldsa_repair_sessions` (read on the root bank by the ML-DSA
+identity service: `MlDsaRepairSessions::set_ping_gating`). Review 2 S3: a forged grant from a spoofed source costs a
+verification; with ping gating it costs none.
+
+**Rule.** A server verifies a grant (one ML-DSA verification) only if the grant's requester has answered a repair ping
+from the grant's source IP within `PONG_LIFETIME_MS` (20 minutes):
+* the upstream Ed25519 pong: a `RepairProtocol::Pong` the server verified (`decode_requests_with_tokens` records it,
+  `MlDsaRepairSessions::record_pong`), or
+* the ML-DSA ping/pong below.
+Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after the checks that need no signature
+(server, expiry, lifetime, committee member, level).
+
+**ML-DSA ping/pong** (`x1_mldsa_pq::repair_ping`).
+* `RepairPing` (server to requester): a fresh random token and the send time, signed by the server's anchored key over
+  version, genesis hash, server, requester, token and time (context `x1-mldsa-repair-ping-v1`). 2,526 bytes at
+  ML-DSA-44 (3 packets), 4,733 at ML-DSA-87 (4 packets).
+* `RepairPong` (requester to server): signed by the requester's anchored key over version, genesis hash, requester,
+  server and the same token (context `x1-mldsa-repair-pong-v1`). 2,518 / 4,725 bytes, 3 / 4 packets.
+* Both are `x1_mldsa_pq::fragment` packets of at most 1,232 bytes on the grant path; the first byte of the reassembled
+  message tells them apart (ping `0xa1`, pong `0xa2`, grant `1`).
+
+**Flow.**
+1. A grant arrives from an address without a pong: refused unverified. If the server's key is anchored, it signs a
+   `RepairPing` to the grant's requester and queues it for the grant's source address (the requester's grant socket):
+   at most one per requester and address every 2 s, within the grant verification budget (128 per second, shared with
+   grant and pong verifications), at most 256 queued packets. `run_listen` sends the queue from the repair socket.
+2. The requester polls its grant socket (non-blocking) on its request path (`x1_answer_pings`, 16 packets per poll). A
+   ping is answered only if it names this requester, is at most 30 s old, comes from a server the requester has a
+   session with, verifies against that server's anchored key, and fits the requester's budget (32 verifications per
+   second). The answer is the `RepairPong` and the session's grant, sent back to the ping's source.
+3. The server checks the pong (an outstanding ping to that requester and IP, the same token, at most 10 s old, the
+   budget, the requester's anchored key), records the pong for that IP, and then verifies the grant.
+
+**Liveness.** A server without an anchored key sends no ML-DSA ping; the requester's Ed25519 pong (the server pings a
+new requester at its first request, as upstream) lets its grants in, including the resend at request 32. Until a
+grant is accepted, the requester is served as unstaked (no change to the data path). Unanchored requesters are
+unchanged.
+
+**Packet limits.** Every ping, pong and grant fragment is at most 1,232 bytes (asserted in the tests).
+
+**What it closes.** A grant flood from spoofed sources: without a pong of the named requester from that address, no
+verification is spent; the triggered pings are bounded by the budget and the queue. An attacker at its own address
+must hold the requester's ML-DSA key (ML-DSA pong) or forge its Ed25519 pong to get a grant verified, and the grant
+itself still needs the requester's ML-DSA signature.
+
+**Not covered.** The Ed25519 pong still counts for gating (a quantum attacker can forge it for its own address, which
+only buys it verifications within the budget). Repair requests themselves are still gated by the upstream Ed25519
+ping cache.
+
+**Tests (phase 3).**
+* `x1-mldsa-pq` `repair_ping::tests::ping_pong_bound_to_cluster_identities_and_token_and_fit_packets`: sizes at both
+  levels, binding to the cluster, both identities and the token, contexts kept apart (a ping signature is not a
+  pong), kinds never decode as each other or as a grant, 3 / 4 fragments of at most 1,232 bytes.
+* `repair_session::tests::grants_need_a_pong_from_their_address`: refused unverified and pinged; no re-ping within
+  2 s; the requester answers with pong and grant (6 packets); a pong from another address is unmatched; pong then
+  grant accepted, tokens authenticate; stray, foreign and forged pings unanswered; a pong by another key refused; a
+  late pong unmatched; an Ed25519 pong lets grants in from its address only; pongs expire.
+* `repair_session::tests::grant_flood_with_ping_gating_is_bounded`: 1,000 forged grants from spoofed sources: no grant
+  verified, pings within the per-second budget, the queue bounded.
+* `solana-core` `serve_repair::tests::test_x1_mldsa_repair_ping_gating`, real UDP sockets: the grant is refused and
+  the ML-DSA ping goes to the requester's grant socket; the requester's next request answers it; the server accepts
+  pong and grant; the next token keeps the stake; an Ed25519 pong verified by `decode_requests_with_tokens` lets a
+  grant in.

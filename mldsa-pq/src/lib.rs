@@ -39,6 +39,7 @@ pub mod fec_signature;
 pub mod fragment;
 pub mod peer_attestation;
 pub mod rekey;
+pub mod repair_ping;
 pub mod repair_session;
 pub mod slot_equivocation;
 

@@ -23,8 +23,17 @@
 //! [`SessionTable`], which remembers every accepted grant head until the
 //! grant expires: a replayed grant is refused, so it cannot reset a session
 //! and make its spent tokens valid again.
+//!
+//! Phase 3 (`enable_mldsa_repair_ping`, review 2 S3): ping gating. A server
+//! verifies a grant only if its requester has answered a repair ping from the
+//! grant's source IP: the upstream Ed25519 pong (recorded by
+//! [`MlDsaRepairSessions::record_pong`]) or the ML-DSA ping/pong of
+//! [`crate::repair_ping`]. A grant from an address without one is refused
+//! unverified (`NotPonged`) and, if the server's key is anchored, answered
+//! with an ML-DSA ping; the requester answers with its pong and the grant.
 
 use {
+    crate::repair_ping::{KIND_PING, KIND_PONG, RepairPing, RepairPong},
     crate::{
         committee::Committee,
         fragment::{self, Reassembler},
@@ -221,6 +230,14 @@ pub enum SessionError {
     Full,
     /// The server's grant verification budget is used up (review 2 S3).
     OverBudget,
+    /// Phase 3: the grant's requester has not answered a repair ping from
+    /// the grant's source address (refused unverified).
+    NotPonged,
+    /// Phase 3: an ML-DSA pong that answers no outstanding ping of this
+    /// server to that requester and address.
+    UnmatchedPong,
+    /// Phase 3: an ML-DSA pong whose signature does not verify.
+    InvalidPong,
 }
 
 /// The server's state for one session.
@@ -633,6 +650,32 @@ impl GrantBudget {
     }
 }
 
+/// Phase 3: how long a pong (Ed25519 or ML-DSA) lets a requester's grants
+/// in from that address.
+pub const PONG_LIFETIME_MS: u64 = 2 * MAX_SESSION_LIFETIME_MS;
+/// Phase 3: an ML-DSA pong must answer a ping at most this old.
+pub const PING_TIMEOUT_MS: u64 = 10_000;
+/// Phase 3: at most one ML-DSA ping per requester and address this often.
+pub const PING_INTERVAL_MS: u64 = 2_000;
+/// Phase 3: a requester answers pings issued at most this long ago (or
+/// ahead: clock skew).
+pub const PING_MAX_AGE_MS: u64 = 30_000;
+/// Phase 3: `(requester, address)` pairs with a pong a server keeps.
+const MAX_PONGED: usize = 16_384;
+/// Phase 3: outstanding ML-DSA pings a server keeps.
+const MAX_PENDING_PINGS: usize = 1_024;
+/// Phase 3: ping packets a server queues between two sends.
+const MAX_OUTBOX_PACKETS: usize = 256;
+/// Phase 3: ping signature verifications a requester does per second.
+pub const MAX_PING_VERIFICATIONS_PER_SECOND: u32 = 32;
+
+/// What a whole message on the grant path was, and its outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Intake {
+    Grant(Result<Pubkey, SessionError>),
+    Pong(Result<Pubkey, SessionError>),
+}
+
 /// The server's sessions and the grant fragments it is assembling.
 #[derive(Default)]
 pub struct ServerSessions {
@@ -641,6 +684,14 @@ pub struct ServerSessions {
     /// Sources in the order their reassembler was created (oldest first).
     sources: VecDeque<IpAddr>,
     budget: GrantBudget,
+    /// Phase 3: `(requester, address)` with a pong, and its expiry.
+    ponged: HashMap<(Pubkey, IpAddr), u64>,
+    ponged_order: VecDeque<((Pubkey, IpAddr), u64)>,
+    /// Phase 3: outstanding ML-DSA pings: token and send time.
+    pings: HashMap<(Pubkey, IpAddr), ([u8; 32], u64)>,
+    pings_order: VecDeque<(Pubkey, IpAddr)>,
+    /// Phase 3: ML-DSA ping packets to send.
+    outbox: Vec<(SocketAddr, Vec<u8>)>,
 }
 
 impl ServerSessions {
@@ -653,7 +704,7 @@ impl ServerSessions {
     }
 
     /// Feed one grant fragment from `source`; once a grant is whole, accept
-    /// it (`Some(requester)`) or refuse it.
+    /// it (`Some(requester)`) or refuse it. Without ping gating.
     pub fn on_grant_fragment(
         &mut self,
         config: &PeerAttestationConfig,
@@ -661,21 +712,169 @@ impl ServerSessions {
         packet: &[u8],
         now_ms: u64,
     ) -> Option<Result<Pubkey, SessionError>> {
-        if !self.reassemblers.contains_key(&source) {
-            while self.reassemblers.len() >= MAX_GRANT_SOURCES {
-                let Some(oldest) = self.sources.pop_front() else {
-                    break;
-                };
-                self.reassemblers.remove(&oldest);
-            }
-            self.sources.push_back(source);
-            self.reassemblers.insert(source, Reassembler::new(2));
+        match self.on_fragment(
+            config,
+            false,
+            SocketAddr::new(source, 0),
+            packet,
+            now_ms,
+            &mut || [0; 32],
+        )? {
+            Intake::Grant(result) | Intake::Pong(result) => Some(result),
         }
-        let assembled = self.reassemblers.get_mut(&source)?.insert(packet).ok()??;
+    }
+
+    /// Phase 3: record that `requester` answered a repair ping from `ip`.
+    pub fn record_pong(&mut self, requester: Pubkey, ip: IpAddr, now_ms: u64) {
+        let expiry = now_ms.saturating_add(PONG_LIFETIME_MS);
+        self.ponged.insert((requester, ip), expiry);
+        self.ponged_order.push_back(((requester, ip), expiry));
+        while self.ponged.len() > MAX_PONGED || self.ponged_order.len() > 2 * MAX_PONGED {
+            let Some((key, expiry)) = self.ponged_order.pop_front() else {
+                break;
+            };
+            // Only the latest record of a key removes it.
+            if self.ponged.get(&key) == Some(&expiry) {
+                self.ponged.remove(&key);
+            }
+        }
+    }
+
+    /// Phase 3: whether `requester` answered a repair ping from `ip`.
+    pub fn is_ponged(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
+        self.ponged
+            .get(&(*requester, ip))
+            .is_some_and(|expiry| now_ms < *expiry)
+    }
+
+    /// Phase 3: the ML-DSA ping packets queued since the last call.
+    pub fn take_outbox(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Phase 3: ping `requester` at `source` (signed by this server's
+    /// anchored key), at most once per [`PING_INTERVAL_MS`] and within the
+    /// verification budget (a signature costs about as much).
+    fn ping(
+        &mut self,
+        config: &PeerAttestationConfig,
+        requester: Pubkey,
+        source: SocketAddr,
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) -> bool {
+        let Some(key) = config.key.as_ref() else {
+            return false;
+        };
+        let pair = (requester, source.ip());
+        if self
+            .pings
+            .get(&pair)
+            .is_some_and(|(_, sent)| now_ms.saturating_sub(*sent) < PING_INTERVAL_MS)
+        {
+            return false;
+        }
+        // Room for a whole ping (4 packets at ML-DSA-87) first.
+        if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS || !self.budget.take(now_ms) {
+            return false;
+        }
+        let token = token();
+        let ping = RepairPing::sign(
+            key,
+            &config.genesis_hash,
+            config.identity,
+            requester,
+            token,
+            now_ms,
+        );
+        let Ok(packets) = fragment::fragment(&ping.encode(), fragment::PACKET_MTU) else {
+            return false;
+        };
+        self.outbox
+            .extend(packets.into_iter().map(|packet| (source, packet)));
+        if self.pings.insert(pair, (token, now_ms)).is_none() {
+            self.pings_order.push_back(pair);
+        }
+        while self.pings.len() > MAX_PENDING_PINGS {
+            let Some(oldest) = self.pings_order.pop_front() else {
+                break;
+            };
+            self.pings.remove(&oldest);
+        }
+        true
+    }
+
+    /// Phase 3: check an ML-DSA pong from `source`.
+    fn on_pong(
+        &mut self,
+        config: &PeerAttestationConfig,
+        pong: &RepairPong,
+        source: IpAddr,
+        now_ms: u64,
+    ) -> Result<Pubkey, SessionError> {
+        if pong.server != config.identity {
+            return Err(SessionError::NotForThisServer);
+        }
+        let pair = (pong.requester, source);
+        // Cheap checks first: an outstanding, fresh ping with this token.
+        if !self.pings.get(&pair).is_some_and(|(token, sent)| {
+            *token == pong.token && now_ms.saturating_sub(*sent) <= PING_TIMEOUT_MS
+        }) {
+            return Err(SessionError::UnmatchedPong);
+        }
+        let member = config
+            .committee
+            .get(&pong.requester)
+            .ok_or(SessionError::UnknownRequester)?;
+        if !self.budget.take(now_ms) {
+            return Err(SessionError::OverBudget);
+        }
+        if !pong.verify(&config.genesis_hash, member.level, &member.public_key) {
+            return Err(SessionError::InvalidPong);
+        }
+        self.pings.remove(&pair);
+        self.record_pong(pong.requester, source, now_ms);
+        Ok(pong.requester)
+    }
+
+    /// Feed one fragment from `source`; once a message is whole: a grant is
+    /// accepted or refused (with `gating`, only from an address with a pong
+    /// of its requester; otherwise refused unverified and the requester is
+    /// pinged), an ML-DSA pong (only with `gating`) is checked.
+    pub fn on_fragment(
+        &mut self,
+        config: &PeerAttestationConfig,
+        gating: bool,
+        source: SocketAddr,
+        packet: &[u8],
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) -> Option<Intake> {
+        let ip = source.ip();
+        let assembled = self.reassemble(ip, packet)?;
+        if assembled.first() == Some(&KIND_PONG) {
+            if !gating {
+                return Some(Intake::Pong(Err(SessionError::UnmatchedPong)));
+            }
+            let Some(pong) = RepairPong::decode(&assembled) else {
+                return Some(Intake::Pong(Err(SessionError::InvalidPong)));
+            };
+            return Some(Intake::Pong(self.on_pong(config, &pong, ip, now_ms)));
+        }
         let Some(grant) = SessionGrant::decode(&assembled) else {
-            return Some(Err(SessionError::InvalidGrant));
+            return Some(Intake::Grant(Err(SessionError::InvalidGrant)));
         };
         let requester = grant.requester;
+        if gating && !self.is_ponged(&requester, ip, now_ms) {
+            // The checks that need no signature, before spending a ping.
+            if let Err(err) =
+                ServerSession::precheck(&grant, &config.identity, now_ms, &config.committee)
+            {
+                return Some(Intake::Grant(Err(err)));
+            }
+            self.ping(config, requester, source, now_ms, token);
+            return Some(Intake::Grant(Err(SessionError::NotPonged)));
+        }
         let mut budget = std::mem::take(&mut self.budget);
         let result = self
             .table(config)
@@ -688,7 +887,23 @@ impl ServerSessions {
             )
             .map(|()| requester);
         self.budget = budget;
-        Some(result)
+        Some(Intake::Grant(result))
+    }
+
+    /// One fragment into the reassembler of `source` (oldest source evicted
+    /// past [`MAX_GRANT_SOURCES`]); the message once whole.
+    fn reassemble(&mut self, source: IpAddr, packet: &[u8]) -> Option<Vec<u8>> {
+        if !self.reassemblers.contains_key(&source) {
+            while self.reassemblers.len() >= MAX_GRANT_SOURCES {
+                let Some(oldest) = self.sources.pop_front() else {
+                    break;
+                };
+                self.reassemblers.remove(&oldest);
+            }
+            self.sources.push_back(source);
+            self.reassemblers.insert(source, Reassembler::new(2));
+        }
+        self.reassemblers.get_mut(&source)?.insert(packet).ok()?
     }
 
     /// Check and spend `requester`'s token.
@@ -704,6 +919,47 @@ impl ServerSessions {
     }
 }
 
+/// Phase 3: the requester's side of the ML-DSA ping: pings reassembled per
+/// source and a verification budget.
+#[derive(Default)]
+struct RequesterPings {
+    reassemblers: HashMap<SocketAddr, Reassembler>,
+    sources: VecDeque<SocketAddr>,
+    second: u64,
+    verified: u32,
+}
+
+impl RequesterPings {
+    const MAX_SOURCES: usize = 64;
+
+    fn reassemble(&mut self, source: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+        if !self.reassemblers.contains_key(&source) {
+            while self.reassemblers.len() >= Self::MAX_SOURCES {
+                let Some(oldest) = self.sources.pop_front() else {
+                    break;
+                };
+                self.reassemblers.remove(&oldest);
+            }
+            self.sources.push_back(source);
+            self.reassemblers.insert(source, Reassembler::new(2));
+        }
+        self.reassemblers.get_mut(&source)?.insert(packet).ok()?
+    }
+
+    fn take_budget(&mut self, now_ms: u64) -> bool {
+        let second = now_ms / 1_000;
+        if second != self.second {
+            self.second = second;
+            self.verified = 0;
+        }
+        if self.verified >= MAX_PING_VERIFICATIONS_PER_SECOND {
+            return false;
+        }
+        self.verified = self.verified.saturating_add(1);
+        true
+    }
+}
+
 /// The node's repair session state (`enable_mldsa_repair_sessions`), shared
 /// by its repair requesters and its repair server. The state is the same as
 /// the gap 8 peer attestation's ([`PeerAttestationConfig`]: genesis hash,
@@ -714,6 +970,17 @@ pub struct MlDsaRepairSessions {
     config: RwLock<Option<Arc<PeerAttestationConfig>>>,
     requester: Mutex<RequesterSessions>,
     server: Mutex<ServerSessions>,
+    /// Phase 3: ping gating (`enable_mldsa_repair_ping`).
+    ping_gating: std::sync::atomic::AtomicBool,
+    requester_pings: Mutex<RequesterPings>,
+    /// Grants refused unverified: no pong from their address.
+    pub num_grants_not_ponged: AtomicU64,
+    pub num_pings_sent: AtomicU64,
+    pub num_pongs_accepted: AtomicU64,
+    pub num_pongs_refused: AtomicU64,
+    /// Requester side: pings answered, and refused (unverified or invalid).
+    pub num_pongs_sent: AtomicU64,
+    pub num_pings_refused: AtomicU64,
     pub num_grants_sent: AtomicU64,
     pub num_grants_accepted: AtomicU64,
     pub num_grants_refused: AtomicU64,
@@ -736,6 +1003,104 @@ impl MlDsaRepairSessions {
 
     pub fn is_active(&self) -> bool {
         self.config.read().unwrap().is_some()
+    }
+
+    /// Phase 3: set ping gating (`enable_mldsa_repair_ping`, with the
+    /// sessions' gate).
+    pub fn set_ping_gating(&self, gating: bool) {
+        self.ping_gating.store(gating, Ordering::Relaxed);
+    }
+
+    pub fn is_ping_gating(&self) -> bool {
+        self.ping_gating.load(Ordering::Relaxed) && self.is_active()
+    }
+
+    /// Phase 3, server side: `requester` answered the upstream (Ed25519)
+    /// repair ping from `ip`; its grants from there are then verified.
+    pub fn record_pong(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) {
+        if self.is_active() {
+            self.server
+                .lock()
+                .unwrap()
+                .record_pong(*requester, ip, now_ms);
+        }
+    }
+
+    /// Phase 3, server side: the ML-DSA ping packets to send (from the
+    /// repair socket), and their destinations.
+    pub fn take_outbox(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.server.lock().unwrap().take_outbox()
+    }
+
+    /// Phase 3, requester side: a packet received on the socket the grants
+    /// are sent from. For an ML-DSA ping of a server this node has a session
+    /// with, verified against the server's anchored key: the packets to send
+    /// back to `source`, the pong and then the session's grant. Bounded by
+    /// [`MAX_PING_VERIFICATIONS_PER_SECOND`].
+    pub fn on_requester_packet(
+        &self,
+        source: SocketAddr,
+        packet: &[u8],
+        now_ms: u64,
+    ) -> Vec<Vec<u8>> {
+        let Some(config) = self.config() else {
+            return vec![];
+        };
+        if !self.is_ping_gating() || !fragment::is_fragment(packet) {
+            return vec![];
+        }
+        let Some(key) = config.key.as_ref() else {
+            return vec![];
+        };
+        let mut pings = self.requester_pings.lock().unwrap();
+        let Some(assembled) = pings.reassemble(source, packet) else {
+            return vec![];
+        };
+        let refuse = || {
+            self.num_pings_refused.fetch_add(1, Ordering::Relaxed);
+            vec![]
+        };
+        if assembled.first() != Some(&KIND_PING) {
+            return refuse();
+        }
+        let Some(ping) = RepairPing::decode(&assembled) else {
+            return refuse();
+        };
+        if ping.requester != config.identity || now_ms.abs_diff(ping.issued_ms) > PING_MAX_AGE_MS {
+            return refuse();
+        }
+        // Only a server this node has a session with (it sent it a grant).
+        let Some(grant) = self
+            .requester
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&ping.server)
+            .filter(|s| s.identity == config.identity && s.genesis_hash == config.genesis_hash)
+            .map(|s| s.grant.clone())
+        else {
+            return refuse();
+        };
+        let Some(member) = config.committee.get(&ping.server) else {
+            return refuse();
+        };
+        if !pings.take_budget(now_ms) {
+            return refuse();
+        }
+        drop(pings);
+        if !ping.verify(&config.genesis_hash, member.level, &member.public_key) {
+            return refuse();
+        }
+        let pong = RepairPong::sign(key, &config.genesis_hash, &ping);
+        let (Ok(mut out), Ok(grant)) = (
+            fragment::fragment(&pong.encode(), fragment::PACKET_MTU),
+            fragment::fragment(&grant, fragment::PACKET_MTU),
+        ) else {
+            return vec![];
+        };
+        out.extend(grant);
+        self.num_pongs_sent.fetch_add(1, Ordering::Relaxed);
+        out
     }
 
     /// Requester side: wrap `request` to `server` (see
@@ -791,25 +1156,51 @@ impl MlDsaRepairSessions {
     }
 
     /// Server side: whether `packet` is a grant fragment; if so, take it.
+    /// Without ping gating (tests); the server uses [`Self::on_packet_from`].
     pub fn on_packet(&self, source: IpAddr, packet: &[u8], now_ms: u64) -> bool {
+        self.on_packet_from(SocketAddr::new(source, 0), packet, now_ms, &mut || [0; 32])
+    }
+
+    /// Server side: whether `packet` is a fragment of the grant path
+    /// (grant or, phase 3, ML-DSA pong); if so, take it. `token` draws a
+    /// fresh ping token.
+    pub fn on_packet_from(
+        &self,
+        source: SocketAddr,
+        packet: &[u8],
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) -> bool {
         if !fragment::is_fragment(packet) {
             return false;
         }
         if let Some(config) = self.config() {
-            match self
-                .server
-                .lock()
-                .unwrap()
-                .on_grant_fragment(&config, source, packet, now_ms)
-            {
-                Some(Ok(_)) => {
+            let gating = self.is_ping_gating();
+            let mut server = self.server.lock().unwrap();
+            let pings = server.outbox.len();
+            let intake = server.on_fragment(&config, gating, source, packet, now_ms, token);
+            if server.outbox.len() > pings {
+                self.num_pings_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(server);
+            match intake {
+                Some(Intake::Grant(Ok(_))) => {
                     self.num_grants_accepted.fetch_add(1, Ordering::Relaxed);
                 }
-                Some(Err(SessionError::OverBudget)) => {
+                Some(Intake::Grant(Err(SessionError::OverBudget))) => {
                     self.num_grants_over_budget.fetch_add(1, Ordering::Relaxed);
                 }
-                Some(Err(_)) => {
+                Some(Intake::Grant(Err(SessionError::NotPonged))) => {
+                    self.num_grants_not_ponged.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Intake::Grant(Err(_))) => {
                     self.num_grants_refused.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Intake::Pong(Ok(_))) => {
+                    self.num_pongs_accepted.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Intake::Pong(Err(_))) => {
+                    self.num_pongs_refused.fetch_add(1, Ordering::Relaxed);
                 }
                 None => {}
             }
@@ -968,6 +1359,208 @@ mod tests {
             table.accept(&grant, &GENESIS, 1_001, &committee),
             Err(SessionError::Expired)
         );
+    }
+
+    /// Phase 3 (`enable_mldsa_repair_ping`, review 2 S3): a grant is
+    /// verified only from an address where its requester answered a repair
+    /// ping. Otherwise it is refused unverified and the server sends an
+    /// ML-DSA ping; the requester answers with its pong and the grant,
+    /// which is then accepted. An Ed25519 pong lets grants in as well.
+    #[test]
+    fn grants_need_a_pong_from_their_address() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5, 5]);
+        let (other, other_key) = keys.pop().unwrap();
+        let (server, server_key) = keys.pop().unwrap();
+        let (requester, requester_key) = keys.pop().unwrap();
+        let (server_key, requester_key) = (Arc::new(server_key), Arc::new(requester_key));
+        let config = |identity, key: Option<Arc<MlDsaIdentityKeypair>>| PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity,
+            key,
+            committee: committee.clone(),
+        };
+        let client = MlDsaRepairSessions::default();
+        client.set(Some(config(requester, Some(requester_key.clone()))));
+        client.set_ping_gating(true);
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(config(server, Some(server_key.clone()))));
+        serving.set_ping_gating(true);
+        let client_addr: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+        let server_addr: SocketAddr = "10.0.0.2:8008".parse().unwrap();
+        let mut tokens = (0u8..).map(|i| [i; 32]);
+        let mut token = || tokens.next().unwrap();
+        let packets = |bytes: &[u8]| {
+            let packets = fragment::fragment(bytes, fragment::PACKET_MTU).unwrap();
+            assert!(packets.iter().all(|p| p.len() <= 1_232));
+            packets
+        };
+
+        // The first grant: refused unverified, and an ML-DSA ping goes out.
+        let w = client.wrap_request(&server, vec![1; 100], 1_000, || [1; 32]);
+        for f in packets(&w.grant.unwrap()) {
+            assert!(serving.on_packet_from(client_addr, &f, 1_000, &mut token));
+        }
+        assert_eq!(serving.num_grants_not_ponged.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 0);
+        let outbox = serving.take_outbox();
+        assert_eq!(outbox.len(), 3);
+        assert!(
+            outbox
+                .iter()
+                .all(|(to, p)| *to == client_addr && p.len() <= 1_232)
+        );
+        assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), 1);
+        // No session yet: the token does not authenticate.
+        let (index, token_1, _) = unwrap_request(&w.packet).unwrap();
+        assert!(!serving.authenticate(&requester, Some((index, token_1)), 1_000));
+        // Not pinged again within the interval.
+        let resend = client.requester.lock().unwrap().sessions[&server]
+            .grant
+            .clone();
+        for f in packets(&resend) {
+            serving.on_packet_from(client_addr, &f, 1_500, &mut token);
+        }
+        assert!(serving.take_outbox().is_empty());
+
+        // The requester answers: the pong and its grant (6 packets).
+        let mut reply = vec![];
+        for (_, f) in &outbox {
+            reply = client.on_requester_packet(server_addr, f, 1_100);
+        }
+        assert_eq!(reply.len(), 6);
+        assert!(reply.iter().all(|p| p.len() <= 1_232));
+        assert_eq!(client.num_pongs_sent.load(Ordering::Relaxed), 1);
+        // From another address the pong matches no ping.
+        let other_addr: SocketAddr = "10.0.0.3:9000".parse().unwrap();
+        for f in &reply[..3] {
+            serving.on_packet_from(other_addr, f, 1_200, &mut token);
+        }
+        assert_eq!(serving.num_pongs_refused.load(Ordering::Relaxed), 1);
+        for f in &reply {
+            serving.on_packet_from(client_addr, f, 1_200, &mut token);
+        }
+        assert_eq!(serving.num_pongs_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+        // The session works: the next token authenticates.
+        let w = client.wrap_request(&server, vec![2; 100], 1_300, || [1; 32]);
+        let (index, token_2, _) = unwrap_request(&w.packet).unwrap();
+        assert!(serving.authenticate(&requester, Some((index, token_2)), 1_300));
+
+        // A ping not for this requester, or from a server it has no session
+        // with, is not answered (and costs no verification).
+        let stray = RepairPing::sign(&server_key, &GENESIS, server, other, [9; 32], 1_300);
+        let foreign = RepairPing::sign(&other_key, &GENESIS, other, requester, [9; 32], 1_300);
+        for ping in [stray, foreign] {
+            for f in packets(&ping.encode()) {
+                assert!(
+                    client
+                        .on_requester_packet(server_addr, &f, 1_300)
+                        .is_empty()
+                );
+            }
+        }
+        // A ping signed by another key is refused after verification.
+        let forged = RepairPing::sign(&other_key, &GENESIS, server, requester, [9; 32], 1_300);
+        for f in packets(&forged.encode()) {
+            assert!(
+                client
+                    .on_requester_packet(server_addr, &f, 1_300)
+                    .is_empty()
+            );
+        }
+        assert_eq!(client.num_pings_refused.load(Ordering::Relaxed), 3);
+
+        // A pong signed by another key: refused, the address stays unponged.
+        let fresh = MlDsaRepairSessions::default();
+        fresh.set(Some(config(server, Some(server_key.clone()))));
+        fresh.set_ping_gating(true);
+        let grant = client.requester.lock().unwrap().sessions[&server]
+            .grant
+            .clone();
+        for f in packets(&grant) {
+            fresh.on_packet_from(client_addr, &f, 2_000, &mut token);
+        }
+        let ping_packets = fresh.take_outbox();
+        let mut ping = None;
+        let mut reassembler = Reassembler::new(2);
+        for (_, f) in &ping_packets {
+            ping = reassembler.insert(f).unwrap().or(ping);
+        }
+        let ping = RepairPing::decode(&ping.unwrap()).unwrap();
+        let forged = RepairPong::sign(&other_key, &GENESIS, &ping);
+        for f in packets(&forged.encode()) {
+            fresh.on_packet_from(client_addr, &f, 2_100, &mut token);
+        }
+        assert_eq!(fresh.num_pongs_refused.load(Ordering::Relaxed), 1);
+        for f in packets(&grant) {
+            fresh.on_packet_from(client_addr, &f, 2_200, &mut token);
+        }
+        assert_eq!(fresh.num_grants_accepted.load(Ordering::Relaxed), 0);
+        // A late (timed-out) pong: unmatched.
+        let late = RepairPong::sign(&requester_key, &GENESIS, &ping);
+        for f in packets(&late.encode()) {
+            fresh.on_packet_from(client_addr, &f, 2_000 + PING_TIMEOUT_MS + 1, &mut token);
+        }
+        assert_eq!(fresh.num_pongs_accepted.load(Ordering::Relaxed), 0);
+
+        // The upstream (Ed25519) pong lets grants in from its address only.
+        let upstream = MlDsaRepairSessions::default();
+        upstream.set(Some(config(server, None)));
+        upstream.set_ping_gating(true);
+        upstream.record_pong(&requester, client_addr.ip(), 3_000);
+        for f in packets(&grant) {
+            upstream.on_packet_from(other_addr, &f, 3_000, &mut token);
+        }
+        assert_eq!(upstream.num_grants_not_ponged.load(Ordering::Relaxed), 1);
+        // A server without an anchored key cannot ping.
+        assert!(upstream.take_outbox().is_empty());
+        for f in packets(&grant) {
+            upstream.on_packet_from(client_addr, &f, 3_000, &mut token);
+        }
+        assert_eq!(upstream.num_grants_accepted.load(Ordering::Relaxed), 1);
+        // The pong expires.
+        let expired = MlDsaRepairSessions::default();
+        expired.set(Some(config(server, None)));
+        expired.set_ping_gating(true);
+        expired.record_pong(&requester, client_addr.ip(), 0);
+        let server_sessions = expired.server.lock().unwrap();
+        assert!(server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS - 1));
+        assert!(!server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS));
+    }
+
+    /// Review 2 S3, with ping gating: a flood of forged grants naming an
+    /// anchored requester from spoofed sources costs no grant verification,
+    /// and the pings it triggers are bounded by the per-second budget.
+    #[test]
+    fn grant_flood_with_ping_gating_is_bounded() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, server_key) = keys.pop().unwrap();
+        let (requester, _) = keys.pop().unwrap();
+        let forger = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[99; 32]).unwrap();
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key: Some(Arc::new(server_key)),
+            committee,
+        }));
+        serving.set_ping_gating(true);
+        let mut token = || [5; 32];
+        for i in 0..1_000u32 {
+            let chain = SessionChain::new([(i % 251) as u8; 32], 10);
+            let grant =
+                SessionGrant::sign(&forger, &GENESIS, requester, server, &chain, 10_000).encode();
+            let source = SocketAddr::new(IpAddr::from((i + 1).to_be_bytes()), 1);
+            for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(source, &f, 5_000, &mut token);
+            }
+        }
+        assert_eq!(serving.num_grants_not_ponged.load(Ordering::Relaxed), 1_000);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(serving.num_grants_refused.load(Ordering::Relaxed), 0);
+        let pings = serving.num_pings_sent.load(Ordering::Relaxed);
+        assert!(pings > 0 && pings <= u64::from(MAX_GRANT_VERIFICATIONS_PER_SECOND));
+        assert!(serving.take_outbox().len() <= MAX_OUTBOX_PACKETS);
     }
 
     /// Wiring: a requester's wrapped requests and grant, as the server sees

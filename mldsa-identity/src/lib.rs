@@ -79,6 +79,10 @@ pub const PQ_REPAIR_SESSION_CONTEXT: &[u8] = b"x1-mldsa-pq-repair-session-v1";
 /// FIPS 204 context of a leader's ML-DSA signature over a shred FEC set's
 /// merkle root (`x1_mldsa_pq::fec_signature`, `enable_mldsa_fec_signatures`).
 pub const PQ_FEC_ROOT_CONTEXT: &[u8] = b"x1-mldsa-fec-root-v1";
+/// FIPS 204 contexts of a repair server's ML-DSA ping and the requester's
+/// pong (`x1_mldsa_pq::repair_ping`, `enable_mldsa_repair_ping`).
+pub const PQ_REPAIR_PING_CONTEXT: &[u8] = b"x1-mldsa-repair-ping-v1";
+pub const PQ_REPAIR_PONG_CONTEXT: &[u8] = b"x1-mldsa-repair-pong-v1";
 /// The post-quantum protocol contexts (X1 PQ gap closure, `docs/x1-pq`):
 /// the only contexts [`MlDsaIdentityKeypair::sign_protocol_message`] signs
 /// with.
@@ -88,6 +92,8 @@ pub const PQ_PROTOCOL_CONTEXTS: &[&[u8]] = &[
     PQ_PEER_ATTESTATION_CONTEXT,
     PQ_REPAIR_SESSION_CONTEXT,
     PQ_FEC_ROOT_CONTEXT,
+    PQ_REPAIR_PING_CONTEXT,
+    PQ_REPAIR_PONG_CONTEXT,
 ];
 /// All contexts an identity key signs with. Tools that sign arbitrary
 /// messages (`mldsa-cli sign`) refuse them.
@@ -101,6 +107,8 @@ pub const IDENTITY_SIGNING_CONTEXTS: &[&[u8]] = &[
     PQ_PEER_ATTESTATION_CONTEXT,
     PQ_REPAIR_SESSION_CONTEXT,
     PQ_FEC_ROOT_CONTEXT,
+    PQ_REPAIR_PING_CONTEXT,
+    PQ_REPAIR_PONG_CONTEXT,
 ];
 
 /// Domain of [`key_commitment`].

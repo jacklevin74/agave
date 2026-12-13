@@ -262,6 +262,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_fec_signatures::ID,
     enable_mlkem_hybrid_kex::ID,
     enable_mldsa_server_attestation::ID,
+    enable_mldsa_repair_ping::ID,
 ];
 
 impl Default for FeatureSet {
@@ -2064,6 +2065,25 @@ pub mod enable_mldsa_server_attestation {
     solana_pubkey::declare_id!("8PndGL8YZFtv5m3gpfvqDLQkjeWnSvh49H9obXrDV5tR");
 }
 
+pub mod enable_mldsa_repair_ping {
+    //! X1 (gap 9 of `docs/x1-pq`, phase 3, opt-in; with
+    //! `enable_mldsa_repair_sessions`): ping gating of repair session grants
+    //! (review 2 S3). Once active (read on the root bank), a repair server
+    //! verifies an ML-DSA session grant only if the grant's requester has
+    //! answered a repair ping from the grant's source address: the upstream
+    //! Ed25519 pong, or the ML-DSA ping/pong (`x1_mldsa_pq::repair_ping`,
+    //! contexts `x1-mldsa-repair-ping-v1` / `x1-mldsa-repair-pong-v1`, bound
+    //! to the genesis hash, the server, the requester and a fresh token).
+    //! A grant from an address without one is refused unverified and, if the
+    //! server's key is anchored, answered with an ML-DSA ping (3 packets of at
+    //! most 1,232 bytes at ML-DSA-44); the requester answers with its pong and
+    //! the grant. Pings are bounded by the grant verification budget. While
+    //! inactive, grants are verified as before.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("25LZQmV8Lt9QzADA9rJkw1Y3VsQomUzAVXkDLaMcaJjQ");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3353,6 +3373,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_server_attestation::id(),
             "X1: QUIC servers attest to anchored clients with ML-DSA (opt-in)",
+        ),
+        (
+            enable_mldsa_repair_ping::id(),
+            "X1: ML-DSA repair ping/pong and ping-gated session grants (opt-in)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

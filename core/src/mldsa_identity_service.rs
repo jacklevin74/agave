@@ -194,6 +194,36 @@ fn report_counters(
             i64
         ),
         (
+            "repair_grants_not_ponged",
+            load(&repair_sessions.num_grants_not_ponged),
+            i64
+        ),
+        (
+            "repair_pings_sent",
+            load(&repair_sessions.num_pings_sent),
+            i64
+        ),
+        (
+            "repair_pongs_accepted",
+            load(&repair_sessions.num_pongs_accepted),
+            i64
+        ),
+        (
+            "repair_pongs_refused",
+            load(&repair_sessions.num_pongs_refused),
+            i64
+        ),
+        (
+            "repair_pongs_sent",
+            load(&repair_sessions.num_pongs_sent),
+            i64
+        ),
+        (
+            "repair_pings_refused",
+            load(&repair_sessions.num_pings_refused),
+            i64
+        ),
+        (
             "repair_tokens_accepted",
             load(&repair_sessions.num_tokens_accepted),
             i64
@@ -784,6 +814,16 @@ impl MlDsaIdentityService {
                     if repair_active != repair_sessions.is_active() {
                         info!("enable_mldsa_repair_sessions active: {repair_active}");
                     }
+                    // Gap 9, phase 3: ping gating of session grants, under
+                    // its own gate (with the sessions').
+                    let repair_ping = repair_active
+                        && root_bank
+                            .feature_set
+                            .is_active(&feature_set::enable_mldsa_repair_ping::id());
+                    if repair_ping != repair_sessions.is_ping_gating() {
+                        info!("enable_mldsa_repair_ping active: {repair_ping}");
+                    }
+                    repair_sessions.set_ping_gating(repair_ping);
                     repair_sessions.set(
                         state.peer_attestation_config(
                             repair_active,
