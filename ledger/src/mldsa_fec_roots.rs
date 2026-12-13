@@ -1,11 +1,14 @@
 //! X1 gap 6 step 2 (`enable_mldsa_fec_signatures`): FEC set merkle roots
 //! verified with the leader's ML-DSA signature, checked at shred ingest.
 //!
-//! The Votor checkpoint service verifies each leader's ML-DSA FEC set
-//! signature (`x1_mldsa_pq::fec_signature`) against the leader's anchored
-//! key and records the root here ([`MlDsaFecRoots::record_verified`]).
-//! Shred sigverify then asks [`MlDsaFecRoots::keep`] for every shred that
-//! passed its Ed25519 check, before retransmit and before insertion:
+//! Shred sigverify (`solana_turbine::x1_fec_ingest`, phase 4) verifies
+//! each leader's ML-DSA FEC set signature (`x1_mldsa_pq::fec_signature`,
+//! received on the shred path) against the leader's anchored key, in the
+//! committee the Votor checkpoint service publishes here
+//! ([`MlDsaFecRoots::set_committee`]), and records the root
+//! ([`MlDsaFecRoots::record_verified`]). It then classifies
+//! ([`MlDsaFecRoots::classify`]) every shred that passed its Ed25519 check,
+//! before retransmit and before insertion:
 //!
 //! * a shred of a FEC set whose verified root differs is **dropped** (a
 //!   forged FEC set of a signing leader is neither retransmitted nor
@@ -14,10 +17,15 @@
 //!   its chained merkle root (covered by the merkle proof), so the earlier
 //!   FEC sets of the slot become known too, including those whose shreds
 //!   arrived before any signature (recorded, bounded, as candidates);
-//! * any other shred passes, as before.
+//! * a shred of a FEC set past the leader's verified last FEC set (the set
+//!   of its LAST_SHRED_IN_SLOT data shred) is dropped;
+//! * any other shred is [`Verdict::Unverified`]: the ingest holds a
+//!   signing leader's turbine shreds until the set's signature arrives (or
+//!   a timeout), and lets everything else pass, as before.
 //!
 //! Rollout and liveness: nothing is dropped for a FEC set without a
-//! verified root, so a leader that does not sign yet, an unanchored leader
+//! verified root (shreds of a signing leader are only held, for at most
+//! 100 ms), so a leader that does not sign yet, an unanchored leader
 //! or a node that missed the signature behaves exactly as upstream. A
 //! leader that signs two roots for one FEC set (its own equivocation, or a
 //! restart that re-broadcasts the slot) stops the filtering for that slot.
@@ -31,8 +39,9 @@
 //! block-id repair fetches into the alternate column (shred sigverify).
 //!
 //! The leader's own node queues the roots it broadcasts for signing
-//! ([`MlDsaFecRoots::queue_own`]): one per slot, the last data FEC set's,
-//! whose chained roots cover every earlier FEC set (review 3 M3).
+//! ([`MlDsaFecRoots::queue_own`]): every data FEC set's (phase 4; the
+//! broadcast stage's FEC signer signs them and sends them on the shred
+//! path, outside the Votor budget).
 
 use {
     crossbeam_channel::{Receiver, Sender, TrySendError},
@@ -41,10 +50,11 @@ use {
     std::{
         collections::{BTreeMap, HashMap, HashSet},
         sync::{
-            Mutex,
+            Arc, Mutex, RwLock,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
     },
+    x1_mldsa_pq::committee::Committee,
 };
 
 /// Slots tracked past the root.
@@ -86,6 +96,9 @@ struct SlotRoots {
     /// root was known.
     seen: HashMap<Hash, (u32, Hash)>,
     equivocated: bool,
+    /// Phase 4: the FEC set of the leader's last-in-slot data shred, once
+    /// its root is verified: every later FEC set is forged.
+    last_fec_set: Option<u32>,
 }
 
 impl SlotRoots {
@@ -132,7 +145,46 @@ pub struct MlDsaFecRoots {
     num_sign_queue_full: AtomicU64,
     num_released: AtomicU64,
     num_sign_skipped: AtomicU64,
+    /// Phase 4: the committee (anchored ML-DSA keys) per epoch, published by
+    /// the Votor checkpoint service, against which shred sigverify checks
+    /// the leaders' FEC set signatures.
+    committees: RwLock<BTreeMap<u64, Arc<Committee>>>,
 }
+
+/// What [`MlDsaFecRoots::classify`] knows about a shred's FEC set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The leader's ML-DSA-verified root for the FEC set is another one,
+    /// or the FEC set lies past the slot's verified last FEC set.
+    Drop,
+    /// The FEC set's root is the leader's.
+    Verified,
+    /// Nothing is known yet for this FEC set.
+    Unverified,
+    /// The slot is not filtered (gate off, outside the window, released by
+    /// block-id repair, or the leader equivocated).
+    Unfiltered,
+}
+
+impl Verdict {
+    pub fn keeps(self) -> bool {
+        self != Self::Drop
+    }
+}
+
+/// The fields of a shred the filter reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShredCheck {
+    pub slot: Slot,
+    pub fec_set_index: u32,
+    pub root: Hash,
+    pub chained_root: Hash,
+    /// A data shred with `LAST_SHRED_IN_SLOT`.
+    pub last_in_slot: bool,
+}
+
+/// How many epochs of committees are kept.
+const MAX_COMMITTEE_EPOCHS: usize = 4;
 
 impl Default for MlDsaFecRoots {
     fn default() -> Self {
@@ -147,6 +199,7 @@ impl Default for MlDsaFecRoots {
             num_sign_queue_full: AtomicU64::default(),
             num_released: AtomicU64::default(),
             num_sign_skipped: AtomicU64::default(),
+            committees: RwLock::default(),
         }
     }
 }
@@ -207,7 +260,34 @@ impl MlDsaFecRoots {
         true
     }
 
-    /// The signer skipped an own root (Votor send budget, review 3 M3).
+    /// Whether shreds of `slot` are filtered: tracked, and not released by
+    /// block-id repair nor stopped by a leader equivocation.
+    pub fn filters(&self, slot: Slot) -> bool {
+        self.tracks(slot)
+            && !self
+                .slots
+                .lock()
+                .unwrap()
+                .get(&slot)
+                .is_some_and(|roots| roots.equivocated)
+    }
+
+    /// Phase 4: publish the committee of `epoch` (the Votor checkpoint
+    /// service, from the gossip bindings and the on-chain anchors).
+    pub fn set_committee(&self, epoch: u64, committee: Arc<Committee>) {
+        let mut committees = self.committees.write().unwrap();
+        committees.insert(epoch, committee);
+        while committees.len() > MAX_COMMITTEE_EPOCHS {
+            committees.pop_first();
+        }
+    }
+
+    /// Phase 4: the committee of `epoch`, if published.
+    pub fn committee(&self, epoch: u64) -> Option<Arc<Committee>> {
+        self.committees.read().unwrap().get(&epoch).cloned()
+    }
+
+    /// The signer skipped an own root (queue or send failure).
     pub fn note_sign_skipped(&self) {
         self.num_sign_skipped.fetch_add(1, Ordering::Relaxed);
     }
@@ -238,6 +318,13 @@ impl MlDsaFecRoots {
                 self.num_equivocations.fetch_add(1, Ordering::Relaxed);
                 Recorded::Equivocation
             }
+            // A signed FEC set past the leader's own last one: the leader
+            // contradicts itself; stop filtering the slot.
+            None if roots.last_fec_set.is_some_and(|last| fec_set_index > last) => {
+                roots.equivocated = true;
+                self.num_equivocations.fetch_add(1, Ordering::Relaxed);
+                Recorded::Equivocation
+            }
             None if roots.verified.len() >= MAX_ROOTS_PER_SLOT => Recorded::Ignored,
             None => {
                 roots.verified.insert(fec_set_index, root);
@@ -252,58 +339,95 @@ impl MlDsaFecRoots {
     /// `fec_set_index`, with `root` and `chained_root`: false only when the
     /// leader's ML-DSA-verified root for that FEC set is another one.
     pub fn keep(&self, slot: Slot, fec_set_index: u32, root: Hash, chained_root: Hash) -> bool {
-        if !self.tracks(slot) {
-            return true;
-        }
-        let mut slots = self.slots.lock().unwrap();
-        self.keep_locked(&mut slots, slot, fec_set_index, root, chained_root)
+        self.classify(&ShredCheck {
+            slot,
+            fec_set_index,
+            root,
+            chained_root,
+            last_in_slot: false,
+        })
+        .keeps()
+    }
+
+    /// What is known of a shred's FEC set (see [`Verdict`]).
+    pub fn classify(&self, shred: &ShredCheck) -> Verdict {
+        self.classify_batch(std::slice::from_ref(shred))[0]
     }
 
     /// [`Self::keep`] for a batch of shreds `(slot, fec set index, root,
     /// chained root)`, under one lock.
     pub fn keep_batch(&self, shreds: &[(Slot, u32, Hash, Hash)]) -> Vec<bool> {
+        let checks: Vec<_> = shreds
+            .iter()
+            .map(|(slot, fec_set_index, root, chained_root)| ShredCheck {
+                slot: *slot,
+                fec_set_index: *fec_set_index,
+                root: *root,
+                chained_root: *chained_root,
+                last_in_slot: false,
+            })
+            .collect();
+        self.classify_batch(&checks)
+            .into_iter()
+            .map(Verdict::keeps)
+            .collect()
+    }
+
+    /// [`Self::classify`] for a batch, under one lock.
+    pub fn classify_batch(&self, shreds: &[ShredCheck]) -> Vec<Verdict> {
         if !self.is_active() {
-            return vec![true; shreds.len()];
+            return vec![Verdict::Unfiltered; shreds.len()];
         }
         let mut slots = self.slots.lock().unwrap();
         shreds
             .iter()
-            .map(|(slot, fec_set_index, root, chained_root)| {
-                !self.tracks(*slot)
-                    || self.keep_locked(&mut slots, *slot, *fec_set_index, *root, *chained_root)
+            .map(|shred| {
+                if self.tracks(shred.slot) {
+                    self.classify_locked(&mut slots, shred)
+                } else {
+                    Verdict::Unfiltered
+                }
             })
             .collect()
     }
 
-    fn keep_locked(
+    fn classify_locked(
         &self,
         slots: &mut BTreeMap<Slot, SlotRoots>,
-        slot: Slot,
-        fec_set_index: u32,
-        root: Hash,
-        chained_root: Hash,
-    ) -> bool {
+        shred: &ShredCheck,
+    ) -> Verdict {
+        let ShredCheck {
+            slot,
+            fec_set_index,
+            root,
+            chained_root,
+            last_in_slot,
+        } = *shred;
         let Some(roots) = Self::slot_entry(slots, slot) else {
-            return true;
+            return Verdict::Unfiltered;
         };
         if roots.equivocated {
-            return true;
+            return Verdict::Unfiltered;
         }
-        match roots.verified.get(&fec_set_index) {
+        if roots.last_fec_set.is_some_and(|last| fec_set_index > last) {
+            self.num_dropped.fetch_add(1, Ordering::Relaxed);
+            return Verdict::Drop;
+        }
+        let verdict = match roots.verified.get(&fec_set_index) {
             Some(verified) if *verified != root => {
                 self.num_dropped.fetch_add(1, Ordering::Relaxed);
-                false
+                return Verdict::Drop;
             }
             Some(_) => {
                 if !roots.genuine.contains(&chained_root) {
                     roots.extend_genuine(chained_root);
                 }
-                true
+                Verdict::Verified
             }
             None if roots.genuine.contains(&root) => {
                 roots.verified.insert(fec_set_index, root);
                 roots.extend_genuine(chained_root);
-                true
+                Verdict::Verified
             }
             None => {
                 if roots.len() < MAX_ROOTS_PER_SLOT {
@@ -312,22 +436,52 @@ impl MlDsaFecRoots {
                         .entry(root)
                         .or_insert((fec_set_index, chained_root));
                 }
-                true
+                Verdict::Unverified
             }
+        };
+        // The leader's own last-in-slot data shred (its root is verified):
+        // no FEC set after it is the leader's.
+        if last_in_slot && verdict == Verdict::Verified && roots.last_fec_set.is_none() {
+            if roots.verified.keys().any(|index| *index > fec_set_index) {
+                roots.equivocated = true;
+                self.num_equivocations.fetch_add(1, Ordering::Relaxed);
+                return Verdict::Unfiltered;
+            }
+            roots.last_fec_set = Some(fec_set_index);
         }
+        verdict
     }
 
     /// [`Self::keep_batch`] for shred payloads: `true` for a payload that
     /// is not a merkle shred (nothing to check here).
     pub fn keep_payloads<'a>(&self, shreds: impl IntoIterator<Item = &'a [u8]>) -> Vec<bool> {
-        let keys: Vec<_> = shreds.into_iter().map(shred_key).collect();
+        self.classify_payloads(shreds)
+            .into_iter()
+            .map(Verdict::keeps)
+            .collect()
+    }
+
+    /// [`Self::classify_batch`] for shred payloads: [`Verdict::Unfiltered`]
+    /// for a payload that is not a merkle shred.
+    pub fn classify_payloads<'a>(
+        &self,
+        shreds: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Vec<Verdict> {
+        let checks: Vec<_> = shreds.into_iter().map(shred_check).collect();
         if !self.is_active() {
-            return vec![true; keys.len()];
+            return vec![Verdict::Unfiltered; checks.len()];
         }
-        let known: Vec<_> = keys.iter().flatten().copied().collect();
-        let mut kept = self.keep_batch(&known).into_iter();
-        keys.iter()
-            .map(|key| key.is_none() || kept.next().unwrap_or(true))
+        let known: Vec<_> = checks.iter().flatten().copied().collect();
+        let mut verdicts = self.classify_batch(&known).into_iter();
+        checks
+            .iter()
+            .map(|check| {
+                if check.is_some() {
+                    verdicts.next().unwrap_or(Verdict::Unfiltered)
+                } else {
+                    Verdict::Unfiltered
+                }
+            })
             .collect()
     }
 
@@ -375,6 +529,42 @@ pub fn gate_id() -> solana_pubkey::Pubkey {
 pub fn is_gate_active(bank: &solana_runtime::bank::Bank) -> bool {
     bank.feature_set
         .is_active(&agave_feature_set::enable_mldsa_fec_signatures::id())
+}
+
+/// Phase 4: whether `bytes` is a FEC set signature packet of the shred path
+/// (`x1_mldsa_pq::fec_signature::shred_path`), not a shred.
+pub fn is_signature_packet(bytes: &[u8]) -> bool {
+    x1_mldsa_pq::fec_signature::shred_path::is_packet(bytes)
+}
+
+/// Phase 4: the turbine tree a FEC set signature packet goes down: that of
+/// the data or of the coding shred id at the FEC set index.
+pub fn signature_packet_tree(bytes: &[u8]) -> Option<crate::shred::ShredId> {
+    use {
+        crate::shred::{ShredId, ShredType},
+        x1_mldsa_pq::fec_signature::shred_path::{TREE_CODE, route},
+    };
+    let (slot, fec_set_index, tree) = route(bytes)?;
+    let shred_type = if tree == TREE_CODE {
+        ShredType::Code
+    } else {
+        ShredType::Data
+    };
+    Some(ShredId::new(slot, fec_set_index, shred_type))
+}
+
+/// The fields of a shred the filter reads (see [`ShredCheck`]).
+pub fn shred_check(shred: &[u8]) -> Option<ShredCheck> {
+    use crate::shred::{ShredFlags, wire};
+    let (slot, fec_set_index, root, chained_root) = shred_key(shred)?;
+    Some(ShredCheck {
+        slot,
+        fec_set_index,
+        root,
+        chained_root,
+        last_in_slot: wire::get_flags(shred)
+            .is_ok_and(|flags| flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)),
+    })
 }
 
 /// A shred's (slot, FEC set index, merkle root, chained merkle root).
@@ -506,6 +696,52 @@ mod tests {
         // Other slots still filter.
         assert_eq!(roots.record_verified(8, 0, h(1)), Recorded::New);
         assert!(!roots.keep(8, 0, h(2), h(0)));
+    }
+
+    /// Phase 4: the three-way verdict, and the leader's verified last FEC
+    /// set: every later FEC set is dropped; a signature past it stops the
+    /// filtering (the leader contradicts itself).
+    #[test]
+    fn verdicts_and_last_fec_set() {
+        let check = |slot, fec_set_index, root: u8, chained: u8, last| ShredCheck {
+            slot,
+            fec_set_index,
+            root: h(root),
+            chained_root: h(chained),
+            last_in_slot: last,
+        };
+        let roots = MlDsaFecRoots::default();
+        assert_eq!(
+            roots.classify(&check(9, 0, 1, 0, false)),
+            Verdict::Unfiltered
+        );
+        roots.set_root(0, true);
+        assert!(roots.filters(9));
+        assert_eq!(
+            roots.classify(&check(9, 0, 1, 0, false)),
+            Verdict::Unverified
+        );
+        assert_eq!(roots.record_verified(9, 32, h(2)), Recorded::New);
+        assert_eq!(roots.classify(&check(9, 32, 9, 1, true)), Verdict::Drop);
+        // The leader's last-in-slot shred of FEC set 32: verified, and FEC
+        // set 32 is the last one.
+        assert_eq!(roots.classify(&check(9, 32, 2, 1, true)), Verdict::Verified);
+        assert_eq!(roots.classify(&check(9, 0, 1, 0, false)), Verdict::Verified);
+        assert_eq!(roots.classify(&check(9, 64, 7, 2, false)), Verdict::Drop);
+        assert_eq!(roots.classify(&check(9, 96, 8, 7, true)), Verdict::Drop);
+        // A signature past the last FEC set: the slot is no longer filtered.
+        assert_eq!(roots.record_verified(9, 64, h(7)), Recorded::Equivocation);
+        assert!(!roots.filters(9));
+        assert_eq!(
+            roots.classify(&check(9, 96, 8, 7, true)),
+            Verdict::Unfiltered
+        );
+        // Committees per epoch, the oldest dropped.
+        for epoch in 0..6 {
+            roots.set_committee(epoch, Arc::new(Committee::new(epoch)));
+        }
+        assert!(roots.committee(1).is_none());
+        assert!(roots.committee(5).is_some());
     }
 
     /// The leader signing two roots for one FEC set stops filtering for

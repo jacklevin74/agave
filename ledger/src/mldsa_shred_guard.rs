@@ -178,7 +178,8 @@ impl MlDsaShredGuard {
     }
 
     /// Gap 6 step 2: the ML-DSA-verified FEC set roots (shared with shred
-    /// sigverify, the broadcast stage and the Votor checkpoint service).
+    /// sigverify, the broadcast stage, its FEC signer and the Votor
+    /// checkpoint service, which publishes the committees).
     pub fn fec_roots(&self) -> &Arc<crate::mldsa_fec_roots::MlDsaFecRoots> {
         &self.fec_roots
     }

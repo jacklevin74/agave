@@ -627,17 +627,16 @@ impl StandardBroadcastRun {
         }
 
         // X1 gap 6 step 2 (`enable_mldsa_fec_signatures`): queue the root of
-        // the slot's last data FEC set for the leader's ML-DSA signature (the
-        // Votor checkpoint service signs and sends it). One per slot: its
-        // chained merkle roots cover every earlier FEC set, and the Votor
-        // transport has no budget for a signature per FEC set (review 3 M3).
+        // every data FEC set of this batch for the leader's ML-DSA signature
+        // (the broadcast stage's FEC signer signs it and sends it on the
+        // shred path, phase 4).
         if solana_ledger::mldsa_fec_roots::is_gate_active(&bank)
             && self.mldsa_slot_signer.read().unwrap().is_some()
         {
             let fec_roots = blockstore.mldsa_shred_guard().fec_roots();
             for shred in shreds
                 .iter()
-                .filter(|shred| shred.is_data() && shred.last_in_slot())
+                .filter(|shred| shred.is_data() && shred.index() == shred.fec_set_index())
             {
                 if let Ok(merkle_root) = shred.merkle_root() {
                     fec_roots.queue_own(solana_ledger::mldsa_fec_roots::OwnFecRoot {
@@ -1565,23 +1564,21 @@ mod test {
             assert!(queued.is_empty());
             return;
         }
-        // Review 3 M3: one root per slot, the last data FEC set's (its
-        // chained roots cover the earlier sets), however many FEC sets the
-        // slot has.
+        // Phase 4: the root of every data FEC set of the slot.
         let shreds = blockstore.get_data_shreds_for_slot(1, 0).unwrap();
-        let num_fec_sets = shreds
+        let mut expected: Vec<_> = shreds
             .iter()
             .filter(|shred| shred.index() == shred.fec_set_index())
-            .count();
-        assert!(num_fec_sets >= 3, "{num_fec_sets}");
-        let last = shreds.iter().find(|shred| shred.last_in_slot()).unwrap();
-        assert_eq!(
-            queued
-                .iter()
-                .map(|own| (own.slot, own.fec_set_index, own.merkle_root))
-                .collect::<Vec<_>>(),
-            vec![(1, last.fec_set_index(), last.merkle_root().unwrap())]
-        );
+            .map(|shred| (1, shred.fec_set_index(), shred.merkle_root().unwrap()))
+            .collect();
+        expected.sort();
+        assert!(expected.len() >= 3, "{}", expected.len());
+        let mut got: Vec<_> = queued
+            .iter()
+            .map(|own| (own.slot, own.fec_set_index, own.merkle_root))
+            .collect();
+        got.sort();
+        assert_eq!(got, expected);
     }
 
     /// X1 `enable_mldsa_slot_signatures`: a leader with an ML-DSA identity

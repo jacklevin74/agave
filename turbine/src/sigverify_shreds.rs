@@ -1,4 +1,7 @@
 use {
+    crate::x1_fec_ingest::{
+        FecIngestContext, FecIngestStats, FecSignatureIngest, take_signature_packets,
+    },
     agave_worker_pool::{ResultRecvError, ResultWorkerPool, TrySendError, WorkerPoolConfig},
     crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender},
     itertools::Itertools,
@@ -281,6 +284,13 @@ pub fn spawn_shred_sigverify(
     let run_shred_sigverify = move || {
         let mut rng = rand::rng();
         let mut shred_buffer = Vec::with_capacity(SIGVERIFY_SHRED_BATCH_SIZE.get());
+        // X1 gap 6 step 2, phase 4: FEC set signatures on the shred path.
+        let mut x1_ingest = X1Ingest {
+            ingest: FecSignatureIngest::default(),
+            bank_forks: bank_forks.clone(),
+            leader_schedule_cache: leader_schedule_cache.clone(),
+            last_root: None,
+        };
 
         loop {
             if deduper.maybe_reset(&mut rng, DEDUPER_FALSE_POSITIVE_RATE, DEDUPER_RESET_CYCLE) {
@@ -298,6 +308,7 @@ pub fn spawn_shred_sigverify(
                 &verified_sender,
                 repair_nonce_location_lookup.as_ref(),
                 mldsa_fec_roots.as_deref(),
+                &mut x1_ingest,
                 &mut stats,
                 &mut shred_buffer,
             ) {
@@ -317,6 +328,7 @@ pub fn spawn_shred_sigverify(
         .expect("failed to spawn shred sigverify coordinator thread")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shred_sigverify(
     workers: &ShredSigverifyWorkers,
     self_pubkey: &Pubkey,
@@ -325,19 +337,36 @@ fn run_shred_sigverify(
     verified_sender: &Sender<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
     repair_nonce_location_lookup: &RepairNonceLocationLookup,
     mldsa_fec_roots: Option<&MlDsaFecRoots>,
+    x1_ingest: &mut X1Ingest,
     stats: &mut ShredSigVerifyStats,
     shred_buffer: &mut Vec<PacketBatch>,
 ) -> Result<(), ShredSigverifyError> {
     const RECV_TIMEOUT: Duration = Duration::from_secs(1);
 
-    let packets = shred_fetch_receiver.recv_timeout(RECV_TIMEOUT)?;
-    stats.num_packets += packets.len();
-    shred_buffer.push(packets);
+    // X1: wake up for the next hold deadline as well.
+    let timeout = x1_ingest
+        .ingest
+        .next_deadline()
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(1), RECV_TIMEOUT)
+        })
+        .unwrap_or(RECV_TIMEOUT);
+    match shred_fetch_receiver.recv_timeout(timeout) {
+        Ok(packets) => {
+            stats.num_packets += packets.len();
+            shred_buffer.push(packets);
+        }
+        Err(RecvTimeoutError::Timeout) if x1_ingest.ingest.num_held() > 0 => {}
+        Err(err) => return Err(err.into()),
+    }
 
-    for packets in shred_fetch_receiver
-        .try_iter()
-        .take(SIGVERIFY_SHRED_BATCH_SIZE.get() - 1)
-    {
+    for packets in shred_fetch_receiver.try_iter().take(
+        SIGVERIFY_SHRED_BATCH_SIZE
+            .get()
+            .saturating_sub(shred_buffer.len()),
+    ) {
         stats.num_packets += packets.len();
         shred_buffer.push(packets);
     }
@@ -346,7 +375,11 @@ fn run_shred_sigverify(
 
     stats.num_iters += 1;
     stats.num_batches += shred_buffer.len();
-    stats.num_discards_pre += count_discards(shred_buffer);
+    // X1 gap 6 step 2: FEC set signature packets are not shreds (always
+    // taken out, used only under the gate).
+    let x1_signature_packets = take_signature_packets(shred_buffer);
+    stats.num_discards_pre +=
+        count_discards(shred_buffer).saturating_sub(x1_signature_packets.len());
 
     let worker_stats = workers.process_batches(shred_buffer, self_pubkey);
     stats.worker_stats.accumulate(worker_stats);
@@ -375,16 +408,44 @@ fn run_shred_sigverify(
         extracted.push((shred, location));
     }
 
-    // X1 gap 6 step 2: drop, before retransmit and insertion, the shreds of
-    // a FEC set whose root the leader's ML-DSA signature contradicts. Never
-    // the shreds block-id repair fetches into the alternate column: that is
+    // X1 gap 6 step 2: verify and relay the leaders' FEC set signatures;
+    // drop, before retransmit and insertion, the shreds of a FEC set whose
+    // root the leader's ML-DSA signature contradicts, and hold a signing
+    // leader's turbine shreds until their FEC set is verified. Never the
+    // shreds block-id repair fetches into the alternate column: that is
     // the block the cluster certified (review 3 M2).
+    let mut x1_relay = Vec::new();
     if let Some(fec_roots) = mldsa_fec_roots.filter(|roots| roots.is_active()) {
-        let keep = x1_keep_by_fec_roots(fec_roots, &extracted);
-        let before = extracted.len();
-        let mut keep = keep.into_iter();
-        extracted.retain(|_| keep.next().unwrap_or(true));
-        stats.num_x1_fec_root_conflicts += before.saturating_sub(extracted.len());
+        let context = x1_ingest.context(fec_roots);
+        x1_relay = x1_ingest
+            .ingest
+            .on_packets(x1_signature_packets, &context, fec_roots);
+        extracted = x1_ingest.ingest.admit(extracted, &context, fec_roots, now);
+        extracted.extend(
+            x1_ingest
+                .ingest
+                .poll(&context, fec_roots, Instant::now())
+                .into_iter()
+                .map(|shred| (shred, None)),
+        );
+        let x1_stats = x1_ingest.ingest.take_stats();
+        stats.num_x1_fec_root_conflicts += x1_stats.num_dropped;
+        stats.x1_fec.accumulate(&x1_stats);
+    } else if x1_ingest.ingest.num_held() > 0 {
+        // The gate went off: let everything held go.
+        extracted.extend(
+            x1_ingest
+                .ingest
+                .drain()
+                .into_iter()
+                .map(|shred| (shred, None)),
+        );
+    }
+
+    // Relayed signature packets go down the tree first, ahead of the
+    // shreds they verify.
+    for packet in x1_relay {
+        retransmit_shreds.push(shred::Payload::from(packet));
     }
 
     for (shred, location) in extracted {
@@ -533,6 +594,8 @@ struct ShredSigVerifyStats {
     num_unknown_block_location: usize,
     /// X1 gap 6 step 2: shreds dropped for an ML-DSA-verified FEC set root.
     num_x1_fec_root_conflicts: usize,
+    /// X1 gap 6 step 2, phase 4: FEC set signatures and held shreds.
+    x1_fec: FecIngestStats,
     elapsed_micros: u64,
     verify_micros: u64,
 }
@@ -554,6 +617,7 @@ impl ShredSigVerifyStats {
             max_retransmit_queue_len: 0,
             num_unknown_block_location: 0,
             num_x1_fec_root_conflicts: 0,
+            x1_fec: FecIngestStats::default(),
             elapsed_micros: 0,
             verify_micros: 0,
         }
@@ -594,6 +658,39 @@ impl ShredSigVerifyStats {
                 self.num_x1_fec_root_conflicts,
                 i64
             ),
+            ("num_x1_fec_sig_packets", self.x1_fec.num_packets, i64),
+            (
+                "num_x1_fec_sig_bad_packets",
+                self.x1_fec.num_bad_packets,
+                i64
+            ),
+            (
+                "num_x1_fec_sigs_verified",
+                self.x1_fec.num_signatures_verified,
+                i64
+            ),
+            (
+                "num_x1_fec_sigs_invalid",
+                self.x1_fec.num_signatures_invalid,
+                i64
+            ),
+            (
+                "num_x1_fec_sig_relayed_packets",
+                self.x1_fec.num_relayed_packets,
+                i64
+            ),
+            ("num_x1_fec_held", self.x1_fec.num_held, i64),
+            (
+                "num_x1_fec_released_verified",
+                self.x1_fec.num_released_verified,
+                i64
+            ),
+            (
+                "num_x1_fec_hold_timeouts",
+                self.x1_fec.num_hold_timeouts,
+                i64
+            ),
+            ("num_x1_fec_hold_full", self.x1_fec.num_hold_full, i64),
             ("elapsed_micros", self.elapsed_micros, i64),
             ("verify_micros", self.verify_micros, i64),
         );
@@ -602,26 +699,51 @@ impl ShredSigVerifyStats {
     }
 }
 
-/// X1 gap 6 step 2: whether to keep each extracted shred under the verified
-/// FEC set roots. Shreds repaired into the alternate column (block-id
-/// repair of a certified block) are always kept.
-fn x1_keep_by_fec_roots<S: AsRef<[u8]>>(
-    fec_roots: &MlDsaFecRoots,
-    extracted: &[(S, Option<BlockLocation>)],
-) -> Vec<bool> {
-    let checked: Vec<usize> = extracted
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, location))| !matches!(location, Some(BlockLocation::Alternate { .. })))
-        .map(|(index, _)| index)
-        .collect();
-    let mut keep = vec![true; extracted.len()];
-    let verdicts =
-        fec_roots.keep_payloads(checked.iter().map(|&index| extracted[index].0.as_ref()));
-    for (index, verdict) in checked.into_iter().zip(verdicts) {
-        keep[index] = verdict;
+/// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
+/// what it looks leaders and committees up in.
+struct X1Ingest {
+    ingest: FecSignatureIngest,
+    bank_forks: Arc<RwLock<BankForks>>,
+    leader_schedule_cache: Arc<LeaderScheduleCache>,
+    last_root: Option<Slot>,
+}
+
+impl X1Ingest {
+    fn context<'a>(&mut self, fec_roots: &'a MlDsaFecRoots) -> X1IngestContext<'a> {
+        let root_bank = self.bank_forks.read().unwrap().root_bank();
+        if self.last_root != Some(root_bank.slot()) {
+            self.last_root = Some(root_bank.slot());
+            self.ingest.prune(root_bank.slot());
+        }
+        X1IngestContext {
+            root_bank,
+            leader_schedule_cache: self.leader_schedule_cache.clone(),
+            fec_roots,
+        }
     }
-    keep
+}
+
+struct X1IngestContext<'a> {
+    root_bank: Arc<Bank>,
+    leader_schedule_cache: Arc<LeaderScheduleCache>,
+    fec_roots: &'a MlDsaFecRoots,
+}
+
+impl FecIngestContext for X1IngestContext<'_> {
+    fn leader(&self, slot: Slot) -> Option<Pubkey> {
+        self.leader_schedule_cache
+            .slot_leader_at(slot, Some(&self.root_bank))
+            .map(|leader| leader.id)
+    }
+
+    fn committee(&self, slot: Slot) -> Option<Arc<x1_mldsa_pq::committee::Committee>> {
+        self.fec_roots
+            .committee(self.root_bank.epoch_schedule().get_epoch(slot))
+    }
+
+    fn genesis_hash(&self) -> [u8; 32] {
+        self.root_bank.genesis_hash().to_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -689,6 +811,18 @@ mod tests {
     /// the slot is released.
     #[test]
     fn test_x1_fec_root_filter_skips_alternate_column() {
+        struct NoContext;
+        impl FecIngestContext for NoContext {
+            fn leader(&self, _: Slot) -> Option<Pubkey> {
+                None
+            }
+            fn committee(&self, _: Slot) -> Option<Arc<x1_mldsa_pq::committee::Committee>> {
+                None
+            }
+            fn genesis_hash(&self) -> [u8; 32] {
+                [0; 32]
+            }
+        }
         let leader = Keypair::new();
         let shredder = Shredder::new(5, 4, 1, 0).unwrap();
         let make = || {
@@ -711,18 +845,30 @@ mod tests {
         let alternate = BlockLocation::Alternate {
             block_id: Hash::new_unique(),
         };
-        let extracted: Vec<(Vec<u8>, Option<BlockLocation>)> = vec![
-            (other[0].payload().to_vec(), None),
-            (other[0].payload().to_vec(), Some(BlockLocation::Original)),
-            (other[0].payload().to_vec(), Some(alternate)),
-            (signed[0].payload().to_vec(), None),
-        ];
+        let extracted = || -> Vec<(shred::Payload, Option<BlockLocation>)> {
+            vec![
+                (other[0].payload().clone(), None),
+                (other[0].payload().clone(), Some(BlockLocation::Original)),
+                (other[0].payload().clone(), Some(alternate)),
+                (signed[0].payload().clone(), None),
+            ]
+        };
+        let mut ingest = FecSignatureIngest::default();
+        let kept = ingest.admit(extracted(), &NoContext, &roots, Instant::now());
         assert_eq!(
-            x1_keep_by_fec_roots(&roots, &extracted),
-            vec![false, false, true, true]
+            kept.iter()
+                .map(|(_, location)| *location)
+                .collect::<Vec<_>>(),
+            vec![Some(alternate), None]
         );
+        assert_eq!(kept[1].0, *signed[0].payload());
         assert!(roots.stop_filtering(5));
-        assert_eq!(x1_keep_by_fec_roots(&roots, &extracted), vec![true; 4]);
+        assert_eq!(
+            ingest
+                .admit(extracted(), &NoContext, &roots, Instant::now())
+                .len(),
+            4
+        );
     }
 
     #[test]

@@ -11702,6 +11702,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wincode",
  "x1-mldsa-identity",
+ "x1-mldsa-pq",
  "x1-mldsa-program",
 ]
 

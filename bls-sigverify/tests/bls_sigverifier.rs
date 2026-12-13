@@ -101,8 +101,7 @@ impl TestContext {
     }
 
     /// X1 (gap 1): `x1_pq` is the checkpoint fragment sender and the gate
-    /// active at genesis, if any (`enable_mldsa_finality_checkpoints` or
-    /// `enable_mldsa_fec_signatures`).
+    /// active at genesis, if any.
     fn new_with_x1_pq(
         pool_capacity: usize,
         migration_status: MigrationStatus,
@@ -349,11 +348,12 @@ fn datagram_from_bytes(message: impl Into<Bytes>, peer_pubkey: Pubkey) -> Datagr
     }
 }
 
-/// X1 (gap 1, gap 6 step 2): ML-DSA checkpoint and FEC set signature
-/// fragments go to the checkpoint service only while
-/// `enable_mldsa_finality_checkpoints` or `enable_mldsa_fec_signatures` is
-/// active on the root bank; otherwise they are malformed packets, as
-/// before. BLS traffic is unchanged either way.
+/// X1 (gap 1): ML-DSA checkpoint fragments go to the checkpoint service
+/// only while `enable_mldsa_finality_checkpoints` is active on the root
+/// bank; otherwise they are malformed packets, as before. Gap 6 step 2's
+/// gate (`enable_mldsa_fec_signatures`) routes nothing: FEC set signatures
+/// travel on the shred path since phase 4. BLS traffic is unchanged either
+/// way.
 #[test_case::test_case(Some(agave_feature_set::enable_mldsa_finality_checkpoints::id()) ; "finality gate")]
 #[test_case::test_case(Some(agave_feature_set::enable_mldsa_fec_signatures::id()) ; "fec signature gate")]
 #[test_case::test_case(None ; "gates inactive")]
@@ -364,7 +364,7 @@ fn test_x1_pq_checkpoint_fragments_are_routed(gate: Option<Pubkey>) {
         MigrationStatus::post_migration_status(),
         Some((x1_sender, gate)),
     );
-    let gate = gate.is_some();
+    let gate = gate == Some(agave_feature_set::enable_mldsa_finality_checkpoints::id());
     let fragments =
         x1_mldsa_pq::fragment::fragment(&[7u8; 2_527], x1_mldsa_pq::fragment::VOTOR_FRAGMENT_MTU)
             .unwrap();

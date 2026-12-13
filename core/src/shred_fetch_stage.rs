@@ -8,7 +8,7 @@ use {
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::shred::{
         self,
-        filter::{ShredFilterContext, TurbineMode},
+        filter::{ShredFilterContext, TurbineMode, TurbineModeKind},
     },
     solana_perf::packet::{BytesPacket, PacketBatch, PacketFlags},
     solana_runtime::bank_forks::{BankForks, SharableBanks},
@@ -72,7 +72,7 @@ impl ShredFetchStage {
         let mut shred_filter_ctx = ShredFilterContext::new_with_turbine_mode(
             sharable_banks.root(),
             shred_version,
-            Some(turbine_mode),
+            Some(turbine_mode.clone()),
         );
 
         let mut pending_pings = PendingRepairPingRingBuffer::new();
@@ -125,6 +125,18 @@ impl ShredFetchStage {
             // overhead of having to hold onto them.
             let mut num_valid_packets = 0usize;
             for packet in packet_batch.iter_mut().filter(|p| !p.meta().discard()) {
+                // X1 gap 6 step 2, phase 4: a leader's FEC set signature
+                // packet on the turbine port is not a shred; shred
+                // sigverify checks it (under the gate) and takes it out.
+                // On the repair port it is discarded as before (no nonce).
+                if repair_context.is_none() && x1_is_fec_signature_packet(packet) {
+                    if matches!(turbine_mode.get(), TurbineModeKind::Enabled) {
+                        num_valid_packets += 1;
+                    } else {
+                        packet.meta_mut().set_discard(true);
+                    }
+                    continue;
+                }
                 if shred_filter_ctx.should_discard_packet(packet) {
                     packet.meta_mut().set_discard(true);
                 } else {
@@ -267,6 +279,13 @@ impl ShredFetchStage {
     }
 }
 
+/// X1 gap 6 step 2, phase 4: a FEC set signature packet of the shred path.
+fn x1_is_fec_signature_packet(packet: &BytesPacket) -> bool {
+    packet
+        .data(..)
+        .is_some_and(solana_ledger::mldsa_fec_roots::is_signature_packet)
+}
+
 // Returns false if repair nonce is invalid and packet should be discarded.
 #[must_use]
 fn verify_repair_nonce(
@@ -281,4 +300,78 @@ fn verify_repair_nonce(
     outstanding_repair_requests
         .register_response(nonce, shred, now, |_| ())
         .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        solana_runtime::{bank::Bank, genesis_utils::create_genesis_config},
+        x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
+        x1_mldsa_pq::fec_signature::{
+            FecSetSignature,
+            shred_path::{self, TREE_CODE, TREE_DATA},
+        },
+    };
+
+    /// X1 gap 6 step 2, phase 4: FEC set signature packets on the turbine
+    /// port go on to shred sigverify (which old nodes' shred filter would
+    /// discard: byte 64 is no shred variant); other non-shred packets are
+    /// still discarded; with turbine disabled the signature packets are
+    /// too.
+    #[test]
+    fn test_x1_fec_signature_packets_pass_turbine_ingress() {
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(
+            &create_genesis_config(1_000).genesis_config,
+        ));
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
+        let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[5; 32]).unwrap();
+        let signature = FecSetSignature::sign(
+            &key,
+            &[1; 32],
+            3,
+            32,
+            [2; 32],
+            solana_pubkey::Pubkey::new_unique(),
+        );
+        let packets: Vec<Vec<u8>> = [TREE_DATA, TREE_CODE]
+            .into_iter()
+            .flat_map(|tree| shred_path::packets(&signature, tree))
+            .collect();
+        assert_eq!(packets.len(), 6);
+        let run = |mode: TurbineModeKind| -> Vec<bool> {
+            let (sender, receiver) = crossbeam_channel::unbounded();
+            let (out, out_receiver) = EvictingSender::new_bounded(16);
+            let mut batch: Vec<BytesPacket> = packets
+                .iter()
+                .map(|packet| BytesPacket::from_bytes(None, packet.clone()))
+                .collect();
+            batch.push(BytesPacket::from_bytes(None, vec![0u8; 1_000]));
+            sender.send(PacketBatch::from(batch)).unwrap();
+            drop(sender);
+            ShredFetchStage::modify_packets(
+                receiver,
+                None,
+                out,
+                &sharable_banks,
+                0,
+                "x1_test",
+                ShredIngress::Turbine,
+                TurbineMode::new(mode),
+            );
+            out_receiver
+                .try_iter()
+                .flat_map(|batch| {
+                    batch
+                        .iter()
+                        .map(|packet| !packet.meta().discard())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let mut expected = vec![true; 6];
+        expected.push(false);
+        assert_eq!(run(TurbineModeKind::Enabled), expected);
+        assert!(run(TurbineModeKind::TurbineDisabled).is_empty());
+    }
 }

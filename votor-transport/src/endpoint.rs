@@ -1298,26 +1298,20 @@ mod tests {
         assert_not_delivered(&client2, &after, &server.ingress_receiver, 20);
     }
 
-    /// X1 review 3 M3: a leader's ML-DSA FEC set signature traffic (gap 6
-    /// step 2: one signature per slot, at most 10 datagrams per second,
-    /// `agave_votor::pq_checkpoint::MAX_FEC_SIGNATURE_DATAGRAMS_PER_SECOND`)
-    /// next to its full BLS traffic (6 datagrams per slot) at the shortest
-    /// slot time (200 ms), over a real endpoint pair limited to the production
-    /// rate:
-    /// every BLS datagram arrives, nothing is rate-limited and the connection
-    /// stays up. (One signature per FEC set, 3 datagrams for each of a slot's
-    /// up to hundreds of FEC sets, would be several times the limit.)
+    /// X1: a leader's full BLS traffic (6 datagrams per slot) at the
+    /// shortest slot time (200 ms), over a real endpoint pair limited to the
+    /// production rate: every BLS datagram arrives, nothing is rate-limited
+    /// and the connection stays up. Gap 6 step 2's ML-DSA FEC set signatures
+    /// (phase 4) travel on the shred path, not here: Votor carries BLS and
+    /// checkpoint traffic only.
     #[test]
-    fn test_x1_fec_signature_traffic_within_votor_budget() {
+    fn test_x1_bls_traffic_at_production_rate() {
         // `agave_votor::voting_service::votor_rate_limit_pps()`: 6 packets per
         // slot at the shortest slot time (200 ms) + 20, asserted there.
         const VOTOR_PPS: usize = 50;
         const SLOT: Duration = Duration::from_millis(200);
         const SLOTS: usize = 15;
         const BLS_PER_SLOT: usize = 6;
-        // 2 datagrams every slot: the 10 per second cap. (One signature of 3
-        // datagrams for each of 200 FEC sets would be 600 per slot.)
-        const FEC_DATAGRAMS: usize = 2;
         let rt = make_runtime_for_tests();
         let leader_keypair = Keypair::new();
         let receiver = Node::spawn_node(
@@ -1352,9 +1346,6 @@ mod tests {
                 let payload = Bytes::from(format!("bls-{slot:03}-{i}").into_bytes());
                 bls_sent.insert(payload.clone());
                 leader.send(&payload);
-            }
-            for i in 0..FEC_DATAGRAMS {
-                leader.send(&Bytes::from(vec![0xfe; 1_150 + i]));
             }
             std::thread::sleep(SLOT);
         }
