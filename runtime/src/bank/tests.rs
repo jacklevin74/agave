@@ -16709,8 +16709,22 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
         Ok(())
     );
 
+    // Review 2 nit: under the sunset the bank caches which signers have a
+    // record (existence only); before it nothing is cached (registration
+    // could still create one in this bank).
+    if sunset {
+        assert_eq!(
+            bank.x1_rekey_records.get(&owner.pubkey()),
+            Some(Some(record_address(&owner.pubkey()).0))
+        );
+        assert_eq!(bank.x1_rekey_records.get(&bystander.pubkey()), Some(None));
+    } else {
+        assert_eq!(bank.x1_rekey_records.len(), 0);
+    }
+
     // 5. The committed key re-points the record; the old key no longer
-    //    opens it. Another key cannot.
+    //    opens it. Another key cannot. (Under the sunset `owner`'s record
+    //    is cached as existing: its new content is still read.)
     let commitment2 = rekey_commitment(44, key2.public_key());
     let replace_ix_for = |genesis_hash: &[u8; 32], current: &MlDsaAccountKeypair, sequence: u64| {
         let signature = current.sign_rekey_message(&replace_message(
@@ -16774,4 +16788,7 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
     assert!(record.record.opens(44, key2.public_key()));
     refused(run(rekeyed(&owner, &key, true)));
     assert_eq!(run(rekeyed(&owner, &key2, true)), Ok(()));
+    // A child bank starts with an empty cache.
+    let child = new_from_parent_with_fork_next_slot(bank.clone(), bank_forks.as_ref());
+    assert_eq!(child.x1_rekey_records.len(), 0);
 }

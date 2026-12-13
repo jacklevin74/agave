@@ -720,6 +720,7 @@ impl PartialEq for Bank {
             epoch_rewards_calculation_cache: _,
             block_component_processor: _,
             transaction_execution_gate: _,
+            x1_rekey_records: _,
             // Ignore new fields explicitly if they do not impact PartialEq.
             // Adding ".." will remove compile-time checks that if a new field
             // is added to the struct, this PartialEq is accordingly updated.
@@ -1051,6 +1052,10 @@ pub struct Bank {
     /// Coordinates transaction execution with retirement of an unfrozen Bank. Padding keeps the
     /// frequently mutated lock state from sharing a cache line with unrelated Bank fields.
     transaction_execution_gate: CachePadded<TransactionExecutionGate>,
+
+    /// X1 gap 5: which signers have a re-key record, for this bank's
+    /// lifetime under the sunset (`check_transactions::X1RekeyRecordCache`).
+    x1_rekey_records: check_transactions::X1RekeyRecordCache,
 }
 
 #[derive(Default)]
@@ -1312,6 +1317,7 @@ impl Bank {
             is_alpenglow: AtomicBool::new(false),
             alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+            x1_rekey_records: check_transactions::X1RekeyRecordCache::default(),
         };
 
         bank.transaction_processor =
@@ -1581,6 +1587,7 @@ impl Bank {
             is_alpenglow: AtomicBool::new(parent.is_alpenglow()),
             alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+            x1_rekey_records: check_transactions::X1RekeyRecordCache::default(),
         };
 
         let (_, ancestors_time_us) = measure_us!({
@@ -2344,6 +2351,7 @@ impl Bank {
             is_alpenglow: AtomicBool::new(false),
             alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+            x1_rekey_records: check_transactions::X1RekeyRecordCache::default(),
         };
 
         if bank.get_alpenglow_genesis_certificate().is_some() {

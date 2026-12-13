@@ -366,7 +366,66 @@ pub(super) struct X1TransactionRules {
     require_rekey_signature: bool,
 }
 
+/// X1 gap 5 (review 2 nit): which signers have a re-key record, cached for
+/// the bank's lifetime: the signer's record address if it has one, `None` if
+/// not. Each bank starts empty (a child does not inherit it).
+///
+/// Only *existence* is cached, and only while the bank has the sunset
+/// (`require_mldsa_rekey_signature`): then registration is closed
+/// (`RegistrationClosed`) and records are never closed, so no record can be
+/// created or removed in that bank and the answer cannot change. The
+/// record's *content* can (`replace` in the same block), so it is read again
+/// every time, under the transaction's lock. Without the sunset nothing is
+/// cached (registration could create a record in the bank).
+#[derive(Debug, Default)]
+pub(crate) struct X1RekeyRecordCache {
+    records: dashmap::DashMap<Pubkey, Option<Pubkey>>,
+}
+
+impl X1RekeyRecordCache {
+    /// Entries kept (a frozen bank serves simulations for long); past it,
+    /// lookups are not cached.
+    const MAX_ENTRIES: usize = 1 << 16;
+
+    /// `signer`'s record address in `bank`, if it has a record.
+    fn record_address(&self, bank: &Bank, signer: &Pubkey) -> Option<Pubkey> {
+        if let Some(cached) = self.records.get(signer) {
+            return *cached;
+        }
+        let (record_address, _) = x1_mldsa_rekey_program::record_address(signer);
+        let found = bank
+            .read_rekey_record(&record_address, signer)
+            .map(|_| record_address);
+        if self.records.len() < Self::MAX_ENTRIES {
+            self.records.insert(*signer, found);
+        }
+        found
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, signer: &Pubkey) -> Option<Option<Pubkey>> {
+        self.records.get(signer).map(|cached| *cached)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+}
+
 impl Bank {
+    /// The re-key record of `signer` at `record_address`, if it is one.
+    fn read_rekey_record(
+        &self,
+        record_address: &Pubkey,
+        signer: &Pubkey,
+    ) -> Option<x1_mldsa_rekey_program::RecordAccount> {
+        self.get_account(record_address)
+            .filter(|account| account.owner() == &x1_mldsa_rekey_program::id())
+            .and_then(|account| x1_mldsa_rekey_program::RecordAccount::decode(account.data()))
+            .filter(|record| record.record.address == *signer)
+    }
+
     /// X1 gap 5, `require_mldsa_rekey_signature` (the re-key sunset): every
     /// Ed25519 signer of `tx` that has a re-key record
     /// (`x1_mldsa_rekey_program`) must also be authorized by the ML-DSA key
@@ -386,7 +445,9 @@ impl Bank {
     /// slots) are off-curve and never have one.
     ///
     /// Cost: one PDA derivation and one account lookup per Ed25519 signer
-    /// (only while the gate is active).
+    /// the first time the bank sees it, then none for a signer without a
+    /// record ([`X1RekeyRecordCache`]); one account read for a signer with
+    /// one (only while the gate is active).
     pub(super) fn check_rekeyed_signers(
         &self,
         tx: &impl StaticTransactionWithMeta,
@@ -400,13 +461,17 @@ impl Bank {
             if x1_mldsa_account::slot_scheme(signature).is_some() {
                 continue;
             }
-            let (record_address, _) = x1_mldsa_rekey_program::record_address(signer);
-            let Some(record) = self
-                .get_account(&record_address)
-                .filter(|account| account.owner() == &x1_mldsa_rekey_program::id())
-                .and_then(|account| x1_mldsa_rekey_program::RecordAccount::decode(account.data()))
-                .filter(|record| record.record.address == *signer)
-            else {
+            // Existence from the cache (fixed under the sunset); content
+            // read now.
+            let record_address = if self.feature_set.snapshot().require_mldsa_rekey_signature {
+                self.x1_rekey_records.record_address(self, signer)
+            } else {
+                Some(x1_mldsa_rekey_program::record_address(signer).0)
+            };
+            let Some((record_address, record)) = record_address.and_then(|record_address| {
+                self.read_rekey_record(&record_address, signer)
+                    .map(|record| (record_address, record))
+            }) else {
                 continue;
             };
             let auth_entries = auth_entries.get_or_insert_with(|| {

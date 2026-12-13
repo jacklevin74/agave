@@ -138,8 +138,18 @@ payer included) unless:
   the transaction's account lock, so a `replace` in a parallel batch cannot race the check.
 
 Whether a signer *has* a record is read without a lock. That is deterministic because records are created only
-before the sunset and never closed. Signers without a record are unaffected (the "policy: allowed" row). Cost while the
-gate is active: one PDA derivation and one account lookup per Ed25519 signer.
+before the sunset and never closed. Signers without a record are unaffected (the "policy: allowed" row).
+
+**Per-bank cache** (phase 3, review 2 nit; `check_transactions::X1RekeyRecordCache`). Under the sunset the set of
+records cannot change within a bank (registration is closed in that bank, `RegistrationClosed`, and no instruction
+closes a record), so each bank caches, per signer, whether it has a record and where. Only existence is cached: a
+record's content can change in the same block (`replace`), so it is read again every time, under the transaction's
+lock. Without the sunset nothing is cached (a registration in the bank could create a record). Each bank starts with
+an empty cache (a child does not inherit it), and it holds at most 65,536 signers. The cache is not part of any hash.
+Cost while the gate is active: one PDA derivation and one account lookup the first time a bank sees an Ed25519 signer,
+then nothing for a signer without a record and one account read for a signer with one.
+Test: `solana-runtime` `test_mldsa_rekey_commitments` (cached existence under the sunset, nothing before it; a
+`replace` in the same bank is seen; a child bank starts empty).
 
 **Limits.**
 * One ML-DSA entry per transaction (`MAX_AUTH_ENTRIES = 1`): at most one re-keyed signer per transaction.
