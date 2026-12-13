@@ -172,7 +172,8 @@ Gate `enable_mldsa_fec_signatures`, opt-in, read on the root bank.
 * **Verification.** The service reassembles per QUIC peer, then (`PqCheckpointState::on_fec_signature`) skips a root
   already verified, checks that the signer is the slot's leader in the root bank's schedule, and verifies the
   signature against the leader's anchored key (the committee of gap 1: on-chain anchor plus gossip binding). A peer
-  whose signatures fail 8 times is ignored for a minute. The root is then recorded (`MlDsaFecRoots::record_verified`).
+  whose signatures fail 8 times is ignored for a minute (counted apart from its checkpoint votes, and a slot whose
+  leader or committee this node does not know yet is not counted against the peer: review 3 S4). The root is then recorded (`MlDsaFecRoots::record_verified`).
 * **Ingest.** Shred sigverify (`turbine/src/sigverify_shreds.rs`), after the Ed25519 check and **before retransmit
   and before insertion**, asks `MlDsaFecRoots::keep_payloads` for every shred of the batch (one lock per batch):
   * a shred of a FEC set whose verified root is another is dropped (counter `num_x1_fec_root_conflicts` in

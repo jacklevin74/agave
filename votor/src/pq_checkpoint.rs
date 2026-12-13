@@ -396,7 +396,12 @@ pub struct PqCheckpointState {
     catch_up: Option<CatchUp>,
     answered: HashMap<Pubkey, Instant>,
     answer_budget: (Instant, u32),
+    /// Per-peer failures of checkpoint votes, certificates and requests.
     failures: HashMap<Pubkey, u32>,
+    /// Per-peer failures of FEC set signatures (review 3 S4: a peer relaying
+    /// bad FEC signatures does not lose its checkpoint votes, and the
+    /// reverse).
+    fec_failures: HashMap<Pubkey, u32>,
     status: Arc<PqFinalityStatus>,
 }
 
@@ -424,6 +429,7 @@ impl PqCheckpointState {
             answered: HashMap::new(),
             answer_budget: (Instant::now(), 0),
             failures: HashMap::new(),
+            fec_failures: HashMap::new(),
             status,
         }
     }
@@ -457,7 +463,7 @@ impl PqCheckpointState {
             .retain(|k, _| k.saturating_add(RETAINED_VOTES) >= lowest);
         let mut out = Vec::new();
         for (i, checkpoint) in rooted.checkpoints.iter().enumerate() {
-            self.failures.clear();
+            self.reset_failures();
             let k = checkpoint.interval_index;
             self.own.insert(k, *checkpoint);
             if let Some(bank) = rooted.banks.get(i) {
@@ -512,10 +518,15 @@ impl PqCheckpointState {
         {
             return Ok(None);
         }
+        // No committee for the slot (this node is behind, or the slot is
+        // beyond its epochs): not the peer's failure (review 3 S4).
+        let mut no_committee = false;
         let result = PqObject::decode(bytes).and_then(|object| match object {
             PqObject::Vote(vote) => {
-                let committee = committee_for(vote.checkpoint.slot)
-                    .ok_or(FinalityError::UnknownSigner(vote.voter))?;
+                let Some(committee) = committee_for(vote.checkpoint.slot) else {
+                    no_committee = true;
+                    return Err(FinalityError::UnknownSigner(vote.voter));
+                };
                 Ok(self.add_vote(vote, &committee)?.map(PqSend::All))
             }
             PqObject::Certificate(certificate) => {
@@ -529,6 +540,7 @@ impl PqCheckpointState {
         });
         match &result {
             Ok(_) | Err(FinalityError::OutOfWindow { .. }) => {}
+            Err(_) if no_committee => {}
             Err(_) => {
                 let failures = self.failures.entry(source).or_default();
                 *failures = failures.saturating_add(1);
@@ -550,7 +562,7 @@ impl PqCheckpointState {
         fec_roots: &MlDsaFecRoots,
     ) -> Result<Recorded, FinalityError> {
         if self
-            .failures
+            .fec_failures
             .get(&source)
             .is_some_and(|f| *f >= MAX_FAILURES_PER_SOURCE)
         {
@@ -563,19 +575,29 @@ impl PqCheckpointState {
         if fec_roots.verified_root(signature.slot, signature.fec_set_index) == Some(root) {
             return Ok(Recorded::Known);
         }
+        // A leader or committee this node does not know yet (it is behind)
+        // is not the peer's failure (review 3 S4).
+        let mut unknown_here = false;
         let result = (|| {
-            if leader_of(signature.slot) != Some(signature.leader) {
-                return Err(FinalityError::UnknownSigner(signature.leader));
+            match leader_of(signature.slot) {
+                Some(leader) if leader == signature.leader => {}
+                Some(_) => return Err(FinalityError::UnknownSigner(signature.leader)),
+                None => {
+                    unknown_here = true;
+                    return Err(FinalityError::UnknownSigner(signature.leader));
+                }
             }
-            let committee = committee_for(signature.slot)
-                .ok_or(FinalityError::UnknownSigner(signature.leader))?;
+            let Some(committee) = committee_for(signature.slot) else {
+                unknown_here = true;
+                return Err(FinalityError::UnknownSigner(signature.leader));
+            };
             signature
                 .verify(&self.genesis_hash, &committee)
                 .map_err(|_| FinalityError::InvalidSignature(signature.leader))?;
             Ok(fec_roots.record_verified(signature.slot, signature.fec_set_index, root))
         })();
-        if result.is_err() {
-            let failures = self.failures.entry(source).or_default();
+        if result.is_err() && !unknown_here {
+            let failures = self.fec_failures.entry(source).or_default();
             *failures = failures.saturating_add(1);
         }
         result
@@ -608,6 +630,7 @@ impl PqCheckpointState {
     /// Forget peers' failures (see [`FAILURE_RESET`]).
     pub fn reset_failures(&mut self) {
         self.failures.clear();
+        self.fec_failures.clear();
     }
 
     /// Catch-up, answering side: this node's own vote for `interval_index`,
@@ -1872,6 +1895,39 @@ mod tests {
             receiver.on_fec_signature(liar, &forged, leader_of, committee_for, &fec_roots),
             Ok(Recorded::Ignored)
         );
+        // Review 3 S4: FEC signature failures are counted apart: the liar's
+        // checkpoint objects are not ignored.
+        assert!(!receiver.failures.contains_key(&liar));
+        // A slot whose leader or committee this node does not know yet is
+        // not held against the peer.
+        let behind = net.validators[2].identity;
+        let other = FecSetSignature::sign(
+            &net.validators[1].key,
+            &GENESIS,
+            12,
+            64,
+            [7; 32],
+            net.validators[1].identity,
+        );
+        for _ in 0..2 * MAX_FAILURES_PER_SOURCE {
+            assert!(
+                receiver
+                    .on_fec_signature(behind, &other, |_| None, committee_for, &fec_roots)
+                    .is_err()
+            );
+            assert!(
+                receiver
+                    .on_fec_signature(
+                        behind,
+                        &other,
+                        |_| Some(net.validators[1].identity),
+                        |_| None,
+                        &fec_roots
+                    )
+                    .is_err()
+            );
+        }
+        assert!(!receiver.fec_failures.contains_key(&behind));
     }
 
     #[test]

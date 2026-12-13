@@ -182,7 +182,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      makes cheap checks before any ML-DSA verify.
    * Certificates received whole are verified with `CheckpointCertificate::verify` (stake threshold first, then
      signatures). A certificate already held for its interval is not re-verified.
-   * A peer whose objects fail 8 times is ignored until the next rooted checkpoint.
+   * A peer whose objects fail 8 times is ignored until the next rooted checkpoint. Objects for a slot this node has
+     no committee for yet are not counted, and FEC set signatures (gap 6 step 2) have counters of their own
+     (review 3 S4).
    * The **committee** of a checkpoint's epoch (`build_committee`) holds, for each node identity, its stake
      (`EpochStakes::node_id_to_vote_accounts`, all of it counted in the total) and the ML-DSA key from the gossip
      identity cache when the on-chain anchor commits to it. This node's own key is added from its keys against its own
