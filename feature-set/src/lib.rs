@@ -1868,6 +1868,19 @@ pub mod enable_mldsa_peer_attestation {
     solana_pubkey::declare_id!("8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE");
 }
 
+pub mod enable_mldsa_repair_sessions {
+    //! X1 (gap 9 of `docs/x1-pq`, prototype): a repair requester signs one
+    //! session grant (head of a SHA-256 hash chain) with its anchored ML-DSA
+    //! identity key and then authenticates each request with the next 32-byte
+    //! chain token instead of an Ed25519 signature; stake-weighted serving uses
+    //! the stake of the session's anchored requester. Prototyped in
+    //! `x1_mldsa_pq::repair_session`. Declared only: nothing reads this gate yet.
+    //! See `docs/x1-pq/09-repair.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -3125,6 +3138,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_peer_attestation::id(),
             "X1 (prototype): ML-DSA peer attestation over the TLS exporter of QUIC connections",
+        ),
+        (
+            enable_mldsa_repair_sessions::id(),
+            "X1 (prototype): ML-DSA-granted hash-chain repair sessions",
         ),
         (
             define_ltds_fee_only_semantics::id(),

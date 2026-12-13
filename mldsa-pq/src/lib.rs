@@ -22,6 +22,8 @@
 //!   and of QUIC/TLS sessions (over the TLS exporter).
 //! * [`rekey`] (gap 5, `enable_mldsa_account_rekey`): the rule for an
 //!   Ed25519 address that committed to an ML-DSA key.
+//! * [`repair_session`] (gap 9, `enable_mldsa_repair_sessions`): one ML-DSA
+//!   grant per repair session, then 32-byte hash-chain tokens per request.
 //!
 //! Every verification goes through `x1-mldsa-verify` (AWS-LC), every
 //! signature is made by an identity key with one of the PQ protocol
@@ -32,6 +34,7 @@ pub mod committee;
 pub mod finality;
 pub mod fragment;
 pub mod rekey;
+pub mod repair_session;
 pub mod slot_equivocation;
 
 pub use x1_mldsa_identity::Level;

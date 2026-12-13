@@ -5774,6 +5774,7 @@ fn x1_pq_gap_feature_ids() -> Vec<Pubkey> {
         f::enable_mldsa_shred_equivocation_proofs::id(),
         f::enable_mldsa_crds_attestation::id(),
         f::enable_mldsa_peer_attestation::id(),
+        f::enable_mldsa_repair_sessions::id(),
     ]
 }
 
