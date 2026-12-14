@@ -146,6 +146,15 @@ impl Reassembler {
         if count == 0 || usize::from(count) > MAX_FRAGMENTS || index >= count {
             return Err(FragmentError::Malformed("index"));
         }
+        // X1 Review 20 nit 1: a one-fragment message is complete at once;
+        // it never evicts another message's pending fragments.
+        if count == 1 && !self.pending.contains_key(&id) {
+            let message = packet[HEADER_SIZE..].to_vec();
+            if message.len() != total as usize || message_id(&message) != id {
+                return Err(FragmentError::HashMismatch);
+            }
+            return Ok(Some(message));
+        }
         if !self.pending.contains_key(&id) {
             if self.pending.len() >= self.max_pending
                 && let Some(oldest) = self.order.pop_front()
@@ -253,5 +262,26 @@ mod tests {
             r.insert(&packets[0]).unwrap();
         }
         assert_eq!(r.pending(), 2);
+    }
+
+    /// Review 20 nit 1: a one-fragment message completes without evicting
+    /// the pending fragments of two interleaved multi-fragment messages.
+    #[test]
+    fn single_fragment_message_evicts_nothing() {
+        let mut reassembler = Reassembler::new(2);
+        let a = fragment(&[1u8; 3_000], PACKET_MTU).unwrap();
+        let b = fragment(&[2u8; 3_000], PACKET_MTU).unwrap();
+        let single = fragment(&[3u8; 98], PACKET_MTU).unwrap();
+        assert_eq!((a.len(), b.len(), single.len()), (3, 3, 1));
+        assert_eq!(reassembler.insert(&a[0]).unwrap(), None);
+        assert_eq!(reassembler.insert(&b[0]).unwrap(), None);
+        assert_eq!(reassembler.insert(&single[0]).unwrap(), Some(vec![3u8; 98]));
+        assert_eq!(reassembler.pending(), 2);
+        for packet in &a[1..2] {
+            assert_eq!(reassembler.insert(packet).unwrap(), None);
+        }
+        assert_eq!(reassembler.insert(&a[2]).unwrap(), Some(vec![1u8; 3_000]));
+        assert_eq!(reassembler.insert(&b[1]).unwrap(), None);
+        assert_eq!(reassembler.insert(&b[2]).unwrap(), Some(vec![2u8; 3_000]));
     }
 }

@@ -677,29 +677,38 @@ pub(crate) enum RepairResponse {
 
 /// X1 Review 18 M1, Review 19 M1, requester side: this node answered
 /// `server`'s Ed25519 repair ping with a pong of hash `pong_hash` (the
-/// cookie for that pong); with a session with `server` it is sent at once, from the
-/// node's grant socket to `server`'s repair address in gossip, so a replayed
-/// ping of `server` cannot displace it (it only costs `server` one refused
-/// packet). Otherwise, or if the send fails, it is kept for the next request.
+/// cookie for that pong); with a session with `server` it is sent at once,
+/// from the node's grant socket to `server`'s repair address in gossip, so a
+/// replayed ping of `server` cannot displace it (it only costs `server` one
+/// refused packet). Review 20 S1: either way it is kept, and sent again with
+/// later requests until this node answers an ML-DSA ping of `server`.
 pub(crate) fn x1_send_cookie(
     sessions: &MlDsaRepairSessions,
     cluster_info: &ClusterInfo,
     server: &Pubkey,
     pong_hash: [u8; 32],
 ) {
-    let hash = pong_hash;
-    let Some(cookie) = sessions.on_ed25519_pong(server, hash) else {
+    let Some(cookie) = sessions.on_ed25519_pong(server, pong_hash, timestamp()) else {
         return;
     };
     let sent = cluster_info
         .lookup_contact_info(server, |node| node.serve_repair(Protocol::UDP))
         .flatten()
-        .zip(sessions.grant_socket(solana_net_utils::bind_to_unspecified))
+        .zip(sessions.grant_socket(x1_bind_grant_socket(cluster_info)))
         .is_some_and(|(addr, socket)| socket.send_to(&cookie, addr).is_ok());
     if !sent {
         debug!("ML-DSA repair cookie to {server} not sent");
-        sessions.cookie_not_sent(server, hash);
     }
+}
+
+/// X1 Review 20 nit 4: the grant socket is bound to the node's active bind
+/// address, the one its repair sockets use, so a cookie leaves from the IP
+/// its Ed25519 pong left from (with `--bind-address` on a non-default
+/// interface too).
+pub(crate) fn x1_bind_grant_socket(
+    cluster_info: &ClusterInfo,
+) -> impl FnOnce() -> std::io::Result<UdpSocket> + '_ {
+    move || solana_net_utils::sockets::bind_to(cluster_info.bind_ip_addrs().active(), 0)
 }
 
 /// Repair response pings held until we have time to answer them.
@@ -997,10 +1006,12 @@ impl ServeRepair {
             return request;
         };
         let wrapped = sessions.wrap_request(recipient, request, timestamp(), rand::random);
-        // Review 18 M1: a kept cookie (an Ed25519 pong answered before the
-        // session existed) goes out from the grant socket, after the grant.
-        let cookie = sessions.take_cookie_packet(recipient);
-        if wrapped.grant.is_some() || cookie.is_some() {
+        // Review 18 M1, Review 20 S1: kept cookies go out from the grant
+        // socket after the grant: at once for pongs answered before the
+        // session existed, then every 2 s until an ML-DSA ping of the
+        // recipient is answered.
+        let cookies = sessions.take_cookie_packets(recipient, timestamp());
+        if wrapped.grant.is_some() || !cookies.is_empty() {
             match self
                 .cluster_info
                 .lookup_contact_info(recipient, |node| node.serve_repair(Protocol::UDP))
@@ -1008,25 +1019,19 @@ impl ServeRepair {
             {
                 Some(addr) => {
                     // Review 18 S1: the node's one grant socket.
-                    let socket = sessions.grant_socket(solana_net_utils::bind_to_unspecified);
+                    let socket = sessions.grant_socket(x1_bind_grant_socket(&self.cluster_info));
                     if let Some(grant) = &wrapped.grant
                         && !socket.is_some_and(|socket| sessions.send_grant(socket, addr, grant))
                     {
                         debug!("ML-DSA repair session grant to {recipient} not sent");
                     }
-                    if let Some((hash, cookie)) = &cookie
-                        && !socket.is_some_and(|socket| socket.send_to(cookie, addr).is_ok())
-                    {
-                        debug!("ML-DSA repair cookie to {recipient} not sent");
-                        sessions.cookie_not_sent(recipient, *hash);
+                    for cookie in &cookies {
+                        if !socket.is_some_and(|socket| socket.send_to(cookie, addr).is_ok()) {
+                            debug!("ML-DSA repair cookie to {recipient} not sent");
+                        }
                     }
                 }
-                None => {
-                    debug!("no repair address for {recipient}: grant not sent");
-                    if let Some((hash, _)) = cookie {
-                        sessions.cookie_not_sent(recipient, hash);
-                    }
-                }
+                None => debug!("no repair address for {recipient}: grant not sent"),
             }
         }
         self.x1_answer_pings(sessions);
@@ -1051,7 +1056,7 @@ impl ServeRepair {
         if !sessions.is_ping_gating() {
             return;
         }
-        let Some(socket) = sessions.grant_socket(solana_net_utils::bind_to_unspecified) else {
+        let Some(socket) = sessions.grant_socket(x1_bind_grant_socket(&self.cluster_info)) else {
             return;
         };
         let mut buf = [0u8; PACKET_DATA_SIZE];
@@ -4527,13 +4532,21 @@ mod tests {
         };
         let mut buf = [0u8; 2048];
         // Server side: receive `count` packets and feed them in at `now` (as
-        // `run_listen` does): all are fragments of the grant path.
-        let mut serve = |count, now| {
+        // `run_listen` does): all are fragments of the grant path. Review 20
+        // S1: a cookie resent by a later request (if this test runs past the
+        // 2 s resend interval) is skipped (grants and pongs are 3 fragments;
+        // a cookie is one), except where the test expects cookies.
+        let mut serve = |count, now, cookies: bool| {
             let mut from = None;
-            for _ in 0..count {
+            let mut fed = 0;
+            while fed < count {
                 let (size, source) = server_socket.recv_from(&mut buf).unwrap();
                 assert!(size <= PACKET_DATA_SIZE);
                 assert!(fragment::is_fragment(&buf[..size]));
+                if !cookies && buf[20] == 1 {
+                    continue;
+                }
+                fed += 1;
                 let packet = BytesPacket::from_bytes(Some(&source), buf[..size].to_vec());
                 assert!(x1_intake(Some(&server_sessions), &packet, now).is_none());
                 from = Some(source);
@@ -4595,7 +4608,7 @@ mod tests {
         // The first grant, in the same second: refused unverified, and no
         // ping (the budget is spent, and its address has no round trip).
         let _first = request(1);
-        let grant_socket = serve(3, t0);
+        let grant_socket = serve(3, t0, false);
         assert_eq!(
             server_sessions
                 .num_grants_not_ponged
@@ -4657,7 +4670,7 @@ mod tests {
         // Review 19 S1: both cookies reach the server in the same listen
         // iteration as the pong, before the pong is decoded: kept until
         // the iteration's end.
-        assert_eq!(serve(2, timestamp()), grant_socket);
+        assert_eq!(serve(2, timestamp(), true), grant_socket);
         assert_eq!(
             server_sessions.num_cookies_accepted.load(Ordering::Relaxed)
                 + server_sessions.num_cookies_refused.load(Ordering::Relaxed),
@@ -4736,10 +4749,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(answered, "the requester never answered the ML-DSA ping");
-        serve(6, timestamp());
+        serve(6, timestamp(), false);
         assert_eq!(
             server_sessions.num_pongs_accepted.load(Ordering::Relaxed),
             1
+        );
+        // Review 20 S1: the ML-DSA ping is answered, so the requester's kept
+        // cookies for the server are done (no more resends).
+        assert!(
+            client_sessions
+                .take_cookie_packets(&server_pk, timestamp() + 60_000)
+                .is_empty()
         );
         assert_eq!(
             server_sessions.num_grants_accepted.load(Ordering::Relaxed),

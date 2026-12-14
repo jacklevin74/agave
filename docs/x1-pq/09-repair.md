@@ -175,10 +175,14 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
   them and two of the three clients' grants went to the ping path after every switch. A NAT that maps the socket to
   a new port (an idle mapping that expired) has the same effect as a requester restart: the next grant is pinged at
   the new port.
-* Review 19 nit 4: the grant socket is bound to the unspecified address, and a cookie (§7) must come from the IP the
-  Ed25519 pong came from (the repair sockets'). On a host whose repair sockets are bound to an address other than
-  the default route's source, or behind a NAT with an address pool, the cookie never matches; such a requester gets
-  its ML-DSA pings from the general budget only, which a grant flood can use up.
+* Review 19 nit 4, Review 20 nit 4: a cookie (§7) must come from the IP the Ed25519 pong came from (the repair
+  sockets'). The grant socket is therefore bound to the node's active bind address (`--bind-address`), the one its
+  repair sockets are bound to, not to the unspecified address. Behind a NAT with an address pool, which can map the
+  two sockets to different public addresses, the cookie never matches; such a requester gets its ML-DSA pings from
+  the general budget only, which a grant flood can use up.
+* Review 20 nit 1: the per-address reassembler completes a one-fragment message (a cookie) at once, without evicting
+  the pending fragments of other messages from that address (two validators behind one address, or a grant resend
+  and a pong with its grant).
 
 **Flow.**
 1. A grant arrives from an address without a pong: refused unverified. If the server's key is anchored, it signs a
@@ -272,9 +276,13 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
     and sent it with the next request. An upstream ping is signed over its token only (no recipient, no time), and
     a server pings anyone who sends it a signed request, so anyone can collect a server's pings and replay them to a
     requester's repair socket: each replaced the real cookie, which was then never sent. Now each pong's cookie
-    leaves with it; a replayed ping costs the server one refused 98-byte packet and displaces nothing. Without a
-    session (rare: the ping answers a request, and the request made the session) the cookie is kept for the next
-    request; if a send fails it is kept as well (Review 19 S1). Only servers in the committee get cookies, and only
+    leaves with it; a replayed ping costs the server one refused 98-byte packet and displaces nothing. Review 20 S1:
+    the requester keeps each server's last 4 cookies (the server keeps as many per pair) and sends them again with
+    its requests to that server, at most once every 2 s (`COOKIE_RESEND_INTERVAL_MS`; at once for cookies of pongs
+    answered before the session existed), until it answers an ML-DSA ping of that server. A resend arrives after the
+    pong was decoded, so it matches the round trip directly, without a deferred slot (below); a lost or failed send
+    is covered the same way. Replayed pings can only rotate the 4 kept cookies; the real one already left with its
+    pong. Only servers in the committee get cookies, and only
     while `require_mldsa_repair_pong` is on (Review 19 nit 1: without it no server records round trips, and every
     cookie would be refused).
   * **Server.** It checks the cookie first (a comparison, no budget): its own identity, a live round trip of that
@@ -284,6 +292,9 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
     and `run_listen` takes the grant path (cookies included) before it decodes the Ed25519 pong that records the round
     trip. A cookie that matches nothing is therefore kept to the end of the listen iteration (at most 4,096) and checked
     again after the pongs are decoded, before the outbox is sent (`recheck_cookies`); only then is it refused.
+    Review 20 S1: junk cookies from spoofed sources can fill that buffer. When it is full, a random entry gives way
+    (and is refused) rather than the newcomer, so a flood cannot reliably keep a real cookie out; if it is displaced
+    anyway, the requester's resend 2 s later matches without a slot.
   * Counters `repair_cookies_accepted` / `repair_cookies_refused`. A server without this code reassembles the cookie,
     fails to decode it as a grant, and counts an invalid grant.
 * **Ping budgets.** ML-DSA pings have three budgets:
@@ -294,6 +305,8 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
   * the cookie budget above.
   * Review 19 S2: the outbox holds 256 packets a listen iteration; pings from the general budget fill at most 128 of
     them (32 pings at ML-DSA-87), so a flood's pings in one iteration leave room for validated and cookie pings.
+    Review 20 nit 2: validated pings fill at most 192, so at least 64 packets (16 pings at ML-DSA-87) stay for
+    cookie pings, which are checked last in the iteration.
   * Review 18 M1: a round trip alone (address, no port) no longer gives the validated budget, and the Review 17 S2
     pending grant is gone. Grants naming 16 members with round trips from their own addresses, on any ports, emptied
     the validated budget for everyone (each port was a new pair); now they reach only the general budget.
@@ -314,7 +327,11 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
   * Review 19 M1: replayed pings of a server no longer displace a requester's cookie, but a stream of them at the
     requester's repair socket makes it answer each (an Ed25519 verification, a pong and a cookie, as upstream answers
     pings), and one that overflows its 256-ping buffer drops the real ping before it is answered, as upstream. The
-    server pings again 1-2 s later. A cookie kept without a session is still the latest one only.
+    server pings again 1-2 s later. A stream of replayed pings rotates the requester's 4 kept cookies, so the real one
+    may drop out of its resends; it was already sent once with its pong.
+  * Review 20 S1: a flood of more than 4,096 junk cookies a listen iteration at a server can displace a real cookie
+    from the deferred buffer (each extra one displaces a random entry). It then matches only on the requester's
+    resend, 2 s later; the cost is a volumetric flood, which would also make the socket drop honest packets.
   * Review 18 S2 (§6): the grant port is known to every server the requester sent grants to. A malicious anchored
     member can spoof grants from that exact socket at other servers: they draw on the validated budget and the
     verification budget within the requester's shares (4 a second each), which delays that requester's renewal by
@@ -356,13 +373,19 @@ ones forgotten, an unanchored one's counts, the ML-DSA ping/pong opens the addre
   accepted and its tokens authenticate; the spent cookie, and the cookie from another address, are refused.
 
 `cookie_before_round_trip_and_outbox_room_at_mldsa_87` (Review 19): no cookie without `require_mldsa_repair_pong`; a
-pong answered without a session is kept, taken with the next request and kept again after a failed send; 200 forged
+pong answered without a session is kept and sent with the next request, then again only after 2 s (Review 20 S1), and
+forgotten once the requester answers the ML-DSA ping; 200 forged
 grants with no outbox drain in between fill at most half the outbox; the cookie, arriving before its round trip, is
 accepted at the iteration's recheck (a stray cookie is refused there), its 4-packet ping fits, and the requester is
 accepted. `solana-core`
 `ancestor_hashes_service::tests::test_x1_ancestor_ping_sends_cookie_at_once`: through
 `verify_and_process_ancestor_response`, a real ping and a replayed one each send their pong and then their own
-cookie to the server's repair address; nothing is kept to be overwritten.
+cookie to the server's repair address; both are kept and resent after 2 s, not before (Review 20 S1).
+`deferred_cookie_flood_does_not_keep_the_cookie_out` (Review 20 S1): 4,196 junk cookies fill the deferred buffer
+and each extra one displaces a random entry (100 refused, not the newcomers); the real cookie still gets a slot; a
+further 4,096 displace it, so the iteration's recheck accepts nothing; the requester's resend 2 s later, in the middle
+of another 4,096, matches the round trip at once and gets its ping. `fragment::tests::single_fragment_message_evicts_nothing`
+(Review 20 nit 1): two interleaved 3-fragment messages complete around a one-fragment message.
 * Review 17 M1:
   * grants naming other members from the requester's addresses get no ping;
   * grants naming the requester from other ports of an address it has a round trip at get no ping (Review 18 M1);

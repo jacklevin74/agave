@@ -2270,13 +2270,16 @@ mod test {
     /// pong at once from its grant socket to the server's repair address. A
     /// ping the server signed for someone else, replayed right after, sends
     /// its own (useless) cookie; it does not displace the first one, which
-    /// already left, and nothing is kept to be overwritten.
+    /// already left. Both are kept for resending (Review 20 S1).
     #[test]
     fn test_x1_ancestor_ping_sends_cookie_at_once() {
         use {
             solana_gossip::ping_pong::{Ping, Pong},
             x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
-            x1_mldsa_pq::{committee::Committee, peer_attestation::PeerAttestationConfig},
+            x1_mldsa_pq::{
+                committee::Committee, peer_attestation::PeerAttestationConfig,
+                repair_session::COOKIE_RESEND_INTERVAL_MS,
+            },
         };
         let requester = Arc::new(Keypair::new());
         let server = Keypair::new();
@@ -2363,7 +2366,9 @@ mod test {
         // The server gets the pong (from the ancestor socket) and the
         // cookie (from the grant socket) of each ping, in that order.
         let grant_socket = sessions
-            .grant_socket(solana_net_utils::bind_to_unspecified)
+            .grant_socket(crate::repair::serve_repair::x1_bind_grant_socket(
+                &cluster_info,
+            ))
             .unwrap()
             .local_addr()
             .unwrap()
@@ -2381,7 +2386,19 @@ mod test {
             let hash = expected(token);
             assert!(cookie.windows(32).any(|window| window == hash));
         }
-        // Nothing is kept to be overwritten.
-        assert!(sessions.take_cookie_packet(&server.pubkey()).is_none());
+        // Review 20 S1: both are kept and sent again with a request 2 s
+        // later (until an ML-DSA ping of the server is answered), not before.
+        let now = timestamp();
+        assert!(
+            sessions
+                .take_cookie_packets(&server.pubkey(), now)
+                .is_empty()
+        );
+        assert_eq!(
+            sessions
+                .take_cookie_packets(&server.pubkey(), now + COOKIE_RESEND_INTERVAL_MS)
+                .len(),
+            2
+        );
     }
 }
