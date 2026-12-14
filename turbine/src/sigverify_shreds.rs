@@ -695,6 +695,7 @@ impl ShredSigVerifyStats {
             ),
             ("num_x1_fec_hold_full", self.x1_fec.num_hold_full, i64),
             ("num_x1_fec_hold_expired", self.x1_fec.num_hold_expired, i64),
+            ("num_x1_fec_hold_stale", self.x1_fec.num_hold_stale, i64),
             (
                 "num_x1_fec_sigs_refused",
                 self.x1_fec.num_signatures_refused,

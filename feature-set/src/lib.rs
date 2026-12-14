@@ -2043,10 +2043,13 @@ pub mod enable_mldsa_fec_signatures {
     //! verified signature in such a slot is no longer held to signing; over
     //! the hold caps shreds are dropped, never passed; a leader that signs
     //! two roots for one FEC set stops the filtering for that slot.
-    //! Signatures are never refused because others for the same FEC set
-    //! failed. Nodes need the Votor checkpoint service and anchored identity
-    //! cache, which publish the committees. A certified block always gets
-    //! through: the filter stops for a slot (and releases what it holds) once block-id
+    //! Signatures are not refused because others for the same FEC set failed
+    //! (only verified last); a full verification queue still refuses its
+    //! lowest class. A node replaying behind the tip keeps verifying current
+    //! signatures (the lead limit follows wall time, not its lagging root).
+    //! Nodes need the Votor checkpoint service and anchored identity cache,
+    //! which publish the committees. A certified block always gets through:
+    //! the filter stops for a slot (and releases what it holds) once block-id
     //! repair is asked for a certified block of it the node does not hold,
     //! and never applies to the shreds block-id repair fetches. The Votor
     //! vote budget is untouched. Inactive, nothing is signed, sent, held or
