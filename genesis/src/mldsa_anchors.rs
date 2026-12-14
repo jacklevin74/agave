@@ -77,6 +77,20 @@ pub fn x1_pq_genesis_features() -> impl Iterator<Item = Pubkey> {
 /// activating a gate that `features_to_deactivate` (the cluster type's
 /// list or `--deactivate-feature`) turns off, or a gate whose prerequisite
 /// (`agave_feature_set::X1_GATE_PREREQUISITES`) is not active at genesis.
+/// Review 15 S1: `--activate-x1-pq-features` needs the real governance
+/// address (it activates `require_mldsa_feature_governance`, and the
+/// governance-derived ids change when the address is set).
+pub fn check_x1_governance_address(is_placeholder: bool) -> Result<(), String> {
+    if is_placeholder {
+        return Err(String::from(
+            "--activate-x1-pq-features: x1_feature_governance::GOVERNANCE is still the \
+             placeholder (no governance key is known for it); set the governance key's ML-DSA \
+             address and re-derive the governance ids first",
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_x1_pq_genesis_features(
     genesis_config: &GenesisConfig,
     features_to_deactivate: &[Pubkey],
@@ -216,6 +230,16 @@ mod tests {
         let mut genesis = GenesisConfig::default();
         solana_runtime::genesis_utils::activate_all_features(&mut genesis);
         assert_eq!(check_x1_pq_genesis_features(&genesis, &[]), Ok(()));
+        // Review 15 S1: refused while the governance address is a placeholder.
+        assert!(check_x1_governance_address(true).is_err());
+        assert_eq!(check_x1_governance_address(false), Ok(()));
+        assert_eq!(
+            check_x1_governance_address(
+                agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER
+            )
+            .is_err(),
+            agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER
+        );
         // A gate on the deactivation list (as the mainnet-beta cluster type
         // would put it) conflicts.
         let gate = agave_feature_set::require_mldsa_stake_authority::id();

@@ -2368,6 +2368,26 @@ pub mod x1_feature_governance {
 
     /// The governance key's native ML-DSA address.
     pub const GOVERNANCE: solana_pubkey::Pubkey = ID;
+
+    /// Review 15 S1: [`GOVERNANCE`] is still the placeholder (no key known).
+    /// While true, `solana-genesis --activate-x1-pq-features` refuses to run:
+    /// such a genesis would activate `require_mldsa_feature_governance`
+    /// against an address nobody controls (no later gate could ever
+    /// activate), and setting the real address later changes every
+    /// governance-derived id. Set to false together with the real address.
+    pub const GOVERNANCE_IS_PLACEHOLDER: bool = true;
+
+    #[cfg(test)]
+    mod tests {
+        /// Review 15 S1: a release build must not carry the placeholder
+        /// (run before a release: `cargo test -p agave-feature-set
+        /// governance_address_is_set -- --ignored`).
+        #[test]
+        #[ignore]
+        fn governance_address_is_set() {
+            assert!(!super::GOVERNANCE_IS_PLACEHOLDER);
+        }
+    }
 }
 
 pub mod require_mldsa_feature_governance {

@@ -1147,6 +1147,21 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
                 .get(vote_pubkey)
                 .map(|old| x1_bootstrap::kept_vote_keys(old.data(), vote_pubkey, identity_pubkey))
                 .unwrap_or_default();
+            // Review 15 S11: under require_mldsa_identity_anchor an
+            // unanchored validator has no vote weight and the recreated
+            // account (Ed25519 withdrawer) could not be anchored again.
+            if kept.anchor.is_none()
+                && bank
+                    .feature_set
+                    .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
+            {
+                eprintln!(
+                    "Error: bootstrap validator {identity_pubkey} has no ML-DSA identity anchor \
+                     at {vote_pubkey} to keep, and require_mldsa_identity_anchor is active: it \
+                     would have no vote weight and could not be anchored again"
+                );
+                exit(1);
+            }
             if kept.anchor.is_none()
                 && old_vote_accounts.iter().any(|(address, old)| {
                     address != vote_pubkey
@@ -1168,7 +1183,8 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
                 identity_pubkey,
                 kept.bls_pubkey
                     .unwrap_or([0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]),
-                identity_pubkey,
+                // Review 15 S11: a kept validator keeps its withdrawer.
+                kept.withdrawer.as_ref().unwrap_or(identity_pubkey),
                 10000,
                 vote_pubkey,
                 10_000,

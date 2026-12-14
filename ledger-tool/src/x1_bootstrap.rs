@@ -6,7 +6,11 @@
 //!
 //! The anchor's commitment binds the key to the node identity **and** the
 //! vote address, so a record is kept only at the same vote address; a
-//! validator given a new vote address must anchor again (`OP_SET`).
+//! validator given a new vote address must anchor again (`OP_SET`), which
+//! under `require_mldsa_identity_anchor` needs an ML-DSA withdrawer: the
+//! recreated account's withdrawer is the node identity (Ed25519), so under
+//! that gate `create-snapshot` refuses a bootstrap validator it cannot keep
+//! anchored (Review 15 S11). A kept validator also keeps its withdrawer.
 
 use {
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
@@ -20,6 +24,8 @@ use {
 pub struct KeptVoteKeys {
     pub bls_pubkey: Option<[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]>,
     pub anchor: Option<AnchorRecord>,
+    /// Review 15 S11: the old account's authorized withdrawer.
+    pub withdrawer: Option<Pubkey>,
 }
 
 /// The BLS key and active anchor of the old vote account at `vote_pubkey`
@@ -35,6 +41,7 @@ pub fn kept_vote_keys(old_data: &[u8], vote_pubkey: &Pubkey, identity: &Pubkey) 
     KeptVoteKeys {
         bls_pubkey: state.bls_pubkey_compressed,
         anchor: AnchorRecord::for_identity(old_data, identity),
+        withdrawer: Some(state.authorized_withdrawer),
     }
 }
 
@@ -50,7 +57,8 @@ pub fn restore_anchor(new_vote_account: &mut AccountSharedData, kept: &KeptVoteK
 }
 
 /// Whether a new vote account's data reads back the kept anchor.
-pub fn has_anchor(account: &AccountSharedData, identity: &Pubkey) -> Option<AnchorRecord> {
+#[cfg(test)]
+fn has_anchor(account: &AccountSharedData, identity: &Pubkey) -> Option<AnchorRecord> {
     AnchorRecord::for_identity(account.data(), identity)
 }
 
@@ -90,7 +98,7 @@ mod tests {
         let kept = kept_vote_keys(old.data(), &vote, &identity);
         assert_eq!(kept.anchor, Some(record));
         assert!(kept.bls_pubkey.is_some());
-        let _ = VoteStateV4::size_of();
+        assert_eq!(kept.withdrawer, Some(identity));
 
         // The recreated account (what create-snapshot builds), with the kept
         // BLS key, gets the record back.

@@ -7811,8 +7811,6 @@ pub(crate) fn rewards_calculation_thread_pool() -> &'static ThreadPool {
     })
 }
 
-/// Compute how much an account has changed size.  This function is useful when the data size delta
-/// needs to be computed and passed to an `update_accounts_data_size_delta` function.
 /// `u32` wincode tag of `CertificateType::Genesis` in X1 v4.1, whose genesis certificate
 /// account holds `Certificate { cert_type: CertificateType::Genesis(slot, block_id), signature,
 /// bitmap }`. Apart from this leading tag, that is the same byte layout as `WireBlockCertMessage`.
@@ -7840,6 +7838,8 @@ pub(crate) fn decode_genesis_certificate(data: &[u8]) -> Option<GenesisCert> {
     })
 }
 
+/// Compute how much an account has changed size.  This function is useful when the data size delta
+/// needs to be computed and passed to an `update_accounts_data_size_delta` function.
 fn calculate_data_size_delta(old_data_size: usize, new_data_size: usize) -> i64 {
     assert!(old_data_size <= i64::MAX as usize);
     assert!(new_data_size <= i64::MAX as usize);

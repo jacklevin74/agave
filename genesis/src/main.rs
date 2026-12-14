@@ -908,6 +908,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         }
     }
     if matches.is_present("activate_x1_pq_features") {
+        solana_genesis::mldsa_anchors::check_x1_governance_address(
+            agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER,
+        )
+        .map_err(io::Error::other)?;
         solana_genesis::mldsa_anchors::check_x1_pq_genesis_features(
             &genesis_config,
             &features_to_deactivate,
