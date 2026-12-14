@@ -1060,6 +1060,13 @@ impl MlDsaIdentityService {
                         info!("enable_mldsa_repair_ping active: {repair_ping}");
                     }
                     repair_sessions.set_ping_gating(repair_ping);
+                    // SIGAUDIT GD10: anchored requesters' Ed25519 pongs.
+                    repair_sessions.set_refuse_ed25519_pong(
+                        repair_ping
+                            && root_bank
+                                .feature_set
+                                .is_active(&feature_set::require_mldsa_repair_pong::id()),
+                    );
                     repair_sessions.set(
                         state.peer_attestation_config(
                             repair_active,
@@ -1300,8 +1307,13 @@ mod tests {
         let vote = voting_keypair.pubkey();
         let bank = solana_runtime::bank::Bank::new_for_tests(&genesis_config);
         // Unanchored: any key.
-        check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[new.clone()])
-            .unwrap();
+        check_identity_keys_against_anchor(
+            &bank,
+            &validator_pubkey,
+            &vote,
+            std::slice::from_ref(&new),
+        )
+        .unwrap();
         solana_runtime::genesis_utils::anchor_genesis_vote_account(
             &mut genesis_config,
             &vote,
@@ -1310,8 +1322,13 @@ mod tests {
         )
         .unwrap();
         let bank = solana_runtime::bank::Bank::new_for_tests(&genesis_config);
-        check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[old.clone()])
-            .unwrap();
+        check_identity_keys_against_anchor(
+            &bank,
+            &validator_pubkey,
+            &vote,
+            std::slice::from_ref(&old),
+        )
+        .unwrap();
         check_identity_keys_against_anchor(
             &bank,
             &validator_pubkey,
@@ -1320,8 +1337,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[new.clone()])
-                .is_err()
+            check_identity_keys_against_anchor(
+                &bank,
+                &validator_pubkey,
+                &vote,
+                std::slice::from_ref(&new)
+            )
+            .is_err()
         );
         assert!(check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[]).is_err());
     }

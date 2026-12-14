@@ -277,6 +277,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     require_standalone_bls_vote_key::ID,
     disable_classical_zk_elgamal_proof::ID,
     disable_classical_curve_syscalls::ID,
+    require_mldsa_repair_pong::ID,
     x1_reissued::require_mldsa_identity_anchor::ID,
     x1_reissued::disable_classical_signature_verifiers::ID,
     x1_reissued::enforce_mldsa_identity_binding::ID,
@@ -301,6 +302,7 @@ pub const X1_PHASE16_FEATURES: &[Pubkey] = &[
     require_standalone_bls_vote_key::ID,
     disable_classical_zk_elgamal_proof::ID,
     disable_classical_curve_syscalls::ID,
+    require_mldsa_repair_pong::ID,
 ];
 
 /// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
@@ -394,6 +396,7 @@ pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
         "disable_classical_curve_syscalls",
         disable_classical_curve_syscalls::ID,
     ),
+    ("require_mldsa_repair_pong", require_mldsa_repair_pong::ID),
 ];
 
 /// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
@@ -575,6 +578,13 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     (
         disable_classical_curve_syscalls::ID,
         &[disable_classical_signature_verifiers::ID],
+    ),
+    (
+        require_mldsa_repair_pong::ID,
+        &[
+            enable_mldsa_repair_ping::ID,
+            enable_mldsa_repair_sessions::ID,
+        ],
     ),
 ];
 
@@ -2593,6 +2603,18 @@ pub mod disable_classical_curve_syscalls {
     solana_pubkey::declare_id!("D1GLyLJUdiBDH6nPWycpiawDsf5e8oUpcyAH1At7dfAL");
 }
 
+pub mod require_mldsa_repair_pong {
+    //! X1 SIGAUDIT GD10 (opt-in, phase 16): a repair server whose ML-DSA key is
+    //! anchored, with `enable_mldsa_repair_ping` active, no longer accepts the
+    //! upstream Ed25519 repair pong from an anchored requester. Such a requester
+    //! proves its address with the ML-DSA ping/pong of gap 9 phase 3 only, and its
+    //! requests pass the upstream ping check only with a valid session token from
+    //! an address it ML-DSA-ponged from. Unanchored requesters keep the Ed25519
+    //! pong. See `docs/x1-pq/09-repair.md`.
+    //! Seed `require_mldsa_repair_pong/0`.
+    solana_pubkey::declare_id!("AbkFZkvrPoUDwiaqbj6A5o5oHWCABGfrVjVZ8t7Yjs2A");
+}
+
 pub mod x1_reissued {
     //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
     //! governance address (`super::x1_feature_governance`, seed in each
@@ -3998,6 +4020,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_transaction_signers::id(),
             "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            require_mldsa_repair_pong::id(),
+            "X1: anchored repair requesters prove their address with an ML-DSA pong, not the Ed25519 one (opt-in)",
         ),
         (
             disable_classical_curve_syscalls::id(),

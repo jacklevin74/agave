@@ -202,9 +202,9 @@ and a cookie in the ML-DSA ping are left for a later decision. An attacker at it
 must hold the requester's ML-DSA key (ML-DSA pong) or forge its Ed25519 pong to get a grant verified, and the grant
 itself still needs the requester's ML-DSA signature.
 
-**Not covered.** The Ed25519 pong still counts for gating (a quantum attacker can forge it for its own address, which
-only buys it verifications within the budget). Repair requests themselves are still gated by the upstream Ed25519
-ping cache.
+**Not covered by phase 3** (closed for anchored peers by the gate in §7). The Ed25519 pong still counts for gating (a
+quantum attacker can forge it for its own address, which only buys it verifications within the budget). Repair
+requests themselves are still gated by the upstream Ed25519 ping cache.
 
 **Tests (phase 3).**
 * `x1-mldsa-pq` `repair_ping::tests::ping_pong_bound_to_cluster_identities_and_token_and_fit_packets`: sizes at both
@@ -221,3 +221,32 @@ ping cache.
   the ML-DSA ping goes to the requester's grant socket; the requester's next request answers it; the server accepts
   pong and grant; the next token keeps the stake; an Ed25519 pong verified by `decode_requests_with_tokens` lets a
   grant in.
+
+## 7. No Ed25519 pong from anchored requesters (SIGAUDIT GD10, phase 16)
+
+Gate **`require_mldsa_repair_pong`** (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisites
+`enable_mldsa_repair_ping` and `enable_mldsa_repair_sessions`). It applies on a server whose ML-DSA key is anchored,
+with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and only to anchored requesters:
+
+* **Ed25519 pong refused.** `decode_requests_with_tokens` drops an anchored requester's `RepairProtocol::Pong` before
+  its signature is checked (`x1_refused_ed25519_pongs`). It enters neither the upstream ping cache nor the session
+  table's pong record (`MlDsaRepairSessions::record_pong` also ignores it, `num_ed25519_pongs_refused`). Pongs
+  recorded before the gate switched on are forgotten at the switch.
+* **Address proof by ML-DSA.** Such a requester proves its address only with the §6 ML-DSA ping/pong, which is also
+  what gets its grant verified.
+* **Ping check.** A request of an anchored requester with a valid session token, from an IP it ML-DSA-ponged from,
+  is marked `x1_ping_verified` and skips the upstream Ed25519 ping check (`handle_requests`). Without a token, or
+  from another address, it goes through the upstream ping cache, which it can no longer satisfy: it is not served.
+* **What is closed.** A quantum attacker who forges an anchored requester's Ed25519 pong no longer opens an address
+  for its grants, nor gets requests served under that identity. Unanchored requesters, and servers without an
+  anchored key, keep the upstream Ed25519 pong.
+* **Rollout.** Activate once the anchored validators run a build with phase 3 (their requesters answer ML-DSA
+  pings). An anchored requester on an older build keeps repairing from servers that do not have its key anchored,
+  and from no others.
+
+Tests: `x1-mldsa-pq` `repair_session::tests::ed25519_pongs_of_anchored_requesters_are_refused` (gate off, no
+anchored server key or no ping gating: unchanged; on: an anchored requester's Ed25519 pong is ignored and earlier
+ones forgotten, an unanchored one's counts, the ML-DSA ping/pong opens the address and the session).
+`solana-core` `serve_repair::tests::test_x1_mldsa_repair_ping_gating` now runs the server with the gate: the token
+request is `x1_ping_verified`; the requester's Ed25519 pong is dropped before sigverify; a server without an anchored
+key still takes it.

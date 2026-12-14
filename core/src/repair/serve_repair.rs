@@ -442,6 +442,8 @@ struct ServeRepairStats {
     /// X1 gap 9: requests of anchored requesters without a valid session
     /// token, served as unstaked.
     x1_unauthenticated_requests: usize,
+    /// X1 SIGAUDIT GD10: Ed25519 pongs of anchored requesters refused.
+    x1_refused_ed25519_pongs: usize,
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, PartialEq))]
@@ -918,6 +920,10 @@ struct RepairRequestWithMeta {
     from_addr: SocketAddr,
     stake: u64,
     whitelisted: bool,
+    /// X1 SIGAUDIT GD10: an anchored requester, with a valid session token,
+    /// from an address it answered an ML-DSA repair ping from: passes the
+    /// upstream ping check, whose Ed25519 pong is refused for it.
+    x1_ping_verified: bool,
 }
 
 impl ServeRepair {
@@ -1365,6 +1371,7 @@ impl ServeRepair {
             from_addr,
             stake,
             whitelisted,
+            x1_ping_verified: false,
         })
     }
 
@@ -1456,6 +1463,14 @@ impl ServeRepair {
                 stats.dropped_requests_load_shed_sigverify += 1;
                 return None;
             }
+            // X1 SIGAUDIT GD10: an anchored requester's Ed25519 pong is
+            // refused, before its signature is checked.
+            if let (RepairProtocol::Pong(pong), Some(sessions)) = (&request, x1_sessions)
+                && sessions.refuses_ed25519_pong(pong.from())
+            {
+                stats.x1_refused_ed25519_pongs += 1;
+                return None;
+            }
             let mut result = Self::decode_request(
                 remote_request,
                 request,
@@ -1477,12 +1492,16 @@ impl ServeRepair {
             // stake needs its ML-DSA session token.
             if let (Ok(req), Some(sessions)) = (&mut result, x1_sessions)
                 && !matches!(req.request, RepairProtocol::Pong(_))
-                && let Some(sender) = req.request.sender()
-                && !sessions.authenticate(sender, token, now_ms)
+                && let Some(sender) = req.request.sender().copied()
             {
-                req.stake = 0;
-                req.whitelisted = false;
-                stats.x1_unauthenticated_requests += 1;
+                if !sessions.authenticate(&sender, token, now_ms) {
+                    req.stake = 0;
+                    req.whitelisted = false;
+                    stats.x1_unauthenticated_requests += 1;
+                } else if sessions.refuses_ed25519_pong(&sender) {
+                    // SIGAUDIT GD10: its address check is the ML-DSA pong.
+                    req.x1_ping_verified = sessions.is_ponged(&sender, req.from_addr.ip(), now_ms);
+                }
             }
             match &result {
                 Ok(req) => {
@@ -1769,6 +1788,11 @@ impl ServeRepair {
                 stats.x1_unauthenticated_requests,
                 i64
             ),
+            (
+                "x1_refused_ed25519_pongs",
+                stats.x1_refused_ed25519_pongs,
+                i64
+            ),
         );
 
         *stats = ServeRepairStats::default();
@@ -1957,6 +1981,7 @@ impl ServeRepair {
             from_addr,
             stake,
             whitelisted: _,
+            x1_ping_verified,
         } in requests.into_iter()
         {
             // we deliberately consume early assuming that request succeeds,
@@ -1969,7 +1994,7 @@ impl ServeRepair {
                 stats.dropped_requests_outbound_bandwidth += 1;
                 continue;
             }
-            if !matches!(&request, RepairProtocol::Pong(_)) {
+            if !matches!(&request, RepairProtocol::Pong(_)) && !x1_ping_verified {
                 let (check, ping_pkt) =
                     Self::check_ping_cache(ping_cache, &request, &from_addr, &identity_keypair);
                 if let Some(ping_pkt) = ping_pkt {
@@ -4337,6 +4362,13 @@ mod tests {
     /// it with its ML-DSA pong and the grant, which the server then accepts,
     /// and the requester's tokens keep its stake. An Ed25519 pong verified
     /// by the server lets grants in as well.
+    ///
+    /// SIGAUDIT GD10: the server runs with `require_mldsa_repair_pong`: the
+    /// anchored requester's Ed25519 pong is refused before sigverify (and
+    /// does not enter the ping cache), and its token-carrying requests from
+    /// the ML-DSA-ponged address pass the upstream ping check
+    /// (`x1_ping_verified`). A server without an anchored key keeps the
+    /// Ed25519 pong.
     #[test]
     fn test_x1_mldsa_repair_ping_gating() {
         use {
@@ -4396,6 +4428,7 @@ mod tests {
         let server_sessions = MlDsaRepairSessions::default();
         server_sessions.set(Some(config(server_pk, Some(server_key))));
         server_sessions.set_ping_gating(true);
+        server_sessions.set_refuse_ed25519_pong(true);
 
         let serve_repair = ServeRepair::new_for_test(
             cluster_info.clone(),
@@ -4495,20 +4528,44 @@ mod tests {
                     &mut stats,
                 )
                 .into_iter()
-                .map(|r| r.stake)
+                .map(|r| (r.stake, r.x1_ping_verified))
                 .collect::<Vec<_>>()
             };
         let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
         let next = BytesPacket::from_bytes(Some(&from_addr), request(60));
-        assert_eq!(decode(next, &mut ping_cache, &server_sessions), vec![100]);
+        assert_eq!(
+            decode(next, &mut ping_cache, &server_sessions),
+            vec![(100, true)]
+        );
+        // GD10: the requester's Ed25519 pong is refused.
+        let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &from_addr);
+        assert!(
+            decode(
+                pong_packet(pong, &from_addr),
+                &mut ping_cache,
+                &server_sessions
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            server_sessions
+                .num_ed25519_pongs_refused
+                .load(Ordering::Relaxed),
+            0
+        );
 
         // The upstream (Ed25519) pong: a server that verifies one lets the
         // requester's grants in from that address without an ML-DSA ping.
         let upstream = MlDsaRepairSessions::default();
         upstream.set(Some(config(server_pk, None)));
         upstream.set_ping_gating(true);
+        upstream.set_refuse_ed25519_pong(true);
+        assert!(!upstream.refuses_ed25519_pong(&requester.pubkey()));
         let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &grant_socket);
-        decode(pong_packet(pong, &grant_socket), &mut ping_cache, &upstream);
+        assert_eq!(
+            decode(pong_packet(pong, &grant_socket), &mut ping_cache, &upstream).len(),
+            1
+        );
         // A fresh grant to this server (another session of the requester).
         let fresh = MlDsaRepairSessions::default();
         fresh.set(Some(config(requester.pubkey(), Some(key(1)))));
@@ -4522,5 +4579,6 @@ mod tests {
         }
         assert_eq!(upstream.num_grants_accepted.load(Ordering::Relaxed), 1);
         assert_eq!(upstream.num_grants_not_ponged.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.x1_refused_ed25519_pongs, 1);
     }
 }

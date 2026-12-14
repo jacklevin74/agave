@@ -1030,6 +1030,11 @@ pub struct MlDsaRepairSessions {
     server: Mutex<ServerSessions>,
     /// Phase 3: ping gating (`enable_mldsa_repair_ping`).
     ping_gating: std::sync::atomic::AtomicBool,
+    /// SIGAUDIT GD10 (`require_mldsa_repair_pong`): Ed25519 pongs of
+    /// anchored requesters are refused.
+    refuse_ed25519_pong: std::sync::atomic::AtomicBool,
+    /// SIGAUDIT GD10: Ed25519 pongs refused.
+    pub num_ed25519_pongs_refused: AtomicU64,
     requester_pings: Mutex<RequesterPings>,
     /// Grants refused unverified: no pong from their address.
     pub num_grants_not_ponged: AtomicU64,
@@ -1073,9 +1078,48 @@ impl MlDsaRepairSessions {
         self.ping_gating.load(Ordering::Relaxed) && self.is_active()
     }
 
+    /// SIGAUDIT GD10: set `require_mldsa_repair_pong`. Switching it on
+    /// forgets the pongs recorded so far (some were Ed25519 pongs of
+    /// anchored requesters); requesters pong again.
+    pub fn set_refuse_ed25519_pong(&self, refuse: bool) {
+        if refuse && !self.refuse_ed25519_pong.swap(refuse, Ordering::Relaxed) {
+            let mut server = self.server.lock().unwrap();
+            server.ponged.clear();
+            server.ponged_order.clear();
+            server.ponged_ips.clear();
+        } else {
+            self.refuse_ed25519_pong.store(refuse, Ordering::Relaxed);
+        }
+    }
+
+    /// SIGAUDIT GD10, server side: whether the upstream Ed25519 pong of
+    /// `requester` is refused: `require_mldsa_repair_pong` is set, ping
+    /// gating is on, this server's key is anchored (so it can send the
+    /// ML-DSA ping that replaces it) and `requester` is anchored.
+    pub fn refuses_ed25519_pong(&self, requester: &Pubkey) -> bool {
+        if !self.refuse_ed25519_pong.load(Ordering::Relaxed) || !self.is_ping_gating() {
+            return false;
+        }
+        self.config()
+            .is_some_and(|config| config.key.is_some() && config.expects(requester))
+    }
+
+    /// SIGAUDIT GD10, server side: whether `requester` answered a repair
+    /// ping from `ip`. With [`Self::refuses_ed25519_pong`] for it, only an
+    /// ML-DSA pong counts.
+    pub fn is_ponged(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
+        self.is_active() && self.server.lock().unwrap().is_ponged(requester, ip, now_ms)
+    }
+
     /// Phase 3, server side: `requester` answered the upstream (Ed25519)
     /// repair ping from `ip`; its grants from there are then verified.
+    /// Ignored (SIGAUDIT GD10) if [`Self::refuses_ed25519_pong`].
     pub fn record_pong(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) {
+        if self.refuses_ed25519_pong(requester) {
+            self.num_ed25519_pongs_refused
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.is_active() {
             self.server
                 .lock()
@@ -1584,6 +1628,82 @@ mod tests {
         let server_sessions = expired.server.lock().unwrap();
         assert!(server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS - 1));
         assert!(!server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS));
+    }
+
+    /// SIGAUDIT GD10: under `require_mldsa_repair_pong` an anchored server
+    /// ignores an anchored requester's Ed25519 pong (an unanchored one's
+    /// still counts); only the ML-DSA pong opens its address. Without an
+    /// anchored server key, or without ping gating, nothing changes.
+    #[test]
+    fn ed25519_pongs_of_anchored_requesters_are_refused() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, server_key) = keys.pop().unwrap();
+        let (requester, requester_key) = keys.pop().unwrap();
+        let (server_key, requester_key) = (Arc::new(server_key), Arc::new(requester_key));
+        let config = |identity, key: Option<Arc<MlDsaIdentityKeypair>>| PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity,
+            key,
+            committee: committee.clone(),
+        };
+        let unanchored = Pubkey::new_unique();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let client_addr = SocketAddr::new(ip, 9000);
+        let server_addr: SocketAddr = "10.0.0.2:8008".parse().unwrap();
+
+        // Off, or no anchored server key, or no ping gating: unchanged.
+        for (refuse, key, gating) in [
+            (false, Some(server_key.clone()), true),
+            (true, None, true),
+            (true, Some(server_key.clone()), false),
+        ] {
+            let serving = MlDsaRepairSessions::default();
+            serving.set(Some(config(server, key)));
+            serving.set_ping_gating(gating);
+            serving.set_refuse_ed25519_pong(refuse);
+            assert!(!serving.refuses_ed25519_pong(&requester));
+            serving.record_pong(&requester, ip, 1_000);
+            assert!(serving.is_ponged(&requester, ip, 1_000));
+        }
+
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(config(server, Some(server_key.clone()))));
+        serving.set_ping_gating(true);
+        // A pong recorded before the gate is forgotten when it switches on.
+        serving.record_pong(&requester, ip, 500);
+        serving.set_refuse_ed25519_pong(true);
+        assert!(!serving.is_ponged(&requester, ip, 1_000));
+        assert!(serving.refuses_ed25519_pong(&requester));
+        assert!(!serving.refuses_ed25519_pong(&unanchored));
+        serving.record_pong(&requester, ip, 1_000);
+        assert!(!serving.is_ponged(&requester, ip, 1_000));
+        assert_eq!(serving.num_ed25519_pongs_refused.load(Ordering::Relaxed), 1);
+        serving.record_pong(&unanchored, ip, 1_000);
+        assert!(serving.is_ponged(&unanchored, ip, 1_000));
+
+        // The ML-DSA ping/pong opens the address, and the session.
+        let client = MlDsaRepairSessions::default();
+        client.set(Some(config(requester, Some(requester_key))));
+        client.set_ping_gating(true);
+        let mut tokens = (0u8..).map(|i| [i; 32]);
+        let mut token = || tokens.next().unwrap();
+        let w = client.wrap_request(&server, vec![1; 100], 1_000, || [1; 32]);
+        for f in fragment::fragment(&w.grant.unwrap(), fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(client_addr, &f, 1_000, &mut token);
+        }
+        let mut reply = vec![];
+        for (_, f) in serving.take_outbox() {
+            reply = client.on_requester_packet(server_addr, &f, 1_100);
+        }
+        for f in &reply {
+            serving.on_packet_from(client_addr, f, 1_200, &mut token);
+        }
+        assert_eq!(serving.num_pongs_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+        assert!(serving.is_ponged(&requester, ip, 1_200));
+        let w = client.wrap_request(&server, vec![2; 100], 1_300, || [1; 32]);
+        let (index, token_2, _) = unwrap_request(&w.packet).unwrap();
+        assert!(serving.authenticate(&requester, Some((index, token_2)), 1_300));
     }
 
     /// Review 2 S3, with ping gating: a flood of forged grants naming an
