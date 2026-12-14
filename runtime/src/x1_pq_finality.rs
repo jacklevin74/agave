@@ -216,6 +216,16 @@ impl PqFinalityStatus {
         }
     }
 
+    /// Review 15 M7: remove [`LATEST_CERTIFICATE_FILE`] (at service start,
+    /// when enforcement stops, on a checkpoint domain change), so RPC never
+    /// serves a certificate from before (another domain, or below the
+    /// snapshots it now advertises).
+    pub fn remove_latest_certificate(&self) {
+        if let Some(dir) = self.ledger_dir() {
+            let _ = std::fs::remove_file(dir.join(LATEST_CERTIFICATE_FILE));
+        }
+    }
+
     /// SIGAUDIT NC3: the boot certificate a pinned bootstrap left in the
     /// ledger directory ([`BOOT_CERTIFICATE_FILE`]), if any.
     pub fn boot_certificate(&self) -> Option<Vec<u8>> {
@@ -320,6 +330,7 @@ impl PqFinalityStatus {
     /// the root again, and cleaning is no longer held.
     pub fn stop_enforcing(&self) {
         self.enforced.store(false, Ordering::Release);
+        self.remove_latest_certificate();
         *self.finalized_bank.write().unwrap() = None;
         *self.state_pin.lock().unwrap() = None;
     }

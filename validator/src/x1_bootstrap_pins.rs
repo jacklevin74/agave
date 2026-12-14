@@ -24,10 +24,21 @@
 //!   pinned signature verifies, and its checkpoint is at or after the
 //!   snapshot slot ([`verify_boot_certificate`]). It is left in the ledger
 //!   (`x1_pq_finality::BOOT_CERTIFICATE_FILE`) for the checkpoint service,
-//!   which verifies it again against the full committee and halts PQ
-//!   finality if the node's rooted chain does not reach its checkpoint.
-//!   With `--require-pq-checkpoint-certificate` a missing certificate fails
-//!   the RPC node; without it only an invalid one does.
+//!   which compares it with the node's rooted chain and halts PQ finality on
+//!   a mismatch (and verifies it again against the full committee). A
+//!   missing certificate, one below the snapshot, or one too few pins with
+//!   known keys signed (Review 15 M7, S9) fails the RPC node only with
+//!   `--require-pq-checkpoint-certificate`; an invalid one always does.
+//!
+//! Not covered (Review 15 M9): the attested snapshot hash is the accounts
+//! hash only. A peer that serves an archive with the genuine accounts and
+//! rewritten bank fields (epoch stakes, bank hash, blockhash queue) passes
+//! every load check; the committees are built from those epoch stakes. The
+//! boot certificate's comparison with the rooted chain then halts PQ
+//! finality once the node roots the certified interval with another block,
+//! but a node whose forged epoch stakes give its chain to the attacker's
+//! own keys is not stopped before that. Pins narrow who serves the hash,
+//! not what the bank fields hold.
 //!
 //! The pins need `--expected-genesis-hash` (attestations and certificates
 //! sign it, and the bootstrap runs before the genesis download).
@@ -193,9 +204,32 @@ pub fn pinned_keys(
         .collect()
 }
 
+/// Why a boot certificate was not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BootCertificateError {
+    /// Malformed, another domain, or a pinned signature that does not
+    /// verify: the RPC node is refused.
+    Invalid(String),
+    /// Well-formed, but it cannot vouch for this snapshot: below it, or too
+    /// few pinned validators signed it (an honest node's latest certificate
+    /// can be either; Review 15 M7). Treated as missing.
+    Unusable(String),
+}
+
+impl std::fmt::Display for BootCertificateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(err) | Self::Unusable(err) => f.write_str(err),
+        }
+    }
+}
+
 /// Verify the RPC node's checkpoint certificate against the pinned keys
 /// (see the module docs). `intervals`: the checkpoint intervals the cluster
-/// may use (the default and the consensus one).
+/// may use (the default and the consensus one). Review 15 S9: more than half
+/// of the pins whose keys are known (at least one) must have signed it; a
+/// certificate is cut at 60 % of the stake, so pins should be voting
+/// committee members with a large share of it.
 pub fn verify_boot_certificate(
     encoded: &[u8],
     pins: &[MlDsaPin],
@@ -204,16 +238,28 @@ pub fn verify_boot_certificate(
     shred_version: u16,
     intervals: &[u64],
     snapshot_slot: u64,
-) -> Result<CheckpointCertificate, String> {
+) -> Result<CheckpointCertificate, BootCertificateError> {
+    use BootCertificateError::{Invalid, Unusable};
     let certificate = CheckpointCertificate::decode(encoded)
-        .map_err(|err| format!("checkpoint certificate: {err:?}"))?;
+        .map_err(|err| Invalid(format!("checkpoint certificate: {err:?}")))?;
     if certificate.checkpoint.slot < snapshot_slot {
-        return Err(format!(
+        return Err(Unusable(format!(
             "the checkpoint certificate (slot {}) is below the snapshot (slot {snapshot_slot})",
             certificate.checkpoint.slot
-        ));
+        )));
     }
-    let mut last_err = String::from("no checkpoint interval");
+    let known = pins
+        .iter()
+        .filter(|pin| keys.contains_key(&pin.identity))
+        .map(|pin| pin.identity)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    if known == 0 {
+        return Err(Unusable(String::from(
+            "no pinned validator's ML-DSA key is known",
+        )));
+    }
+    let mut last_err = Invalid(String::from("no checkpoint interval"));
     for interval in intervals {
         let domain = CheckpointDomain {
             genesis_hash: genesis_hash.to_bytes(),
@@ -224,16 +270,19 @@ pub fn verify_boot_certificate(
             continue;
         }
         match certificate.verify_pinned(&domain, keys) {
-            Ok(signers) if signers.len().saturating_mul(2) > pins.len() => return Ok(certificate),
+            Ok(signers) if signers.len().saturating_mul(2) > known => return Ok(certificate),
             Ok(signers) => {
-                last_err = format!(
-                    "{} of {} pinned validators signed the checkpoint certificate, more than half \
-                     needed",
+                last_err = Unusable(format!(
+                    "{} of {known} pinned validators with known keys signed the checkpoint \
+                     certificate, more than half needed",
                     signers.len(),
-                    pins.len()
-                )
+                ))
             }
-            Err(err) => last_err = format!("checkpoint certificate: {err:?}"),
+            // A domain the pinned signatures verify under decides.
+            Err(err) if matches!(last_err, Invalid(_)) => {
+                last_err = Invalid(format!("checkpoint certificate: {err:?}"))
+            }
+            Err(_) => {}
         }
     }
     Err(last_err)
@@ -446,16 +495,38 @@ mod tests {
                 snapshot_slot,
             )
         };
+        let unusable = |result: Result<_, BootCertificateError>| {
+            matches!(result, Err(BootCertificateError::Unusable(_)))
+        };
+        let invalid = |result: Result<_, BootCertificateError>| {
+            matches!(result, Err(BootCertificateError::Invalid(_)))
+        };
         assert!(verify(&certificate(&[0, 1, 2]), 5, 1_800).is_ok());
-        // Half the pins is not enough.
-        assert!(verify(&certificate(&[0, 1]), 5, 1_800).is_err());
-        // Another restart (shred version), or a snapshot past the checkpoint.
-        assert!(verify(&certificate(&[0, 1, 2]), 6, 1_800).is_err());
-        assert!(verify(&certificate(&[0, 1, 2]), 5, 1_806).is_err());
+        // Half the pins is not enough (Review 15 M7: unusable, not invalid).
+        assert!(unusable(verify(&certificate(&[0, 1]), 5, 1_800)));
+        // Another restart (shred version): invalid; a snapshot past the
+        // checkpoint: unusable.
+        assert!(invalid(verify(&certificate(&[0, 1, 2]), 6, 1_800)));
+        assert!(unusable(verify(&certificate(&[0, 1, 2]), 5, 1_806)));
         // A forged pinned signature.
         let mut forged = CheckpointCertificate::decode(&certificate(&[0, 1, 2])).unwrap();
         forged.signatures[0].2[50] ^= 1;
-        assert!(verify(&forged.encode(), 5, 1_800).is_err());
-        assert!(verify(b"junk", 5, 1_800).is_err());
+        assert!(invalid(verify(&forged.encode(), 5, 1_800)));
+        assert!(invalid(verify(b"junk", 5, 1_800)));
+        // Review 15 S9: counted against pins whose keys are known.
+        let two_known: HashMap<_, _> = keys
+            .iter()
+            .filter(|(identity, _)| [pins[0].identity, pins[1].identity].contains(identity))
+            .map(|(identity, key)| (*identity, key.clone()))
+            .collect();
+        let verify_known = |encoded: &[u8], keys: &HashMap<_, _>| {
+            verify_boot_certificate(encoded, &pins, keys, &GENESIS, 5, &[interval], 1_800)
+        };
+        assert!(verify_known(&certificate(&[0, 1]), &two_known).is_ok());
+        assert!(unusable(verify_known(&certificate(&[0, 2]), &two_known)));
+        assert!(unusable(verify_known(
+            &certificate(&[0, 1, 2]),
+            &HashMap::new()
+        )));
     }
 }

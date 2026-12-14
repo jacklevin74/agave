@@ -120,7 +120,7 @@ pub(crate) fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
             .value_name("IDENTITY:VOTE_ACCOUNT:COMMITMENT")
             .takes_value(true)
             .multiple(true)
-            .requires("expected_genesis_hash")
+            .requires_all(&["expected_genesis_hash", "expected_shred_version"])
             .validator(|pin| pin.parse::<MlDsaPin>().map(|_| ()))
             .help(
                 "X1 (SIGAUDIT NC3): pin a known validator's ML-DSA identity key by its on-chain \
@@ -128,14 +128,16 @@ pub(crate) fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
                  node identity and the vote account). With pins, the bootstrap accepts only the \
                  SnapshotHashes the pinned keys attest in gossip, and checks the RPC node's PQ \
                  checkpoint certificate against them. May be specified multiple times. Needs \
-                 --expected-genesis-hash",
+                 --expected-genesis-hash and --expected-shred-version (the certificate's domain \
+                 must not come from the entrypoint)",
             ),
         Arg::with_name("require_pq_checkpoint_certificate")
             .long("require-pq-checkpoint-certificate")
             .takes_value(false)
             .requires("known_validator_mldsa")
             .help(
-                "X1 (SIGAUDIT NC3): refuse an RPC node that serves no PQ checkpoint certificate \
+                "X1 (SIGAUDIT NC3): refuse an RPC node that serves no PQ checkpoint certificate, \
+                 or one that cannot vouch for its snapshot (below it, or signed by too few pins) \
                  (with --known-validator-mldsa; without this flag only an invalid certificate \
                  is refused)",
             ),
@@ -247,6 +249,8 @@ mod tests {
             vec![
                 "--expected-genesis-hash",
                 "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY",
+                "--expected-shred-version",
+                "1234",
                 "--known-validator-mldsa",
                 &pin,
                 "--require-pq-checkpoint-certificate",

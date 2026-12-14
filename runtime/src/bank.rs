@@ -2781,6 +2781,12 @@ impl Bank {
         self.get_account(&sysvar::slot_history::id())?.state().ok()
     }
 
+    /// The SlotHashes sysvar (the bank hashes of the last
+    /// `MAX_ENTRIES` ancestors).
+    pub fn get_slot_hashes(&self) -> Option<SlotHashes> {
+        self.get_account(&sysvar::slot_hashes::id())?.state().ok()
+    }
+
     fn update_epoch_stakes(
         &mut self,
         leader_schedule_epoch: Epoch,

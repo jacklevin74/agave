@@ -25,6 +25,7 @@ agave-unstable-api = []
 [dependencies]
 agave-snapshots = { workspace = true }
 log = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
 solana-clock = { workspace = true }
 solana-file-download = { workspace = true }
 solana-genesis-config = { workspace = true }

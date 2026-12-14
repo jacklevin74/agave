@@ -41,21 +41,47 @@ pub fn download_genesis_if_missing(
     }
 }
 
+/// Review 15 S10: the largest checkpoint certificate downloaded (a
+/// certificate holds one ML-DSA-87 signature per committee member: 8 MiB is
+/// well above any committee).
+pub const MAX_X1_PQ_CERTIFICATE_SIZE: u64 = 8 * 1024 * 1024;
+
 /// SIGAUDIT NC3: download the latest PQ-final checkpoint certificate
 /// `rpc_addr` serves next to its snapshot archives
 /// (`solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH`) to
-/// `destination`.
+/// `destination`, at most [`MAX_X1_PQ_CERTIFICATE_SIZE`] bytes.
 pub fn download_x1_pq_certificate(rpc_addr: &SocketAddr, destination: &Path) -> Result<(), String> {
+    use std::io::Read;
     let _ignored = fs::remove_file(destination);
-    download_file(
-        &format!(
-            "http://{rpc_addr}{}",
-            solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH
-        ),
-        destination,
-        false,
-        &mut None,
-    )
+    let url = format!(
+        "http://{rpc_addr}{}",
+        solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH
+    );
+    let response = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .and_then(|client| client.get(&url).send())
+        .and_then(|response| response.error_for_status())
+        .map_err(|err| err.to_string())?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_X1_PQ_CERTIFICATE_SIZE)
+    {
+        return Err(format!(
+            "{url}: larger than {MAX_X1_PQ_CERTIFICATE_SIZE} bytes"
+        ));
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_X1_PQ_CERTIFICATE_SIZE.saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(|err| format!("{url}: {err}"))?;
+    if body.len() as u64 > MAX_X1_PQ_CERTIFICATE_SIZE {
+        return Err(format!(
+            "{url}: larger than {MAX_X1_PQ_CERTIFICATE_SIZE} bytes"
+        ));
+    }
+    fs::write(destination, body).map_err(|err| err.to_string())
 }
 
 /// Download a snapshot archive from `rpc_addr`.  Use `snapshot_kind` to specify downloading either

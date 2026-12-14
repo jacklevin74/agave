@@ -116,6 +116,9 @@ pub const STALL_ALERT_INTERVALS: u64 = 4;
 /// SIGAUDIT NC3: how long the service retries a boot certificate (the
 /// committee needs the gossip bindings) before it gives up with an alert.
 pub const BOOT_CERTIFICATE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Review 15 M8: past this many slots beyond the boot checkpoint, a root that
+/// cannot place it (SlotHashes no longer covers it) gives up comparing.
+const MAX_BOOT_CHECK_DISTANCE: u64 = 2_048;
 /// Intervals the aggregator accepts votes for, from one below the root's.
 const AGGREGATOR_WINDOW: u64 = 4;
 /// Sending peers with a reassembler (Votor admits staked peers only).
@@ -781,6 +784,28 @@ impl PqCheckpointState {
 /// ML-DSA keys the identity cache holds and the on-chain anchors confirm.
 /// This node's own key is added from `my_keys` when its anchor commits to it
 /// (its own binding is not in the gossip cache).
+/// Review 15 M8: whether `root_bank`'s chain holds the boot certificate's
+/// `checkpoint` (by bank hash, which commits to the block and its parent):
+/// `None` while the root has not reached its slot, or when the root is so far
+/// past it that SlotHashes no longer covers it.
+pub fn boot_checkpoint_on_chain(checkpoint: &Checkpoint, root_bank: &Bank) -> Option<bool> {
+    if root_bank.slot() < checkpoint.slot {
+        return None;
+    }
+    if root_bank.slot() == checkpoint.slot {
+        return Some(root_bank.hash().to_bytes() == checkpoint.bank_hash);
+    }
+    let slot_hashes = root_bank.get_slot_hashes()?;
+    if let Some(hash) = slot_hashes.get(&checkpoint.slot) {
+        return Some(hash.to_bytes() == checkpoint.bank_hash);
+    }
+    // Covered (an older ancestor is listed) but absent: not on this chain.
+    slot_hashes
+        .iter()
+        .any(|slot_hash| slot_hash.slot < checkpoint.slot)
+        .then_some(false)
+}
+
 pub fn build_committee(
     bank: &Bank,
     slot: Slot,
@@ -899,6 +924,8 @@ impl PqCheckpointService {
                 state.domain()
             );
             *state = PqCheckpointState::with_status(domain, status.clone());
+            // Review 15 M7: a certificate of the old domain is not served.
+            status.remove_latest_certificate();
         }
         if status.is_enforced() && is_consensus_active(root_bank) {
             if status.start_consensus(root_bank.slot(), domain.interval) {
@@ -937,10 +964,63 @@ impl PqCheckpointService {
         // can lag it (PqRooted is sent before the root is set), and syncing
         // the domain against an older root could switch the interval back.
         let mut highest_rooted: Slot = 0;
-        // SIGAUDIT NC3: the certificate a pinned bootstrap left, applied once
-        // checkpoints are active and its committee is known.
+        // Review 15 M7: the certificate of a previous run is not served (it
+        // may be below the snapshots advertised now, or of another domain).
+        status.remove_latest_certificate();
+        // SIGAUDIT NC3: the certificate a pinned bootstrap left (verified
+        // against the pins). Review 15 M8: its checkpoint is compared with
+        // the rooted chain (PQ finality halts on a mismatch), whether or not
+        // the full committee is known yet; separately it is verified
+        // against the committee once checkpoints are active (at most every
+        // COMMITTEE_REFRESH, for BOOT_CERTIFICATE_TIMEOUT from the first
+        // active iteration), which records it for the consensus binding.
         let mut boot_certificate = status.boot_certificate();
-        let boot_started = Instant::now();
+        let mut boot_checkpoint = boot_certificate
+            .as_deref()
+            .and_then(|encoded| CheckpointCertificate::decode(encoded).ok())
+            .map(|certificate| certificate.checkpoint);
+        let mut boot_file = boot_certificate.is_some();
+        let mut boot_started: Option<Instant> = None;
+        let mut boot_last_attempt: Option<Instant> = None;
+        let check_boot_checkpoint = |boot_checkpoint: &mut Option<Checkpoint>, root_bank: &Bank| {
+            let Some(checkpoint) = *boot_checkpoint else {
+                return;
+            };
+            match boot_checkpoint_on_chain(&checkpoint, root_bank) {
+                Some(true) => {
+                    info!(
+                        "X1 PQ finality: the rooted chain (root {}) holds the boot \
+                             certificate's checkpoint {checkpoint:?}",
+                        root_bank.slot()
+                    );
+                    *boot_checkpoint = None;
+                }
+                Some(false) => {
+                    let why = format!(
+                        "the rooted chain (root {}) does not hold the boot certificate's \
+                             checkpoint {checkpoint:?}",
+                        root_bank.slot()
+                    );
+                    if status.halt_with_reason(&why) {
+                        error!("X1 PQ finality HALTED: {why}");
+                        datapoint_error!("x1-pq-finality-halted", ("reason", why, String));
+                    }
+                    *boot_checkpoint = None;
+                }
+                None if root_bank.slot()
+                    > checkpoint.slot.saturating_add(MAX_BOOT_CHECK_DISTANCE) =>
+                {
+                    warn!(
+                        "X1 PQ finality: the boot certificate's checkpoint {checkpoint:?} \
+                             could not be compared with the rooted chain (root {} is past \
+                             SlotHashes)",
+                        root_bank.slot()
+                    );
+                    *boot_checkpoint = None;
+                }
+                None => {}
+            }
+        };
         let send_one = |send: PqSend| {
             let (peer, object) = match send {
                 PqSend::All(object) => (None, object),
@@ -1030,6 +1110,7 @@ impl PqCheckpointService {
                 );
             }
             let domain = *state.domain();
+            check_boot_checkpoint(&mut boot_checkpoint, &root_bank);
             // Review 15 M5: only a committee member's roots are capped.
             if status.is_consensus_bound() {
                 status.set_consensus_member(
@@ -1038,21 +1119,23 @@ impl PqCheckpointService {
             }
             if is_active(&root_bank)
                 && let Some(encoded) = boot_certificate.as_deref()
+                && boot_last_attempt.is_none_or(|at| at.elapsed() >= COMMITTEE_REFRESH)
             {
+                boot_last_attempt = Some(Instant::now());
+                let started = *boot_started.get_or_insert_with(Instant::now);
                 match state.apply_boot_certificate(encoded, &mut committee_for) {
                     Ok(checkpoint) => {
                         info!(
-                            "X1 PQ finality: boot certificate for slot {} verified; the rooted \
-                             chain must reach it",
+                            "X1 PQ finality: boot certificate for slot {} verified against the \
+                             committee",
                             checkpoint.slot
                         );
                         boot_certificate = None;
-                        status.remove_boot_certificate();
                     }
-                    Err(err) if boot_started.elapsed() > BOOT_CERTIFICATE_TIMEOUT => {
+                    Err(err) if started.elapsed() > BOOT_CERTIFICATE_TIMEOUT => {
                         // Not a halt: the committee may still lack bindings.
-                        // A verified certificate that contradicts the rooted
-                        // chain halts through `check_against_own`.
+                        // The rooted chain is compared with the pinned
+                        // checkpoint regardless (Review 15 M8).
                         error!(
                             "X1 PQ finality: the boot certificate did not verify against the \
                              committee within {BOOT_CERTIFICATE_TIMEOUT:?}: {err:?}"
@@ -1062,12 +1145,17 @@ impl PqCheckpointService {
                             ("error", format!("{err:?}"), String),
                         );
                         boot_certificate = None;
-                        status.remove_boot_certificate();
                     }
                     Err(err) => {
                         debug!("X1 PQ finality: boot certificate not applied yet: {err:?}")
                     }
                 }
+            }
+            // The file goes once both are settled (a restart before then
+            // repeats them).
+            if boot_file && boot_certificate.is_none() && boot_checkpoint.is_none() {
+                boot_file = false;
+                status.remove_boot_certificate();
             }
             // External audit M5: alert when PQ finality trails the root.
             if let Some(finalized) = status.finalized_slot() {
@@ -1107,6 +1195,7 @@ impl PqCheckpointService {
                     // state is still complete there, and is pinned.
                     let new_root_bank = rooted.root_bank.clone().unwrap_or_else(|| root_bank.clone());
                     highest_rooted = highest_rooted.max(new_root_bank.slot());
+                    check_boot_checkpoint(&mut boot_checkpoint, &new_root_bank);
                     if status.start_enforcing(&new_root_bank) {
                         info!(
                             "X1 PQ finality enforced from slot {}: finalized follows \
@@ -1258,6 +1347,44 @@ mod tests {
             block_id: [block; 32],
             bank_hash: [block.wrapping_add(1); 32],
         }
+    }
+
+    /// Review 15 M8: the boot certificate's checkpoint against the rooted
+    /// chain, by bank hash, at and past its slot.
+    #[test]
+    fn boot_checkpoint_against_the_rooted_chain() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let child = |parent: &Arc<Bank>, slot| {
+            let bank = Arc::new(Bank::new_from_parent(
+                parent.clone(),
+                SlotLeader::default(),
+                slot,
+            ));
+            bank.freeze();
+            bank
+        };
+        bank0.freeze();
+        let bank1 = child(&bank0, 1);
+        let bank2 = child(&bank1, 2);
+        let bank4 = child(&bank2, 4);
+        // Another fork: 1 -> 3 -> 5 (no slot 2).
+        let bank3 = child(&bank1, 3);
+        let bank5 = child(&bank3, 5);
+        let at_2 = |bank_hash: [u8; 32]| Checkpoint {
+            interval_index: 1,
+            slot: 2,
+            block_id: [0; 32],
+            bank_hash,
+        };
+        let genuine = at_2(bank2.hash().to_bytes());
+        let other = at_2([9; 32]);
+        assert_eq!(boot_checkpoint_on_chain(&genuine, &bank1), None);
+        assert_eq!(boot_checkpoint_on_chain(&genuine, &bank2), Some(true));
+        assert_eq!(boot_checkpoint_on_chain(&other, &bank2), Some(false));
+        assert_eq!(boot_checkpoint_on_chain(&genuine, &bank4), Some(true));
+        assert_eq!(boot_checkpoint_on_chain(&other, &bank4), Some(false));
+        assert_eq!(boot_checkpoint_on_chain(&genuine, &bank5), Some(false));
     }
 
     #[test]

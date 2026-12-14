@@ -379,6 +379,7 @@ pub fn attempt_download_genesis_and_snapshot(
     identity_keypair: &Arc<Keypair>,
     vote_account: &Pubkey,
     authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    x1_known_pinned_keys: &mut HashMap<Pubkey, (x1_mldsa_identity::Level, Vec<u8>)>,
 ) -> Result<(), String> {
     download_then_check_genesis_hash(
         &rpc_contact_info
@@ -392,17 +393,17 @@ pub fn attempt_download_genesis_and_snapshot(
         rpc_client,
     )?;
 
-    // SIGAUDIT NC3: the pinned keys, read while gossip still runs.
+    // SIGAUDIT NC3: the pinned keys, read while gossip still runs. Review 15
+    // S8: kept across attempts (gossip restarts with an empty table after a
+    // failed one).
     let x1_pinned_keys = (!bootstrap_config.known_validator_mldsa_pins.is_empty()).then(|| {
-        gossip
-            .as_ref()
-            .map(|(cluster_info, _, _)| {
-                crate::x1_bootstrap_pins::pinned_keys(
-                    cluster_info,
-                    &bootstrap_config.known_validator_mldsa_pins,
-                )
-            })
-            .unwrap_or_default()
+        if let Some((cluster_info, _, _)) = gossip.as_ref() {
+            x1_known_pinned_keys.extend(crate::x1_bootstrap_pins::pinned_keys(
+                cluster_info,
+                &bootstrap_config.known_validator_mldsa_pins,
+            ));
+        }
+        x1_known_pinned_keys.clone()
     });
 
     if let Some(gossip) = gossip.take() {
@@ -471,7 +472,9 @@ pub fn attempt_download_genesis_and_snapshot(
 /// SIGAUDIT NC3: fetch the RPC node's latest PQ-final checkpoint certificate
 /// and verify it against the pinned keys (`x1_bootstrap_pins`); a verified
 /// one is left in the ledger for the checkpoint service. An invalid
-/// certificate fails this RPC node; a missing one too with
+/// certificate fails this RPC node. A missing one, one below the snapshot or
+/// one too few pinned validators signed (Review 15 M7: an honest node's
+/// latest certificate can be any of these) fails it only with
 /// `--require-pq-checkpoint-certificate`.
 fn x1_check_boot_certificate(
     rpc_contact_info: &ContactInfo,
@@ -508,7 +511,7 @@ fn x1_check_boot_certificate(
     let genesis_hash = validator_config
         .expected_genesis_hash
         .ok_or_else(|| String::from("--known-validator-mldsa needs --expected-genesis-hash"))?;
-    let certificate = crate::x1_bootstrap_pins::verify_boot_certificate(
+    let certificate = match crate::x1_bootstrap_pins::verify_boot_certificate(
         &encoded,
         &bootstrap_config.known_validator_mldsa_pins,
         keys,
@@ -521,8 +524,26 @@ fn x1_check_boot_certificate(
             agave_votor::pq_checkpoint::CONSENSUS_CHECKPOINT_INTERVAL,
         ],
         snapshot_slot,
-    )
-    .map_err(|err| format!("PQ checkpoint certificate from {rpc_addr} refused: {err}"))?;
+    ) {
+        Ok(certificate) => certificate,
+        Err(crate::x1_bootstrap_pins::BootCertificateError::Unusable(err))
+            if !bootstrap_config.require_pq_checkpoint_certificate =>
+        {
+            let _ = std::fs::remove_file(&downloaded);
+            warn!(
+                "X1: the PQ checkpoint certificate from {rpc_addr} cannot vouch for the \
+                 snapshot ({err}); starting from the snapshot its pinned ML-DSA attestations \
+                 vouch for"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&downloaded);
+            return Err(format!(
+                "PQ checkpoint certificate from {rpc_addr} refused: {err}"
+            ));
+        }
+    };
     std::fs::rename(&downloaded, &boot_certificate).map_err(|err| err.to_string())?;
     info!(
         "X1: PQ checkpoint certificate for slot {} verified against the pinned ML-DSA keys",
@@ -683,6 +704,8 @@ pub fn rpc_bootstrap(
     let mut get_rpc_nodes_time = Duration::new(0, 0);
     let mut snapshot_download_time = Duration::new(0, 0);
     let mut blacklisted_rpc_nodes = HashSet::new();
+    // SIGAUDIT NC3, Review 15 S8: pinned keys seen in any attempt.
+    let mut x1_known_pinned_keys = HashMap::new();
     let mut gossip = None;
     let mut vetted_rpc_nodes = vec![];
     let mut download_abort_count = 0;
@@ -743,6 +766,7 @@ pub fn rpc_bootstrap(
             identity_keypair,
             vote_account,
             authorized_voter_keypairs.clone(),
+            &mut x1_known_pinned_keys,
         );
         snapshot_download_time += snapshot_download_start.elapsed();
         match download_result {
