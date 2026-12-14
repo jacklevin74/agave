@@ -292,6 +292,87 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
 /// (`x1_feature_governance`); a gate is active once either id is active
 /// (the runtime activates the original id with the reissued one). Pairs of
 /// (original id, reissued id).
+/// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
+/// address (name, id): the gates added for the signature audit and later
+/// phases, and the reissued ids. The id of `name` is the first off-curve
+/// `create_with_seed(GOVERNANCE, "<name, 28 chars>/<n>", feature program)`
+/// (`solana_runtime::x1_feature_governance::derive_feature_id`,
+/// `mldsa-cli governance ids`).
+pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
+    (
+        "require_mldsa_feature_governance",
+        require_mldsa_feature_governance::ID,
+    ),
+    (
+        "enable_mldsa_checkpoint_consensus",
+        enable_mldsa_checkpoint_consensus::ID,
+    ),
+    (
+        "require_mldsa_transaction_signers",
+        require_mldsa_transaction_signers::ID,
+    ),
+    (
+        "require_mldsa_identity_anchor",
+        x1_reissued::require_mldsa_identity_anchor::ID,
+    ),
+    (
+        "disable_classical_signature_verifiers",
+        x1_reissued::disable_classical_signature_verifiers::ID,
+    ),
+    (
+        "enforce_mldsa_identity_binding",
+        x1_reissued::enforce_mldsa_identity_binding::ID,
+    ),
+    (
+        "require_mldsa_stake_authority",
+        x1_reissued::require_mldsa_stake_authority::ID,
+    ),
+    (
+        "enable_mldsa_finality_checkpoints",
+        x1_reissued::enable_mldsa_finality_checkpoints::ID,
+    ),
+    (
+        "enable_mldsa_account_rekey",
+        x1_reissued::enable_mldsa_account_rekey::ID,
+    ),
+    (
+        "require_mldsa_rekey_signature",
+        x1_reissued::require_mldsa_rekey_signature::ID,
+    ),
+    (
+        "enable_mldsa_shred_equivocation_proofs",
+        x1_reissued::enable_mldsa_shred_equivocation_proofs::ID,
+    ),
+    (
+        "enable_mldsa_crds_attestation",
+        x1_reissued::enable_mldsa_crds_attestation::ID,
+    ),
+    (
+        "enable_mldsa_peer_attestation",
+        x1_reissued::enable_mldsa_peer_attestation::ID,
+    ),
+    (
+        "enable_mldsa_repair_sessions",
+        x1_reissued::enable_mldsa_repair_sessions::ID,
+    ),
+    (
+        "enable_mldsa_fec_signatures",
+        x1_reissued::enable_mldsa_fec_signatures::ID,
+    ),
+    (
+        "enable_mlkem_hybrid_kex",
+        x1_reissued::enable_mlkem_hybrid_kex::ID,
+    ),
+    (
+        "enable_mldsa_server_attestation",
+        x1_reissued::enable_mldsa_server_attestation::ID,
+    ),
+    (
+        "enable_mldsa_repair_ping",
+        x1_reissued::enable_mldsa_repair_ping::ID,
+    ),
+];
+
 pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
     (
         require_mldsa_identity_anchor::ID,
@@ -412,9 +493,12 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
         &[enable_mldsa_finality_checkpoints::ID],
     ),
     // Review 15 nit 9: the governance key signs through ML-DSA accounts.
+    // Phase 16: a governance transaction (ML-DSA-44 auth entry plus a
+    // `create_account_with_seed`) is about 4.1 KB, over the 4096-byte v1
+    // limit.
     (
         require_mldsa_feature_governance::ID,
-        &[enable_mldsa_accounts::ID],
+        &[enable_mldsa_accounts::ID, enable_tx_v1_8k::ID],
     ),
     (
         enable_mldsa_crds_attestation::ID,
@@ -2361,26 +2445,24 @@ pub mod x1_feature_governance {
     //! `docs/x1-pq/README.md` (feature activation) and
     //! `solana_runtime::x1_feature_governance`.
     //!
-    //! **Placeholder.** No key is known for this address: until the owner
-    //! replaces it with the native ML-DSA address of the X1 governance key
-    //! (generated offline; only the address goes in the repository) and
-    //! re-derives the ids (`cargo test -p solana-runtime --lib
-    //! print_governance_feature_ids -- --ignored` with
-    //! `X1_GOVERNANCE_ADDRESS` set), the governance-derived gates cannot be
-    //! activated on a live cluster (genesis can still activate them), and
-    //! no approval can be created.
-    solana_pubkey::declare_id!("4Z32PosMxGbvdXpR8eBXREk3UKAWphAAwidyRF3KB5na");
+    //! **Key** (phase 16): the native ML-DSA-44 address of the X1 governance
+    //! key generated for this branch. Only the address is in the repository;
+    //! the key file is held on the build box and must move to offline or HSM
+    //! custody before any real activation. To change the key, set its
+    //! address here and re-derive the ids (`cargo test -p solana-runtime
+    //! --lib print_governance_feature_ids -- --ignored` with
+    //! `X1_GOVERNANCE_ADDRESS` set); every governance-derived id changes.
+    solana_pubkey::declare_id!("3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL");
 
     /// The governance key's native ML-DSA address.
     pub const GOVERNANCE: solana_pubkey::Pubkey = ID;
 
-    /// Review 15 S1: [`GOVERNANCE`] is still the placeholder (no key known).
+    /// Review 15 S1: whether [`GOVERNANCE`] is a placeholder (no key known).
     /// While true, `solana-genesis --activate-x1-pq-features` refuses to run:
     /// such a genesis would activate `require_mldsa_feature_governance`
-    /// against an address nobody controls (no later gate could ever
-    /// activate), and setting the real address later changes every
-    /// governance-derived id. Set to false together with the real address.
-    pub const GOVERNANCE_IS_PLACEHOLDER: bool = true;
+    /// against an address nobody controls. False since phase 16 (the
+    /// address of a generated key).
+    pub const GOVERNANCE_IS_PLACEHOLDER: bool = false;
 
     #[cfg(test)]
     mod tests {
@@ -2404,8 +2486,8 @@ pub mod require_mldsa_feature_governance {
     //! "x1-feature-approval/<n>", feature id)` (n = 0..=255), which only the
     //! governance key can create. Without approval it stays pending. Off-curve
     //! ids (the governance-derived ones) need nothing more. Seed
-    //! `require_mldsa_feature_govern/0`.
-    solana_pubkey::declare_id!("2Z7xEBnymvJiT7tBSeJaWbWuuPR6qVLVK6shkQAsKjHb");
+    //! `require_mldsa_feature_govern/1`.
+    solana_pubkey::declare_id!("GsJxUA3Qfmo74Gzun8HxxHneBfCheXfbmqnu1VKpXMqN");
 }
 
 pub mod enable_mldsa_checkpoint_consensus {
@@ -2415,8 +2497,8 @@ pub mod enable_mldsa_checkpoint_consensus {
     //! `MAX_ROOT_INTERVALS_PAST_PQ_FINAL` checkpoint intervals past the last
     //! PQ-final checkpoint; fork choice skips blocks that do not descend from
     //! it. See `docs/x1-pq/01-votor-certificates.md`. Seed
-    //! `enable_mldsa_checkpoint_cons/2`.
-    solana_pubkey::declare_id!("6j2NZmBtwMDLHCwEcwxEzw1YsBWQ1eVDJmTpqrHYtQZ2");
+    //! `enable_mldsa_checkpoint_cons/0`.
+    solana_pubkey::declare_id!("8CfJETakr3ujkNu68NjZhMnqvKYpA5w47MqJUb7i4nJx");
 }
 
 pub mod require_mldsa_transaction_signers {
@@ -2426,8 +2508,8 @@ pub mod require_mldsa_transaction_signers {
     //! the sunset, its committed ML-DSA auth entry). A plain Ed25519
     //! transaction fails `check_transactions` with `SignatureFailure` (not
     //! processed, no fee). See `docs/x1-pq/05-user-transactions.md`. Seed
-    //! `require_mldsa_transaction_si/0`.
-    solana_pubkey::declare_id!("EtubHf7beb3YFAATJbJReqDp52vhd7P9JLotnCRY33F7");
+    //! `require_mldsa_transaction_si/1`.
+    solana_pubkey::declare_id!("Daw5YF3LTbdRwh4nm7Wqo78nzfDUSyRjJLwfrsZsnYXT");
 }
 
 pub mod x1_reissued {
@@ -2436,78 +2518,78 @@ pub mod x1_reissued {
     //! module); see [`super::X1_REISSUED_FEATURES`].
 
     pub mod require_mldsa_identity_anchor {
-        //! Reissued `require_mldsa_identity_anchor`; seed `require_mldsa_identity_ancho/0`.
-        solana_pubkey::declare_id!("KNzeVjmPGLxaowrLsPdtuAP9X3169hsnMcQp23BjZCC");
+        //! Reissued `require_mldsa_identity_anchor`; seed `require_mldsa_identity_ancho/1`.
+        solana_pubkey::declare_id!("2roVMYoRABUuRop1z3zAav1VNipXGtCaaNWzi8ZNz7X8");
     }
 
     pub mod disable_classical_signature_verifiers {
-        //! Reissued `disable_classical_signature_verifiers`; seed `disable_classical_signature_/0`.
-        solana_pubkey::declare_id!("FZBwPptrFNzb8vX3WWDXMdNPU7q5mCbDhkFV2KLLoHmK");
+        //! Reissued `disable_classical_signature_verifiers`; seed `disable_classical_signature_/2`.
+        solana_pubkey::declare_id!("4dZw9SPJyAH2Vs2uhbayp1hw8WpCYm68QQnZtzho86vn");
     }
 
     pub mod enforce_mldsa_identity_binding {
-        //! Reissued `enforce_mldsa_identity_binding`; seed `enforce_mldsa_identity_bindi/0`.
-        solana_pubkey::declare_id!("2brvP4xren3yD3tAdfHnMd9JN7gaXahiJPpXkutMufge");
+        //! Reissued `enforce_mldsa_identity_binding`; seed `enforce_mldsa_identity_bindi/2`.
+        solana_pubkey::declare_id!("C6xFYVbbHCferKjyYuhgcX8efUainfTLCG6ttUfngGye");
     }
 
     pub mod require_mldsa_stake_authority {
-        //! Reissued `require_mldsa_stake_authority`; seed `require_mldsa_stake_authorit/1`.
-        solana_pubkey::declare_id!("2ZJu5crPfiruaE39if6frw2A25Cd5esN15MVhqFuYhMp");
+        //! Reissued `require_mldsa_stake_authority`; seed `require_mldsa_stake_authorit/0`.
+        solana_pubkey::declare_id!("AkfqKvHG8jPMLDNg7yZpaciCtr3H9uJdWATqYjS1nfuH");
     }
 
     pub mod enable_mldsa_finality_checkpoints {
         //! Reissued `enable_mldsa_finality_checkpoints`; seed `enable_mldsa_finality_checkp/0`.
-        solana_pubkey::declare_id!("Gb76da2vLsgQAmKVaCvexHW9aZrzYryyYMGdhypcYCdq");
+        solana_pubkey::declare_id!("5D21ooJtVQ9KTgJ445KD62MyLBtL7rUUexKWRp5det2t");
     }
 
     pub mod enable_mldsa_account_rekey {
-        //! Reissued `enable_mldsa_account_rekey`; seed `enable_mldsa_account_rekey/1`.
-        solana_pubkey::declare_id!("xeMfiMTocq1sFkQB3ZsMAvchSchgcabCoWwqkhg8SJC");
+        //! Reissued `enable_mldsa_account_rekey`; seed `enable_mldsa_account_rekey/5`.
+        solana_pubkey::declare_id!("31cmUr5gZsEDFvSVXu4FwabYSjpp4PMiSrKeLuDqmax4");
     }
 
     pub mod require_mldsa_rekey_signature {
-        //! Reissued `require_mldsa_rekey_signature`; seed `require_mldsa_rekey_signatur/2`.
-        solana_pubkey::declare_id!("9RpcsgVtwBx2Rdbn2mC57VmpeytFVtue42Xy1bEb6UxT");
+        //! Reissued `require_mldsa_rekey_signature`; seed `require_mldsa_rekey_signatur/0`.
+        solana_pubkey::declare_id!("HoAvkJqgVU5v8M9w8AhEjgty2ELMRC3Y2EMCFfG62WKo");
     }
 
     pub mod enable_mldsa_shred_equivocation_proofs {
-        //! Reissued `enable_mldsa_shred_equivocation_proofs`; seed `enable_mldsa_shred_equivocat/5`.
-        solana_pubkey::declare_id!("HAr76gkPUhh1cw6FKGZ4TpkwfHDEsi1HBCnV12C9zBqE");
+        //! Reissued `enable_mldsa_shred_equivocation_proofs`; seed `enable_mldsa_shred_equivocat/0`.
+        solana_pubkey::declare_id!("Gn1xJEWkqd4t5RDopiNkaqygXDs8WhHw8v1yKHyJMG3F");
     }
 
     pub mod enable_mldsa_crds_attestation {
-        //! Reissued `enable_mldsa_crds_attestation`; seed `enable_mldsa_crds_attestatio/2`.
-        solana_pubkey::declare_id!("9UPCgcnJHbviU5LV5gSmHjNsi622avE43ddnoqkoQh94");
+        //! Reissued `enable_mldsa_crds_attestation`; seed `enable_mldsa_crds_attestatio/1`.
+        solana_pubkey::declare_id!("9MCa4UUpi7Cfy1LKJR2S8TmKRPELsAWq6agDsKQnrKFN");
     }
 
     pub mod enable_mldsa_peer_attestation {
-        //! Reissued `enable_mldsa_peer_attestation`; seed `enable_mldsa_peer_attestatio/1`.
-        solana_pubkey::declare_id!("6rtpW39suZVqXJ7Qz3n6NEtJFGnYosMwaUJBLaWX5npv");
+        //! Reissued `enable_mldsa_peer_attestation`; seed `enable_mldsa_peer_attestatio/0`.
+        solana_pubkey::declare_id!("4uDG76mWSpWWKBA7kJovWC5Tj75jpVpxN3cwbZ4RCfB7");
     }
 
     pub mod enable_mldsa_repair_sessions {
         //! Reissued `enable_mldsa_repair_sessions`; seed `enable_mldsa_repair_sessions/0`.
-        solana_pubkey::declare_id!("48UUwNAYRB3cXFrxtRzTnVbc66yMKwJ5MtPtNg86NFAM");
+        solana_pubkey::declare_id!("5esMEecnfwKjYJieNdZ61NRoHYSXsoGoBdzKYSKiD4MZ");
     }
 
     pub mod enable_mldsa_fec_signatures {
         //! Reissued `enable_mldsa_fec_signatures`; seed `enable_mldsa_fec_signatures/0`.
-        solana_pubkey::declare_id!("5MSJi8oKK827wnJqj9rm5DhDZ3za1Bwz8yhssJeT7jXg");
+        solana_pubkey::declare_id!("EM49zWktKrx7HvTkEbSRJm7h5vxrzW9kCzYFary3RMK7");
     }
 
     pub mod enable_mlkem_hybrid_kex {
         //! Reissued `enable_mlkem_hybrid_kex`; seed `enable_mlkem_hybrid_kex/0`.
-        solana_pubkey::declare_id!("Bf6iYAdWEFQJuUSSbUKz4HJgHwHTTtRsF1HvfUwubYEh");
+        solana_pubkey::declare_id!("2KsKjdE4VuTmesgUBWGKTc9saxF3DYNGQjnZbeCv39M2");
     }
 
     pub mod enable_mldsa_server_attestation {
-        //! Reissued `enable_mldsa_server_attestation`; seed `enable_mldsa_server_attestat/1`.
-        solana_pubkey::declare_id!("7EFS6NQY7sjSQWk5XS2z7rr1rbxk2HPZvpHesrddWxkM");
+        //! Reissued `enable_mldsa_server_attestation`; seed `enable_mldsa_server_attestat/0`.
+        solana_pubkey::declare_id!("DaHfRfUx67aNLS9E5LSovnEqkJESV2Rndr6LgcSMdeXP");
     }
 
     pub mod enable_mldsa_repair_ping {
         //! Reissued `enable_mldsa_repair_ping`; seed `enable_mldsa_repair_ping/1`.
-        solana_pubkey::declare_id!("5ZYN7WADJ9gLj2BY5YBgrHXrXYXR2obX5y8ZHJfAJujP");
+        solana_pubkey::declare_id!("7Sst8VL8QF18iYw6rZNsZxi7BN228K3Vc2fHWbkh4jAw");
     }
 }
 

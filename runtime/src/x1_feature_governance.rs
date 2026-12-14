@@ -119,81 +119,10 @@ pub fn derive_feature_id(governance: &Pubkey, name: &str) -> Option<(String, Pub
     })
 }
 
-/// The governance-derived gates (name, declared id): the gates added for
-/// the signature audit and the reissued ids.
+/// The governance-derived gates (name, declared id):
+/// `agave_feature_set::X1_GOVERNANCE_FEATURES`.
 pub fn derived_feature_ids() -> Vec<(&'static str, Pubkey)> {
-    use agave_feature_set::{x1_reissued as r, *};
-    vec![
-        (
-            "require_mldsa_feature_governance",
-            require_mldsa_feature_governance::id(),
-        ),
-        (
-            "enable_mldsa_checkpoint_consensus",
-            enable_mldsa_checkpoint_consensus::id(),
-        ),
-        (
-            "require_mldsa_transaction_signers",
-            require_mldsa_transaction_signers::id(),
-        ),
-        (
-            "require_mldsa_identity_anchor",
-            r::require_mldsa_identity_anchor::id(),
-        ),
-        (
-            "disable_classical_signature_verifiers",
-            r::disable_classical_signature_verifiers::id(),
-        ),
-        (
-            "enforce_mldsa_identity_binding",
-            r::enforce_mldsa_identity_binding::id(),
-        ),
-        (
-            "require_mldsa_stake_authority",
-            r::require_mldsa_stake_authority::id(),
-        ),
-        (
-            "enable_mldsa_finality_checkpoints",
-            r::enable_mldsa_finality_checkpoints::id(),
-        ),
-        (
-            "enable_mldsa_account_rekey",
-            r::enable_mldsa_account_rekey::id(),
-        ),
-        (
-            "require_mldsa_rekey_signature",
-            r::require_mldsa_rekey_signature::id(),
-        ),
-        (
-            "enable_mldsa_shred_equivocation_proofs",
-            r::enable_mldsa_shred_equivocation_proofs::id(),
-        ),
-        (
-            "enable_mldsa_crds_attestation",
-            r::enable_mldsa_crds_attestation::id(),
-        ),
-        (
-            "enable_mldsa_peer_attestation",
-            r::enable_mldsa_peer_attestation::id(),
-        ),
-        (
-            "enable_mldsa_repair_sessions",
-            r::enable_mldsa_repair_sessions::id(),
-        ),
-        (
-            "enable_mldsa_fec_signatures",
-            r::enable_mldsa_fec_signatures::id(),
-        ),
-        ("enable_mlkem_hybrid_kex", r::enable_mlkem_hybrid_kex::id()),
-        (
-            "enable_mldsa_server_attestation",
-            r::enable_mldsa_server_attestation::id(),
-        ),
-        (
-            "enable_mldsa_repair_ping",
-            r::enable_mldsa_repair_ping::id(),
-        ),
-    ]
+    agave_feature_set::X1_GOVERNANCE_FEATURES.to_vec()
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! transactions for the ML-DSA precompile and native-account paths.
 
 use {
-    anyhow::{Context, Result, anyhow, bail},
+    anyhow::{Context, Result, anyhow, bail, ensure},
     clap::{Args, Parser, Subcommand},
     serde_json::json,
     solana_commitment_config::CommitmentConfig,
@@ -234,6 +234,12 @@ enum Cmd {
         #[command(flatten)]
         txo: TxArgs,
     },
+    /// Feature governance (SIGAUDIT NC1, docs/x1-pq/README.md): transactions
+    /// signed by the governance ML-DSA key. The key file is only read to sign.
+    Governance {
+        #[command(subcommand)]
+        cmd: GovernanceCmd,
+    },
     /// Native ML-DSA accounts (enable_mldsa_accounts), see docs/mldsa/native-accounts.md.
     /// ML-DSA-87 (default) or ML-DSA-44 keys; -87 needs enable_mldsa_87 and enable_tx_v1_8k.
     Account {
@@ -296,6 +302,61 @@ impl TxArgs {
             priority_fee: (self.priority_fee != 0).then_some(self.priority_fee),
         }
     }
+}
+
+#[derive(Args)]
+struct GovernanceArgs {
+    /// JSON-RPC URL.
+    #[arg(long, default_value = "http://127.0.0.1:18899")]
+    url: String,
+    /// The governance ML-DSA key file (its native address pays and signs).
+    #[arg(long)]
+    key: PathBuf,
+    /// The governance address of the target cluster's build, if it is not
+    /// this build's (`x1_feature_governance::GOVERNANCE`).
+    #[arg(long)]
+    governance_address: Option<Pubkey>,
+    /// Lamports for the new account (default: rent exemption from the RPC).
+    #[arg(long)]
+    lamports: Option<u64>,
+    /// Use this recent blockhash instead of asking the RPC.
+    #[arg(long)]
+    blockhash: Option<solana_hash::Hash>,
+}
+
+#[derive(Subcommand)]
+enum GovernanceCmd {
+    /// Print the governance-derived feature ids (name, seed, id) for an
+    /// address (default: this build's governance address). Needs no key.
+    Ids {
+        #[arg(long)]
+        address: Option<Pubkey>,
+    },
+    /// Activate a governance-derived gate: create its pending feature
+    /// account (`create_account_with_seed`, base = governance).
+    Activate {
+        #[command(flatten)]
+        gov: GovernanceArgs,
+        /// Gate name (see `governance ids`).
+        #[arg(long)]
+        feature: String,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Approve the pending activation of an on-curve feature under
+    /// require_mldsa_feature_governance. Approvals cannot be revoked: by
+    /// default the feature account must exist and be pending.
+    Approve {
+        #[command(flatten)]
+        gov: GovernanceArgs,
+        #[arg(long)]
+        feature_id: Pubkey,
+        /// Approve without checking that the feature account is pending.
+        #[arg(long)]
+        skip_pending_check: bool,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -386,6 +447,113 @@ fn anchor_authorized(
     Ok(vec![build(&key, &genesis_hash, &record).map_err(|e| {
         anyhow!("building the ML-DSA authorization: {e}")
     })?])
+}
+
+fn run_governance(cmd: GovernanceCmd) -> Result<()> {
+    use x1_mldsa_cli::governance as g;
+    let (gov, txo, instruction_for) = match cmd {
+        GovernanceCmd::Ids { address } => {
+            let address = address.unwrap_or(g::GOVERNANCE);
+            ensure!(
+                !address.is_on_curve(),
+                "{address} is not a native ML-DSA address"
+            );
+            println!("governance {address}");
+            for (name, _) in agave_feature_set::X1_GOVERNANCE_FEATURES {
+                let (seed, id) = g::derive_feature_id(&address, name)
+                    .ok_or_else(|| anyhow!("no off-curve id for {name}"))?;
+                println!("{name} seed {seed} id {id}");
+            }
+            return Ok(());
+        }
+        GovernanceCmd::Activate { gov, feature, txo } => {
+            let declared = g::governance_feature(&feature)
+                .ok_or_else(|| anyhow!("{feature} is not a governance-derived gate"))?;
+            (gov, txo, (feature, None, declared, false))
+        }
+        GovernanceCmd::Approve {
+            gov,
+            feature_id,
+            skip_pending_check,
+            txo,
+        } => (
+            gov,
+            txo,
+            (
+                String::new(),
+                Some(feature_id),
+                feature_id,
+                skip_pending_check,
+            ),
+        ),
+    };
+    let (name, approve, declared, skip_pending_check) = instruction_for;
+    let key = MlDsaKeypair::read(&gov.key)?;
+    let expected = gov.governance_address.unwrap_or(g::GOVERNANCE);
+    let governance = g::governance_address(&key, Some(&expected))?;
+    let client = rpc(&gov.url);
+    let (instruction, target, label) = match approve {
+        None => {
+            let (_, id) = g::derive_feature_id(&governance, &name)
+                .ok_or_else(|| anyhow!("no off-curve id for {name}"))?;
+            if gov.governance_address.is_none() {
+                ensure!(id == declared, "{name}: derived {id}, declared {declared}");
+            }
+            let lamports = match gov.lamports {
+                Some(l) => l,
+                None => client
+                    .get_minimum_balance_for_rent_exemption(g::FEATURE_ACCOUNT_SIZE as usize)
+                    .context("getMinimumBalanceForRentExemption")?,
+            };
+            (
+                g::activation_instruction(&governance, &name, lamports)?,
+                id,
+                "governance-activate",
+            )
+        }
+        Some(feature_id) => {
+            if !skip_pending_check {
+                let account = client
+                    .get_account(&feature_id)
+                    .with_context(|| format!("reading feature account {feature_id}"))?;
+                ensure!(
+                    g::is_pending_feature(&account.owner, &account.data),
+                    "{feature_id} is not a pending feature account (approve only an existing \
+                     pending account)"
+                );
+            }
+            let lamports = match gov.lamports {
+                Some(l) => l,
+                None => client
+                    .get_minimum_balance_for_rent_exemption(0)
+                    .context("getMinimumBalanceForRentExemption")?,
+            };
+            let (_, address) = g::approval_seed_and_address(&governance, &feature_id)
+                .ok_or_else(|| anyhow!("no approval address for {feature_id}"))?;
+            (
+                g::approval_instruction(&governance, &feature_id, lamports)?,
+                address,
+                "governance-approve",
+            )
+        }
+    };
+    let blockhash = match gov.blockhash {
+        Some(h) => h,
+        None => client
+            .get_latest_blockhash()
+            .context("getLatestBlockhash")?,
+    };
+    let d = native::default_options();
+    let opts = txo.options(
+        d.compute_unit_limit.unwrap_or(0),
+        d.loaded_accounts_data_size_limit.unwrap_or(0),
+    );
+    let mut tx = g::build(&key, instruction, blockhash, &opts)?;
+    if txo.tamper {
+        tx = native::tamper(tx)?;
+    }
+    eprintln!("governance {governance}; creates {target}");
+    finish_send(&client, &tx, &txo, label)
 }
 
 fn run_send(
@@ -851,6 +1019,7 @@ fn run(cli: Cli) -> Result<()> {
                 tx::build_hybrid_tx(payer, &kp, &ed, &msg, &ctx, bh, &opts)
             })?;
         }
+        Cmd::Governance { cmd } => run_governance(cmd)?,
         Cmd::Account { cmd } => match cmd {
             AccountCmd::Airdrop { url, key, lamports } => {
                 let kp = MlDsaKeypair::read(&key)?;

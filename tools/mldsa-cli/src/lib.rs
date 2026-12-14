@@ -6,6 +6,7 @@
 #![allow(clippy::arithmetic_side_effects)]
 
 pub mod derive;
+pub mod governance;
 pub mod key;
 pub mod native;
 pub mod tx;
