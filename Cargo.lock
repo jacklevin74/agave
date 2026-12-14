@@ -8395,6 +8395,7 @@ dependencies = [
  "solana-cost-model",
  "solana-entry",
  "solana-hash",
+ "solana-instruction 4.0.0",
  "solana-keypair",
  "solana-measure",
  "solana-merkle-tree",
