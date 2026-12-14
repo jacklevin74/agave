@@ -238,6 +238,9 @@ pub enum SessionError {
     UnmatchedPong,
     /// Phase 3: an ML-DSA pong whose signature does not verify.
     InvalidPong,
+    /// Review 18 M1: a cookie that is no live, unused pong hash of its
+    /// requester at the source address.
+    UnmatchedCookie,
 }
 
 /// The server's state for one session.
@@ -639,20 +642,75 @@ pub const MAX_PINGS_PER_SECOND: u32 = 64;
 /// the last two pong lifetimes): a budget of their own, so a grant flood
 /// from spoofed sources (no round trip) cannot starve them.
 pub const MAX_VALIDATED_PINGS_PER_SECOND: u32 = 64;
-/// Review 17 M1: of those, at most this many per requester and second
-/// (across its addresses), so a few requesters cannot take them all. A
-/// grant from the exact socket a requester answered an ML-DSA ping from is
-/// not counted here.
+/// Review 17 M1: of those, at most this many per requester and second.
+/// Review 18 M1: the validated budget serves only grants from the exact
+/// socket a requester last answered an ML-DSA ping from.
 pub const MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND: u32 = 4;
+/// Review 18 M1: pings answering a valid repair cookie (an Ed25519 pong
+/// hash only the requester at that address knows), per second, and per
+/// requester and second. Nothing else spends them.
+pub const MAX_COOKIE_PINGS_PER_SECOND: u32 = 64;
+pub const MAX_COOKIE_PINGS_PER_REQUESTER_PER_SECOND: u32 = 4;
+/// Review 18 M1: Ed25519 pong hashes kept per round-trip pair (each of the
+/// requester's repair sockets answers pings with its own).
+const MAX_COOKIES_PER_PAIR: usize = 4;
+/// Review 18 M1: the first byte of an encoded [`RepairCookie`].
+pub const KIND_COOKIE: u8 = 0xa3;
+/// Review 18 M1: servers whose cookie a requester keeps.
+const MAX_REQUESTER_COOKIES: usize = 1_024;
 /// Review 17 M1: addresses with a round trip kept per requester (the
 /// oldest goes), so one anchored member cannot fill the table.
 pub const MAX_ROUND_TRIP_ADDRESSES_PER_REQUESTER: usize = 4;
 /// Review 17 M1: with ping gating, grant verifications per requester and
 /// second, out of [`MAX_GRANT_VERIFICATIONS_PER_SECOND`].
 pub const MAX_GRANT_VERIFICATIONS_PER_REQUESTER_PER_SECOND: u32 = 4;
-/// Review 17 S2: grants left without a ping (over budget) remembered, to
-/// be pinged once their requester's round trip comes in.
-const MAX_PENDING_GRANTS: usize = 1_024;
+/// Review 18 M1: a requester's proof that it received this server's
+/// Ed25519 repair ping at its address: the hash of its Ed25519 pong (from
+/// the ping's token), which an off-path spoofer never sees. Sent from the
+/// requester's grant socket; a match binds that socket for one ML-DSA
+/// ping from a budget nothing else spends. Unsigned: it is only as strong
+/// as the round trip itself (it serves no request and lets no grant in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepairCookie {
+    pub requester: Pubkey,
+    pub server: Pubkey,
+    pub cookie: [u8; 32],
+}
+
+impl RepairCookie {
+    const SIZE: usize = 1 + 1 + 32 + 32 + 32;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SIZE);
+        out.push(KIND_COOKIE);
+        out.push(1);
+        out.extend_from_slice(self.requester.as_ref());
+        out.extend_from_slice(self.server.as_ref());
+        out.extend_from_slice(&self.cookie);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::SIZE || bytes[0] != KIND_COOKIE || bytes[1] != 1 {
+            return None;
+        }
+        Some(Self {
+            requester: Pubkey::try_from(&bytes[2..34]).ok()?,
+            server: Pubkey::try_from(&bytes[34..66]).ok()?,
+            cookie: bytes[66..98].try_into().ok()?,
+        })
+    }
+}
+
+/// Which budget a ping draws on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PingCause {
+    /// A grant without a pong: the validated budget for the pair's ML-DSA
+    /// pong socket, else the general one.
+    Grant,
+    /// A valid [`RepairCookie`] (Review 18 M1).
+    Cookie,
+}
 /// Review 16 M2: ML-DSA pong verifications per second, apart from the
 /// pings (a pong needs an outstanding ping, so it is bounded by them).
 pub const MAX_PONG_VERIFICATIONS_PER_SECOND: u32 = 128;
@@ -738,6 +796,13 @@ impl Shares {
     }
 }
 
+/// Review 18 M1: a round trip's expiry and its unused cookies.
+#[derive(Debug, Default)]
+struct RoundTrip {
+    expiry: u64,
+    cookies: VecDeque<[u8; 32]>,
+}
+
 /// A `(requester, address)` with a pong: its expiry and (Review 17 M1) the
 /// port of the socket it answered an ML-DSA ping from, if it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -770,6 +835,8 @@ pub const MAX_PING_VERIFICATIONS_PER_SECOND: u32 = 32;
 pub enum Intake {
     Grant(Result<Pubkey, SessionError>),
     Pong(Result<Pubkey, SessionError>),
+    /// Review 18 M1: a [`RepairCookie`].
+    Cookie(Result<Pubkey, SessionError>),
 }
 
 /// The server's sessions and the grant fragments it is assembling.
@@ -789,18 +856,18 @@ pub struct ServerSessions {
     validated_shares: Shares,
     /// Review 17 M1: per-requester shares of the grant verifications.
     verification_shares: Shares,
+    /// Review 18 M1: pings answering cookies, and their shares.
+    cookie_budget: LimitBudget<MAX_COOKIE_PINGS_PER_SECOND>,
+    cookie_shares: Shares,
     /// Review 16 M2: pong verifications.
     pong_budget: LimitBudget<MAX_PONG_VERIFICATIONS_PER_SECOND>,
     /// Review 16 M2, Review 17 M1: `(requester, address)` pairs whose
     /// anchored requester's Ed25519 pong came from that address (a round
-    /// trip; never a pong), and its expiry.
-    round_trips: HashMap<(Pubkey, IpAddr), u64>,
+    /// trip; never a pong), with (Review 18 M1) the latest pong hashes, the
+    /// cookies the requester can show.
+    round_trips: HashMap<(Pubkey, IpAddr), RoundTrip>,
     /// Review 17 M1: each requester's round-trip addresses, oldest first.
     round_trip_ips: HashMap<Pubkey, VecDeque<IpAddr>>,
-    /// Review 17 S2: the socket of the latest grant of a pair left without
-    /// a ping, pinged when the pair's round trip comes in.
-    pending_grants: HashMap<(Pubkey, IpAddr), SocketAddr>,
-    pending_grants_order: VecDeque<(Pubkey, IpAddr)>,
     /// Phase 3: `(requester, address)` with a pong.
     ponged: HashMap<(Pubkey, IpAddr), Ponged>,
     ponged_order: VecDeque<((Pubkey, IpAddr), u64)>,
@@ -841,7 +908,7 @@ impl ServerSessions {
             now_ms,
             &mut || [0; 32],
         )? {
-            Intake::Grant(result) | Intake::Pong(result) => Some(result),
+            Intake::Grant(result) | Intake::Pong(result) | Intake::Cookie(result) => Some(result),
         }
     }
 
@@ -926,6 +993,7 @@ impl ServerSessions {
         source: SocketAddr,
         now_ms: u64,
         token: &mut dyn FnMut() -> [u8; 32],
+        cause: PingCause,
     ) -> bool {
         let Some(key) = config.key.as_ref() else {
             return false;
@@ -939,10 +1007,23 @@ impl ServerSessions {
             return false;
         }
         // Room for a whole ping (4 packets at ML-DSA-87) first.
-        if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS
-            || !(self.take_validated_ping(requester, source, now_ms)
-                || self.ping_budget.0.take(now_ms))
-        {
+        if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS {
+            return false;
+        }
+        let budgeted = match cause {
+            PingCause::Grant => {
+                self.take_validated_ping(requester, source, now_ms)
+                    || self.ping_budget.0.take(now_ms)
+            }
+            PingCause::Cookie => {
+                self.cookie_shares.take(
+                    requester,
+                    MAX_COOKIE_PINGS_PER_REQUESTER_PER_SECOND,
+                    now_ms,
+                ) && self.cookie_budget.0.take(now_ms)
+            }
+        };
+        if !budgeted {
             return false;
         }
         let token = token();
@@ -968,33 +1049,23 @@ impl ServerSessions {
             };
             self.pings.remove(&oldest);
         }
+        // Review 18 nit 1: keys of answered pings are dropped from the
+        // order too, so it stays bounded.
+        if self.pings_order.len() > 2 * MAX_PENDING_PINGS {
+            let pings = &self.pings;
+            self.pings_order.retain(|pair| pings.contains_key(pair));
+        }
         true
     }
 
-    /// Review 16 M2, Review 17 M1: whether `requester` proved a round trip
-    /// from `ip`: its own Ed25519 pong from there
-    /// ([`Self::record_round_trip`]), or its ML-DSA pong there, live or
-    /// lapsed at most one pong lifetime ago. Keyed by the pair: another
-    /// requester's round trip from the same address does not count.
-    fn is_validated(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
-        self.round_trips
-            .get(&(*requester, ip))
-            .is_some_and(|expiry| now_ms < *expiry)
-            || self
-                .ponged
-                .get(&(*requester, ip))
-                .is_some_and(|ponged| now_ms < ponged.expiry.saturating_add(PONG_LIFETIME_MS))
-    }
-
-    /// Review 16 M2, Review 17 M1: a ping to `requester` at `source` from
-    /// the validated budget: from the socket the pair last answered an
-    /// ML-DSA ping from, or, within the requester's share, from a
-    /// validated pair's address.
+    /// Review 16 M2, Review 17 M1, Review 18 M1: a ping to `requester` at
+    /// `source` from the validated budget, only for a grant from the socket
+    /// the pair last answered an ML-DSA ping from (live or lapsed at most
+    /// one pong lifetime ago), within the requester's share. (Review 18 M1:
+    /// a pair validated by address alone could be named by a spoofer from
+    /// any port; first contact now goes through a cookie.)
     fn take_validated_ping(&mut self, requester: Pubkey, source: SocketAddr, now_ms: u64) -> bool {
-        if self.known_port(&requester, source.ip(), now_ms) == Some(source.port()) {
-            return self.validated_budget.0.take(now_ms);
-        }
-        self.is_validated(&requester, source.ip(), now_ms)
+        self.known_port(&requester, source.ip(), now_ms) == Some(source.port())
             && self.validated_shares.take(
                 requester,
                 MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND,
@@ -1004,19 +1075,17 @@ impl ServerSessions {
     }
 
     /// Review 16 M2, Review 17 M1: an anchored `requester` answered the
-    /// upstream Ed25519 ping from `ip`. Not a pong (it lets no grant in and
-    /// serves nothing): only evidence that `requester` is reachable at `ip`,
-    /// which gives its ML-DSA pings there the validated budget. Review 17
-    /// S2: a grant of the pair left without a ping is pinged now. Whether
-    /// a ping was queued.
+    /// upstream Ed25519 ping from `ip` with a pong whose hash is `cookie`.
+    /// Not a pong (it lets no grant in and serves nothing). Review 18 M1:
+    /// the hash is kept as a cookie, which the requester shows from its
+    /// grant socket to get an ML-DSA ping there ([`Self::on_cookie`]).
     pub fn record_round_trip(
         &mut self,
-        config: &PeerAttestationConfig,
         requester: Pubkey,
         ip: IpAddr,
+        cookie: [u8; 32],
         now_ms: u64,
-        token: &mut dyn FnMut() -> [u8; 32],
-    ) -> bool {
+    ) {
         let pair = (requester, ip);
         if !self.round_trips.contains_key(&pair) {
             let ips = self.round_trip_ips.entry(requester).or_default();
@@ -1027,9 +1096,9 @@ impl ServerSessions {
                 }
             }
             if self.round_trips.len() >= MAX_PONGED {
-                self.round_trips.retain(|_, expiry| now_ms < *expiry);
+                self.round_trips.retain(|_, trip| now_ms < trip.expiry);
                 if self.round_trips.len() >= MAX_PONGED {
-                    return false;
+                    return;
                 }
             }
             self.round_trip_ips
@@ -1037,31 +1106,55 @@ impl ServerSessions {
                 .or_default()
                 .push_back(ip);
         }
-        self.round_trips
-            .insert(pair, now_ms.saturating_add(PONG_LIFETIME_MS));
-        match self.pending_grants.remove(&pair) {
-            Some(source) => self.ping(config, requester, source, now_ms, token),
-            None => false,
+        let trip = self.round_trips.entry(pair).or_default();
+        trip.expiry = now_ms.saturating_add(PONG_LIFETIME_MS);
+        if !trip.cookies.contains(&cookie) {
+            if trip.cookies.len() >= MAX_COOKIES_PER_PAIR {
+                trip.cookies.pop_front();
+            }
+            trip.cookies.push_back(cookie);
         }
     }
 
-    /// Review 17 S2: remember the latest grant of a pair that got no ping.
-    fn remember_pending_grant(&mut self, requester: Pubkey, source: SocketAddr) {
-        let pair = (requester, source.ip());
-        if self.pending_grants.insert(pair, source).is_none() {
-            self.pending_grants_order.push_back(pair);
+    /// Review 18 M1: a cookie from `source`. If it is a live, unused pong
+    /// hash of its requester at that address, the requester is pinged at
+    /// that very socket from the cookie budget, and the cookie is spent.
+    /// Checked before any budget (a comparison), so a spoofer, who never
+    /// sees the hash, spends nothing.
+    fn on_cookie(
+        &mut self,
+        config: &PeerAttestationConfig,
+        cookie: &RepairCookie,
+        source: SocketAddr,
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) -> Result<Pubkey, SessionError> {
+        if cookie.server != config.identity {
+            return Err(SessionError::NotForThisServer);
         }
-        while self.pending_grants.len() > MAX_PENDING_GRANTS {
-            let Some(oldest) = self.pending_grants_order.pop_front() else {
-                break;
-            };
-            self.pending_grants.remove(&oldest);
+        let pair = (cookie.requester, source.ip());
+        let Some(position) = self
+            .round_trips
+            .get(&pair)
+            .filter(|trip| now_ms < trip.expiry)
+            .and_then(|trip| trip.cookies.iter().position(|c| *c == cookie.cookie))
+        else {
+            return Err(SessionError::UnmatchedCookie);
+        };
+        if !self.ping(
+            config,
+            cookie.requester,
+            source,
+            now_ms,
+            token,
+            PingCause::Cookie,
+        ) {
+            return Err(SessionError::OverBudget);
         }
-        if self.pending_grants_order.len() > 2 * MAX_PENDING_GRANTS {
-            let pending = &self.pending_grants;
-            self.pending_grants_order
-                .retain(|pair| pending.contains_key(pair));
+        if let Some(trip) = self.round_trips.get_mut(&pair) {
+            trip.cookies.remove(position);
         }
+        Ok(cookie.requester)
     }
 
     /// Phase 3: check an ML-DSA pong from `source`.
@@ -1114,6 +1207,17 @@ impl ServerSessions {
     ) -> Option<Intake> {
         let ip = source.ip();
         let assembled = self.reassemble(ip, packet, now_ms)?;
+        if assembled.first() == Some(&KIND_COOKIE) {
+            if !gating {
+                return Some(Intake::Cookie(Err(SessionError::UnmatchedCookie)));
+            }
+            let Some(cookie) = RepairCookie::decode(&assembled) else {
+                return Some(Intake::Cookie(Err(SessionError::UnmatchedCookie)));
+            };
+            return Some(Intake::Cookie(
+                self.on_cookie(config, &cookie, source, now_ms, token),
+            ));
+        }
         if assembled.first() == Some(&KIND_PONG) {
             if !gating {
                 return Some(Intake::Pong(Err(SessionError::UnmatchedPong)));
@@ -1134,9 +1238,7 @@ impl ServerSessions {
             {
                 return Some(Intake::Grant(Err(err)));
             }
-            if !self.ping(config, requester, source, now_ms, token) {
-                self.remember_pending_grant(requester, source);
-            }
+            self.ping(config, requester, source, now_ms, token, PingCause::Grant);
             return Some(Intake::Grant(Err(SessionError::NotPonged)));
         }
         // Review 17 M1: with gating, each requester gets a share of the
@@ -1254,6 +1356,13 @@ impl RequesterPings {
     }
 }
 
+/// Review 18 M1: a requester's cookies by server, in insertion order.
+#[derive(Default)]
+struct RequesterCookies {
+    map: HashMap<Pubkey, ([u8; 32], bool)>,
+    order: VecDeque<Pubkey>,
+}
+
 /// The node's repair session state (`enable_mldsa_repair_sessions`), shared
 /// by its repair requesters and its repair server. The state is the same as
 /// the gap 8 peer attestation's ([`PeerAttestationConfig`]: genesis hash,
@@ -1275,6 +1384,15 @@ pub struct MlDsaRepairSessions {
     /// Ed25519 pongs of anchored requesters recorded as round trips.
     pub num_ed25519_round_trips: AtomicU64,
     requester_pings: Mutex<RequesterPings>,
+    /// Review 18 M1, requester side: the latest Ed25519 pong hash per
+    /// server (the cookie), and whether it was sent.
+    requester_cookies: Mutex<RequesterCookies>,
+    /// Review 18 S1: see [`Self::grant_socket`].
+    grant_socket: std::sync::OnceLock<Option<UdpSocket>>,
+    /// Review 18 M1, server side: cookies that matched (a ping was sent)
+    /// and that did not.
+    pub num_cookies_accepted: AtomicU64,
+    pub num_cookies_refused: AtomicU64,
     /// Grants refused unverified: no pong from their address.
     pub num_grants_not_ponged: AtomicU64,
     pub num_pings_sent: AtomicU64,
@@ -1369,28 +1487,90 @@ impl MlDsaRepairSessions {
 
     /// Review 16 M2, server side: `requester`, whose Ed25519 pong
     /// [`Self::refuses_ed25519_pong`], answered the upstream ping from `ip`
-    /// (the caller verified it). It counts as a round trip only.
+    /// (the caller verified it) with a pong of hash `pong_hash`. It counts
+    /// as a round trip only, and (Review 18 M1) its hash as a cookie.
     pub fn record_round_trip(
         &self,
         requester: &Pubkey,
         ip: IpAddr,
+        pong_hash: [u8; 32],
         now_ms: u64,
-        token: &mut dyn FnMut() -> [u8; 32],
     ) {
-        let Some(config) = self.config() else {
-            return;
-        };
         if self.refuses_ed25519_pong(requester) {
             self.num_ed25519_round_trips.fetch_add(1, Ordering::Relaxed);
-            if self
-                .server
+            self.server
                 .lock()
                 .unwrap()
-                .record_round_trip(&config, *requester, ip, now_ms, token)
-            {
-                self.num_pings_sent.fetch_add(1, Ordering::Relaxed);
-            }
+                .record_round_trip(*requester, ip, pong_hash, now_ms);
         }
+    }
+
+    /// Review 18 M1, requester side: this node answered `server`'s Ed25519
+    /// repair ping with a pong of hash `pong_hash`. The hash is this node's
+    /// cookie for `server` ([`Self::take_cookie_packet`]). Kept only with
+    /// ping gating and an anchored key.
+    pub fn note_ed25519_pong(&self, server: &Pubkey, pong_hash: [u8; 32]) {
+        if !self.is_ping_gating() || self.config().is_none_or(|config| config.key.is_none()) {
+            return;
+        }
+        let mut cookies = self.requester_cookies.lock().unwrap();
+        if cookies.map.insert(*server, (pong_hash, false)).is_none() {
+            cookies.order.push_back(*server);
+        }
+        while cookies.map.len() > MAX_REQUESTER_COOKIES {
+            let Some(oldest) = cookies.order.pop_front() else {
+                break;
+            };
+            cookies.map.remove(&oldest);
+        }
+        if cookies.order.len() > 2 * MAX_REQUESTER_COOKIES {
+            let RequesterCookies { map, order } = &mut *cookies;
+            order.retain(|server| map.contains_key(server));
+        }
+    }
+
+    /// Review 18 M1, requester side: the cookie packet for `server`, once
+    /// per new cookie, while this node has a session with it (it then
+    /// answers the ML-DSA ping the cookie brings). Sent from
+    /// [`Self::grant_socket`], the socket that ping goes to.
+    pub fn take_cookie_packet(&self, server: &Pubkey) -> Option<Vec<u8>> {
+        let config = self.config()?;
+        config.key.as_ref()?;
+        if !self.requester.lock().unwrap().sessions.contains_key(server) {
+            return None;
+        }
+        let mut cookies = self.requester_cookies.lock().unwrap();
+        let (cookie, sent) = cookies.map.get_mut(server)?;
+        if *sent {
+            return None;
+        }
+        *sent = true;
+        let message = RepairCookie {
+            requester: config.identity,
+            server: *server,
+            cookie: *cookie,
+        }
+        .encode();
+        let mut fragments = fragment::fragment(&message, fragment::PACKET_MTU).ok()?;
+        (fragments.len() == 1).then(|| fragments.remove(0))
+    }
+
+    /// Review 18 S1: the node's one grant socket (non-blocking, bound on
+    /// first use), shared by every repair service, so a session's grants,
+    /// resends, renewals and cookies all come from the port its ML-DSA pong
+    /// is bound to. `bind` makes it on first use (the caller's socket
+    /// policy); it is set non-blocking here.
+    pub fn grant_socket(
+        &self,
+        bind: impl FnOnce() -> std::io::Result<UdpSocket>,
+    ) -> Option<&UdpSocket> {
+        self.grant_socket
+            .get_or_init(|| {
+                let socket = bind().ok()?;
+                socket.set_nonblocking(true).ok()?;
+                Some(socket)
+            })
+            .as_ref()
     }
 
     /// Phase 3, server side: the ML-DSA ping packets to send (from the
@@ -1568,6 +1748,12 @@ impl MlDsaRepairSessions {
                 }
                 Some(Intake::Pong(Err(_))) => {
                     self.num_pongs_refused.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Intake::Cookie(Ok(_))) => {
+                    self.num_cookies_accepted.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Intake::Cookie(Err(_))) => {
+                    self.num_cookies_refused.fetch_add(1, Ordering::Relaxed);
                 }
                 None => {}
             }
@@ -2029,13 +2215,13 @@ mod tests {
         assert_eq!(serving.num_grants_over_budget.load(Ordering::Relaxed), 0);
     }
 
-    /// Review 16 M2: with `require_mldsa_repair_pong`, a flood of forged
-    /// grants from spoofed sources uses up the ping budget, but an honest
-    /// anchored requester whose address answered the upstream Ed25519 ping
-    /// (a round trip, not a pong) still gets its ML-DSA ping from the
-    /// validated budget, answers it, gets its grant accepted and its tokens
-    /// authenticate. Without the round trip it is not pinged. A validated
-    /// address gets at most its per-address share of pings a second.
+    /// Review 16 M2, Review 18 M1: with `require_mldsa_repair_pong`, a flood
+    /// of forged grants from spoofed sources, also naming members with round
+    /// trips from their own addresses, uses up the general ping budget and
+    /// nothing else. An honest anchored requester whose Ed25519 pong came
+    /// back shows its pong hash as a cookie from its grant socket, gets its
+    /// ML-DSA ping from the cookie budget, answers it, gets its grant
+    /// accepted and its tokens authenticate. Forged cookies spend nothing.
     #[test]
     fn grant_flood_under_required_pong_spares_round_trip_addresses() {
         let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5, 5, 5, 5, 5, 5, 5]);
@@ -2099,20 +2285,67 @@ mod tests {
         assert!(serving.take_outbox().is_empty());
 
         // Its Ed25519 pong (verified by the caller): a round trip, not a
-        // pong. Review 17 S2: the grant left without a ping is pinged now.
-        serving.record_round_trip(&requester, honest.ip(), 5_200, &mut token);
+        // pong, whose hash is a cookie. Review 18 M1: the round trip alone
+        // spends no budget.
+        let pong_hash = [42u8; 32];
+        serving.record_round_trip(&requester, honest.ip(), pong_hash, 5_200);
         assert!(!serving.is_ponged(&requester, honest.ip(), 5_200));
-        let outbox = serving.take_outbox();
-        assert!(!outbox.is_empty() && outbox.iter().all(|(to, _)| *to == honest));
-        // The flood goes on in the next seconds; its next grant is pinged
-        // anyway, from the validated budget.
-        flood(&serving, &mut token, 1_000..1_200, 5_300 + PING_INTERVAL_MS);
-        serving.take_outbox();
-        for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
-            serving.on_packet_from(honest, &f, 5_400 + PING_INTERVAL_MS, &mut token);
+        assert!(serving.take_outbox().is_empty());
+
+        // Review 18 M1, the probe: the other members have round trips at
+        // their own addresses. During the flood, 120 forged grants naming
+        // them from those addresses on any ports get no ping at all.
+        let at = 5_300 + PING_INTERVAL_MS;
+        flood(&serving, &mut token, 1_000..1_200, at);
+        let sent = serving.num_pings_sent.load(Ordering::Relaxed);
+        for (i, other) in others.iter().enumerate() {
+            let address = IpAddr::from([10, 8, 0, i as u8 + 1]);
+            serving.record_round_trip(other, address, [i as u8; 32], at);
+            let chain = SessionChain::new([i as u8 + 100; 32], 10);
+            let forged =
+                SessionGrant::sign(&forger, &GENESIS, *other, server, &chain, 60_000).encode();
+            let fragments = fragment::fragment(&forged, fragment::PACKET_MTU).unwrap();
+            for port in 1..=20u16 {
+                for f in &fragments {
+                    serving.on_packet_from(SocketAddr::new(address, port), f, at + 10, &mut token);
+                }
+            }
         }
+        assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), sent);
+        // Forged cookies (the hash is never sent to the spoofer) are refused
+        // before any budget.
+        for port in 1..=50u16 {
+            let mut cookie = [0xee; 32];
+            cookie[0] = port as u8;
+            let forged = RepairCookie {
+                requester,
+                server,
+                cookie,
+            }
+            .encode();
+            for f in fragment::fragment(&forged, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(SocketAddr::new(honest.ip(), port), &f, at + 20, &mut token);
+            }
+        }
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 50);
+        assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), sent);
+        // The requester noted the hash when it answered the Ed25519 ping; it
+        // sends the cookie once, from its grant socket, and is pinged there
+        // from the cookie budget in the same second.
+        client.note_ed25519_pong(&server, pong_hash);
+        let cookie = client.take_cookie_packet(&server).unwrap();
+        assert!(client.take_cookie_packet(&server).is_none());
+        serving.on_packet_from(honest, &cookie, at + 30, &mut token);
+        assert_eq!(serving.num_cookies_accepted.load(Ordering::Relaxed), 1);
         let outbox = serving.take_outbox();
         assert!(!outbox.is_empty() && outbox.iter().all(|(to, _)| *to == honest));
+        // The cookie is spent: a copy is refused.
+        serving.on_packet_from(honest, &cookie, at + 40, &mut token);
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 51);
+        // From another address it never matched.
+        let elsewhere = SocketAddr::new(IpAddr::from([10, 9, 9, 9]), 8_000);
+        serving.on_packet_from(elsewhere, &cookie, at + 40, &mut token);
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 52);
         let mut reply = vec![];
         for (_, f) in &outbox {
             reply = client.on_requester_packet(server_addr, f, 5_500 + PING_INTERVAL_MS);
@@ -2156,7 +2389,7 @@ mod tests {
         // validated addresses (the honest one included), with the general
         // budget spent, get no ping at all.
         let shared: SocketAddr = "10.9.0.3:8000".parse().unwrap();
-        serving.record_round_trip(&requester, shared.ip(), 20_000, &mut token);
+        serving.record_round_trip(&requester, shared.ip(), [43; 32], 20_000);
         flood(&serving, &mut token, 2_000..3_000, 20_000);
         let sent = serving.num_pings_sent.load(Ordering::Relaxed);
         for (i, other) in others.iter().enumerate() {
@@ -2171,8 +2404,9 @@ mod tests {
         }
         assert_eq!(others.len(), 6);
         assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), sent);
-        // Grants naming the requester from its validated address but other
-        // ports: at most its per-requester share of pings a second.
+        // Review 18 M1: grants naming the requester from an address it has a
+        // round trip at, but not from the socket of its ML-DSA pong, get no
+        // validated ping either (the general budget is spent).
         flood(&serving, &mut token, 3_000..4_000, 21_000);
         serving.take_outbox();
         let sent = serving.num_pings_sent.load(Ordering::Relaxed);
@@ -2182,10 +2416,7 @@ mod tests {
                 serving.on_packet_from(source, &f, 21_100, &mut token);
             }
         }
-        assert_eq!(
-            serving.num_pings_sent.load(Ordering::Relaxed) - sent,
-            u64::from(MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND)
-        );
+        assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), sent);
         serving.take_outbox();
 
         // Review 17 M1, second way in: forged grants naming the ponged

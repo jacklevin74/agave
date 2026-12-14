@@ -38,6 +38,7 @@ use {
         thread::{self, Builder, JoinHandle, sleep},
         time::{Duration, Instant},
     },
+    x1_mldsa_pq::repair_session::MlDsaRepairSessions,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -232,6 +233,7 @@ impl AncestorHashesService {
     ) -> JoinHandle<()> {
         let ancestor_duplicate_slots_sender = repair_info.ancestor_duplicate_slots_sender.clone();
         let cluster_info = repair_info.cluster_info.clone();
+        let x1_sessions = repair_info.mldsa_repair_sessions.clone();
         let migration_status = repair_info.bank_forks.read().unwrap().migration_status();
         Builder::new()
             .name("solAncHashesSvc".to_string())
@@ -252,6 +254,7 @@ impl AncestorHashesService {
                         &retryable_slots_sender,
                         &keypair,
                         &ancestor_socket,
+                        x1_sessions.as_deref(),
                     );
                     match result {
                         Ok(_) | Err(RecvTimeoutError::Timeout) => (),
@@ -282,6 +285,7 @@ impl AncestorHashesService {
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
+        x1_sessions: Option<&MlDsaRepairSessions>,
     ) -> Result<(), RecvTimeoutError> {
         let timeout = Duration::new(1, 0);
         let mut packet_batches = vec![response_receiver.recv_timeout(timeout)?];
@@ -312,12 +316,14 @@ impl AncestorHashesService {
                 retryable_slots_sender,
                 keypair,
                 ancestor_socket,
+                x1_sessions,
             );
         }
         packet_threshold.update(total_packets, timer.elapsed());
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_packet_batch(
         ancestor_hashes_request_statuses: &DashMap<Slot, AncestorRequestStatus>,
         packet_batch: PacketBatch,
@@ -328,6 +334,7 @@ impl AncestorHashesService {
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
+        x1_sessions: Option<&MlDsaRepairSessions>,
     ) {
         packet_batch.iter().for_each(|packet| {
             let ancestor_request_decision = Self::verify_and_process_ancestor_response(
@@ -338,6 +345,7 @@ impl AncestorHashesService {
                 blockstore,
                 keypair,
                 ancestor_socket,
+                x1_sessions,
             );
             if let Some(ancestor_request_decision) = ancestor_request_decision {
                 Self::handle_ancestor_request_decision(
@@ -360,6 +368,7 @@ impl AncestorHashesService {
         blockstore: &Blockstore,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
+        x1_sessions: Option<&MlDsaRepairSessions>,
     ) -> Option<AncestorRequestDecision> {
         let from_addr = packet.meta().socket_addr();
         let Some(packet_data) = packet.data(..) else {
@@ -445,7 +454,13 @@ impl AncestorHashesService {
                     return None;
                 }
                 stats.ping_count += 1;
-                let pong = RepairProtocol::Pong(Pong::new(&ping, keypair));
+                let pong = Pong::new(&ping, keypair);
+                // X1 Review 18 M1: the pong hash is this node's cookie for
+                // the server that pinged it.
+                if let Some(sessions) = x1_sessions {
+                    sessions.note_ed25519_pong(&ping.pubkey(), pong.hash().to_bytes());
+                }
+                let pong = RepairProtocol::Pong(pong);
                 if let Ok(pong) = wincode::serialize(&pong) {
                     let _ = ancestor_socket.send_to(&pong, from_addr);
                 }
@@ -1525,6 +1540,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            None,
         );
         // should have processed a ping packet
         assert_eq!(decision, None);
@@ -1572,6 +1588,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            None,
         )
         .unwrap();
 
@@ -1632,6 +1649,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            None,
         )
         .unwrap();
 
@@ -1921,6 +1939,7 @@ mod test {
                 &blockstore,
                 &repair_info.cluster_info.keypair(),
                 &ancestor_hashes_request_socket,
+                None,
             )
             .is_none()
         );
@@ -2007,6 +2026,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            None,
         );
         // Should have processed a ping packet
         assert_eq!(decision, None);
@@ -2074,6 +2094,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            None,
         )
         .unwrap();
 

@@ -234,6 +234,16 @@ fn report_counters(
             i64
         ),
         (
+            "repair_cookies_accepted",
+            load(&repair_sessions.num_cookies_accepted),
+            i64
+        ),
+        (
+            "repair_cookies_refused",
+            load(&repair_sessions.num_cookies_refused),
+            i64
+        ),
+        (
             "repair_tokens_accepted",
             load(&repair_sessions.num_tokens_accepted),
             i64

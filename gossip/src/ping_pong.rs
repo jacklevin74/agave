@@ -133,6 +133,12 @@ impl Pong {
         &self.from
     }
 
+    /// X1 (Review 18 M1): the hash of the ping token this pong answers,
+    /// known only to the pinging node and the node that received the ping.
+    pub fn hash(&self) -> &Hash {
+        &self.hash
+    }
+
     pub(crate) fn signature(&self) -> &Signature {
         &self.signature
     }

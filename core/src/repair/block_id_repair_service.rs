@@ -696,7 +696,10 @@ impl BlockIdRepairService {
             state.response_stats.invalid_packets += 1;
             return;
         }
-        let pong = RepairProtocol::Pong(Pong::new(ping, keypair));
+        let pong = Pong::new(ping, keypair);
+        // X1 Review 18 M1: the pong hash is this node's cookie for the server.
+        state.serve_repair.x1_note_ed25519_pong(&sender, &pong);
+        let pong = RepairProtocol::Pong(pong);
         let pong_bytes = wincode::serialize(&pong).expect("Pong serialization should not fail");
 
         match block_id_repair_socket.send_to(&pong_bytes, addr) {

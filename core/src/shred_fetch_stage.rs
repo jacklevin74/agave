@@ -45,6 +45,9 @@ struct RepairContext {
     repair_socket: Arc<UdpSocket>,
     cluster_info: Arc<ClusterInfo>,
     outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
+    /// X1 Review 18 M1: where answered Ed25519 repair pings leave their
+    /// pong hash (the requester's cookie for that server).
+    x1_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
 }
 
 enum ShredIngress {
@@ -84,6 +87,7 @@ impl ShredFetchStage {
                     &repair_context.repair_socket,
                     &repair_context.cluster_info.keypair(),
                     &mut shred_filter_ctx.stats,
+                    repair_context.x1_sessions.as_deref(),
                 );
             }
 
@@ -232,12 +236,14 @@ impl ShredFetchStage {
         cluster_info: Arc<ClusterInfo>,
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
         turbine_mode: TurbineMode,
+        x1_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
         exit: Arc<AtomicBool>,
     ) -> Self {
         let repair_context = RepairContext {
             repair_socket: repair_socket.clone(),
             cluster_info,
             outstanding_repair_requests,
+            x1_sessions,
         };
 
         let (mut tvu_threads, tvu_filter) = Self::packet_modifier(

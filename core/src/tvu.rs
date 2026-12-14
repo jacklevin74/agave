@@ -420,6 +420,7 @@ impl Tvu {
             cluster_info.clone(),
             outstanding_repair_requests.clone(),
             turbine_mode,
+            tvu_config.mldsa_repair_sessions.clone(),
             exit.clone(),
         );
 
