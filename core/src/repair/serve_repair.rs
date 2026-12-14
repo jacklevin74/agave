@@ -444,6 +444,8 @@ struct ServeRepairStats {
     x1_unauthenticated_requests: usize,
     /// X1 SIGAUDIT GD10: Ed25519 pongs of anchored requesters refused.
     x1_refused_ed25519_pongs: usize,
+    /// Review 16 M2: of those, verified (a round trip from that address).
+    x1_ed25519_pong_round_trips: usize,
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, PartialEq))]
@@ -1463,12 +1465,23 @@ impl ServeRepair {
                 stats.dropped_requests_load_shed_sigverify += 1;
                 return None;
             }
-            // X1 SIGAUDIT GD10: an anchored requester's Ed25519 pong is
-            // refused, before its signature is checked.
+            // X1 SIGAUDIT GD10: an anchored requester's Ed25519 pong never
+            // marks it ping-verified (it is not added to the ping cache).
+            // Review 16 M2: verified, it still shows that its address is
+            // real, which gives the ML-DSA ping to that address a budget a
+            // grant flood from spoofed sources cannot use up.
             if let (RepairProtocol::Pong(pong), Some(sessions)) = (&request, x1_sessions)
                 && sessions.refuses_ed25519_pong(pong.from())
             {
                 stats.x1_refused_ed25519_pongs += 1;
+                let from_addr = remote_request.meta().socket_addr();
+                if ping_cache.has_matching_ping(pong, from_addr) && remaining_pong_budget > 0 {
+                    remaining_pong_budget -= 1;
+                    if pong.verify() {
+                        sessions.record_round_trip(pong.from(), from_addr.ip(), now_ms);
+                        stats.x1_ed25519_pong_round_trips += 1;
+                    }
+                }
                 return None;
             }
             let mut result = Self::decode_request(
@@ -1791,6 +1804,11 @@ impl ServeRepair {
             (
                 "x1_refused_ed25519_pongs",
                 stats.x1_refused_ed25519_pongs,
+                i64
+            ),
+            (
+                "x1_ed25519_pong_round_trips",
+                stats.x1_ed25519_pong_round_trips,
                 i64
             ),
         );
@@ -4537,7 +4555,9 @@ mod tests {
             decode(next, &mut ping_cache, &server_sessions),
             vec![(100, true)]
         );
-        // GD10: the requester's Ed25519 pong is refused.
+        // GD10: the requester's Ed25519 pong is refused: it does not enter
+        // the ping cache. Review 16 M2: verified, it is a round trip of
+        // its address (the session counts it as a refused pong).
         let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &from_addr);
         assert!(
             decode(
@@ -4551,8 +4571,15 @@ mod tests {
             server_sessions
                 .num_ed25519_pongs_refused
                 .load(Ordering::Relaxed),
-            0
+            1
         );
+        let (verified, _) = ping_cache.check(
+            &mut rand::rng(),
+            &server_keypair,
+            Instant::now(),
+            (requester.pubkey(), from_addr),
+        );
+        assert!(!verified);
 
         // The upstream (Ed25519) pong: a server that verifies one lets the
         // requester's grants in from that address without an ML-DSA ping.
@@ -4580,5 +4607,6 @@ mod tests {
         assert_eq!(upstream.num_grants_accepted.load(Ordering::Relaxed), 1);
         assert_eq!(upstream.num_grants_not_ponged.load(Ordering::Relaxed), 0);
         assert_eq!(stats.x1_refused_ed25519_pongs, 1);
+        assert_eq!(stats.x1_ed25519_pong_round_trips, 1);
     }
 }

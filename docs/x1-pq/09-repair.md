@@ -228,10 +228,25 @@ Gate **`require_mldsa_repair_pong`** (opt-in, governance-derived, `X1_PHASE16_FE
 `enable_mldsa_repair_ping` and `enable_mldsa_repair_sessions`). It applies on a server whose ML-DSA key is anchored,
 with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and only to anchored requesters:
 
-* **Ed25519 pong refused.** `decode_requests_with_tokens` drops an anchored requester's `RepairProtocol::Pong` before
-  its signature is checked (`x1_refused_ed25519_pongs`). It enters neither the upstream ping cache nor the session
-  table's pong record (`MlDsaRepairSessions::record_pong` also ignores it, `num_ed25519_pongs_refused`). Pongs
-  recorded before the gate switched on are forgotten at the switch.
+* **Ed25519 pong refused.** An anchored requester's `RepairProtocol::Pong` (`x1_refused_ed25519_pongs`) enters
+  neither the upstream ping cache nor the session table's pong record (`MlDsaRepairSessions::record_pong` also ignores
+  it, `num_ed25519_pongs_refused`). Pongs in the session table from before the switch are forgotten at the switch.
+  Pongs already in the upstream `PingCache` stay there until their TTL, but they no longer matter for an anchored
+  requester (its requests are checked against the ML-DSA pong, below).
+* **Round trip (Review 16 M2).** The refused pong is still checked (a matching outstanding ping, the pong budget,
+  the signature) and, if valid, recorded as a *round trip* of its IP (`record_round_trip`,
+  `x1_ed25519_pong_round_trips`): proof that the address is real, nothing more. It lets no grant in and serves
+  nothing. ML-DSA pings have two budgets: the general one (`MAX_PINGS_PER_SECOND`, 64) and a validated one
+  (`MAX_VALIDATED_PINGS_PER_SECOND`, 64, at most `MAX_VALIDATED_PINGS_PER_IP_PER_SECOND`, 4, per address) for
+  addresses with a live round trip or an ML-DSA pong that expired at most one pong lifetime ago. A grant flood from
+  spoofed sources (no round trip possible) exhausts only the general budget, so an honest anchored requester still
+  gets its ML-DSA ping, answers it and is served. Pong verifications have a budget of their own
+  (`MAX_PONG_VERIFICATIONS_PER_SECOND`, 128). Residual: an attacker with 16 or more real addresses that answer
+  pings can fill the validated budget too; closing that needs the stateless ping cookie §6 defers.
+* **Pong refresh (Review 16 S12).** A verified grant from an address where its requester holds an ML-DSA pong
+  extends that pong. Sessions are renewed every ten minutes or less and a pong lives twenty, so a live requester's
+  pong does not lapse. After a server restart the first grant from each requester is pinged again (validated
+  budget once its Ed25519 pong came back).
 * **Address proof by ML-DSA.** Such a requester proves its address only with the §6 ML-DSA ping/pong, which is also
   what gets its grant verified.
 * **Ping check.** A request of an anchored requester with a valid session token, from an IP it ML-DSA-ponged from,
@@ -246,7 +261,11 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
 
 Tests: `x1-mldsa-pq` `repair_session::tests::ed25519_pongs_of_anchored_requesters_are_refused` (gate off, no
 anchored server key or no ping gating: unchanged; on: an anchored requester's Ed25519 pong is ignored and earlier
-ones forgotten, an unanchored one's counts, the ML-DSA ping/pong opens the address and the session).
+ones forgotten, an unanchored one's counts, the ML-DSA ping/pong opens the address and the session);
+`grant_flood_under_required_pong_spares_round_trip_addresses` (Review 16 M2/S12: a spoofed-source flood uses up
+the general ping budget; without a round trip the honest requester is not pinged, with one it is pinged, ponged,
+its grant accepted and its tokens authenticate; a later grant extends the pong; one validated address gets at most
+four pings a second).
 `solana-core` `serve_repair::tests::test_x1_mldsa_repair_ping_gating` now runs the server with the gate: the token
-request is `x1_ping_verified`; the requester's Ed25519 pong is dropped before sigverify; a server without an anchored
-key still takes it.
+request is `x1_ping_verified`; the requester's Ed25519 pong does not enter the ping cache and counts as a round
+trip; a server without an anchored key still takes it.
