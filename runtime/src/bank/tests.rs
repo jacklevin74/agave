@@ -16184,7 +16184,7 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
     let mut bank = Bank::new_for_tests(&genesis_config);
     bank.activate_feature(&feature_set::enable_tx_v1::id());
     // Activate the way a cluster would (creating the precompile accounts).
-    let mut activate = vec![
+    let activate = vec![
         feature_set::enable_mldsa_precompile::id(),
         feature_set::enable_mldsa_accounts::id(),
     ];
