@@ -701,14 +701,22 @@ pub(crate) fn x1_send_cookie(
     }
 }
 
-/// X1 Review 20 nit 4: the grant socket is bound to the node's active bind
-/// address, the one its repair sockets use, so a cookie leaves from the IP
-/// its Ed25519 pong left from (with `--bind-address` on a non-default
-/// interface too).
+/// X1 Review 20 nit 4, Review 21 nit 2: the grant socket is bound to the
+/// address the node's repair sockets are bound to (the first bind address:
+/// `Node` binds them at startup, before any multihoming switch, and never
+/// rebinds them), so a cookie leaves from the IP its Ed25519 pong left from
+/// (with `--bind-address` on a non-default interface too).
 pub(crate) fn x1_bind_grant_socket(
     cluster_info: &ClusterInfo,
 ) -> impl FnOnce() -> std::io::Result<UdpSocket> + '_ {
-    move || solana_net_utils::sockets::bind_to(cluster_info.bind_ip_addrs().active(), 0)
+    move || {
+        let bind_ip_addrs = cluster_info.bind_ip_addrs();
+        let ip = bind_ip_addrs
+            .first()
+            .copied()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        solana_net_utils::sockets::bind_to(ip, 0)
+    }
 }
 
 /// Repair response pings held until we have time to answer them.

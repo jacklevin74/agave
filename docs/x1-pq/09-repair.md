@@ -176,8 +176,9 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
   a new port (an idle mapping that expired) has the same effect as a requester restart: the next grant is pinged at
   the new port.
 * Review 19 nit 4, Review 20 nit 4: a cookie (§7) must come from the IP the Ed25519 pong came from (the repair
-  sockets'). The grant socket is therefore bound to the node's active bind address (`--bind-address`), the one its
-  repair sockets are bound to, not to the unspecified address. Behind a NAT with an address pool, which can map the
+  sockets'). The grant socket is therefore bound to the address its repair sockets are bound to: the node's first
+  bind address (`--bind-address`), which the repair sockets took at startup (Review 21 nit 2: not the active one,
+  which a multihoming switch can change before the first grant), not to the unspecified address. Behind a NAT with an address pool, which can map the
   two sockets to different public addresses, the cookie never matches; such a requester gets its ML-DSA pings from
   the general budget only, which a grant flood can use up.
 * Review 20 nit 1: the per-address reassembler completes a one-fragment message (a cookie) at once, without evicting
@@ -278,11 +279,15 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
     requester's repair socket: each replaced the real cookie, which was then never sent. Now each pong's cookie
     leaves with it; a replayed ping costs the server one refused 98-byte packet and displaces nothing. Review 20 S1:
     the requester keeps each server's last 4 cookies (the server keeps as many per pair) and sends them again with
-    its requests to that server, at most once every 2 s (`COOKIE_RESEND_INTERVAL_MS`; at once for cookies of pongs
-    answered before the session existed), until it answers an ML-DSA ping of that server. A resend arrives after the
-    pong was decoded, so it matches the round trip directly, without a deferred slot (below); a lost or failed send
-    is covered the same way. Replayed pings can only rotate the 4 kept cookies; the real one already left with its
-    pong. Only servers in the committee get cookies, and only
+    its requests to that server, at most once every 2 s (`COOKIE_RESEND_INTERVAL_MS`), until it answers an ML-DSA
+    ping of that server. Review 21 S1: only a resend counts toward the interval, not the immediate send with a pong,
+    so a requester that keeps asking a server (a new Ed25519 ping, pong and cookie with each request) still resends
+    every 2 s; a cookie whose immediate send failed, or that was kept before the session existed, goes with the next
+    due resend. A resend arrives after the pong was decoded, so it matches the round trip directly, without a
+    deferred slot (below). Review 21 S2: a kept cookie is dropped 30 s after its pong (`COOKIE_LIFETIME_MS`; an
+    unserved requester gets a new cookie with every Ed25519 ping of that server), and a server with none left is
+    forgotten. Replayed pings can only rotate the 4 kept cookies; the real one already left with its pong. Only
+    servers in the committee get cookies, and only
     while `require_mldsa_repair_pong` is on (Review 19 nit 1: without it no server records round trips, and every
     cookie would be refused).
   * **Server.** It checks the cookie first (a comparison, no budget): its own identity, a live round trip of that
@@ -328,7 +333,11 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
     requester's repair socket makes it answer each (an Ed25519 verification, a pong and a cookie, as upstream answers
     pings), and one that overflows its 256-ping buffer drops the real ping before it is answered, as upstream. The
     server pings again 1-2 s later. A stream of replayed pings rotates the requester's 4 kept cookies, so the real one
-    may drop out of its resends; it was already sent once with its pong.
+    may drop out of its resends; it was already sent once with its pong. Replayed pings do not postpone the resend
+    (Review 21 S1). A replayed ping to a requester that is already ML-DSA ponged at that server (so gets no ML-DSA
+    ping that would forget its cookies) makes it resend that cookie, refused at the server, every 2 s for at most
+    30 s (Review 21 S2); keeping that up takes one replayed ping per 30 s per cookie, at most 4 cookies (98 bytes
+    each) per server every 2 s.
   * Review 20 S1: a flood of more than 4,096 junk cookies a listen iteration at a server can displace a real cookie
     from the deferred buffer (each extra one displaces a random entry). It then matches only on the requester's
     resend, 2 s later; the cost is a volumetric flood, which would also make the socket drop honest packets.

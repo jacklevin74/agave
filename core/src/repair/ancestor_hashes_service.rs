@@ -2270,7 +2270,8 @@ mod test {
     /// pong at once from its grant socket to the server's repair address. A
     /// ping the server signed for someone else, replayed right after, sends
     /// its own (useless) cookie; it does not displace the first one, which
-    /// already left. Both are kept for resending (Review 20 S1).
+    /// already left. Both are kept for resending (Review 20 S1, Review 21
+    /// S1).
     #[test]
     fn test_x1_ancestor_ping_sends_cookie_at_once() {
         use {
@@ -2386,12 +2387,14 @@ mod test {
             let hash = expected(token);
             assert!(cookie.windows(32).any(|window| window == hash));
         }
-        // Review 20 S1: both are kept and sent again with a request 2 s
-        // later (until an ML-DSA ping of the server is answered), not before.
+        // Review 20 S1, Review 21 S1: both are kept and sent again with the
+        // next request (the send with the pong does not postpone it), then
+        // every 2 s.
         let now = timestamp();
+        assert_eq!(sessions.take_cookie_packets(&server.pubkey(), now).len(), 2);
         assert!(
             sessions
-                .take_cookie_packets(&server.pubkey(), now)
+                .take_cookie_packets(&server.pubkey(), now + 1)
                 .is_empty()
         );
         assert_eq!(
