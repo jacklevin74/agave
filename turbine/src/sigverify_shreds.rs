@@ -703,6 +703,12 @@ impl ShredSigVerifyStats {
                 i64
             ),
             (
+                "num_x1_fec_sig_packets_no_room",
+                self.x1_fec.num_signature_packets_no_room,
+                i64
+            ),
+            ("num_x1_fec_hold_pruned", self.x1_fec.num_hold_pruned, i64),
+            (
                 "num_x1_fec_sigs_refused",
                 self.x1_fec.num_signatures_refused,
                 i64

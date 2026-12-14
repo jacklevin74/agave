@@ -278,7 +278,23 @@ impl MlDsaFecRoots {
     /// the [`MAX_SLOTS`] kept are all below it (review 11 nit: a signature
     /// for such a slot would be verified and then ignored).
     pub fn has_room(&self, slot: Slot) -> bool {
+        Self::room(&self.slots.lock().unwrap(), slot)
+    }
+
+    /// [`Self::filters`] and [`Self::has_room`] under one lock (review 12
+    /// nit): `None` if `slot` is not filtered, else whether it has room.
+    pub fn signature_room(&self, slot: Slot) -> Option<bool> {
+        if !self.tracks(slot) {
+            return None;
+        }
         let slots = self.slots.lock().unwrap();
+        if slots.get(&slot).is_some_and(|roots| roots.equivocated) {
+            return None;
+        }
+        Some(Self::room(&slots, slot))
+    }
+
+    fn room(slots: &BTreeMap<Slot, SlotRoots>, slot: Slot) -> bool {
         slots.len() < MAX_SLOTS
             || slots.contains_key(&slot)
             || slots.last_key_value().is_some_and(|(last, _)| slot < *last)
@@ -1021,6 +1037,10 @@ mod tests {
         assert!(!roots.has_room(MAX_SLOTS as Slot + 10));
         assert!(roots.has_room(MAX_SLOTS as Slot));
         assert!(roots.has_room(5));
+        assert_eq!(roots.signature_room(MAX_SLOTS as Slot + 10), Some(false));
+        assert_eq!(roots.signature_room(5), Some(true));
+        assert_eq!(roots.signature_room(0), None);
+        assert_eq!(roots.signature_room(MAX_SLOTS_AHEAD + 2), None);
         assert_eq!(roots.classify(&untracked_check(1)), Verdict::Verified);
         for i in 0..(MAX_ROOTS_PER_SLOT as u32 + 10) {
             let mut root = [0u8; 32];

@@ -233,16 +233,20 @@ each FEC set before its shreds are retransmitted or inserted.
     (`num_dropped_ahead`), not passed and not held (review 7 M1). So is one for a slot `MlDsaFecRoots` does not
     track (`Verdict::Untracked`: more than 4,096 slots past the root, or no room among the 1,024 slots it keeps,
     the lowest ones) while this node's root is **fresh**: first seen less than 512 nominal slot durations ago
-    (reviews 9 M1, 10 M1 and M2). Its signature would be refused, or verified and not recorded, so nothing could
+    (reviews 9 M1, 10 M1 and M2). Its signature would be refused, or skipped for no room, so nothing could
     decide it, and an honest leader never broadcasts that far ahead. The lead-limit drop needs the lead clock not
     to be behind the tip at a node that knows a signing leader: anyone can replay a recorded signature to make a
     leader known, which is why a restarted node's clock starts at the tip (review 8 M1). The tracked-range drop
     depends on no clock, so a lead clock far ahead of the tip (a chain clock behind wall time after a halt, a fast
     local clock) does not let a forged set through, and a forger that fills the table with one shred for each of
     1,024 slots below its target only makes the target untracked, which is dropped too. Signatures for a slot with
-    no room are not reassembled. A held set whose slot loses its entry to lower slots stays held until its deadline
-    and then gets the same rule: dropped while the root is fresh, else released, neither counted as a timeout nor
-    demoting its leader (review 11 S1: its signatures were ignored, not missing). The costs:
+    no room are not reassembled or verified (counted, `num_x1_fec_sig_packets_no_room`). A held set whose slot
+    loses its entry to lower slots stays held until its deadline. The same rule (dropped while the root is fresh,
+    else released, neither counted as a timeout nor demoting its leader) applies there if the slot is still
+    untracked (review 11 S1), or if it was untracked while this node held its shreds and has no recorded
+    signature, even though it has room again (review 12 S1: its signatures may have been skipped, not missing).
+    For a slot with no recorded signature the deadline follows the root clock, so such a set is normally held
+    until the root passes it and pruned (`num_x1_fec_hold_pruned`). The costs:
     * a node whose root is about 1,024 or more slots behind the tip (7 minutes at 400 ms, 3.4 at 200 ms; the
       slots it repairs take the table) drops the current turbine shreds of leaders it knows to sign and gets them
       by repair, as it gets everything else until it has caught up;
@@ -320,12 +324,14 @@ each FEC set before its shreds are retransmitted or inserted.
   signs nothing, and as a receiver it verifies nothing and holds nothing (every leader is unsigned to it).
 * **Bounds.** 1,024 slots past the root (the lowest are kept), 4,096 roots per slot, slots at most 4,096 ahead of
   the root. A slot past that window, or above the 1,024 kept, is untracked: a signing leader's turbine shreds for
-  it are dropped while the root is fresh (above), its signatures are verified but not recorded or relayed, and
-  everything else of it passes unfiltered. Committees for 4 epochs; pruned at every root. Datapoints:
+  it are dropped while the root is fresh (above), its signatures are skipped (not reassembled, verified, recorded
+  or relayed), and everything else of it passes unfiltered. Committees for 4 epochs; pruned at every root.
+  Datapoints:
   * `x1_mldsa_fec_roots`, per root: drops, verified roots, leader equivocations, a full signing queue, roots
     skipped (no committee or key, or the gate off on the root bank), stale roots, failed sends;
   * `shred_sigverify` counters: signature packets, bad packets, verified, invalid and refused signatures, relayed
-    packets, held, released verified, hold timeouts, expired holds, stale holds, hold full, dropped far ahead.
+    packets, held, released verified, hold timeouts, expired holds, stale holds, hold full, dropped far ahead,
+    signature packets skipped for no room, held shreds pruned at a root.
 
 **Per-slot cost.** Per FEC set at ML-DSA-44:
 * the leader signs once and sends 9 packets (6 into the trees and 3 to the next leader); the slot's last set goes
@@ -431,7 +437,8 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
 8. **Unsigned leaders.** A leader that does not sign is never filtered: no `--mldsa-identity`, an unanchored key, no
    published committee (no checkpoint service or identity cache, or the first seconds after a restart), or the gate
    inactive. A node whose root is about 1,024 or more slots behind the tip does not track current slots: their
-   signatures are verified but not recorded or relayed to its children, so it learns no signing leader from them.
+   signatures are skipped (not verified, recorded or relayed to its children), so it learns no signing leader
+   from them.
    If it knows none (it restarted that far behind and nobody replayed it a signature) every current shred passes
    unfiltered until its root is within that distance; if it knows some, their current turbine shreds are dropped
    and repaired (review 10 S1). (For any node with a fresh root, a signing leader's turbine shreds past the lead
@@ -447,7 +454,7 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
 
 In every case step 1 (suspect slot, block-id repair of the certified block) recovers the node as before.
 
-**Tests (phase 4, reviews 4 to 11).** No test runs the signer thread into shred fetch and shred sigverify end to
+**Tests (phase 4, reviews 4 to 12).** No test runs the signer thread into shred fetch and shred sigverify end to
 end: the sigverify test below builds the leader's packets with the signer's own `signature_packets`.
 * `x1-mldsa-pq`, `fec_signature::shred_path_packets`:
   * 3 / 5 packets per tree, every one ≤ 1,232 B with byte 64 = 0, for all four trees;
@@ -535,6 +542,13 @@ end: the sigverify test below builds the leader's packets with the signer's own 
     leader's shreds for root + 4,200 are returned by `admit` (fails without the freshness check); at 511 slots,
     or after a new root, they are dropped. With a full table, a signing leader's shreds for a slot with no room
     (root + 1,100) are dropped one slot before `FRESH_ROOT_SLOTS` and pass at it (review 11 nit).
+  * `evicted_unsigned_slot_is_not_released_when_it_gets_room_back` (review 12 S1): a forged set held at root +
+    1,100 with no recorded signature, the slot evicted, the leader's signature skipped for no room; the node and
+    the tracker move their root to root + 1,095, so the slot has room at its deadline. The set is dropped, not
+    released, and the leader is still known to sign (fails without the rule).
+  * `evicted_signed_slot_drops_its_held_set_at_the_deadline` (review 12 S1): a slot with a recorded signature for
+    set 0, a forged later set held, the slot evicted; past the deadline with a fresh root the set is dropped
+    (fails without the review 11 rule).
   * `certified_block_shreds_are_never_held` (review 3 M2):
     * alternate-column repair shreds pass;
     * original-column repair shreds are not held;
