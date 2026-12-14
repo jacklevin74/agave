@@ -237,6 +237,46 @@ New X1 clusters can start with the gates at genesis:
   * a genesis stake account with an Ed25519 staker or withdrawer, which `require_mldsa_stake_authority` would freeze
     for good. Give the bootstrap validator's stake a native ML-DSA authority with `--bootstrap-stake-authorized-pubkey`.
 
+## Phase 16: the remaining signature-audit items
+
+Every item below is opt-in and off by default; each new gate has a governance-derived id
+(`X1_GOVERNANCE_FEATURES`), is in `X1_OPT_IN_FEATURES` and `X1_PHASE16_FEATURES` (not activated by `solana-genesis
+--activate-x1-pq-features`: activate each one deliberately with `mldsa-cli governance activate`), and lists its
+prerequisites in `X1_GATE_PREREQUISITES`. Pinned bank hashes do not change.
+
+| item | gate | id | prerequisites | doc |
+|---|---|---|---|---|
+| GD8 BLS key derived from the voter | `require_standalone_bls_vote_key` | `CJd75Z3H5kfxJRjR7suJ5UdkTSHFEwiSbGSY8naxJPEY` | — | [03 §4](03-bls-key-derivation.md) |
+| NC8 `zk-elgamal-proof` builtin | `disable_classical_zk_elgamal_proof` | `EYwHw9wN47n6wkzek1GfBZv5M2ygzgfs7XHc3uq2qeaG` | `disable_classical_signature_verifiers` | [10 §2b](10-classical-precompiles.md) |
+| GD9 curve, pairing, `big_mod_exp` syscalls | `disable_classical_curve_syscalls` | `D1GLyLJUdiBDH6nPWycpiawDsf5e8oUpcyAH1At7dfAL` | `disable_classical_signature_verifiers` | [10 §2b](10-classical-precompiles.md) |
+| GD10 Ed25519 repair pongs | `require_mldsa_repair_pong` | `AbkFZkvrPoUDwiaqbj6A5o5oHWCABGfrVjVZ8t7Yjs2A` | `enable_mldsa_repair_ping`, `enable_mldsa_repair_sessions` | [09 §7](09-repair.md) |
+| GD6 unsigned FEC sets of committee leaders | `require_mldsa_fec_signatures` | `MsuuTsHHpu7vxGH5f65APahDGhbZfPbR31xvLqb37sE` | `enable_mldsa_fec_signatures`, `enable_mldsa_shred_equivocation_proofs` | [06 §8](06-shreds.md) |
+| GD7 TPU identities, classical key exchange | `require_mldsa_tpu_identity` | `76wT4e6mwxrCmjufDbwJo3eLBdcikuW7raDd4csTq3XT` | `enable_mldsa_server_attestation`, `enable_mlkem_hybrid_kex` | [08 §8](08-quic-tls.md) |
+| NC4 wait-for-supermajority | `require_mldsa_wfsm_attestation` | `4A1rtBtyhGMo1YzS9rC2u5xk1xAa8cFLcSFzitqjieoC` | `enable_mldsa_crds_attestation` | [07 §8](07-gossip-crds.md) |
+
+Items without a gate:
+
+* **NC1** (governance key and derived ids): above.
+* **NC6** (operator tooling): the table above.
+* **NC9** (release manifests, RPC transport): `mldsa-cli release`, `agave-install init --mldsa-release-key`, and a
+  PQ-hybrid TLS terminator for RPC; [11](11-releases-and-rpc.md).
+* **NC5** (TowerBFT votes and the migration's genesis block). Before Alpenglow, vote transactions carry Ed25519
+  signatures only, and the super-optimistic confirmation that picks the Alpenglow genesis block during migration
+  counts them (`core/src/consensus.rs`). An attacker who can forge Ed25519 can choose that block or force the
+  two-forks operator path; after migration nothing depends on them. No code change in consensus (SIGAUDIT recommends
+  none): **start X1 PQ clusters in Alpenglow at genesis**, or finish the migration before any gate here matters.
+  Guard: `solana-genesis --activate-x1-pq-features` refuses a genesis that deactivates `alpenglow` (a TowerBFT start;
+  test `x1_pq_genesis_features_conflicts_and_prerequisites`). An existing TowerBFT cluster migrates first, then
+  activates the gates.
+* **GD11** (gossip binding at replay, correction A). Under `enforce_mldsa_identity_binding` the pin is trust on first
+  use over Ed25519 gossip, no binding means no check, and a mismatch only withholds this node's vote. No code
+  (SIGAUDIT recommends none): it is redundant once `require_mldsa_identity_anchor` is active, because every leader is
+  then anchored on chain and replay checks its slot signature against the anchor, which wins over any gossip pin.
+  [A §5](A-binding-in-consensus.md).
+
+Left for later, with reasons, in the documents: canonicalising the trailing FEC set of a slot (06 §8), the QUIC
+server refusing classical-only clients (08 §8), and ML-DSA session tokens for gossip control messages (07 §8).
+
 ## Tests
 
 See each document. Targeted test commands used in this branch:
@@ -250,3 +290,5 @@ See each document. Targeted test commands used in this branch:
 * `cargo test -p agave-votor voting_utils`
 * `cargo test -p agave-precompiles`
 * `cargo test -p solana-core mldsa`
+* `cargo test -p x1-mldsa-cli` (release manifests: `release::tests`)
+* `cargo test -p agave-install` (NC9: `x1_release::tests`)

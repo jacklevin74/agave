@@ -83,3 +83,12 @@ The cache is now shared with:
 * Not covered by a test: a full replay run in which a withheld block later receives a finalization certificate. The
   argument that it is rooted rests on votor's rooting rule (`check_rootable_blocks_and_bank_hash_mismatches`: voted
   slot, frozen bank, matching block id), which this change does not touch.
+
+## 5. Limits that stay (SIGAUDIT GD11, phase 16)
+
+The audit's GD11 lists three limits of this check: the pin is trust on first use over Ed25519 gossip, a leader
+without a cached binding is not checked, and a mismatch only withholds this node's vote (the slot is not marked dead).
+There is no code change, as the audit recommends: the check is a stopgap for unanchored leaders. Once
+`require_mldsa_identity_anchor` is active, an unanchored leader's slots are dead, every remaining leader is anchored
+on chain, and replay checks each slot signature against the on-chain anchor, which wins over any gossip pin (§3).
+Activate the anchor gate (README, activation order) rather than relying on this one.
