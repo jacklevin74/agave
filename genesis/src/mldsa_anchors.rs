@@ -95,6 +95,17 @@ pub fn check_x1_pq_genesis_features(
     genesis_config: &GenesisConfig,
     features_to_deactivate: &[Pubkey],
 ) -> Result<(), String> {
+    // SIGAUDIT NC5: TowerBFT votes are Ed25519 only, and the migration to
+    // Alpenglow picks its genesis block from them: a PQ cluster starts in
+    // Alpenglow at genesis.
+    if features_to_deactivate.contains(&agave_feature_set::alpenglow::id()) {
+        return Err(
+            "--activate-x1-pq-features: the genesis deactivates alpenglow (TowerBFT \
+                    start). Start an X1 PQ cluster in Alpenglow at genesis: TowerBFT votes and \
+                    the migration's genesis-block choice are Ed25519 only (SIGAUDIT NC5)"
+                .to_string(),
+        );
+    }
     let activated: Vec<Pubkey> = x1_pq_genesis_features().collect();
     let conflicts: Vec<&Pubkey> = activated
         .iter()
@@ -247,6 +258,12 @@ mod tests {
             check_x1_pq_genesis_features(&genesis, &[gate])
                 .unwrap_err()
                 .contains(&gate.to_string())
+        );
+        // SIGAUDIT NC5: a TowerBFT genesis (alpenglow deactivated) is refused.
+        assert!(
+            check_x1_pq_genesis_features(&genesis, &[agave_feature_set::alpenglow::id()])
+                .unwrap_err()
+                .contains("NC5")
         );
         // A deactivated prerequisite (not itself an opt-in gate) is missing.
         let need = agave_feature_set::enable_mldsa_identity_anchor::id();
