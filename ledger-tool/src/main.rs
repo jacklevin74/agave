@@ -116,6 +116,7 @@ mod ledger_path;
 mod ledger_utils;
 mod output;
 mod program;
+mod x1_bootstrap;
 
 fn render_dot(dot: String, output_file: &str, output_format: &str) -> io::Result<()> {
     let mut child = Command::new("dot")
@@ -1116,12 +1117,16 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
             }
         }
 
-        // Delete existing vote accounts
+        // Delete existing vote accounts. X1 (SIGAUDIT NC7): remember them, so
+        // a kept validator (same identity at the same vote address) keeps
+        // its BLS key and ML-DSA identity anchor.
+        let mut old_vote_accounts = HashMap::new();
         for (address, mut account) in bank
             .get_program_accounts(&solana_vote_program::id())
             .unwrap()
             .into_iter()
         {
+            old_vote_accounts.insert(address, account.clone());
             account.set_lamports(0);
             bank.store_account(&address, &account);
         }
@@ -1138,10 +1143,31 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
                 &AccountSharedData::new(bootstrap_validator_lamports, 0, &system_program::id()),
             );
 
-            let vote_account = vote_state::create_v4_account_with_authorized(
+            let kept = old_vote_accounts
+                .get(vote_pubkey)
+                .map(|old| x1_bootstrap::kept_vote_keys(old.data(), vote_pubkey, identity_pubkey))
+                .unwrap_or_default();
+            if kept.anchor.is_none()
+                && old_vote_accounts.iter().any(|(address, old)| {
+                    address != vote_pubkey
+                        && x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                            old.data(),
+                            identity_pubkey,
+                        )
+                        .is_some()
+                })
+            {
+                warn!(
+                    "Bootstrap validator {identity_pubkey} was anchored at another vote account; \
+                     its ML-DSA anchor binds that address and is not carried to {vote_pubkey}: \
+                     anchor again (OP_SET)"
+                );
+            }
+            let mut vote_account = vote_state::create_v4_account_with_authorized(
                 identity_pubkey,
                 identity_pubkey,
-                [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                kept.bls_pubkey
+                    .unwrap_or([0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]),
                 identity_pubkey,
                 10000,
                 vote_pubkey,
@@ -1149,6 +1175,15 @@ fn create_snapshot(ledger_path: PathBuf, arg_matches: &ArgMatches<'_>) {
                 identity_pubkey,
                 rent.minimum_balance(VoteStateV4::size_of()).max(1),
             );
+            if !x1_bootstrap::restore_anchor(&mut vote_account, &kept) {
+                eprintln!("Error: cannot keep the ML-DSA anchor of {vote_pubkey}");
+                exit(1);
+            }
+            if kept.anchor.is_some() {
+                info!(
+                    "Kept the BLS key and ML-DSA anchor of bootstrap validator {identity_pubkey}"
+                );
+            }
 
             bank.store_account(
                 stake_pubkey,

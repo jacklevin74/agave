@@ -81,6 +81,7 @@ name = "agave-bls-sigverify"
 version = "4.5.0"
 dependencies = [
  "agave-bls-cert-verify",
+ "agave-feature-set",
  "agave-math-utils",
  "agave-votor-messages",
  "agave-votor-transport",
@@ -106,6 +107,7 @@ dependencies = [
  "solana-streamer",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -367,6 +369,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "wincode",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -542,6 +545,7 @@ name = "agave-votor"
 version = "4.5.0"
 dependencies = [
  "agave-bls-sigverify",
+ "agave-feature-set",
  "agave-logger",
  "agave-math-utils",
  "agave-votor-messages",
@@ -568,6 +572,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-rpc",
  "solana-runtime",
+ "solana-sha256-hasher",
  "solana-signature",
  "solana-signer",
  "solana-signer-store",
@@ -579,6 +584,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -619,6 +626,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -6288,6 +6296,7 @@ dependencies = [
  "solana-vote-program",
  "solana-zk-elgamal-proof-program",
  "solana-zk-token-proof-program",
+ "x1-mldsa-rekey-program",
 ]
 
 [[package]]
@@ -6695,6 +6704,7 @@ dependencies = [
  "trees",
  "wincode",
  "x1-mldsa-identity",
+ "x1-mldsa-pq",
  "x1-mldsa-program",
  "x1-mldsa-verify",
 ]
@@ -7136,6 +7146,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wincode",
  "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -7435,6 +7446,7 @@ dependencies = [
  "wincode",
  "x1-mldsa-account",
  "x1-mldsa-identity",
+ "x1-mldsa-pq",
  "x1-mldsa-program",
 ]
 
@@ -8270,6 +8282,7 @@ dependencies = [
  "wincode",
  "x1-mldsa-account",
  "x1-mldsa-program",
+ "x1-mldsa-rekey-program",
 ]
 
 [[package]]
@@ -8727,6 +8740,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -9020,6 +9034,7 @@ name = "solana-tls-utils"
 version = "4.5.0"
 dependencies = [
  "anza-quinn",
+ "aws-lc-sys",
  "rustls",
  "rustls-webpki",
  "solana-keypair",
@@ -9084,6 +9099,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -9247,6 +9263,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wincode",
  "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -11149,6 +11166,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "x1-mldsa-pq"
+version = "4.5.0"
+dependencies = [
+ "anza-quinn",
+ "solana-pubkey 4.4.0",
+ "solana-sha256-hasher",
+ "tokio",
+ "x1-mldsa-identity",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
+]
+
+[[package]]
 name = "x1-mldsa-program"
 version = "4.5.0"
 dependencies = [
@@ -11156,6 +11186,21 @@ dependencies = [
  "solana-instruction 4.0.0",
  "solana-pubkey 4.4.0",
  "solana-sha256-hasher",
+]
+
+[[package]]
+name = "x1-mldsa-rekey-program"
+version = "4.5.0"
+dependencies = [
+ "solana-instruction 4.0.0",
+ "solana-instruction-error 3.1.0",
+ "solana-program-runtime",
+ "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
+ "solana-system-interface",
+ "x1-mldsa-account",
+ "x1-mldsa-pq",
+ "x1-mldsa-verify",
 ]
 
 [[package]]
