@@ -85,6 +85,7 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         snapshot_packager_niceness_adj: config.snapshot_packager_niceness_adj,
         mldsa_identity: config.mldsa_identity.clone(),
         mldsa_identity_next: config.mldsa_identity_next.clone(),
+        x1_allowed_unimplemented_v41_features: config.x1_allowed_unimplemented_v41_features.clone(),
         authorized_voter_bls_keypairs: config.authorized_voter_bls_keypairs.clone(),
     }
 }
