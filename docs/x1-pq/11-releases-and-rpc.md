@@ -38,17 +38,33 @@ the governance key and from any validator key. `tools/mldsa-cli/src/release.rs`:
 
 ### agave-install
 
-`agave-install init --mldsa-release-key <key id> <release>` stores the key id in the install config
-(`x1_release_key`, written only when set, so existing config files are unchanged). From then on, `init` and `update`
-download, next to each release archive `<url>`, the files `<url>.x1-manifest` and `<url>.x1-manifest.sig`, and
-install the archive only if:
+`agave-install init --mldsa-release-key <key id> --mldsa-release-url <https base URL> <release>` stores the key id
+and the base URL in the install config (`x1_release_key`, `x1_release_url`, written only when set, so existing config
+files are unchanged). From then on, `init` and `update` download, next to each release archive `<url>`, the files
+`<url>.x1-manifest` and `<url>.x1-manifest.sig`, and install the archive only if:
 
 * the signature verifies (`x1_mldsa_verify`, the validator's verify entry point) with context
   `x1-release-manifest-v1`, by a key whose id is the pinned one;
-* the manifest lists the archive's file name with its SHA-256 and size.
+* the manifest lists the archive's file name with its SHA-256 and size;
+* on the semver path, the manifest's `release` line is `v<requested version>` (Review 16 S18: every release's archive
+  has the same file name, so without it an older archive with its genuine manifest would pass).
 
-Otherwise nothing is extracted and the command fails. On the channel path, the channel's `version.yml` only picks the
-release id; the archive it points to is checked as above. Without the option, `agave-install` behaves as upstream.
+Otherwise nothing is extracted and the command fails. Without the options, `agave-install` behaves as upstream.
+
+* **Where releases come from** (Review 16 S17). The upstream hosts (`github.com/anza-xyz/agave` releases and
+  `release.anza.xyz`) carry no X1 manifests, so a pin without `--mldsa-release-url` fails on every path. With it,
+  semver releases come from `<base>/v<version>/solana-release-<target>.tar.bz2` and channels from
+  `<base>/<channel>/solana-release-<target>.{yml,tar.bz2}`. An X1 host has no release listing: `update` on the semver
+  path only re-checks the pinned version; move to a new one with `init <new version>`.
+* **Cached releases** (Review 16 S19). After a verified extraction the release directory gets a marker
+  `.x1-verified-<key id>`. Under a pin, a release directory without the marker of the pinned key (left by an
+  unpinned install, or by another key) is treated as absent and downloaded and verified again, and nothing without
+  it is activated.
+* **The channel path: residual.** The channel's `version.yml` (unsigned) picks the release id, and the manifest is not
+  bound to it: a host that can serve files can roll a channel back to an older genuinely signed release. Use the
+  semver path for validators; a signed, monotonic channel sequence kept in the config is not built.
+* `init` without `--mldsa-release-key` keeps a pinned key and URL (Review 16 nit 4); remove them by editing the
+  config file. Manifests and signatures are read up to 1 MiB (nit 5).
 
 Publishing a release: build the archives, `mldsa-cli release manifest` over them, sign it on the machine that holds
 the release key, upload `<archive>.x1-manifest` and `<archive>.x1-manifest.sig` next to each archive (one manifest
@@ -60,7 +76,9 @@ release verify`), and key rotation (pin the new key id with `agave-install init`
 Tests: `x1-mldsa-cli` `release::tests::signed_manifest_round_trip` (sign, verify, another key, an edited manifest,
 another file, the reserved context); `agave-install` `x1_release::tests::verifies_mldsa_cli_release_manifests`
 (manifests from `mldsa-cli` verify in the installer; another archive, name, size, key id, an edited manifest and a
-signature by another key are refused); `config::test::test_save` (config files without the key are unchanged).
+signature by another key are refused; Review 16: a manifest of another release is refused when the version is
+requested); `command::x1_tests::x1_release_urls_and_verified_cache` (URLs under the base, a cached release used under a
+pin only with its key's marker); `config::test::test_save` (config files without the key are unchanged).
 
 ## 3. RPC behind a PQ-hybrid TLS terminator
 

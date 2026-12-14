@@ -24,6 +24,10 @@ pub struct Config {
     /// (Not written while `None`: config files without it are unchanged.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x1_release_key: Option<String>,
+    /// X1 (Review 16 S17): the base URL releases and their manifests are
+    /// downloaded from (`--mldsa-release-url`); `None`: the upstream hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x1_release_url: Option<String>,
 }
 
 impl Config {
@@ -34,6 +38,7 @@ impl Config {
             releases_dir: PathBuf::from(data_dir).join("releases"),
             active_release_dir: PathBuf::from(data_dir).join("active_release"),
             x1_release_key: None,
+            x1_release_url: None,
         }
     }
 

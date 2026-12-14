@@ -456,10 +456,26 @@ pub fn init(
     no_modify_path: bool,
     explicit_release: ExplicitRelease,
     x1_release_key: Option<String>,
+    x1_release_url: Option<String>,
 ) -> Result<(), String> {
     let mut config = Config::new(data_dir, explicit_release);
     config.x1_release_key = x1_release_key;
-    if let Ok(current_config) = Config::load(config_file) {
+    config.x1_release_url = x1_release_url;
+    let current_config = Config::load(config_file);
+    // Review 16 nit 4: `init` without `--mldsa-release-key` keeps a pinned
+    // key (and its URL) instead of dropping it silently.
+    if config.x1_release_key.is_none()
+        && let Ok(current_config) = &current_config
+        && let Some(key_id) = &current_config.x1_release_key
+    {
+        println!(
+            "  {WRAPPED_PRESENT}Keeping the pinned ML-DSA release key {key_id} (to remove it, \
+             delete x1_release_key and x1_release_url from {config_file})"
+        );
+        config.x1_release_key = current_config.x1_release_key.clone();
+        config.x1_release_url = current_config.x1_release_url.clone();
+    }
+    if let Ok(current_config) = current_config {
         // Write new config file only if different, so that running |agave-install init|
         // repeatedly doesn't unnecessarily re-download
         if current_config != config {
@@ -483,28 +499,64 @@ pub fn init(
     Ok(())
 }
 
-fn github_release_download_url(release_semver: &str) -> String {
-    format!(
-        "https://github.com/anza-xyz/agave/releases/download/v{}/solana-release-{}.tar.bz2",
-        release_semver,
-        crate::build_env::TARGET
-    )
+/// X1 (Review 16 S17): with `--mldsa-release-url <base>`, releases come
+/// from `<base>/v<version>/` and `<base>/<channel>/` (each archive next to
+/// its signed manifest); otherwise from the upstream hosts.
+fn github_release_download_url(x1_base: Option<&str>, release_semver: &str) -> String {
+    match x1_base {
+        Some(base) => format!(
+            "{}/v{}/solana-release-{}.tar.bz2",
+            base.trim_end_matches('/'),
+            release_semver,
+            crate::build_env::TARGET
+        ),
+        None => format!(
+            "https://github.com/anza-xyz/agave/releases/download/v{}/solana-release-{}.tar.bz2",
+            release_semver,
+            crate::build_env::TARGET
+        ),
+    }
 }
 
-fn release_channel_download_url(release_channel: &str) -> String {
+fn release_channel_base(x1_base: Option<&str>) -> &str {
+    x1_base
+        .map(|base| base.trim_end_matches('/'))
+        .unwrap_or("https://release.anza.xyz")
+}
+
+fn release_channel_download_url(x1_base: Option<&str>, release_channel: &str) -> String {
     format!(
-        "https://release.anza.xyz/{}/solana-release-{}.tar.bz2",
+        "{}/{}/solana-release-{}.tar.bz2",
+        release_channel_base(x1_base),
         release_channel,
         crate::build_env::TARGET
     )
 }
 
-fn release_channel_version_url(release_channel: &str) -> String {
+fn release_channel_version_url(x1_base: Option<&str>, release_channel: &str) -> String {
     format!(
-        "https://release.anza.xyz/{}/solana-release-{}.yml",
+        "{}/{}/solana-release-{}.yml",
+        release_channel_base(x1_base),
         release_channel,
         crate::build_env::TARGET
     )
+}
+
+/// X1 SIGAUDIT NC9 (Review 16 S19): the marker written into a release
+/// directory once its archive was verified against the pinned key.
+fn x1_verified_marker(release_dir: &Path, key_id: &str) -> PathBuf {
+    release_dir.join(format!(".x1-verified-{}", key_id.to_ascii_lowercase()))
+}
+
+/// Whether `release_dir` can be used as is: it exists and, with a pinned
+/// release key, was verified against that key (Review 16 S19: a cached
+/// release without the marker is treated as absent and downloaded again).
+fn x1_release_cached(config: &Config, release_dir: &Path) -> bool {
+    release_dir.exists()
+        && config
+            .x1_release_key
+            .as_ref()
+            .is_none_or(|key_id| x1_verified_marker(release_dir, key_id).exists())
 }
 
 pub fn info(config_file: &str, local_info_only: bool, eval: bool) -> Result<(), String> {
@@ -545,14 +597,14 @@ pub fn info(config_file: &str, local_info_only: bool, eval: bool) -> Result<(), 
             println_name_value(&format!("{BULLET}Release version:"), release_semver);
             println_name_value(
                 &format!("{BULLET}Release URL:"),
-                &github_release_download_url(release_semver),
+                &github_release_download_url(config.x1_release_url.as_deref(), release_semver),
             );
         }
         ExplicitRelease::Channel(release_channel) => {
             println_name_value(&format!("{BULLET}Release channel:"), release_channel);
             println_name_value(
                 &format!("{BULLET}Release URL:"),
-                &release_channel_download_url(release_channel),
+                &release_channel_download_url(config.x1_release_url.as_deref(), release_channel),
             );
         }
     }
@@ -653,6 +705,7 @@ fn semver_of(string: &str) -> Result<semver::Version, String> {
 }
 
 fn check_for_newer_github_release(
+    x1_base: Option<&str>,
     current_release_semver: &str,
     semver_update_type: SemverUpdateType,
     prerelease_allowed: bool,
@@ -662,9 +715,22 @@ fn check_for_newer_github_release(
         .build()
         .map_err(|err| err.to_string())?;
 
+    // X1 (Review 16 S17): an X1 release host has no release listing; only
+    // the pinned version is looked for there (`update` installs nothing
+    // newer: pin a new version with `init`).
+    if x1_base.is_some() {
+        let download_url = github_release_download_url(x1_base, current_release_semver);
+        let response = client
+            .head(download_url.as_str())
+            .send()
+            .map_err(|err| err.to_string())?;
+        return Ok((response.status() == reqwest::StatusCode::OK)
+            .then(|| current_release_semver.to_string()));
+    }
+
     // If we want a fixed version, we don't need to stress the API to check whether it exists
     if semver_update_type == SemverUpdateType::Fixed {
-        let download_url = github_release_download_url(current_release_semver);
+        let download_url = github_release_download_url(x1_base, current_release_semver);
         let response = client
             .head(download_url.as_str())
             .send()
@@ -747,19 +813,40 @@ pub enum SemverUpdateType {
     _Minor,
 }
 
+/// Review 16 nit 5: the most bytes read of a manifest or its signature.
+const X1_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
 /// X1 SIGAUDIT NC9: download `<url>.x1-manifest` and its signature and check
-/// the downloaded archive against them (`crate::x1_release`).
+/// the downloaded archive against them (`crate::x1_release`), and (Review 16
+/// S18) that the manifest is of `expected_release` when given.
 fn x1_verify_release_archive(
     key_id: &str,
     download_url: &str,
     archive: &Path,
     archive_sha256: &Hash,
+    expected_release: Option<&str>,
 ) -> Result<(), String> {
     let (manifest_url, signature_url) = crate::x1_release::manifest_urls(download_url);
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|err| err.to_string())?;
     let fetch = |url: &str| -> Result<Vec<u8>, String> {
-        let (_temp_dir, file, _) = download_to_temp(url, None)
+        let response = client
+            .get(url)
+            .send()
+            .and_then(|response| response.error_for_status())
             .map_err(|err| format!("Unable to download {url}: {err}"))?;
-        fs::read(&file).map_err(|err| format!("Unable to read {url}: {err}"))
+        let mut bytes = Vec::new();
+        response
+            .take(X1_MAX_MANIFEST_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("Unable to download {url}: {err}"))?;
+        if bytes.len() as u64 > X1_MAX_MANIFEST_BYTES {
+            return Err(format!("{url}: more than {X1_MAX_MANIFEST_BYTES} bytes"));
+        }
+        Ok(bytes)
     };
     let manifest = fetch(&manifest_url)?;
     let signature = fetch(&signature_url)?;
@@ -777,6 +864,7 @@ fn x1_verify_release_archive(
         &archive_name,
         &archive_sha256.to_bytes(),
         archive_size,
+        expected_release,
     )
 }
 
@@ -790,7 +878,7 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
     let (updated_version, download_url_and_sha256, release_dir) = match &config.explicit_release {
         ExplicitRelease::Semver(current_release_semver) => {
             let release_dir = config.release_dir(current_release_semver);
-            if is_init && release_dir.exists() {
+            if is_init && x1_release_cached(&config, &release_dir) {
                 (current_release_semver.to_owned(), None, release_dir)
             } else {
                 let progress_bar = new_spinner_progress_bar();
@@ -802,6 +890,7 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                     SemverUpdateType::Patch
                 };
                 let github_release = check_for_newer_github_release(
+                    config.x1_release_url.as_deref(),
                     current_release_semver,
                     semver_update_type,
                     is_init,
@@ -830,11 +919,17 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                         config.explicit_release = ExplicitRelease::Semver(release_semver.clone());
 
                         let release_dir = config.release_dir(&release_semver);
-                        let download_url_and_sha256 = if release_dir.exists() {
+                        let download_url_and_sha256 = if x1_release_cached(&config, &release_dir) {
                             // Release already present in the cache
                             None
                         } else {
-                            Some((github_release_download_url(&release_semver), None))
+                            Some((
+                                github_release_download_url(
+                                    config.x1_release_url.as_deref(),
+                                    &release_semver,
+                                ),
+                                None,
+                            ))
                         };
                         (release_semver, download_url_and_sha256, release_dir)
                     }
@@ -842,7 +937,8 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
             }
         }
         ExplicitRelease::Channel(release_channel) => {
-            let version_url = release_channel_version_url(release_channel);
+            let version_url =
+                release_channel_version_url(config.x1_release_url.as_deref(), release_channel);
 
             let (_temp_dir, temp_file, _temp_archive_sha256) = download_to_temp(&version_url, None)
                 .map_err(|err| format!("Unable to download {version_url}: {err}"))?;
@@ -854,9 +950,10 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
             let current_release_version_yml =
                 release_dir.join("solana-release").join("version.yml");
 
-            let download_url = release_channel_download_url(release_channel);
+            let download_url =
+                release_channel_download_url(config.x1_release_url.as_deref(), release_channel);
 
-            if !current_release_version_yml.exists() {
+            if !current_release_version_yml.exists() || !x1_release_cached(&config, &release_dir) {
                 (
                     format!(
                         "{} commit {}",
@@ -923,12 +1020,36 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
         // X1 SIGAUDIT NC9: with a pinned release key, the archive must be in
         // a manifest that key signed.
         if let Some(key_id) = &config.x1_release_key {
-            x1_verify_release_archive(key_id, &download_url, &temp_archive, &temp_archive_sha256)?;
+            // Review 16 S18: on the semver path the manifest must be of the
+            // requested version (an older archive with its genuine manifest
+            // has the same file name). The channel path has no such binding.
+            let expected_release = match &config.explicit_release {
+                ExplicitRelease::Semver(semver) => Some(format!("v{semver}")),
+                ExplicitRelease::Channel(_) => None,
+            };
+            x1_verify_release_archive(
+                key_id,
+                &download_url,
+                &temp_archive,
+                &temp_archive_sha256,
+                expected_release.as_deref(),
+            )?;
             println!("  {WRAPPED_PRESENT}ML-DSA release signature verified ({key_id})");
         }
         extract_release_archive(&temp_archive, &release_dir).map_err(|err| {
             format!("Unable to extract {temp_archive:?} to {release_dir:?}: {err}")
         })?;
+        if let Some(key_id) = &config.x1_release_key {
+            let marker = x1_verified_marker(&release_dir, key_id);
+            fs::write(&marker, b"").map_err(|err| format!("Unable to write {marker:?}: {err}"))?;
+        }
+    }
+
+    // Review 16 S19: nothing unverified is activated under a pinned key.
+    if config.x1_release_key.is_some() && !x1_release_cached(&config, &release_dir) {
+        return Err(format!(
+            "{release_dir:?} was not verified against the pinned ML-DSA release key"
+        ));
     }
 
     let release_target = load_release_target(&release_dir)
@@ -1103,4 +1224,43 @@ pub fn list(config_file: &str) -> Result<(), String> {
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod x1_tests {
+    use super::*;
+
+    /// Review 16 S17 and S19: release URLs follow the X1 base URL, and a
+    /// cached release is used under a pinned key only with its marker.
+    #[test]
+    fn x1_release_urls_and_verified_cache() {
+        let base = Some("https://releases.example/x1/");
+        assert!(
+            github_release_download_url(base, "4.1.0-x1")
+                .starts_with("https://releases.example/x1/v4.1.0-x1/solana-release-")
+        );
+        assert!(
+            release_channel_version_url(base, "stable")
+                .starts_with("https://releases.example/x1/stable/solana-release-")
+        );
+        assert!(github_release_download_url(None, "4.1.0").starts_with("https://github.com/"));
+
+        let data_dir = TempDir::new().unwrap();
+        let mut config = Config::new(
+            data_dir.path().to_str().unwrap(),
+            ExplicitRelease::Semver("4.1.0-x1".to_string()),
+        );
+        let release_dir = config.release_dir("4.1.0-x1");
+        assert!(!x1_release_cached(&config, &release_dir));
+        fs::create_dir_all(&release_dir).unwrap();
+        assert!(x1_release_cached(&config, &release_dir));
+        let key_id = "ab".repeat(32);
+        config.x1_release_key = Some(key_id.to_uppercase());
+        assert!(!x1_release_cached(&config, &release_dir));
+        fs::write(x1_verified_marker(&release_dir, &key_id), b"").unwrap();
+        assert!(x1_release_cached(&config, &release_dir));
+        // Another pinned key: verified again.
+        config.x1_release_key = Some("cd".repeat(32));
+        assert!(!x1_release_cached(&config, &release_dir));
+    }
 }

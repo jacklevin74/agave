@@ -50,7 +50,8 @@ pub fn is_key_id(key_id: &str) -> bool {
 
 /// Check `signature` (by the key `key_id`) over `manifest`, and that the
 /// manifest lists `archive_name` with SHA-256 `archive_sha256` and size
-/// `archive_size`.
+/// `archive_size`, and (Review 16 S18) is of release `expected_release` when
+/// given (archive names are the same for every release).
 pub fn verify(
     key_id: &str,
     manifest: &[u8],
@@ -58,6 +59,7 @@ pub fn verify(
     archive_name: &str,
     archive_sha256: &[u8; 32],
     archive_size: u64,
+    expected_release: Option<&str>,
 ) -> Result<(), String> {
     let signature = std::str::from_utf8(signature).map_err(|_| "signature: not UTF-8")?;
     let mut lines = signature.lines();
@@ -88,12 +90,18 @@ pub fn verify(
 
     let manifest = std::str::from_utf8(manifest).map_err(|_| "manifest: not UTF-8")?;
     let mut lines = manifest.lines();
-    if lines.next() != Some(MANIFEST_HEADER)
-        || !lines
-            .next()
-            .is_some_and(|line| line.starts_with("release "))
-    {
+    if lines.next() != Some(MANIFEST_HEADER) {
         return Err("not an X1 release manifest".to_string());
+    }
+    let Some(release) = lines.next().and_then(|line| line.strip_prefix("release ")) else {
+        return Err("not an X1 release manifest".to_string());
+    };
+    if let Some(expected) = expected_release
+        && release != expected
+    {
+        return Err(format!(
+            "the signed release manifest is of release {release}, not {expected}"
+        ));
     }
     let sha256 = hex_encode(archive_sha256);
     let size = archive_size.to_string();
@@ -136,8 +144,24 @@ mod tests {
             name,
             &sha256,
             size,
+            Some("v4.1.0-x1"),
         )
         .unwrap();
+        // Review 16 S18: a manifest of another release is refused when the
+        // version is requested.
+        assert!(
+            verify(
+                &key_id,
+                manifest.as_bytes(),
+                signature.as_bytes(),
+                name,
+                &sha256,
+                size,
+                Some("v4.2.0-x1"),
+            )
+            .unwrap_err()
+            .contains("not v4.2.0-x1")
+        );
         // Another archive (hash), name or size.
         let other = hashv(&[b"other"]).to_bytes();
         assert!(
@@ -147,7 +171,8 @@ mod tests {
                 signature.as_bytes(),
                 name,
                 &other,
-                size
+                size,
+                None
             )
             .is_err()
         );
@@ -158,7 +183,8 @@ mod tests {
                 signature.as_bytes(),
                 "x.tar.bz2",
                 &sha256,
-                size
+                size,
+                None
             )
             .is_err()
         );
@@ -169,7 +195,8 @@ mod tests {
                 signature.as_bytes(),
                 name,
                 &sha256,
-                size + 1
+                size + 1,
+                None
             )
             .is_err()
         );
@@ -183,7 +210,8 @@ mod tests {
                 signature.as_bytes(),
                 name,
                 &sha256,
-                size
+                size,
+                None
             )
             .is_err()
         );
@@ -195,7 +223,8 @@ mod tests {
                 signature.as_bytes(),
                 name,
                 &sha256,
-                size
+                size,
+                None
             )
             .is_err()
         );
@@ -208,7 +237,8 @@ mod tests {
                 forged.as_bytes(),
                 name,
                 &sha256,
-                size
+                size,
+                None
             )
             .is_err()
         );
