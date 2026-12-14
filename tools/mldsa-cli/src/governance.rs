@@ -61,46 +61,142 @@ pub fn governance_feature(name: &str) -> Option<Pubkey> {
         .map(|(_, id)| *id)
 }
 
-/// The instruction creating the pending feature account of gate `name`
-/// (base and funder `governance`).
-pub fn activation_instruction(
+/// The state of the address a governance transaction creates (Review 16
+/// M3): anyone can send lamports to a governance-derived id or an approval
+/// address, and `create_account_with_seed` then fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// No account.
+    Absent,
+    /// A system account without data holding `lamports` (pre-funded).
+    Funded { lamports: u64 },
+    /// Already owned by the intended owner: nothing to do.
+    Done,
+}
+
+/// The [`Target`] state of an account (`owner`, `lamports`, data length;
+/// `None`: no account) that should end up owned by `owner_wanted`.
+pub fn target_state(
+    account: Option<(&Pubkey, u64, usize)>,
+    owner_wanted: &Pubkey,
+) -> Result<Target> {
+    Ok(match account {
+        None | Some((_, 0, _)) => Target::Absent,
+        Some((owner, _, _)) if owner == owner_wanted => Target::Done,
+        Some((owner, lamports, 0)) if *owner == solana_sdk_ids::system_program::id() => {
+            Target::Funded { lamports }
+        }
+        Some((owner, _, len)) => bail!(
+            "the target account is owned by {owner} with {len} data bytes: the governance key \
+             cannot take it over"
+        ),
+    })
+}
+
+/// The instructions by which `governance` makes `address` (=
+/// `create_with_seed(governance, seed, owner)`) an account of `space` bytes
+/// owned by `owner` holding at least `rent` lamports, given its state:
+/// `create_account_with_seed` if absent; if pre-funded, a top-up transfer
+/// (if needed) and `allocate_with_seed` (which also assigns).
+pub fn create_instructions(
+    governance: &Pubkey,
+    address: &Pubkey,
+    seed: &str,
+    space: u64,
+    owner: &Pubkey,
+    rent: u64,
+    target: Target,
+) -> Result<Vec<Instruction>> {
+    use solana_system_interface::instruction as si;
+    ensure!(
+        Pubkey::create_with_seed(governance, seed, owner).ok() == Some(*address),
+        "{address} is not create_with_seed(governance, {seed:?}, {owner})"
+    );
+    Ok(match target {
+        Target::Absent => vec![si::create_account_with_seed(
+            governance, address, governance, seed, rent, space, owner,
+        )],
+        Target::Funded { lamports } => {
+            let mut instructions = vec![];
+            if lamports < rent {
+                instructions.push(si::transfer(governance, address, rent - lamports));
+            }
+            instructions.push(si::allocate_with_seed(
+                address, governance, seed, space, owner,
+            ));
+            instructions
+        }
+        Target::Done => bail!("{address} is already owned by {owner}: nothing to do"),
+    })
+}
+
+/// The activation instructions of gate `name` given its id's state.
+pub fn activation_instructions(
     governance: &Pubkey,
     name: &str,
-    lamports: u64,
-) -> Result<Instruction> {
+    rent: u64,
+    target: Target,
+) -> Result<Vec<Instruction>> {
     let (seed, id) =
         derive_feature_id(governance, name).ok_or_else(|| anyhow!("no off-curve id for {name}"))?;
-    Ok(
-        solana_system_interface::instruction::create_account_with_seed(
-            governance,
-            &id,
-            governance,
-            &seed,
-            lamports,
-            FEATURE_ACCOUNT_SIZE,
-            &solana_sdk_ids::feature::id(),
-        ),
+    create_instructions(
+        governance,
+        &id,
+        &seed,
+        FEATURE_ACCOUNT_SIZE,
+        &solana_sdk_ids::feature::id(),
+        rent,
+        target,
     )
 }
 
-/// The instruction creating the approval of the on-curve feature
-/// `feature_id` (an empty account owned by the feature id).
-pub fn approval_instruction(
+/// The approval instructions of the on-curve `feature_id` given the
+/// approval address's state.
+pub fn approval_instructions(
     governance: &Pubkey,
     feature_id: &Pubkey,
-    lamports: u64,
-) -> Result<Instruction> {
+    rent: u64,
+    target: Target,
+) -> Result<Vec<Instruction>> {
     ensure!(
         feature_id.is_on_curve(),
         "{feature_id} is off-curve: it needs no approval"
     );
     let (seed, address) = approval_seed_and_address(governance, feature_id)
         .ok_or_else(|| anyhow!("no off-curve approval address for {feature_id}"))?;
-    Ok(
-        solana_system_interface::instruction::create_account_with_seed(
-            governance, &address, governance, &seed, lamports, 0, feature_id,
-        ),
-    )
+    create_instructions(governance, &address, &seed, 0, feature_id, rent, target)
+}
+
+/// Review 16 S1: the prerequisites (`X1_GATE_PREREQUISITES`) of the gate
+/// `id`, a declared or reissued id.
+pub fn prerequisites(id: &Pubkey) -> Vec<Pubkey> {
+    let original = agave_feature_set::X1_REISSUED_FEATURES
+        .iter()
+        .find(|(_, reissued)| reissued == id)
+        .map_or(*id, |(original, _)| *original);
+    agave_feature_set::X1_GATE_PREREQUISITES
+        .iter()
+        .filter(|(gate, _)| *gate == original)
+        .flat_map(|(_, needs)| needs.iter().copied())
+        .collect()
+}
+
+/// The ids whose activation activates the gate `id`: itself and its
+/// reissued id, if any.
+pub fn activating_ids(id: &Pubkey) -> Vec<Pubkey> {
+    let mut ids = vec![*id];
+    ids.extend(
+        agave_feature_set::X1_REISSUED_FEATURES
+            .iter()
+            .filter(|(original, _)| original == id)
+            .map(|(_, reissued)| *reissued),
+    );
+    ids
+}
+
+/// Whether `data` (owned by `owner`) is an activated `Feature` account.
+pub fn is_active_feature(owner: &Pubkey, data: &[u8]) -> bool {
+    *owner == solana_sdk_ids::feature::id() && data.first() == Some(&1)
 }
 
 /// The governance key's address, checked against `expected` (the cluster's
@@ -126,11 +222,11 @@ pub fn is_pending_feature(owner: &Pubkey, data: &[u8]) -> bool {
 /// A v1 transaction signed and paid by the governance key.
 pub fn build(
     key: &MlDsaKeypair,
-    instruction: Instruction,
+    instructions: &[Instruction],
     recent_blockhash: Hash,
     opts: &TxOptions,
 ) -> Result<VersionedTransaction> {
-    native::build_transaction(key, &[instruction], &[], recent_blockhash, opts)
+    native::build_transaction(key, instructions, &[], recent_blockhash, opts)
 }
 
 #[cfg(test)]
@@ -197,7 +293,7 @@ mod tests {
         let name = "require_mldsa_feature_governance";
         let tx = build(
             &key,
-            activation_instruction(&address, name, 1_000).unwrap(),
+            &activation_instructions(&address, name, 1_000, Target::Absent).unwrap(),
             blockhash,
             &opts,
         )
@@ -236,7 +332,7 @@ mod tests {
         assert!(feature.is_on_curve());
         let tx = build(
             &key,
-            approval_instruction(&address, &feature, 500).unwrap(),
+            &approval_instructions(&address, &feature, 500, Target::Absent).unwrap(),
             blockhash,
             &opts,
         )
@@ -253,9 +349,80 @@ mod tests {
         assert!(seed.starts_with(APPROVAL_SEED_PREFIX));
         // Off-curve ids need no approval.
         let off = agave_feature_set::require_mldsa_feature_governance::id();
-        assert!(approval_instruction(&address, &off, 500).is_err());
+        assert!(approval_instructions(&address, &off, 500, Target::Absent).is_err());
         // A tampered signature fails the client check.
         assert!(native::verify_transaction(&native::tamper(tx).unwrap()).is_err());
+    }
+
+    /// Review 16 M3: a pre-funded target is topped up and allocated
+    /// (allocate_with_seed also assigns); an owned one is done; another
+    /// owner's is refused.
+    #[test]
+    fn pre_funded_targets() {
+        use solana_system_interface::instruction::SystemInstruction;
+        let system = solana_sdk_ids::system_program::id();
+        let feature = solana_sdk_ids::feature::id();
+        assert_eq!(target_state(None, &feature).unwrap(), Target::Absent);
+        assert_eq!(
+            target_state(Some((&system, 7, 0)), &feature).unwrap(),
+            Target::Funded { lamports: 7 }
+        );
+        assert_eq!(
+            target_state(Some((&feature, 7, 9)), &feature).unwrap(),
+            Target::Done
+        );
+        assert!(target_state(Some((&system, 7, 3)), &feature).is_err());
+        assert!(target_state(Some((&Pubkey::new_unique(), 7, 0)), &feature).is_err());
+
+        let governance = native::address(&throwaway()).unwrap();
+        let name = "require_mldsa_feature_governance";
+        let (seed, id) = derive_feature_id(&governance, name).unwrap();
+        let decode =
+            |ix: &Instruction| -> SystemInstruction { wincode::deserialize(&ix.data).unwrap() };
+        let ixs = activation_instructions(&governance, name, 1_000, Target::Funded { lamports: 1 })
+            .unwrap();
+        assert_eq!(ixs.len(), 2);
+        assert_eq!(
+            decode(&ixs[0]),
+            SystemInstruction::Transfer { lamports: 999 }
+        );
+        assert_eq!(ixs[0].accounts[1].pubkey, id);
+        assert_eq!(
+            decode(&ixs[1]),
+            SystemInstruction::AllocateWithSeed {
+                base: governance,
+                seed: seed.clone(),
+                space: FEATURE_ACCOUNT_SIZE,
+                owner: feature,
+            }
+        );
+        // Enough lamports already: no transfer.
+        let ixs =
+            activation_instructions(&governance, name, 1_000, Target::Funded { lamports: 5_000 })
+                .unwrap();
+        assert_eq!(ixs.len(), 1);
+        assert!(activation_instructions(&governance, name, 1_000, Target::Done).is_err());
+    }
+
+    /// Review 16 S1: prerequisites, also through a reissued id.
+    #[test]
+    fn gate_prerequisites() {
+        use agave_feature_set as fs;
+        assert_eq!(
+            prerequisites(&fs::require_mldsa_tpu_identity::id()),
+            vec![
+                fs::enable_mldsa_server_attestation::id(),
+                fs::enable_mlkem_hybrid_kex::id(),
+                fs::enable_mldsa_peer_attestation::id(),
+                fs::enable_mldsa_crds_attestation::id(),
+            ]
+        );
+        let (original, reissued) = fs::X1_REISSUED_FEATURES[0];
+        assert_eq!(prerequisites(&reissued), prerequisites(&original));
+        assert_eq!(activating_ids(&original), vec![original, reissued]);
+        let feature = solana_sdk_ids::feature::id();
+        assert!(is_active_feature(&feature, &[1, 5, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_active_feature(&feature, &[0; 9]));
     }
 
     #[test]

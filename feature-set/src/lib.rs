@@ -610,14 +610,25 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     ),
     (
         require_mldsa_tpu_identity::ID,
+        // Review 16 S13/S14: the pins are built only with the peer
+        // attestation committee, and a forged ContactInfo could unpin an
+        // address without CRDS attestation.
         &[
             enable_mldsa_server_attestation::ID,
             enable_mlkem_hybrid_kex::ID,
+            enable_mldsa_peer_attestation::ID,
+            enable_mldsa_crds_attestation::ID,
         ],
     ),
     (
         require_mldsa_wfsm_attestation::ID,
-        &[enable_mldsa_crds_attestation::ID],
+        // Review 16 S16: below about 80 % anchored and attested stake a
+        // wait-for-supermajority start waits forever; the anchor gate's
+        // activation guard needs 95 % anchored.
+        &[
+            enable_mldsa_crds_attestation::ID,
+            require_mldsa_identity_anchor::ID,
+        ],
     ),
 ];
 

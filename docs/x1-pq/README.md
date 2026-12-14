@@ -83,8 +83,10 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   (every upstream gate, the original X1 ids) activates only if the governance key approved it: an account owned by the
   feature id at its approval address, the first off-curve `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>",
   feature id)` (`approval_instruction`). Otherwise it stays pending. A squatter who funds the approval address first
-  makes a system account, which does not count; the governance key can still `assign_with_seed` it
-  (`activation_instruction` and `approval_instruction` themselves fail on a pre-funded address; Review 15 nit 9).
+  makes a system account, which does not count. `create_account_with_seed` fails on such a pre-funded address, so
+  `mldsa-cli governance activate / approve` read the target first (Review 16 M3): absent, they create it; a system
+  account without data, they top it up to rent exemption and `allocate_with_seed` it (which also assigns it); already
+  owned by the intended owner, they report that and stop. Test `test_x1_cli_governance_pre_funded_targets`.
   Approvals cannot be revoked and are not tied to a pending account: **approve only an existing pending account**
   whose creator and purpose are known. `Bank::compute_pending_activation_slot` still answers "next epoch" for a gate
   held by governance or by the anchor-stake guard (Review 15 nit 8).
@@ -118,19 +120,61 @@ of the 12 has an account on X1 mainnet has not been checked; if one does, this v
 | Need | Command | Gate that needs it |
 |---|---|---|
 | Voter, withdrawer, voter with BLS key, commission, partial withdraw of an anchored vote account | `mldsa-cli vote authorize / authorize-bls / commission / withdraw` (`--key` = anchored identity key; the authority as `--authority` Ed25519 or `--authority-mldsa` native ML-DSA account) | `enable_mldsa_anchor_authority`, `require_mldsa_identity_anchor` |
-| Identity change, close | `mldsa-cli identity-change`, `vote-close` (earlier) | same |
+| Identity anchor set and rotate, identity change, close | `mldsa-cli identity-anchor [--new-key]`, `identity-change`, `vote-close`; the withdrawer as `--withdrawer` (Ed25519, `--payer` pays), `--withdrawer-mldsa` (native ML-DSA account, signs and pays; what `require_mldsa_identity_anchor` demands for `OP_SET` and an anchored identity change) or `--withdrawer` with `--withdrawer-rekey-key` (re-keyed Ed25519 withdrawer) | `enable_mldsa_identity_anchor`, `require_mldsa_identity_anchor` |
 | Stake authorize, delegate, deactivate, withdraw by a native ML-DSA authority | `mldsa-cli stake authorize / delegate / deactivate / withdraw --authority-mldsa <key>` | `require_mldsa_stake_authority` |
 | Re-key record register, replace, a transfer under the sunset | `mldsa-cli rekey register / replace / transfer / show` | `enable_mldsa_account_rekey`, `require_mldsa_rekey_signature` |
 | Standalone BLS voting key | `mldsa-cli bls keygen`, `vote authorize-bls`, `--authorized-voter-bls-keypair` | `require_standalone_bls_vote_key` (GD8) |
-| Governance activation and approval | `mldsa-cli governance activate / approve / ids` | `require_mldsa_feature_governance` |
+| Governance activation and approval | `mldsa-cli governance activate / approve / ids`; `--offline` to sign on an air-gapped machine, `mldsa-cli send-raw` to submit | `require_mldsa_feature_governance` |
 | Load keys into a running validator | `agave-validator authorized-voter add-bls <file>` (admin RPC `addAuthorizedVoterBls`), `agave-validator authorized-voter set-mldsa-identity <file> [--next <file>]` (admin RPC `setMldsaIdentity`: refused unless a key opens the vote account's active anchor; the identity service re-signs its binding and attestations) | all |
 
-Each command takes `--blockhash` and `--dry-run` (sign offline and print the transaction). A transaction with an
-ML-DSA-87 identity key and a native ML-DSA authority does not fit in 8 KB; use an ML-DSA-44 identity key or an
-Ed25519 authority there. Hardware wallets stay Ed25519 only. Tests: `x1-mldsa-cli` `authority::tests` (each
-authorization signs exactly the instruction at the record's position; stake operations by a native authority; the
-re-key proof of possession and replacement signature verify), `bls::tests`, `governance::tests`; `agave-validator`
-`test_x1_add_bls_keypair_and_set_mldsa_identity`; `solana-core` `identity_keys_replaced_at_run_time`.
+Details and limits (Review 16):
+
+* **Authorities.** `vote` and `stake` take the current authority as `--authority` (Ed25519; `--payer` may pay),
+  `--authority-mldsa` (native ML-DSA account; it pays) or `--authority` with `--rekey-key` (an Ed25519 authority with a
+  re-key record, under `require_mldsa_rekey_signature`: it pays and the committed key signs the auth entry). `vote
+  authorize` takes the new authority as `--new-authority <address>` or `--new-authority-mldsa <key file>` (the address
+  is derived from the key, so a typo cannot hand the account to nobody).
+* **Not built** (S7): `UpdateCommissionBps`, `UpdateCommissionCollector` and the `AuthorizeChecked` / `WithSeed`
+  variants of the vote program, which `enable_mldsa_anchor_authority` also covers on an anchored account; stake
+  split, merge, set-lockup, move-stake and custodian operations. `vote withdraw` of the whole balance is refused: a
+  close is authorized as `OP_CLOSE`, use `vote-close`.
+* **Offline signing** (S21). `governance activate / approve --offline` sign without any RPC call (`--blockhash`,
+  `--lamports`, `--dry-run`; `--target-lamports` if the target was pre-funded). `vote`, `stake`, `rekey`,
+  `identity-anchor`, `identity-change` and `vote-close` take `--blockhash` and `--dry-run` but still read the vote
+  account (record position, balance) and the genesis hash over RPC; run them against an RPC node, from the machine
+  that holds the keys.
+* **One auth entry per transaction** (S5: `MAX_AUTH_ENTRIES = 1`). A transaction carries at most one native ML-DSA or
+  re-keyed signer. Under `require_mldsa_transaction_signers` every signer must be one, so the two-signer flows
+  (`OP_SET` and rotation: identity and withdrawer; `UpdateValidatorIdentity`: withdrawer and new identity; vote
+  account creation; a `--payer` other than the authority) cannot be signed: **anchors and node identities are frozen
+  once that gate is active.** Rotate keys and change identities before activating it.
+* **Size** (S6). An ML-DSA-87 anchor key and a native ML-DSA withdrawer do not fit in one 8 KB transaction (two
+  ML-DSA-87 or one ML-DSA-87 plus one ML-DSA-44 signature with their keys). `vote authorize --kind withdrawer` refuses
+  to make an off-curve address the withdrawer of an account anchored with ML-DSA-87 (`--force` overrides): rotate the
+  anchor to an ML-DSA-44 key first.
+* `run_vote` asks for `--key` on any anchored account, also while `enable_mldsa_anchor_authority` is inactive (nit
+  12); `vote authorize --kind voter` fails on an account with a BLS key (`InvalidInstructionData`): use
+  `authorize-bls`.
+* Hardware wallets stay Ed25519 only.
+
+Tests: `x1-mldsa-cli` `authority::tests` (each authorization signs exactly the instruction at the record's position;
+stake operations by a native authority; the re-key proof of possession and replacement signature verify; a re-keyed
+authority with a co-signer), `bls::tests`, `governance::tests` (pre-funded targets, prerequisites); `solana-runtime`
+`test_x1_cli_anchor_ops_with_mldsa_withdrawer` (under `require_mldsa_identity_anchor`, set, rotate, identity change and
+close with the transactions the CLI builds and its default limits) and `test_x1_cli_governance_pre_funded_targets`;
+`agave-validator` `test_x1_add_bls_keypair_and_set_mldsa_identity`; `solana-core` `identity_keys_replaced_at_run_time`.
+
+**Offline governance key** (Review 16 S2). Online, without the key: check that the gate's prerequisites are active
+and whether its id (`mldsa-cli governance ids`) holds lamports (`solana account <id>`), and take a recent blockhash
+(`getLatestBlockhash`). On the air-gapped machine: `mldsa-cli
+governance activate --key <file> --feature <gate> --offline --blockhash <hash> --lamports <rent> [--target-lamports
+<n>] --dry-run --skip-prerequisite-check` prints the base64 transaction. Back online: `mldsa-cli send-raw <base64>`
+(or `@file`). The blockhash expires after about 150 slots (one to two minutes), so the transfer between machines must
+be quick; these commands do not support durable nonces. Approvals work the same way (`governance approve
+--feature-id <id> --offline ...`).
+
+**Prerequisites** (Review 16 S1). `governance activate` refuses a gate whose prerequisites (`X1_GATE_PREREQUISITES`,
+through either id of a reissued pair) are not active, unless `--skip-prerequisite-check`.
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
 epoch boundary, after checking its precondition.

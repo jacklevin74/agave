@@ -60,10 +60,13 @@ enum Cmd {
     /// Set or rotate the validator's on-chain ML-DSA identity anchor: the
     /// commitment to its ML-DSA identity key in its vote account
     /// (enable_mldsa_identity_anchor). Signed by the node identity and the
-    /// vote account's authorized withdrawer (Ed25519) and, through the
-    /// ML-DSA precompile, by the identity key: the new key for a first set,
-    /// the anchored key for a rotation (--new-key). An ML-DSA-87 signer needs
-    /// enable_tx_v1_8k (the transaction is ~7.7 KB).
+    /// vote account's authorized withdrawer (Ed25519, or a native ML-DSA
+    /// account with --withdrawer-mldsa, which require_mldsa_identity_anchor
+    /// demands for a first set) and, through the ML-DSA precompile, by the
+    /// identity key: the new key for a first set, the anchored key for a
+    /// rotation (--new-key). An ML-DSA-87 signer needs enable_tx_v1_8k (the
+    /// transaction is ~7.7 KB); with --withdrawer-mldsa use ML-DSA-44 keys
+    /// (two ML-DSA-87 signatures do not fit in 8 KB).
     IdentityAnchor {
         #[command(flatten)]
         net: NetArgs,
@@ -74,10 +77,8 @@ enum Cmd {
         /// node identity). May be the same file as --payer.
         #[arg(long)]
         identity: PathBuf,
-        /// The vote account's authorized withdrawer keypair (Ed25519). May
-        /// be the same file as --payer.
-        #[arg(long)]
-        withdrawer: PathBuf,
+        #[command(flatten)]
+        withdrawer: WithdrawerArgs,
         /// ML-DSA identity key: the key to anchor (set), or the anchored key
         /// (rotate).
         #[arg(long)]
@@ -100,14 +101,15 @@ enum Cmd {
     /// signed by the withdrawer and the new identity). If the account holds
     /// an active ML-DSA identity anchor, the anchored key must sign too
     /// (--key; enable_mldsa_identity_anchor) and the record is retired.
+    /// Under require_mldsa_identity_anchor the withdrawer of an anchored
+    /// account must be a native ML-DSA account (--withdrawer-mldsa).
     IdentityChange {
         #[command(flatten)]
         net: NetArgs,
         #[arg(long)]
         vote_account: Pubkey,
-        /// The vote account's authorized withdrawer keypair (Ed25519).
-        #[arg(long)]
-        withdrawer: PathBuf,
+        #[command(flatten)]
+        withdrawer: WithdrawerArgs,
         /// The new node identity keypair (Ed25519).
         #[arg(long)]
         new_identity: PathBuf,
@@ -126,9 +128,8 @@ enum Cmd {
         net: NetArgs,
         #[arg(long)]
         vote_account: Pubkey,
-        /// The vote account's authorized withdrawer keypair (Ed25519).
-        #[arg(long)]
-        withdrawer: PathBuf,
+        #[command(flatten)]
+        withdrawer: WithdrawerArgs,
         /// Recipient of the balance.
         #[arg(long)]
         recipient: Pubkey,
@@ -267,6 +268,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GovernanceCmd,
     },
+    /// Submit a transaction signed elsewhere, e.g. offline with --dry-run
+    /// (the printed base64), such as `governance activate --offline`.
+    SendRaw {
+        /// JSON-RPC URL.
+        #[arg(long, default_value = "http://127.0.0.1:18899")]
+        url: String,
+        /// The base64 wire transaction, or @FILE to read it from a file.
+        transaction: String,
+        #[arg(long)]
+        skip_preflight: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// ML-DSA-signed release manifests (SIGAUDIT NC9): build, sign and
     /// verify; `agave-install init --mldsa-release-key <key id>` checks them.
     Release {
@@ -286,9 +300,10 @@ struct NetArgs {
     /// JSON-RPC URL.
     #[arg(long, default_value = "http://127.0.0.1:18899")]
     url: String,
-    /// Ed25519 fee payer keypair (throwaway / relayer).
+    /// Ed25519 fee payer keypair (throwaway / relayer). Required unless a
+    /// native ML-DSA account signs and pays (--withdrawer-mldsa).
     #[arg(long)]
-    payer: PathBuf,
+    payer: Option<PathBuf>,
     /// Use this recent blockhash instead of asking the RPC (offline signing / --dry-run).
     #[arg(long)]
     blockhash: Option<solana_hash::Hash>,
@@ -323,8 +338,8 @@ struct TxArgs {
 
 const PRECOMPILE_CU: u32 = 10_000;
 /// ML-DSA-87 precompile signature (38,400) + vote program (2,100) + margin.
-const IDENTITY_ANCHOR_CU: u32 = 45_000;
-const PRECOMPILE_LOADED: u32 = 64 * 1024;
+const IDENTITY_ANCHOR_CU: u32 = x1_mldsa_cli::authority::ANCHOR_OP_CU;
+const PRECOMPILE_LOADED: u32 = x1_mldsa_cli::authority::ANCHOR_OP_LOADED;
 
 impl TxArgs {
     fn options(&self, default_cu: u32, default_loaded: u32) -> TxOptions {
@@ -335,6 +350,127 @@ impl TxArgs {
             priority_fee: (self.priority_fee != 0).then_some(self.priority_fee),
         }
     }
+}
+
+/// A vote account's authorized withdrawer (Review 16 M1).
+#[derive(Args)]
+struct WithdrawerArgs {
+    /// The vote account's authorized withdrawer as an Ed25519 keypair file
+    /// (may be the same file as --payer, which pays).
+    #[arg(
+        long,
+        required_unless_present = "withdrawer_mldsa",
+        conflicts_with = "withdrawer_mldsa"
+    )]
+    withdrawer: Option<PathBuf>,
+    /// The withdrawer as a native ML-DSA account key file: it signs and pays
+    /// (--payer is not used).
+    #[arg(long)]
+    withdrawer_mldsa: Option<PathBuf>,
+    /// The ML-DSA key a re-key record commits --withdrawer to (under
+    /// require_mldsa_rekey_signature): the withdrawer pays and this key signs
+    /// the auth entry (--payer is not used). The other Ed25519 signer
+    /// (identity) must not be re-keyed: one auth entry per transaction.
+    #[arg(long, requires = "withdrawer")]
+    withdrawer_rekey_key: Option<PathBuf>,
+}
+
+/// The loaded withdrawer and, for an Ed25519 one, the fee payer.
+struct LoadedWithdrawer {
+    ed25519: Option<(Keypair, Keypair)>,
+    mldsa: Option<MlDsaKeypair>,
+    rekeyed: Option<(Keypair, MlDsaKeypair)>,
+}
+
+impl LoadedWithdrawer {
+    fn read(args: &WithdrawerArgs, net: &NetArgs) -> Result<Self> {
+        Ok(match (&args.withdrawer, &args.withdrawer_mldsa) {
+            (Some(path), None) if args.withdrawer_rekey_key.is_some() => Self {
+                ed25519: None,
+                mldsa: None,
+                rekeyed: Some((
+                    read_payer(path)?,
+                    MlDsaKeypair::read(args.withdrawer_rekey_key.as_ref().unwrap())?,
+                )),
+            },
+            (Some(path), None) => {
+                let payer = net
+                    .payer
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("--payer is required with --withdrawer"))?;
+                Self {
+                    ed25519: Some((read_payer(path)?, read_payer(payer)?)),
+                    mldsa: None,
+                    rekeyed: None,
+                }
+            }
+            (None, Some(path)) => Self {
+                ed25519: None,
+                mldsa: Some(MlDsaKeypair::read(path)?),
+                rekeyed: None,
+            },
+            _ => bail!("give exactly one of --withdrawer and --withdrawer-mldsa"),
+        })
+    }
+
+    fn get(&self) -> x1_mldsa_cli::authority::Authority<'_> {
+        use x1_mldsa_cli::authority::Authority;
+        match (&self.ed25519, &self.mldsa, &self.rekeyed) {
+            (Some((withdrawer, payer)), _, _) => Authority::Ed25519 {
+                authority: withdrawer,
+                payer: Some(payer),
+            },
+            (None, Some(key), _) => Authority::MlDsa(key),
+            (None, None, Some((authority, committed))) => Authority::Rekeyed {
+                authority,
+                committed,
+            },
+            (None, None, None) => unreachable!("checked in read"),
+        }
+    }
+}
+
+/// Build the withdrawer's transaction of `op`, sign it and send (or print).
+fn send_anchor_op(
+    net: &NetArgs,
+    txo: &TxArgs,
+    label: &str,
+    withdrawer: &LoadedWithdrawer,
+    vote_account: &Pubkey,
+    genesis_hash: &[u8; 32],
+    op: &x1_mldsa_cli::authority::AnchorOp<'_>,
+    default_cu: u32,
+) -> Result<()> {
+    use x1_mldsa_cli::authority::{Authority, anchor_op_instructions, anchor_op_transaction};
+    let client = rpc(&net.url);
+    let blockhash = blockhash_or_latest(&client, net.blockhash)?;
+    let authority = withdrawer.get();
+    let opts = txo.options(default_cu, PRECOMPILE_LOADED);
+    let mut tx =
+        anchor_op_transaction(op, vote_account, &authority, genesis_hash, blockhash, &opts)?;
+    if txo.tamper {
+        tx = match &authority {
+            Authority::MlDsa(_) | Authority::Rekeyed { .. } => native::tamper(tx)?,
+            Authority::Ed25519 { authority, payer } => {
+                let (_, extra) =
+                    anchor_op_instructions(op, vote_account, &authority.pubkey(), genesis_hash)?;
+                let payer = payer.unwrap_or(authority);
+                let mut signers = vec![*authority];
+                signers.extend(extra);
+                let signers = tx::unique_signers(payer, &signers);
+                tx::tamper_mldsa_signature(tx, &signers)?
+            }
+        };
+    }
+    finish_send(&client, &tx, txo, label)
+}
+
+/// The cluster's genesis hash (signed into every anchor message).
+fn genesis_hash_of(url: &str) -> Result<[u8; 32]> {
+    Ok(rpc(url)
+        .get_genesis_hash()
+        .with_context(|| format!("getGenesisHash from {url}"))?
+        .to_bytes())
 }
 
 /// The current authority of a vote or stake account and the fee payer.
@@ -357,6 +493,11 @@ struct AuthorityArgs {
     /// Ed25519 fee payer (with --authority; default: the authority).
     #[arg(long, conflicts_with = "authority_mldsa")]
     payer: Option<PathBuf>,
+    /// The ML-DSA key a re-key record commits --authority to (under
+    /// require_mldsa_rekey_signature): the authority pays and this key signs
+    /// the transaction's auth entry.
+    #[arg(long, requires = "authority", conflicts_with = "payer")]
+    rekey_key: Option<PathBuf>,
     /// Use this recent blockhash instead of asking the RPC.
     #[arg(long)]
     blockhash: Option<solana_hash::Hash>,
@@ -382,8 +523,21 @@ enum VoteCmd {
         key: Option<PathBuf>,
         #[arg(long, value_enum)]
         kind: VoteAuthorityKind,
+        /// The new authority's address.
+        #[arg(
+            long,
+            required_unless_present = "new_authority_mldsa",
+            conflicts_with = "new_authority_mldsa"
+        )]
+        new_authority: Option<Pubkey>,
+        /// The new authority as a native ML-DSA account key file (its
+        /// address is derived from the key: no typo can lose the account).
         #[arg(long)]
-        new_authority: Pubkey,
+        new_authority_mldsa: Option<PathBuf>,
+        /// Authorize a native ML-DSA withdrawer on an account anchored with
+        /// an ML-DSA-87 key anyway (see the refusal message).
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         txo: TxArgs,
     },
@@ -592,6 +746,21 @@ struct GovernanceArgs {
     /// Use this recent blockhash instead of asking the RPC.
     #[arg(long)]
     blockhash: Option<solana_hash::Hash>,
+    /// Sign without any RPC call (air-gapped governance key): needs
+    /// --blockhash, --lamports and --dry-run; the target account is taken as
+    /// absent unless --target-lamports is given, and the pending and
+    /// prerequisite checks are skipped (run them online first). Submit the
+    /// printed transaction with `mldsa-cli send-raw` before the blockhash
+    /// expires (about 150 slots, one to two minutes).
+    #[arg(long, requires_all = ["blockhash", "lamports"])]
+    offline: bool,
+    /// With --offline: the target address is a system account already
+    /// holding this many lamports (someone pre-funded it).
+    #[arg(long, requires = "offline")]
+    target_lamports: Option<u64>,
+    /// Activate even if a prerequisite (X1_GATE_PREREQUISITES) is not active.
+    #[arg(long)]
+    skip_prerequisite_check: bool,
 }
 
 #[derive(Subcommand)]
@@ -792,42 +961,32 @@ fn rpc(url: &str) -> RpcClient {
     RpcClient::new_with_commitment(url.to_string(), CommitmentConfig::confirmed())
 }
 
-/// The anchored key's authorization instruction for an identity change or
-/// close of `vote_account` if `key` is given (empty otherwise): reads the
-/// vote account's active record and the cluster's genesis hash.
-fn anchor_authorized(
+/// The ML-DSA identity key file at `path`, if given.
+fn read_identity_key(
+    path: Option<&PathBuf>,
+) -> Result<Option<x1_mldsa_identity::MlDsaIdentityKeypair>> {
+    path.map(|path| {
+        x1_mldsa_identity::MlDsaIdentityKeypair::read_key_file(path)
+            .map_err(|e| anyhow!("reading ML-DSA identity key {}: {e}", path.display()))
+    })
+    .transpose()
+}
+
+/// The cluster's genesis hash and the vote account's active ML-DSA identity
+/// record, if any (an identity change or close then needs the anchored
+/// key's authorization).
+fn active_record(
     net: &NetArgs,
     vote_account: &Pubkey,
-    key: Option<&PathBuf>,
-    build: impl FnOnce(
-        &x1_mldsa_identity::MlDsaIdentityKeypair,
-        &[u8; 32],
-        &x1_mldsa_identity::anchor::AnchorRecord,
-    ) -> std::result::Result<
-        solana_instruction::Instruction,
-        x1_mldsa_identity::IdentityError,
-    >,
-) -> Result<Vec<solana_instruction::Instruction>> {
-    let Some(path) = key else {
-        return Ok(vec![]);
-    };
-    let key = x1_mldsa_identity::MlDsaIdentityKeypair::read_key_file(path)
-        .map_err(|e| anyhow!("reading ML-DSA identity key {}: {e}", path.display()))?;
-    let client = rpc(&net.url);
-    let account = client
+) -> Result<([u8; 32], Option<x1_mldsa_identity::anchor::AnchorRecord>)> {
+    let account = rpc(&net.url)
         .get_account(vote_account)
         .with_context(|| format!("reading vote account {vote_account}"))?;
-    let node = x1_mldsa_program::identity_anchor::vote_account_node_identity(&account.data)
-        .ok_or_else(|| anyhow!("{vote_account} is not a V4 vote account"))?;
-    let record = x1_mldsa_identity::anchor::AnchorRecord::for_identity(&account.data, &node)
-        .ok_or_else(|| anyhow!("{vote_account} has no active ML-DSA identity anchor"))?;
-    let genesis_hash = client
-        .get_genesis_hash()
-        .with_context(|| format!("getGenesisHash from {}", net.url))?
-        .to_bytes();
-    Ok(vec![build(&key, &genesis_hash, &record).map_err(|e| {
-        anyhow!("building the ML-DSA authorization: {e}")
-    })?])
+    let record = x1_mldsa_program::identity_anchor::vote_account_node_identity(&account.data)
+        .and_then(|node| {
+            x1_mldsa_identity::anchor::AnchorRecord::for_identity(&account.data, &node)
+        });
+    Ok((genesis_hash_of(&net.url)?, record))
 }
 
 /// Compute-unit default of a vote authority change with the anchored key's
@@ -844,6 +1003,7 @@ struct LoadedAuthority {
     ed25519: Option<Keypair>,
     payer: Option<Keypair>,
     mldsa: Option<MlDsaKeypair>,
+    rekey: Option<MlDsaKeypair>,
 }
 
 impl LoadedAuthority {
@@ -856,17 +1016,26 @@ impl LoadedAuthority {
                 .as_ref()
                 .map(|path| MlDsaKeypair::read(path))
                 .transpose()?,
+            rekey: args
+                .rekey_key
+                .as_ref()
+                .map(|path| MlDsaKeypair::read(path))
+                .transpose()?,
         })
     }
 
     fn get(&self) -> Result<x1_mldsa_cli::authority::Authority<'_>> {
         use x1_mldsa_cli::authority::Authority;
-        match (&self.ed25519, &self.mldsa) {
-            (Some(authority), None) => Ok(Authority::Ed25519 {
+        match (&self.ed25519, &self.mldsa, &self.rekey) {
+            (Some(authority), None, Some(committed)) => Ok(Authority::Rekeyed {
+                authority,
+                committed,
+            }),
+            (Some(authority), None, None) => Ok(Authority::Ed25519 {
                 authority,
                 payer: self.payer.as_ref(),
             }),
-            (None, Some(key)) => Ok(Authority::MlDsa(key)),
+            (None, Some(key), None) => Ok(Authority::MlDsa(key)),
             _ => bail!("give exactly one of --authority and --authority-mldsa"),
         }
     }
@@ -884,6 +1053,8 @@ fn blockhash_or_latest(
 
 fn run_vote(cmd: VoteCmd) -> Result<()> {
     use x1_mldsa_cli::authority::{self as a, VoteOp};
+    // Review 16 S6: check the anchor level before a native ML-DSA withdrawer.
+    let mut check_anchor_level = false;
     let (auth, vote_account, key, op, label, txo) = match cmd {
         VoteCmd::Authorize {
             auth,
@@ -891,8 +1062,18 @@ fn run_vote(cmd: VoteCmd) -> Result<()> {
             key,
             kind,
             new_authority,
+            new_authority_mldsa,
+            force,
             txo,
         } => {
+            let new_authority = match (new_authority, new_authority_mldsa) {
+                (Some(address), None) => address,
+                (None, Some(path)) => native::address(&MlDsaKeypair::read(&path)?)?,
+                _ => bail!("give exactly one of --new-authority and --new-authority-mldsa"),
+            };
+            if matches!(kind, VoteAuthorityKind::Withdrawer) && !new_authority.is_on_curve() {
+                check_anchor_level = !force;
+            }
             let op = match kind {
                 VoteAuthorityKind::Voter => VoteOp::AuthorizeVoter(new_authority),
                 VoteAuthorityKind::Withdrawer => VoteOp::AuthorizeWithdrawer(new_authority),
@@ -959,6 +1140,25 @@ fn run_vote(cmd: VoteCmd) -> Result<()> {
         .and_then(|node| {
             x1_mldsa_identity::anchor::AnchorRecord::for_identity(&account.data, &node)
         });
+    // Review 16 S6: an ML-DSA-87 anchor plus a native ML-DSA withdrawer
+    // (with its own auth entry) does not fit in 8 KB: rotation, identity
+    // change and close would all be impossible afterwards.
+    if check_anchor_level && record.is_some_and(|r| r.level == 87) {
+        bail!(
+            "{vote_account} is anchored with an ML-DSA-87 key: with a native ML-DSA withdrawer no \
+             rotation, identity change or close fits in 8 KB. Rotate the anchor to an ML-DSA-44 \
+             key first (identity-anchor --new-key), or pass --force"
+        );
+    }
+    // Review 16 S7: withdrawing the whole balance closes the account, which
+    // the vote program authorizes as a close (OP_CLOSE), not as an authority
+    // change.
+    if let VoteOp::Withdraw { lamports, .. } = &op {
+        ensure!(
+            *lamports < account.lamports,
+            "withdrawing the whole balance closes {vote_account}: use `mldsa-cli vote-close`"
+        );
+    }
     let identity_key = key
         .as_ref()
         .map(|path| {
@@ -1144,7 +1344,7 @@ fn run_rekey(cmd: RekeyCmd) -> Result<()> {
                 d.loaded_accounts_data_size_limit.unwrap_or(0),
             );
             let ix = tx::system_transfer(&owner.pubkey(), &to, lamports);
-            let tx = a::rekeyed_transaction(&owner, &key, &[ix], blockhash, &opts)?;
+            let tx = a::rekeyed_transaction(&owner, &key, &[ix], &[], blockhash, &opts)?;
             finish_send(&client, &tx, &txo, "rekey-transfer")
         }
         RekeyCmd::Show { url, address } => {
@@ -1209,31 +1409,92 @@ fn run_governance(cmd: GovernanceCmd) -> Result<()> {
         ),
     };
     let (name, approve, declared, skip_pending_check) = instruction_for;
+    ensure!(
+        !gov.offline || txo.dry_run,
+        "--offline signs only: add --dry-run and submit with `mldsa-cli send-raw`"
+    );
     let key = MlDsaKeypair::read(&gov.key)?;
     let expected = gov.governance_address.unwrap_or(g::GOVERNANCE);
     let governance = g::governance_address(&key, Some(&expected))?;
     let client = rpc(&gov.url);
-    let (instruction, target, label) = match approve {
+    let rent_of = |space: usize| -> Result<u64> {
+        match gov.lamports {
+            Some(l) => Ok(l),
+            None => client
+                .get_minimum_balance_for_rent_exemption(space)
+                .context("getMinimumBalanceForRentExemption"),
+        }
+    };
+    // Review 16 M3: the target may have been pre-funded by anyone.
+    let target_of = |address: &Pubkey, owner: &Pubkey| -> Result<g::Target> {
+        if gov.offline {
+            return Ok(match gov.target_lamports {
+                Some(lamports) => g::Target::Funded { lamports },
+                None => g::Target::Absent,
+            });
+        }
+        let account = client
+            .get_account_with_commitment(address, CommitmentConfig::confirmed())
+            .with_context(|| format!("reading {address}"))?
+            .value;
+        g::target_state(
+            account
+                .as_ref()
+                .map(|a| (&a.owner, a.lamports, a.data.len())),
+            owner,
+        )
+    };
+    let (instructions, target, label) = match approve {
         None => {
             let (_, id) = g::derive_feature_id(&governance, &name)
                 .ok_or_else(|| anyhow!("no off-curve id for {name}"))?;
             if gov.governance_address.is_none() {
                 ensure!(id == declared, "{name}: derived {id}, declared {declared}");
             }
-            let lamports = match gov.lamports {
-                Some(l) => l,
-                None => client
-                    .get_minimum_balance_for_rent_exemption(g::FEATURE_ACCOUNT_SIZE as usize)
-                    .context("getMinimumBalanceForRentExemption")?,
-            };
+            // Review 16 S1: the gate's prerequisites must be active.
+            let needs = g::prerequisites(&declared);
+            if gov.offline || gov.skip_prerequisite_check {
+                if !needs.is_empty() {
+                    eprintln!("prerequisites NOT checked: {needs:?}");
+                }
+            } else {
+                let mut missing = vec![];
+                for need in &needs {
+                    let ids = g::activating_ids(need);
+                    let accounts = client
+                        .get_multiple_accounts(&ids)
+                        .context("reading the prerequisite feature accounts")?;
+                    if !accounts
+                        .iter()
+                        .flatten()
+                        .any(|a| g::is_active_feature(&a.owner, &a.data))
+                    {
+                        missing.push(*need);
+                    }
+                }
+                ensure!(
+                    missing.is_empty(),
+                    "{name}: prerequisites not active (X1_GATE_PREREQUISITES): {missing:?}; \
+                     activate them first or pass --skip-prerequisite-check"
+                );
+            }
+            let feature_program = solana_sdk_ids::feature::id();
+            let state = target_of(&id, &feature_program)?;
+            if state == g::Target::Done {
+                println!("{name} ({id}) already has its feature account: nothing to do");
+                return Ok(());
+            }
+            let rent = rent_of(g::FEATURE_ACCOUNT_SIZE as usize)?;
             (
-                g::activation_instruction(&governance, &name, lamports)?,
+                g::activation_instructions(&governance, &name, rent, state)?,
                 id,
                 "governance-activate",
             )
         }
         Some(feature_id) => {
-            if !skip_pending_check {
+            if gov.offline {
+                eprintln!("pending check NOT done (--offline)");
+            } else if !skip_pending_check {
                 let account = client
                     .get_account(&feature_id)
                     .with_context(|| format!("reading feature account {feature_id}"))?;
@@ -1243,16 +1504,16 @@ fn run_governance(cmd: GovernanceCmd) -> Result<()> {
                      pending account)"
                 );
             }
-            let lamports = match gov.lamports {
-                Some(l) => l,
-                None => client
-                    .get_minimum_balance_for_rent_exemption(0)
-                    .context("getMinimumBalanceForRentExemption")?,
-            };
             let (_, address) = g::approval_seed_and_address(&governance, &feature_id)
                 .ok_or_else(|| anyhow!("no approval address for {feature_id}"))?;
+            let state = target_of(&address, &feature_id)?;
+            if state == g::Target::Done {
+                println!("{feature_id} is already approved ({address}): nothing to do");
+                return Ok(());
+            }
+            let rent = rent_of(0)?;
             (
-                g::approval_instruction(&governance, &feature_id, lamports)?,
+                g::approval_instructions(&governance, &feature_id, rent, state)?,
                 address,
                 "governance-approve",
             )
@@ -1269,12 +1530,40 @@ fn run_governance(cmd: GovernanceCmd) -> Result<()> {
         d.compute_unit_limit.unwrap_or(0),
         d.loaded_accounts_data_size_limit.unwrap_or(0),
     );
-    let mut tx = g::build(&key, instruction, blockhash, &opts)?;
+    let mut tx = g::build(&key, &instructions, blockhash, &opts)?;
     if txo.tamper {
         tx = native::tamper(tx)?;
     }
-    eprintln!("governance {governance}; creates {target}");
+    eprintln!(
+        "governance {governance}; {} {target}",
+        if instructions.len() > 1 {
+            "takes over the pre-funded"
+        } else {
+            "creates"
+        }
+    );
     finish_send(&client, &tx, &txo, label)
+}
+
+/// Review 16 S2: submit a transaction signed elsewhere (base64 wire bytes,
+/// as `--dry-run` prints them).
+fn run_send_raw(url: &str, transaction: &str, skip_preflight: bool, json: bool) -> Result<()> {
+    use base64::Engine;
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(transaction.trim())
+        .context("decoding the base64 transaction")?;
+    let tx: solana_transaction::versioned::VersionedTransaction =
+        wincode::deserialize(&wire).map_err(|e| anyhow!("decoding the transaction: {e}"))?;
+    let txo = TxArgs {
+        cu_limit: None,
+        loaded_data_limit: None,
+        priority_fee: 0,
+        skip_preflight,
+        dry_run: false,
+        json,
+        tamper: false,
+    };
+    finish_send(&rpc(url), &tx, &txo, "send-raw")
 }
 
 fn run_send(
@@ -1287,7 +1576,11 @@ fn run_send(
         solana_hash::Hash,
     ) -> Result<solana_transaction::versioned::VersionedTransaction>,
 ) -> Result<()> {
-    let payer = read_payer(&net.payer)?;
+    let payer = read_payer(
+        net.payer
+            .as_ref()
+            .ok_or_else(|| anyhow!("--payer is required"))?,
+    )?;
     let client = rpc(&net.url);
     let blockhash = match net.blockhash {
         Some(h) => h,
@@ -1422,24 +1715,18 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             use x1_mldsa_identity::{
                 MlDsaIdentityKeypair,
-                anchor::{
-                    AnchorRecord, AnchorTarget, RecordPosition, rotate_anchor_instructions,
-                    set_anchor_instructions,
-                },
+                anchor::{AnchorRecord, RecordPosition},
             };
             let read_key = |path: &PathBuf| {
                 MlDsaIdentityKeypair::read_key_file(path)
                     .map_err(|e| anyhow!("reading ML-DSA identity key {}: {e}", path.display()))
             };
             let identity = read_payer(&identity)?;
-            let withdrawer = read_payer(&withdrawer)?;
+            let withdrawer = LoadedWithdrawer::read(&withdrawer, &net)?;
             let key = read_key(&key)?;
             let new_key = new_key.as_ref().map(read_key).transpose()?;
             // The signed message carries the cluster's genesis hash.
-            let genesis_hash = rpc(&net.url)
-                .get_genesis_hash()
-                .with_context(|| format!("getGenesisHash from {}", net.url))?
-                .to_bytes();
+            let genesis_hash = genesis_hash_of(&net.url)?;
             // The signed message carries the stored record's sequence and
             // anchored slot.
             let stored = if sequence.is_some() && anchored_slot.is_some() {
@@ -1454,19 +1741,6 @@ fn run(cli: Cli) -> Result<()> {
                 sequence: sequence.unwrap_or(stored.sequence),
                 anchored_slot: anchored_slot.unwrap_or(stored.anchored_slot),
             };
-            let (identity_pk, withdrawer_pk) = (identity.pubkey(), withdrawer.pubkey());
-            let target = AnchorTarget {
-                vote_account: &vote_account,
-                node_identity: &identity_pk,
-                withdrawer: &withdrawer_pk,
-            };
-            let instructions = match &new_key {
-                None => set_anchor_instructions(&key, &genesis_hash, target, position),
-                Some(new_key) => {
-                    rotate_anchor_instructions(&key, new_key, &genesis_hash, target, position)
-                }
-            }
-            .map_err(|e| anyhow!("building the anchor instructions: {e}"))?;
             let label = if new_key.is_some() {
                 "identity-anchor-rotate"
             } else {
@@ -1483,10 +1757,22 @@ fn run(cli: Cli) -> Result<()> {
                 position.sequence,
                 position.anchored_slot,
             );
-            let opts = txo.options(IDENTITY_ANCHOR_CU, PRECOMPILE_LOADED);
-            run_send(&net, &txo, label, &[&identity, &withdrawer], |payer, bh| {
-                tx::build_v1_signed(payer, &[&identity, &withdrawer], &instructions, bh, &opts)
-            })?;
+            let op = x1_mldsa_cli::authority::AnchorOp::Anchor {
+                identity: &identity,
+                key: &key,
+                new_key: new_key.as_ref(),
+                position,
+            };
+            send_anchor_op(
+                &net,
+                &txo,
+                label,
+                &withdrawer,
+                &vote_account,
+                &genesis_hash,
+                &op,
+                IDENTITY_ANCHOR_CU,
+            )?;
         }
         Cmd::IdentityChange {
             net,
@@ -1496,49 +1782,33 @@ fn run(cli: Cli) -> Result<()> {
             key,
             txo,
         } => {
-            let withdrawer = read_payer(&withdrawer)?;
+            let withdrawer = LoadedWithdrawer::read(&withdrawer, &net)?;
             let new_identity = read_payer(&new_identity)?;
-            let update = solana_vote_interface::instruction::update_validator_identity(
-                &vote_account,
-                &withdrawer.pubkey(),
-                &new_identity.pubkey(),
-            );
-            let instructions = anchor_authorized(&net, &vote_account, key.as_ref(), |k, g, r| {
-                x1_mldsa_identity::anchor::identity_change_authorization(
-                    k,
-                    g,
-                    &vote_account,
-                    r,
-                    &new_identity.pubkey(),
-                )
-            })?
-            .into_iter()
-            .chain([update])
-            .collect::<Vec<_>>();
+            let key = read_identity_key(key.as_ref())?;
+            let (genesis_hash, record) = active_record(&net, &vote_account)?;
             eprintln!(
                 "identity-change: vote account {vote_account} -> node identity {}{}",
                 new_identity.pubkey(),
-                if instructions.len() > 1 {
-                    " (with the anchored ML-DSA key)"
+                if record.is_some() {
+                    " (anchored: with the anchored ML-DSA key)"
                 } else {
                     ""
                 }
             );
-            let opts = txo.options(IDENTITY_ANCHOR_CU, PRECOMPILE_LOADED);
-            run_send(
+            let op = x1_mldsa_cli::authority::AnchorOp::IdentityChange {
+                new_identity: &new_identity,
+                key: key.as_ref(),
+                record: record.as_ref(),
+            };
+            send_anchor_op(
                 &net,
                 &txo,
                 "identity-change",
-                &[&withdrawer, &new_identity],
-                |payer, bh| {
-                    tx::build_v1_signed(
-                        payer,
-                        &[&withdrawer, &new_identity],
-                        &instructions,
-                        bh,
-                        &opts,
-                    )
-                },
+                &withdrawer,
+                &vote_account,
+                &genesis_hash,
+                &op,
+                IDENTITY_ANCHOR_CU,
             )?;
         }
         Cmd::VoteClose {
@@ -1549,27 +1819,29 @@ fn run(cli: Cli) -> Result<()> {
             key,
             txo,
         } => {
-            let withdrawer = read_payer(&withdrawer)?;
+            let withdrawer = LoadedWithdrawer::read(&withdrawer, &net)?;
+            let key = read_identity_key(key.as_ref())?;
             let balance = rpc(&net.url)
                 .get_balance(&vote_account)
                 .with_context(|| format!("reading the balance of {vote_account}"))?;
-            let withdraw = solana_vote_interface::instruction::withdraw(
-                &vote_account,
-                &withdrawer.pubkey(),
-                balance,
-                &recipient,
-            );
-            let instructions = anchor_authorized(&net, &vote_account, key.as_ref(), |k, g, r| {
-                x1_mldsa_identity::anchor::close_authorization(k, g, &vote_account, r, &recipient)
-            })?
-            .into_iter()
-            .chain([withdraw])
-            .collect::<Vec<_>>();
+            let (genesis_hash, record) = active_record(&net, &vote_account)?;
             eprintln!("vote-close: vote account {vote_account}, {balance} lamports to {recipient}");
-            let opts = txo.options(IDENTITY_ANCHOR_CU, PRECOMPILE_LOADED);
-            run_send(&net, &txo, "vote-close", &[&withdrawer], |payer, bh| {
-                tx::build_v1_signed(payer, &[&withdrawer], &instructions, bh, &opts)
-            })?;
+            let op = x1_mldsa_cli::authority::AnchorOp::Close {
+                balance,
+                recipient,
+                key: key.as_ref(),
+                record: record.as_ref(),
+            };
+            send_anchor_op(
+                &net,
+                &txo,
+                "vote-close",
+                &withdrawer,
+                &vote_account,
+                &genesis_hash,
+                &op,
+                IDENTITY_ANCHOR_CU,
+            )?;
         }
         Cmd::IdentityAnchorShow {
             url,
@@ -1742,6 +2014,20 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Governance { cmd } => run_governance(cmd)?,
         Cmd::Release { cmd } => run_release(cmd)?,
+        Cmd::SendRaw {
+            url,
+            transaction,
+            skip_preflight,
+            json,
+        } => {
+            let transaction = match transaction.strip_prefix('@') {
+                Some(path) => {
+                    std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?
+                }
+                None => transaction,
+            };
+            run_send_raw(&url, &transaction, skip_preflight, json)?
+        }
         Cmd::Vote { cmd } => run_vote(cmd)?,
         Cmd::Stake { cmd } => run_stake(cmd)?,
         Cmd::Rekey { cmd } => run_rekey(cmd)?,

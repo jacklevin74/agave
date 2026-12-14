@@ -42,12 +42,22 @@ pub enum Authority<'a> {
     },
     /// A native ML-DSA account: pays and signs (one auth entry).
     MlDsa(&'a MlDsaKeypair),
+    /// Review 16 S4: an Ed25519 keypair with a re-key record committing it
+    /// to `committed` (`require_mldsa_rekey_signature`): it pays, and the
+    /// committed key signs the transaction's one auth entry. Only one
+    /// re-keyed signer fits in a transaction (`MAX_AUTH_ENTRIES`).
+    Rekeyed {
+        authority: &'a Keypair,
+        committed: &'a MlDsaKeypair,
+    },
 }
 
 impl Authority<'_> {
     pub fn pubkey(&self) -> Result<Pubkey> {
         match self {
-            Authority::Ed25519 { authority, .. } => Ok(authority.pubkey()),
+            Authority::Ed25519 { authority, .. } | Authority::Rekeyed { authority, .. } => {
+                Ok(authority.pubkey())
+            }
             Authority::MlDsa(key) => native::address(key),
         }
     }
@@ -71,6 +81,17 @@ impl Authority<'_> {
             Authority::MlDsa(key) => {
                 native::build_transaction(key, instructions, extra, recent_blockhash, opts)
             }
+            Authority::Rekeyed {
+                authority,
+                committed,
+            } => rekeyed_transaction(
+                authority,
+                committed,
+                instructions,
+                extra,
+                recent_blockhash,
+                opts,
+            ),
         }
     }
 }
@@ -150,6 +171,152 @@ pub fn anchor_authorized_vote_instructions(
     )
     .map_err(|e| anyhow!("building the ML-DSA authorization: {e}"))?;
     Ok(vec![authorization, vote_ix])
+}
+
+/// Default compute-unit limit of an [`AnchorOp`] transaction: an ML-DSA-87
+/// precompile signature (38,400) plus the vote program, with margin.
+pub const ANCHOR_OP_CU: u32 = 45_000;
+/// Default loaded-accounts-data limit of an [`AnchorOp`] transaction.
+pub const ANCHOR_OP_LOADED: u32 = 64 * 1024;
+
+/// Review 16 M1: the identity anchor (set or rotate), identity change and
+/// close of a vote account, signed by its authorized withdrawer as an
+/// Ed25519 keypair or as a native ML-DSA account (which
+/// `require_mldsa_identity_anchor` demands for `OP_SET` and an identity
+/// change). `identity` (anchor) or `new_identity` (identity change) co-sign.
+pub enum AnchorOp<'a> {
+    /// `OP_SET` of `key` (`new_key` `None`) or rotation from the anchored
+    /// `key` to `new_key`, at the stored record's `position`.
+    Anchor {
+        identity: &'a Keypair,
+        key: &'a MlDsaIdentityKeypair,
+        new_key: Option<&'a MlDsaIdentityKeypair>,
+        position: x1_mldsa_identity::anchor::RecordPosition,
+    },
+    /// `UpdateValidatorIdentity`; `key` authorizes it while `record` is
+    /// active.
+    IdentityChange {
+        new_identity: &'a Keypair,
+        key: Option<&'a MlDsaIdentityKeypair>,
+        record: Option<&'a AnchorRecord>,
+    },
+    /// Withdraw of the whole `balance` to `recipient`; `key` authorizes it
+    /// while `record` is active.
+    Close {
+        balance: u64,
+        recipient: Pubkey,
+        key: Option<&'a MlDsaIdentityKeypair>,
+        record: Option<&'a AnchorRecord>,
+    },
+}
+
+/// The instructions of `op` on `vote_account` with withdrawer `withdrawer`,
+/// and the Ed25519 keypairs that co-sign besides the withdrawer.
+pub fn anchor_op_instructions<'a>(
+    op: &AnchorOp<'a>,
+    vote_account: &Pubkey,
+    withdrawer: &Pubkey,
+    genesis_hash: &[u8; 32],
+) -> Result<(Vec<Instruction>, Vec<&'a Keypair>)> {
+    use x1_mldsa_identity::anchor::{
+        AnchorTarget, close_authorization, identity_change_authorization,
+        rotate_anchor_instructions, set_anchor_instructions,
+    };
+    let err = |e| anyhow!("building the anchor instructions: {e}");
+    let need_key = |key: Option<&'a MlDsaIdentityKeypair>| {
+        key.ok_or_else(|| {
+            anyhow!(
+                "{vote_account} is anchored: the anchored ML-DSA identity key must sign (--key)"
+            )
+        })
+    };
+    Ok(match op {
+        AnchorOp::Anchor {
+            identity,
+            key,
+            new_key,
+            position,
+        } => {
+            let identity_pk = identity.pubkey();
+            let target = AnchorTarget {
+                vote_account,
+                node_identity: &identity_pk,
+                withdrawer,
+            };
+            let instructions = match new_key {
+                None => set_anchor_instructions(key, genesis_hash, target, *position),
+                Some(new_key) => {
+                    rotate_anchor_instructions(key, new_key, genesis_hash, target, *position)
+                }
+            }
+            .map_err(err)?;
+            (instructions.to_vec(), vec![*identity])
+        }
+        AnchorOp::IdentityChange {
+            new_identity,
+            key,
+            record,
+        } => {
+            let update = vote_instruction::update_validator_identity(
+                vote_account,
+                withdrawer,
+                &new_identity.pubkey(),
+            );
+            let mut instructions = vec![];
+            if let Some(record) = record {
+                instructions.push(
+                    identity_change_authorization(
+                        need_key(*key)?,
+                        genesis_hash,
+                        vote_account,
+                        record,
+                        &new_identity.pubkey(),
+                    )
+                    .map_err(err)?,
+                );
+            }
+            instructions.push(update);
+            (instructions, vec![*new_identity])
+        }
+        AnchorOp::Close {
+            balance,
+            recipient,
+            key,
+            record,
+        } => {
+            let withdraw =
+                vote_instruction::withdraw(vote_account, withdrawer, *balance, recipient);
+            let mut instructions = vec![];
+            if let Some(record) = record {
+                instructions.push(
+                    close_authorization(
+                        need_key(*key)?,
+                        genesis_hash,
+                        vote_account,
+                        record,
+                        recipient,
+                    )
+                    .map_err(err)?,
+                );
+            }
+            instructions.push(withdraw);
+            (instructions, vec![])
+        }
+    })
+}
+
+/// The signed transaction of `op`, the withdrawer signing as `withdrawer`.
+pub fn anchor_op_transaction(
+    op: &AnchorOp<'_>,
+    vote_account: &Pubkey,
+    withdrawer: &Authority<'_>,
+    genesis_hash: &[u8; 32],
+    recent_blockhash: Hash,
+    opts: &tx::TxOptions,
+) -> Result<VersionedTransaction> {
+    let (instructions, extra) =
+        anchor_op_instructions(op, vote_account, &withdrawer.pubkey()?, genesis_hash)?;
+    withdrawer.build(&instructions, &extra, recent_blockhash, opts)
 }
 
 /// A stake-program operation by the account's current authority.
@@ -276,17 +443,23 @@ pub fn rekeyed_transaction(
     owner: &Keypair,
     committed: &MlDsaKeypair,
     instructions: &[Instruction],
+    extra: &[&Keypair],
     recent_blockhash: Hash,
     opts: &tx::TxOptions,
 ) -> Result<VersionedTransaction> {
     let committed = account_keypair(committed)?;
     let mut all = instructions.to_vec();
     all.push(x1_mldsa_rekey_program::prove(&owner.pubkey()));
+    let extra: Vec<&dyn solana_signer::Signer> = extra
+        .iter()
+        .filter(|k| k.pubkey() != owner.pubkey())
+        .map(|k| *k as &dyn solana_signer::Signer)
+        .collect();
     x1_mldsa_account::builder::build_v1_rekeyed_transaction(
         owner,
         &committed,
         &all,
-        &[],
+        &extra,
         recent_blockhash,
         opts.config(),
     )
@@ -541,7 +714,8 @@ mod tests {
         // A transfer by the re-keyed owner: auth entry by the committed key
         // (signer index 0) and the record referenced read-only.
         let transfer = tx::system_transfer(&owner.pubkey(), &Pubkey::new_unique(), 5);
-        let tx = rekeyed_transaction(&owner, &key, &[transfer], Hash::default(), &opts()).unwrap();
+        let tx =
+            rekeyed_transaction(&owner, &key, &[transfer], &[], Hash::default(), &opts()).unwrap();
         let VersionedMessage::V1(m) = &tx.message else {
             panic!()
         };
@@ -557,5 +731,43 @@ mod tests {
             .unwrap();
         assert_eq!(auth.data[2], 0);
         assert!(tx::check_size(&tx).unwrap() <= tx::MAX_V1_TX_SIZE);
+
+        // Review 16 S4: a vote authority change by a re-keyed Ed25519
+        // withdrawer, with a co-signer: the withdrawer pays, the auth entry
+        // (index 0) is by the committed key, both Ed25519 signatures present.
+        let vote_account = Pubkey::new_unique();
+        let new_identity = Keypair::new();
+        let authority = Authority::Rekeyed {
+            authority: &owner,
+            committed: &key,
+        };
+        assert_eq!(authority.pubkey().unwrap(), owner.pubkey());
+        let ix = vote_instruction::update_validator_identity(
+            &vote_account,
+            &owner.pubkey(),
+            &new_identity.pubkey(),
+        );
+        let tx = authority
+            .build(&[ix], &[&new_identity, &owner], Hash::default(), &opts())
+            .unwrap();
+        let VersionedMessage::V1(m) = &tx.message else {
+            panic!()
+        };
+        assert_eq!(m.account_keys[0], owner.pubkey());
+        assert_eq!(m.header.num_required_signatures, 2);
+        assert_eq!(tx.signatures.len(), 2);
+        let bytes = tx.message.serialize();
+        assert!(
+            tx.signatures
+                .iter()
+                .zip(&m.account_keys)
+                .all(|(signature, key)| signature.verify(key.as_ref(), &bytes))
+        );
+        let auth = m
+            .instructions
+            .iter()
+            .find(|ix| m.account_keys[usize::from(ix.program_id_index)] == x1_mldsa_account::id())
+            .unwrap();
+        assert_eq!(auth.data[2], 0);
     }
 }

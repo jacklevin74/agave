@@ -60,6 +60,7 @@ pub fn manifest<'a>(
             contents.len()
         ));
     }
+    parse_manifest(&out)?;
     Ok(out)
 }
 
@@ -96,7 +97,9 @@ pub fn parse_manifest(manifest: &str) -> Result<(String, Vec<ManifestFile>)> {
         .and_then(|line| line.strip_prefix("release "))
         .ok_or_else(|| anyhow!("manifest: no release line"))?
         .to_string();
-    let mut files = Vec::new();
+    // Review 16 nit 6: one token, and each file listed once.
+    check_field(&release)?;
+    let mut files: Vec<ManifestFile> = Vec::new();
     for line in lines {
         let fields: Vec<&str> = line.split(' ').collect();
         let ["file", sha256, size, name] = fields[..] else {
@@ -104,6 +107,10 @@ pub fn parse_manifest(manifest: &str) -> Result<(String, Vec<ManifestFile>)> {
         };
         if sha256.len() != 64 || hex::decode(sha256).is_err() {
             bail!("manifest: bad sha256 {sha256:?}");
+        }
+        check_field(name)?;
+        if files.iter().any(|(_, _, listed)| listed == name) {
+            bail!("manifest: {name} listed twice");
         }
         files.push((sha256.to_string(), size.parse()?, name.to_string()));
     }
@@ -197,5 +204,12 @@ mod tests {
         // The context is reserved: `mldsa-cli sign` cannot be used to forge.
         assert!(key::is_reserved_signing_context(RELEASE_CONTEXT));
         assert!(super::manifest("v 1", [("a", archive)]).is_err());
+        // Review 16 nit 6: a release name with a space, a file listed twice.
+        let spaced = manifest.replace("release v4.1.0-x1", "release v4.1.0 x1");
+        assert!(parse_manifest(&spaced).is_err());
+        let line = manifest.lines().nth(2).unwrap();
+        let twice = format!("{manifest}{line}\n");
+        assert!(parse_manifest(&twice).is_err());
+        assert!(super::manifest("v1", [("a", archive), ("a", archive)]).is_err());
     }
 }

@@ -16397,6 +16397,174 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
     assert_eq!(record.node_identity, node_pk);
 }
 
+/// Review 16 M1: under `require_mldsa_identity_anchor` the anchor set,
+/// rotation, identity change and close of a vote account whose withdrawer
+/// is a native ML-DSA account, with the transactions `mldsa-cli` builds
+/// (`--withdrawer-mldsa`, its default limits).
+#[test]
+fn test_x1_cli_anchor_ops_with_mldsa_withdrawer() {
+    use {
+        x1_mldsa_cli::{
+            MlDsaKeypair, MlDsaParameterSet,
+            authority::{
+                ANCHOR_OP_CU, ANCHOR_OP_LOADED, AnchorOp, Authority, anchor_op_transaction,
+            },
+            tx::TxOptions,
+        },
+        x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor::RecordPosition},
+    };
+    let AnchorSetup {
+        mut genesis_config,
+        node,
+        ..
+    } = anchor_setup(true);
+    let withdrawer_key = MlDsaKeypair::from_seed(MlDsaParameterSet::MlDsa44, [51; 32]);
+    let withdrawer = x1_mldsa_cli::native::address(&withdrawer_key).unwrap();
+    let vote = Pubkey::new_from_array([52; 32]);
+    genesis_config.add_account(
+        vote,
+        create_v4_account_with_authorized(
+            &node.pubkey(),
+            &node.pubkey(),
+            [0; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            &withdrawer,
+            0,
+            &withdrawer,
+            0,
+            &withdrawer,
+            1_000_000_000,
+        ),
+    );
+    genesis_config.add_account(
+        withdrawer,
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    bank.activate_feature(&feature_set::require_mldsa_identity_anchor::id());
+    for id in [
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ] {
+        bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_identity_anchor::id())
+    );
+    let genesis = bank.genesis_hash().to_bytes();
+    let opts = TxOptions {
+        compute_unit_limit: Some(ANCHOR_OP_CU),
+        loaded_accounts_data_size_limit: Some(ANCHOR_OP_LOADED),
+        priority_fee: None,
+    };
+    let authority = Authority::MlDsa(&withdrawer_key);
+    let run = |bank: &Bank, op: &AnchorOp| {
+        let tx = anchor_op_transaction(
+            op,
+            &vote,
+            &authority,
+            &genesis,
+            bank.last_blockhash(),
+            &opts,
+        )
+        .unwrap();
+        assert!(wincode::serialized_size(&tx).unwrap() <= 8192);
+        process_one(bank, tx)
+    };
+    let key1 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[53; 32]).unwrap();
+    let key2 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[54; 32]).unwrap();
+    let key3 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[55; 32]).unwrap();
+
+    // Set.
+    let set = |identity, key| AnchorOp::Anchor {
+        identity,
+        key,
+        new_key: None,
+        position: RecordPosition::default(),
+    };
+    assert_eq!(run(&bank, &set(&node, &key1)), Ok(()));
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.node_identity, node.pubkey());
+
+    // Rotate (in a later slot), signed by the anchored key.
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let rotate = AnchorOp::Anchor {
+        identity: &node,
+        key: &key1,
+        new_key: Some(&key2),
+        position: RecordPosition::of(Some(&record)),
+    };
+    assert_eq!(run(&bank, &rotate), Ok(()));
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 2);
+
+    // Identity change: without the anchored key it is refused client-side;
+    // with it the node identity changes and the record is retired.
+    let new_node = Keypair::new_from_array([56; 32]);
+    assert!(
+        anchor_op_transaction(
+            &AnchorOp::IdentityChange {
+                new_identity: &new_node,
+                key: None,
+                record: Some(&record),
+            },
+            &vote,
+            &authority,
+            &genesis,
+            bank.last_blockhash(),
+            &opts,
+        )
+        .is_err()
+    );
+    let change = AnchorOp::IdentityChange {
+        new_identity: &new_node,
+        key: Some(&key2),
+        record: Some(&record),
+    };
+    assert_eq!(run(&bank, &change), Ok(()));
+    let data = bank.get_account(&vote).unwrap();
+    assert_eq!(
+        x1_mldsa_program::identity_anchor::vote_account_node_identity(data.data()),
+        Some(new_node.pubkey())
+    );
+    assert!(
+        x1_mldsa_identity::anchor::AnchorRecord::for_identity(data.data(), &new_node.pubkey())
+            .is_none()
+    );
+
+    // Anchor the new identity, then close with its key.
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let position = RecordPosition::of(anchor_record(&bank, &vote).as_ref());
+    let set3 = AnchorOp::Anchor {
+        identity: &new_node,
+        key: &key3,
+        new_key: None,
+        position,
+    };
+    assert_eq!(run(&bank, &set3), Ok(()));
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.node_identity, new_node.pubkey());
+    let recipient = Pubkey::new_unique();
+    let balance = bank.get_balance(&vote);
+    let close = AnchorOp::Close {
+        balance,
+        recipient,
+        key: Some(&key3),
+        record: Some(&record),
+    };
+    assert_eq!(run(&bank, &close), Ok(()));
+    assert_eq!(bank.get_balance(&vote), 0);
+    assert_eq!(bank.get_balance(&recipient), balance);
+}
+
 /// X1 SIGAUDIT GD4: with `require_mldsa_identity_anchor` active an
 /// unanchored vote account gets no vote weight (it is dropped by the VAT
 /// filter that feeds epoch stakes, the BLS rank map and the leader
@@ -17402,6 +17570,129 @@ fn test_x1_feature_governance_transactions() {
         build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
     assert_eq!(process_one(&bank, tx), Ok(()));
     assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
+}
+
+/// Review 16 M3: `mldsa-cli governance activate / approve` on a target that
+/// someone pre-funded (a system account with lamports, where
+/// `create_account_with_seed` fails): the CLI's instructions top it up and
+/// allocate-and-assign it, and the result is a pending feature account /
+/// an approval; a created target reads as done. Throwaway key.
+#[test]
+fn test_x1_cli_governance_pre_funded_targets() {
+    use x1_mldsa_cli::{
+        MlDsaKeypair, MlDsaParameterSet,
+        governance::{
+            Target, activation_instructions, approval_instructions, approval_seed_and_address,
+            build, derive_feature_id, is_pending_feature, target_state,
+        },
+        native,
+    };
+    let key = MlDsaKeypair::from_seed(MlDsaParameterSet::MlDsa44, [62; 32]);
+    let governance = native::address(&key).unwrap();
+    let (mut genesis_config, mint) = create_genesis_config(1_000_000_000_000);
+    genesis_config.add_account(
+        governance,
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    for id in [
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ] {
+        bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let opts = native::default_options();
+    let feature_program = solana_sdk_ids::feature::id();
+    let state = |address: &Pubkey, owner: &Pubkey| {
+        let account = bank.get_account(address);
+        target_state(
+            account
+                .as_ref()
+                .map(|a| (a.owner(), a.lamports(), a.data().len())),
+            owner,
+        )
+        .unwrap()
+    };
+    let send = |instructions: &[Instruction]| {
+        let tx = build(&key, instructions, bank.last_blockhash(), &opts).unwrap();
+        process_one(&bank, tx)
+    };
+    let fund = |to: &Pubkey, lamports: u64| {
+        bank.transfer(lamports, &mint, to).unwrap();
+    };
+    let rent = bank.get_minimum_balance_for_rent_exemption(Feature::size_of());
+
+    // Absent: created.
+    let (_, id) = derive_feature_id(&governance, "enable_mldsa_repair_ping").unwrap();
+    assert_eq!(state(&id, &feature_program), Target::Absent);
+    assert_eq!(
+        send(
+            &activation_instructions(
+                &governance,
+                "enable_mldsa_repair_ping",
+                rent,
+                Target::Absent
+            )
+            .unwrap()
+        ),
+        Ok(())
+    );
+    assert_eq!(state(&id, &feature_program), Target::Done);
+
+    // Pre-funded (the least a transfer can leave there: rent exemption of
+    // an empty account, below a feature account's): create fails, the
+    // take-over tops it up and allocates it.
+    let name = "require_mldsa_tpu_identity";
+    let (_, id) = derive_feature_id(&governance, name).unwrap();
+    let empty_rent = bank.get_minimum_balance_for_rent_exemption(0);
+    assert!(empty_rent < rent);
+    fund(&id, empty_rent);
+    assert_eq!(
+        state(&id, &feature_program),
+        Target::Funded {
+            lamports: empty_rent
+        }
+    );
+    assert!(
+        send(&activation_instructions(&governance, name, rent, Target::Absent).unwrap()).is_err()
+    );
+    assert_eq!(
+        send(
+            &activation_instructions(&governance, name, rent, state(&id, &feature_program))
+                .unwrap()
+        ),
+        Ok(())
+    );
+    let account = bank.get_account(&id).unwrap();
+    assert!(is_pending_feature(account.owner(), account.data()));
+    assert_eq!(feature::from_account(&account).unwrap().activated_at, None);
+    assert_eq!(account.lamports(), rent);
+    assert_eq!(state(&id, &feature_program), Target::Done);
+
+    // Approval address pre-funded above rent: no transfer needed.
+    let target = feature_set::disable_classical_signature_verifiers::id();
+    let (_, address) = approval_seed_and_address(&governance, &target).unwrap();
+    let approval_rent = empty_rent;
+    fund(&address, approval_rent + 5);
+    let ixs = approval_instructions(
+        &governance,
+        &target,
+        approval_rent,
+        state(&address, &target),
+    )
+    .unwrap();
+    assert_eq!(ixs.len(), 1);
+    assert_eq!(send(&ixs), Ok(()));
+    assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
+    assert_eq!(state(&address, &target), Target::Done);
 }
 
 /// External audit M3: an Ed25519-only v1 transaction with an auth
