@@ -117,8 +117,16 @@ Architectures: **X1 validators are x86_64 only** (owner decision, 2026-12-07: X1
 
 ## Not gated: what changes with the binary
 
-Every consensus change is behind a gate: with all gates inactive, this release computes the same bank hashes,
-fees and block costs as v4.1. These changes take effect as soon as a validator runs the binary:
+Every consensus change but one is behind a gate: with all gates inactive, this release computes the same bank
+hashes, fees and block costs as v4.1, **except for the vote-fee rule below**. These changes take effect as soon as a
+validator runs the binary:
+
+- **The vote-fee rule (PR #3; not gated; external audit I1).** Vote-shaped transactions pay the normal fee in banks
+  after the Alpenglow genesis certificate (`solana_fee::is_vote_fee_exempt`, `FeeFeatures::alpenglow_genesis_reached`,
+  see "Alpenglow: vote fees" above). It is keyed on `alpenglow` and bank state, with no gate of its own, so a node on
+  PR #2 or earlier and a node on PR #3 or later compute different bank hashes for any post-certificate bank that
+  holds a vote-shaped transaction. **Rule: every node runs PR #3 or later before `alpenglow` activates.** Nothing in
+  the code enforces it.
 
 - TPU and TPU-forward QUIC streams accept up to 8,192 bytes (oversized transactions are dropped later in
   sigverify according to the gates), with a per-connection limit on transactions larger than 1,232 bytes in

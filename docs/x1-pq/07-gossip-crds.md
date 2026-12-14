@@ -73,8 +73,11 @@ like the binding.
   chunk machinery (`x1_mldsa_identity::chunks`).
 * A full chunk value is 1,151 bytes and travels alone in a gossip packet (≤ 1,232 B). An ML-DSA-44 attestation (2,495
   B) is 3 chunks, an ML-DSA-87 one (4,702 B) 5.
-* Chunks are produced, accepted and forwarded only while the gate is active (as the binding). Inbound they are kept for
-  staked origins only.
+* Chunks are produced, accepted and forwarded only while the gate is active (as the binding). Inbound they are
+  filtered by `retain_if_staked`, which keeps only staked origins **only once the cluster has 500 or more staked
+  nodes** (external audit L4): below that every origin's chunks are kept, so unstaked nodes can fill the table with
+  chunk values (bounded by CRDS limits, evicted each root). A direct stake check for both chunk kinds is left for a
+  later decision.
 * Older binaries cannot decode the variant, so the gate is activated once every node runs a binary that knows it.
 
 **Attested content.** `solana_gossip::mldsa_crds_attestation::attested_content` is the value's data with the gossip

@@ -192,8 +192,13 @@ unchanged.
 
 **Packet limits.** Every ping, pong and grant fragment is at most 1,232 bytes (asserted in the tests).
 
-**What it closes.** A grant flood from spoofed sources: without a pong of the named requester from that address, no
-verification is spent; the triggered pings are bounded by the budget and the queue. An attacker at its own address
+**What it narrows (not closes).** A grant flood from spoofed sources: without a pong of the named requester from that
+address, no verification is spent; the triggered pings are bounded by the budget and the queue. It is not closed
+(external audit M6): the 128 grant verifications per second are one budget shared by every requester and spent
+before the signature check, and pong gating is keyed by IP address without port, so a flood from addresses that did
+pong (or share an honest requester's IP) still uses up the budget and delays honest grants by seconds. Honest
+requesters are served as unstaked meanwhile (priority, not service). A per-requester budget under the global cap
+and a cookie in the ML-DSA ping are left for a later decision. An attacker at its own address
 must hold the requester's ML-DSA key (ML-DSA pong) or forge its Ed25519 pong to get a grant verified, and the grant
 itself still needs the requester's ML-DSA signature.
 
