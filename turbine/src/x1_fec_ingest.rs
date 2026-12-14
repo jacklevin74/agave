@@ -215,7 +215,8 @@ struct SlotHold {
     /// The slot was untracked (no room) while this node had state for it
     /// (review 12 S1): a signature for it may have been skipped, so at a
     /// held set's deadline, with no recorded signature, the slot gets the
-    /// untracked rule, not a timeout.
+    /// untracked rule, not a timeout. (The flag only;
+    /// `FecSignatureIngest::seen_untracked` also checks the range.)
     was_untracked: bool,
 }
 
@@ -349,12 +350,18 @@ pub struct FecSignatureIngest {
     /// for the lead clock (review 8 M2).
     root_time_anchor: Option<(Slot, Instant)>,
     /// The lowest and highest slots seen untracked (no room, or past the
-    /// window), at or below the lead limit when seen (review 13 S1). When
-    /// the tracker has no room for a slot it has none for any slot above
-    /// it, so every slot in this range was untracked at some moment its
-    /// signature could have been arriving and skipped. Kept as a range, so
-    /// unauthenticated packets create no per-slot state; cleared once the
-    /// root passes its top. A node near the tip never has one.
+    /// window), at or below the lead limit when seen (review 13 S1), which
+    /// is the present only while the lead clock is at the tip. When the
+    /// tracker has no room for a slot it has none for any slot above it, so
+    /// with the clock at the tip every slot in this range was untracked at
+    /// some moment its signature could have been arriving and skipped.
+    /// Kept as a range, so unauthenticated packets create no per-slot
+    /// state; cleared once the root reaches its top. A node near the tip
+    /// has one only if its lead clock is more than about 960 slots ahead of
+    /// the tip (after a halt) and someone sends it a shred for a slot above
+    /// what it tracks: then a known signing leader that stops signing is not
+    /// demoted there, and its held sets of slots in the range are dropped at
+    /// their deadline (review 14 S1, liveness only).
     untracked_slots: Option<(Slot, Slot)>,
     /// How far the lead clock was ahead of recent signed slots (review 7 M2).
     lead_offsets: VecDeque<i128>,
@@ -919,7 +926,8 @@ impl FecSignatureIngest {
     /// for the slot (no state is created: packets are unauthenticated), and
     /// (review 13 S1) widen the range of untracked slots with it if it is at
     /// or below the lead limit, so a forger cannot push the range past the
-    /// present.
+    /// lead limit (the present only while the lead clock is at the tip;
+    /// review 14 S1).
     fn mark_untracked(&mut self, slot: Slot, now: Instant) {
         if let Some(state) = self.slots.get_mut(&slot) {
             state.was_untracked = true;
@@ -934,7 +942,7 @@ impl FecSignatureIngest {
 
     /// Whether `slot` was untracked while this node had state for it, or
     /// lies in the range of slots seen untracked (reviews 12 and 13 S1).
-    fn was_untracked(&self, slot: Slot) -> bool {
+    fn seen_untracked(&self, slot: Slot) -> bool {
         self.slots
             .get(&slot)
             .is_some_and(|state| state.was_untracked)
@@ -1202,7 +1210,7 @@ impl FecSignatureIngest {
                 .slots
                 .get(&slot)
                 .is_none_or(|state| state.first_signed_at.is_none());
-            if verdicts.contains(&Verdict::Untracked) || (unsigned && self.was_untracked(slot)) {
+            if verdicts.contains(&Verdict::Untracked) || (unsigned && self.seen_untracked(slot)) {
                 let shreds = self.take_held(key);
                 if self.root_fresh(now) {
                     self.stats.num_dropped_ahead += shreds.len();
@@ -2902,6 +2910,28 @@ mod tests {
         );
         assert_eq!(ingest.take_stats().num_dropped_ahead, untracked.len());
         assert_eq!(ingest.num_held(), 0);
+        // Seen untracked at or below the lead limit: the range holds it.
+        let range = Some((untracked_slot, untracked_slot));
+        assert_eq!(ingest.untracked_slots, range);
+
+        // Review 14 nit: a shred and a signature for an untracked slot past
+        // the lead limit leave the range as it was.
+        let past_limit = ingest.lead_limit(t0).unwrap() + 10;
+        let (past_sets, past_forged) = make_slot_at(past_limit, &leader.identity, 1, 0, 87);
+        assert!(
+            ingest
+                .admit(payloads(&past_forged), &context, &roots, t0)
+                .is_empty()
+        );
+        deliver_at(
+            &mut ingest,
+            leader.signature(&past_sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
+        ingest.take_stats();
+        assert_eq!(ingest.untracked_slots, range);
 
         let tracked_slot = root + 4_000;
         assert!(roots.tracks(tracked_slot));
@@ -3179,6 +3209,53 @@ mod tests {
         // A root past the range's top clears it.
         ingest.set_root(slot, late);
         assert_eq!(ingest.untracked_slots, None);
+    }
+
+    /// Review 14 nit: the untracked rule covers exactly the range. An
+    /// unsigned slot of a known signing leader just above the range's top
+    /// takes the timeout path at its deadline (released, the leader
+    /// demoted); the same slot inside the range is dropped, the leader kept.
+    #[test]
+    fn untracked_range_bounds_the_rule() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let pubkey = context.leader(0).unwrap();
+        let nominal = context.slot_duration();
+        let root = SLOT - 1;
+        let (signed, _) = make_slot_at(root + 1, &leader.identity, 1, 0, 9_999);
+        let (_, forged) = make_slot_at(root + 3, &leader.identity, 1, 0, 88);
+        for (range, released) in [((root + 2, root + 2), true), ((root + 2, root + 3), false)] {
+            let roots = active_roots();
+            let mut ingest = FecSignatureIngest::default();
+            let t0 = Instant::now();
+            ingest.set_root(root, t0);
+            deliver_at(
+                &mut ingest,
+                leader.signature(&signed[0]),
+                &context,
+                &roots,
+                t0,
+            );
+            assert!(
+                ingest
+                    .admit(payloads(&forged), &context, &roots, t0)
+                    .is_empty()
+            );
+            assert_eq!(ingest.num_held(), forged.len());
+            ingest.untracked_slots = Some(range);
+            let late = t0 + nominal * 4 + STALE_TIMEOUT + nominal;
+            let out = ingest.poll(&context, &roots, late);
+            let stats = ingest.take_stats();
+            if released {
+                assert_eq!(out.len(), forged.len());
+                assert_eq!(stats.num_dropped_ahead, 0);
+                assert!(!ingest.signing_leaders.contains_key(&pubkey));
+            } else {
+                assert!(out.is_empty());
+                assert_eq!(stats.num_dropped_ahead, forged.len());
+                assert!(ingest.signing_leaders.contains_key(&pubkey));
+            }
+        }
     }
 
     /// Review 12 S1 (b): the case the review 11 rule serves. A slot with a

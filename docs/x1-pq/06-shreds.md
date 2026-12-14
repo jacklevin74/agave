@@ -218,7 +218,10 @@ each FEC set before its shreds are retransmitted or inserted.
     floors. One first seen late for a higher slot (the slots a node missed in a cut) does lower the last floor
     (review 9 S1), and then the root-age floor alone holds the clock at the tip, which it does unless the local
     clock is more than 64 slots' time slow; the clock then falls behind the tip and the node drops a signing
-    leader's current shreds and repairs them (liveness only). One signed anchor kept across roots, replaced only by
+    leader's current shreds and repairs them (liveness only). If such a node is also 1,024 or more slots behind,
+    current slots above its lead limit do not widen the range of untracked slots (below), so a forged set that
+    arrives once such a slot has room, then a root pause, can be released and its leader demoted (review 14 nit;
+    no worse than exposure item 2). One signed anchor kept across roots, replaced only by
     a higher projection (tried in review 9), would close that, but after slower-than-nominal slots it follows the
     oldest signature and keeps the clock ahead for good, undoing review 7 M2; the highest projection over the signed
     slots above the root (pruned at every root) stops helping once the root passes the last slot signed before the
@@ -245,14 +248,17 @@ each FEC set before its shreds are retransmitted or inserted.
     else released, neither counted as a timeout nor demoting its leader) applies there if the slot is still
     untracked (review 11 S1), or if it has no recorded signature and was untracked at some point: while this node
     had state for it (review 12 S1), or as part of the range of slots this node has seen untracked, at or below
-    the lead limit when seen (review 13 S1: a set that arrives after the slot has room again). When the tracker
-    has no room for a slot it has none for any slot above it, so every slot in that range was untracked at a
-    moment its signature could have been arriving and skipped. The range is two numbers, so unauthenticated
-    packets create no per-slot state; it is cleared once the root passes its top, and a node near the tip never
-    has one. A slot with a recorded signature keeps the timeout rules: a later set of it whose signature was
+    the lead limit when seen (review 13 S1: a set that arrives after the slot has room again), which is the
+    present only while the lead clock is at the tip. When the tracker has no room for a slot it has none for any
+    slot above it, so with the clock at the tip every slot in that range was untracked at a moment its signature
+    could have been arriving and skipped. The range is two numbers, so unauthenticated packets create no
+    per-slot state; it is cleared once the root reaches its top. A node near the tip has one only if its lead
+    clock is more than about 960 slots ahead of the tip (after a halt) and someone sends it a shred for a slot
+    above what it tracks (review 14 S1; its top can also be up to 64 slots past the tip at a node that catches
+    up, harmless). A slot with a recorded signature keeps the timeout rules: a later set of it whose signature was
     skipped is a signature lost at the node (exposure item 2), and no demotion follows. For a slot with no
-    recorded signature the deadline follows the root clock, so such a set is normally held
-    until the root passes it and pruned (`num_x1_fec_hold_pruned`). The costs:
+    recorded signature the deadline follows the root clock, so such a set is normally held until the root passes
+    it and pruned (`num_x1_fec_hold_pruned`). The costs:
     * a node whose root is about 1,024 or more slots behind the tip (7 minutes at 400 ms, 3.4 at 200 ms; the
       slots it repairs take the table) drops the current turbine shreds of leaders it knows to sign and gets them
       by repair, as it gets everything else until it has caught up;
@@ -261,7 +267,16 @@ each FEC set before its shreds are retransmitted or inserted.
       moves (exposure item 9). Only a new root moves the freshness: no clock, timestamp or signature. A current
       slot is untracked only above root + 1,024 (it needs the 1,024 kept entries below it; a forger can fill the
       table at once but cannot move that bound), and the tip gets there at least 1,024 slot durations after the
-      root, so an honest stall never reaches the drop.
+      root, so an honest stall never reaches the drop;
+    * with a lead clock far ahead of the tip (after a halt), one shred for a slot above what the node tracks puts
+      the range over slots up to the lead limit, for as long as the root takes to reach its top (up to the
+      30,000-slot root-age cap, 3.3 hours). In that time a known signing leader that stops signing (restarted
+      without `--mldsa-identity`, key not anchored in a new epoch, committee not published) is not demoted at a
+      node carrying the range: its held sets of slots in the range are dropped at their deadline (released, not
+      demoted, past 512 slots without a root), so its blocks reach that node only by repair until it signs again
+      or the root reaches the range's top (review 14 S1). No forged set gets through by this, and a leader that
+      signs is not affected. Bounding the range by the node's root instead would reopen review 13 S1 at a node
+      more than 4,160 slots behind, so it is left as is.
 
     The leader is looked up without caching (the shred filter accepts 30,000 slots ahead). A leader not known to
     sign is not affected.
@@ -462,7 +477,7 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
 
 In every case step 1 (suspect slot, block-id repair of the certified block) recovers the node as before.
 
-**Tests (phase 4, reviews 4 to 13).** No test runs the signer thread into shred fetch and shred sigverify end to
+**Tests (phase 4, reviews 4 to 14).** No test runs the signer thread into shred fetch and shred sigverify end to
 end: the sigverify test below builds the leader's packets with the signer's own `signature_packets`.
 * `x1-mldsa-pq`, `fec_signature::shred_path_packets`:
   * 3 / 5 packets per tree, every one ≤ 1,232 B with byte 64 = 0, for all four trees;
@@ -558,6 +573,10 @@ end: the sigverify test below builds the leader's packets with the signer's own 
     node has no state for the slot; both roots move to five slots below it; only then a forged set is held. At
     its deadline it is dropped, not released, and the leader is still known (fails without the range); a root
     past the range clears it.
+  * `untracked_range_bounds_the_rule` (review 14 nit): an unsigned slot of a known signing leader just above the
+    range's top takes the timeout path at its deadline (released, the leader demoted); inside the range it is
+    dropped and the leader kept. `untracked_forgeries_are_dropped_under_a_clock_far_ahead` also checks that a
+    shred for an untracked slot past the lead limit leaves the range as it was (fails without that guard).
   * `evicted_signed_slot_drops_its_held_set_at_the_deadline` (review 12 S1): a slot with a recorded signature for
     set 0, a forged later set held, the slot evicted; past the deadline with a fresh root the set is dropped
     (fails without the review 11 rule).
