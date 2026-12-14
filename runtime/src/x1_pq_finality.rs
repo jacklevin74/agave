@@ -449,8 +449,7 @@ impl PqFinalityStatus {
     /// lookup to the `_with` methods).
     fn lookup_bank(&self, slot: Slot) -> Option<Arc<Bank>> {
         let bank_forks = self.bank_forks.read().unwrap().as_ref()?.upgrade()?;
-        let bank = bank_forks.read().unwrap().get(slot);
-        bank
+        bank_forks.read().unwrap().get(slot)
     }
 
     /// Review 15 M5: whether this node is in the root epoch's checkpoint

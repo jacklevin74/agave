@@ -13,7 +13,7 @@
 //! anchored (Review 15 S11). A kept validator also keeps its withdrawer.
 
 use {
-    solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
+    solana_account::{AccountSharedData, WritableAccount},
     solana_pubkey::Pubkey,
     solana_vote_program::vote_state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
     x1_mldsa_program::identity_anchor::AnchorRecord,
@@ -59,13 +59,14 @@ pub fn restore_anchor(new_vote_account: &mut AccountSharedData, kept: &KeptVoteK
 /// Whether a new vote account's data reads back the kept anchor.
 #[cfg(test)]
 fn has_anchor(account: &AccountSharedData, identity: &Pubkey) -> Option<AnchorRecord> {
-    AnchorRecord::for_identity(account.data(), identity)
+    AnchorRecord::for_identity(solana_account::ReadableAccount::data(account), identity)
 }
 
 #[cfg(test)]
 mod tests {
     use {
         super::*,
+        solana_account::ReadableAccount,
         solana_vote_program::vote_state::{self, VoteStateV4},
     };
 

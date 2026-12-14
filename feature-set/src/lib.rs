@@ -2389,6 +2389,7 @@ pub mod x1_feature_governance {
         /// governance_address_is_set -- --ignored`).
         #[test]
         #[ignore]
+        #[allow(clippy::assertions_on_constants)]
         fn governance_address_is_set() {
             assert!(!super::GOVERNANCE_IS_PLACEHOLDER);
         }
