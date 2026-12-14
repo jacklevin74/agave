@@ -289,6 +289,12 @@ pub(crate) struct State {
     pending_restore: Vec<(Pubkey, x1_mldsa_identity::Level, u64, Vec<u8>)>,
     persisted: Vec<u8>,
     persisted_at: Option<Instant>,
+    /// Review 15 M1: the root bank's current-epoch staked nodes, once known.
+    /// Only staked anchored origins are attested: the binding cache and the
+    /// gossip chunk filter keep staked identities only, so an unstaked
+    /// origin's attestation could never be checked. `None` (tests, before
+    /// the first root): every anchored origin counts as staked.
+    staked: Option<Arc<HashMap<Pubkey, u64>>>,
 }
 
 /// SIGAUDIT GD5: the file the anchored identity bindings are saved to,
@@ -338,6 +344,7 @@ impl State {
             pending_restore: Vec::new(),
             persisted: Vec::new(),
             persisted_at: None,
+            staked: None,
         }
     }
 
@@ -440,6 +447,28 @@ impl State {
             }
         }
         self.anchors = anchors;
+    }
+
+    /// Review 15 M1: set the current epoch's staked nodes (from the root
+    /// bank) and drop cached bindings of identities that are no longer
+    /// staked.
+    pub(crate) fn set_staked_nodes(&mut self, staked: Arc<HashMap<Pubkey, u64>>) {
+        let changed = self
+            .staked
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, &staked));
+        self.staked = Some(staked.clone());
+        if changed {
+            self.evict_unstaked(|identity| staked.get(identity).is_some_and(|stake| *stake > 0));
+        }
+    }
+
+    /// Review 15 M1: whether `identity` has stake in the current epoch (true
+    /// before the staked nodes are known).
+    fn is_staked(&self, identity: &Pubkey) -> bool {
+        self.staked
+            .as_ref()
+            .is_none_or(|staked| staked.get(identity).is_some_and(|stake| *stake > 0))
     }
 
     /// Drop cached bindings of identities that are no longer staked
@@ -569,12 +598,20 @@ impl State {
             self.checkable_origins.clear();
             return;
         }
-        // SIGAUDIT GD5: fail closed. Every anchored origin's ContactInfo and
-        // SnapshotHashes need an attestation, whether or not its gossip
-        // binding has arrived here (a forger who keeps the binding from
-        // assembling now only delays the origin's values, instead of
-        // getting its own accepted).
-        let origins: HashSet<Pubkey> = self.anchors.keys().copied().collect();
+        // SIGAUDIT GD5: fail closed. Every staked anchored origin's
+        // ContactInfo and SnapshotHashes need an attestation, whether or not
+        // its gossip binding has arrived here (a forger who keeps the binding
+        // from assembling now only delays the origin's values, instead of
+        // getting its own accepted). Review 15 M1: an anchored origin
+        // without stake in the current epoch is not attested (its binding
+        // and attestation chunks are not kept by staked-only gossip), so its
+        // values stay Ed25519 only.
+        let origins: HashSet<Pubkey> = self
+            .anchors
+            .keys()
+            .filter(|identity| self.is_staked(identity))
+            .copied()
+            .collect();
         if origins != self.attested_origins {
             cluster_info.set_mldsa_attested_origins(origins.clone());
             self.attested_origins = origins;
@@ -604,7 +641,8 @@ impl State {
     /// SIGAUDIT NC2: whether this node attests its own values as `identity`
     /// (its key is anchored for it).
     pub(crate) fn attests_own(&self, identity: &Pubkey) -> bool {
-        self.own_anchored_key(identity).is_some()
+        // Review 15 M1: only a staked origin is attested by its peers.
+        self.is_staked(identity) && self.own_anchored_key(identity).is_some()
     }
 
     /// This node's key anchored on chain for `identity`, if any.
@@ -858,6 +896,8 @@ impl MlDsaIdentityService {
                     let active = root_bank
                         .feature_set
                         .is_active(&feature_set::enable_mldsa_identity_binding::id());
+                    // Review 15 M1: the staked set before the attested set.
+                    state.set_staked_nodes(root_bank.current_epoch_staked_nodes());
                     state.run_once(&cluster_info, active, Instant::now());
                     // Gap 7: CRDS attestations need the binding gate too
                     // (the anchored key comes from the binding).
@@ -890,10 +930,6 @@ impl MlDsaIdentityService {
                             HashMap::new()
                         };
                         state.update_anchors(&cluster_info, anchors);
-                        let staked = root_bank.current_epoch_staked_nodes();
-                        state.evict_unstaked(|identity| {
-                            staked.get(identity).is_some_and(|stake| *stake > 0)
-                        });
                     }
                     // Gap 8: the peer attestation state of the QUIC paths
                     // (it needs the binding gate: peers' keys come from it).
@@ -1626,6 +1662,37 @@ mod tests {
                 .is_some()
         );
         assert!(lookup(&b).is_some());
+
+        // Review 15 M1: A loses its stake. Its binding is evicted, it is no
+        // longer attested (staked-only gossip would drop its chunks), and a
+        // new ContactInfo of it is accepted; A no longer counts itself as
+        // attested (NC2).
+        {
+            let cache_e = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+            let e = new_cluster_info(Arc::new(Keypair::new()));
+            let mut state_e = State::new(vec![], cache_e.clone());
+            state_e.update_anchors(&e, anchors.clone());
+            state_e.run_once(&e, true, t0);
+            insert(&e, binding.clone());
+            state_e.run_once(&e, true, t0);
+            state_e.run_attestations(&e, true, &genesis, t0);
+            assert!(state_e.attested_origins.contains(&a.pubkey()));
+            state_e.set_staked_nodes(Arc::new(HashMap::from([(a.pubkey(), 0)])));
+            assert!(cache_e.read().unwrap().get(&a.pubkey()).is_none());
+            state_e.run_attestations(&e, true, &genesis, t0);
+            assert!(!state_e.attested_origins.contains(&a.pubkey()));
+            let contact_info = a_values(vec![CrdsValueLabel::ContactInfo(a.pubkey())]);
+            insert(&e, contact_info);
+            assert!(
+                e.lookup_contact_info(&a.pubkey(), |node| node.wallclock())
+                    .is_some()
+            );
+            assert!(state_a.attests_own(&a.pubkey()));
+            state_a.set_staked_nodes(Arc::new(HashMap::from([(a.pubkey(), 0)])));
+            assert!(!state_a.attests_own(&a.pubkey()));
+            state_a.set_staked_nodes(Arc::new(HashMap::from([(a.pubkey(), 1)])));
+            assert!(state_a.attests_own(&a.pubkey()));
+        }
 
         // Saved, and restored by a restarted node once anchors are known.
         state_b.persist(t0);
