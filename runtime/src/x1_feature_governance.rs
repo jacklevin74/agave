@@ -133,7 +133,10 @@ mod tests {
     fn derived_ids_are_off_curve_seed_addresses_of_the_governance_key() {
         assert!(!GOVERNANCE.is_on_curve());
         let ids = derived_feature_ids();
-        assert_eq!(ids.len(), 3 + X1_REISSUED_FEATURES.len());
+        assert_eq!(
+            ids.len(),
+            3 + agave_feature_set::X1_PHASE16_FEATURES.len() + X1_REISSUED_FEATURES.len()
+        );
         for (name, id) in &ids {
             let (seed, derived) = derive_feature_id(&GOVERNANCE, name).unwrap();
             assert!(seed.len() <= 32);

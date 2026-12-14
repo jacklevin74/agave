@@ -59,6 +59,8 @@ pub struct AdminRpcRequestMetadata {
     pub validator_exit: Arc<RwLock<Exit>>,
     pub validator_exit_backpressure: HashMap<String, Arc<AtomicBool>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    /// X1 (gap 3, SIGAUDIT NC6): the configured BLS voting keypairs.
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
     pub tower_storage: Arc<dyn TowerStorage>,
     pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
@@ -239,6 +241,21 @@ pub trait AdminRpc {
 
     #[rpc(meta, name = "removeAllAuthorizedVoters")]
     fn remove_all_authorized_voters(&self, meta: Self::Metadata) -> Result<()>;
+
+    /// X1 SIGAUDIT NC6 / GD8: add a standalone BLS voting keypair (file).
+    #[rpc(meta, name = "addAuthorizedVoterBls")]
+    fn add_authorized_voter_bls(&self, meta: Self::Metadata, keypair_file: String) -> Result<()>;
+
+    /// X1 SIGAUDIT NC6: replace the ML-DSA identity key (and optionally the
+    /// next key) at run time. Refused unless one of them opens the vote
+    /// account's active anchor (if any).
+    #[rpc(meta, name = "setMldsaIdentity")]
+    fn set_mldsa_identity(
+        &self,
+        meta: Self::Metadata,
+        key_file: String,
+        next_key_file: Option<String>,
+    ) -> Result<()>;
 
     #[rpc(meta, name = "setIdentity")]
     fn set_identity(
@@ -611,6 +628,57 @@ impl AdminRpc for AdminRpcImpl {
         debug!("remove_all_authorized_voters received");
         meta.authorized_voter_keypairs.write().unwrap().clear();
         Ok(())
+    }
+
+    fn add_authorized_voter_bls(&self, meta: Self::Metadata, keypair_file: String) -> Result<()> {
+        debug!("add_authorized_voter_bls request received");
+        let keypair = solana_bls_signatures::keypair::Keypair::read_json_file(&keypair_file)
+            .map_err(|err| {
+                jsonrpc_core::error::Error::invalid_params(format!("BLS keypair: {err}"))
+            })?;
+        let mut keypairs = meta.authorized_voter_bls_keypairs.write().unwrap();
+        if keypairs.iter().any(|k| k.public == keypair.public) {
+            return Err(jsonrpc_core::error::Error::invalid_params(
+                "BLS keypair already present",
+            ));
+        }
+        info!("added a BLS voting keypair from {keypair_file}");
+        keypairs.push(Arc::new(keypair));
+        Ok(())
+    }
+
+    fn set_mldsa_identity(
+        &self,
+        meta: Self::Metadata,
+        key_file: String,
+        next_key_file: Option<String>,
+    ) -> Result<()> {
+        debug!("set_mldsa_identity request received");
+        let load = |path: &str| {
+            solana_core::mldsa_identity_service::load_identity_key(std::path::Path::new(path))
+                .map_err(jsonrpc_core::error::Error::invalid_params)
+        };
+        let keys = std::iter::once(load(&key_file))
+            .chain(next_key_file.as_deref().map(load))
+            .collect::<Result<Vec<_>>>()?;
+        meta.with_post_init(|post_init| {
+            let root_bank = post_init.bank_forks.read().unwrap().root_bank();
+            solana_core::mldsa_identity_service::check_identity_keys_against_anchor(
+                &root_bank,
+                &post_init.cluster_info.id(),
+                &post_init.vote_account,
+                &keys,
+            )
+            .map_err(jsonrpc_core::error::Error::invalid_params)?;
+            post_init.cluster_info.set_mldsa_slot_signer(Some(
+                solana_gossip::cluster_info::MlDsaSlotSigner {
+                    keys: keys.clone(),
+                    vote_account: post_init.vote_account,
+                },
+            ));
+            info!("ML-DSA identity key(s) replaced ({})", keys.len());
+            Ok(())
+        })
     }
 
     fn set_identity(
@@ -1293,6 +1361,7 @@ mod tests {
                 validator_exit,
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: Arc::new(RwLock::new(vec![vote_keypair])),
+                authorized_voter_bls_keypairs: Arc::default(),
                 tower_storage: Arc::new(NullTowerStorage {}),
                 vote_history_storage: Arc::new(
                     agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
@@ -1335,6 +1404,55 @@ mod tests {
 
         let bank = Bank::new_with_paths_for_tests(&genesis_config, Some(config), vec![], None);
         (BankForks::new_rw_arc(bank), Arc::new(voting_keypair))
+    }
+
+    /// X1 SIGAUDIT NC6 / GD8: a BLS keypair file and an ML-DSA identity key
+    /// loaded at run time.
+    #[test]
+    fn test_x1_add_bls_keypair_and_set_mldsa_identity() {
+        let RpcHandler { io, meta, .. } = RpcHandler::start_with_config(TestConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let call = |method: &str, params: String| -> Value {
+            let request =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            serde_json::from_str(&io.handle_request_sync(&request, meta.clone()).unwrap()).unwrap()
+        };
+
+        let bls_path = dir.path().join("bls.json");
+        let bls = solana_bls_signatures::keypair::Keypair::new();
+        bls.write_json_file_secret(&bls_path).unwrap();
+        let params = format!(r#"["{}"]"#, bls_path.display());
+        assert_eq!(
+            call("addAuthorizedVoterBls", params.clone())["result"],
+            Value::Null
+        );
+        assert_eq!(meta.authorized_voter_bls_keypairs.read().unwrap().len(), 1);
+        assert_eq!(
+            meta.authorized_voter_bls_keypairs.read().unwrap()[0].public,
+            bls.public
+        );
+        // A duplicate is refused.
+        assert!(call("addAuthorizedVoterBls", params)["error"].is_object());
+
+        let key_path = dir.path().join("mldsa.json");
+        let key = x1_mldsa_identity::MlDsaIdentityKeypair::from_seed(
+            x1_mldsa_identity::Level::MlDsa44,
+            &[3; 32],
+        )
+        .unwrap();
+        key.write_key_file(&key_path, false).unwrap();
+        let params = format!(r#"["{}", null]"#, key_path.display());
+        assert_eq!(call("setMldsaIdentity", params)["result"], Value::Null);
+        let post_init = meta.post_init.read().unwrap();
+        let signer = post_init.as_ref().unwrap().cluster_info.mldsa_slot_signer();
+        let signer = signer.read().unwrap();
+        let signer = signer.as_ref().unwrap();
+        assert_eq!(signer.keys.len(), 1);
+        assert_eq!(signer.keys[0].public_key(), key.public_key());
+        drop(post_init);
+        // A missing file is refused.
+        let params = format!(r#"["{}", null]"#, dir.path().join("none").display());
+        assert!(call("setMldsaIdentity", params)["error"].is_object());
     }
 
     // This test checks that the rpc call to `set_identity` works a expected with
@@ -1507,6 +1625,7 @@ mod tests {
                 validator_exit: validator_config.validator_exit.clone(),
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+                authorized_voter_bls_keypairs: Arc::default(),
                 tower_storage: Arc::new(NullTowerStorage {}),
                 vote_history_storage: Arc::new(
                     agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
@@ -1595,6 +1714,7 @@ mod tests {
             validator_exit,
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            authorized_voter_bls_keypairs: Arc::default(),
             tower_storage: Arc::new(NullTowerStorage {}),
             vote_history_storage: Arc::new(
                 agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
@@ -1691,6 +1811,7 @@ mod tests {
             validator_exit,
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs: Arc::default(),
             tower_storage: Arc::new(NullTowerStorage {}),
             vote_history_storage: Arc::new(
                 agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),

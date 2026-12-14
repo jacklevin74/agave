@@ -122,6 +122,8 @@ pub(crate) struct VotingContext {
     pub(crate) vote_history_storage: Arc<dyn VoteHistoryStorage>,
     // The BLS keypair should always change with authorized_voter_keypairs.
     pub(crate) derived_bls_keypairs: HashMap<Pubkey, Arc<BLSKeypair>>,
+    /// X1 (gap 3, NC6): the configured BLS keypairs, shared with admin RPC.
+    pub(crate) configured_bls_keypairs: SharedBlsKeypairs,
     pub(crate) own_vote_sender: EvictingSender<VoteMessage>,
     pub(crate) own_reward_sender: Sender<RewardInput>,
     pub(crate) bls_sender: Sender<BLSOp>,
@@ -187,6 +189,43 @@ pub fn configured_bls_keypair_key(bls_keypair: &BLSKeypair) -> Pubkey {
         ])
         .to_bytes(),
     )
+}
+
+/// X1 (gap 3, SIGAUDIT NC6): the BLS keypairs loaded from files
+/// (`--authorized-voter-bls-keypair`, admin RPC `addAuthorizedVoterBls`),
+/// shared so that one added at run time is used from the next vote on.
+pub type SharedBlsKeypairs = Arc<RwLock<Vec<Arc<BLSKeypair>>>>;
+
+/// X1 (NC6): add the configured keypairs not yet in `derived_bls_keypairs`
+/// (under [`configured_bls_keypair_key`]).
+pub fn sync_configured_bls_keypairs(
+    configured: &[Arc<BLSKeypair>],
+    derived_bls_keypairs: &mut HashMap<Pubkey, Arc<BLSKeypair>>,
+) {
+    for keypair in configured {
+        derived_bls_keypairs
+            .entry(configured_bls_keypair_key(keypair))
+            .or_insert_with(|| keypair.clone());
+    }
+}
+
+/// X1 SIGAUDIT GD8: slot of the last warning about voting with a derived
+/// BLS key (one warning per [`DERIVED_BLS_WARN_INTERVAL_SLOTS`]).
+static LAST_DERIVED_BLS_WARNING: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const DERIVED_BLS_WARN_INTERVAL_SLOTS: u64 = 1_000;
+
+/// X1 SIGAUDIT GD8: whether this cluster runs the PQ gates (so a BLS key
+/// derived from the Ed25519 voter key is the weak link), and whether
+/// `require_standalone_bls_vote_key` refuses voting with one.
+fn derived_bls_policy(bank: &Bank) -> (bool, bool) {
+    let pq = bank
+        .feature_set
+        .is_active(&agave_feature_set::enable_mldsa_identity_anchor::id());
+    let refuse = bank
+        .feature_set
+        .is_active(&agave_feature_set::require_standalone_bls_vote_key::id());
+    (pq, refuse)
 }
 
 /// X1 (gap 3): a BLS keypair map seeded with the configured BLS keypairs
@@ -285,18 +324,55 @@ pub fn generate_vote_tx(
             &keypair.public == expected_bls_pubkey && **key == configured_bls_keypair_key(keypair)
         })
         .map(|(_, keypair)| keypair.clone());
+    let mut derived_refused = false;
     let Some(bls_keypair) = held.or_else(|| {
-        authorized_voter_keypairs
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|authorized_voter_keypair| {
+        let derived = authorized_voter_keypairs.read().unwrap().iter().find_map(
+            |authorized_voter_keypair| {
                 let bls_keypair =
                     get_or_insert_bls_keypair(derived_bls_keypairs, authorized_voter_keypair)
                         .unwrap_or_else(|e| panic!("Failed to derive my own BLS keypair: {e}"));
                 (&bls_keypair.public == expected_bls_pubkey).then_some(bls_keypair)
-            })
+            },
+        )?;
+        // X1 SIGAUDIT GD8: the on-chain BLS key is the one derived from an
+        // Ed25519 voter key: whoever forges that key has this one too.
+        let (pq, refuse) = derived_bls_policy(bank);
+        let slot = vote.slot();
+        let last = LAST_DERIVED_BLS_WARNING.load(std::sync::atomic::Ordering::Relaxed);
+        if (pq || refuse)
+            && (last == 0 || slot.saturating_sub(last) >= DERIVED_BLS_WARN_INTERVAL_SLOTS)
+        {
+            LAST_DERIVED_BLS_WARNING.store(slot.max(1), std::sync::atomic::Ordering::Relaxed);
+            if refuse {
+                error!(
+                    "vote account {vote_account_pubkey}: the on-chain BLS key is derived from an \
+                     Ed25519 voter key and require_standalone_bls_vote_key is active: not voting \
+                     (register a standalone key: mldsa-cli bls keygen, vote authorize-bls, \
+                     --authorized-voter-bls-keypair)"
+                );
+            } else {
+                warn!(
+                    "vote account {vote_account_pubkey}: voting with a BLS key derived from an \
+                     Ed25519 voter key on a cluster with the ML-DSA gates on (SIGAUDIT GD8); \
+                     register a standalone key (mldsa-cli bls keygen, vote authorize-bls, \
+                     --authorized-voter-bls-keypair)"
+                );
+            }
+            solana_metrics::datapoint_warn!(
+                "x1-derived-bls-vote-key",
+                ("vote_account", vote_account_pubkey.to_string(), String),
+                ("refused", refuse, bool),
+            );
+        }
+        if refuse {
+            derived_refused = true;
+            return None;
+        }
+        Some(derived)
     }) else {
+        if derived_refused {
+            return GenerateVoteTxResult::NonVoting;
+        }
         warn!(
             "No authorized voter keypair matches rank-map BLS key for vote account \
              {vote_account_pubkey}. Unable to vote"
@@ -325,6 +401,10 @@ fn create_vote_message(
     } else {
         None
     };
+    sync_configured_bls_keypairs(
+        &context.configured_bls_keypairs.read().unwrap(),
+        &mut context.derived_bls_keypairs,
+    );
     match generate_vote_tx(
         vote,
         &bank,
@@ -517,10 +597,22 @@ mod tests {
         validator_keypairs: &[ValidatorVoteKeypairs],
         my_index: usize,
     ) -> (VotingContext, Arc<RwLock<BankForks>>, Receiver<RewardInput>) {
+        setup_voting_context_with_features(own_vote_sender, validator_keypairs, my_index, &[])
+    }
+
+    fn setup_voting_context_with_features(
+        own_vote_sender: EvictingSender<VoteMessage>,
+        validator_keypairs: &[ValidatorVoteKeypairs],
+        my_index: usize,
+        features: &[Pubkey],
+    ) -> (VotingContext, Arc<RwLock<BankForks>>, Receiver<RewardInput>) {
         // Can't have stake of 0, so start at 1 and go to 10. In descending order, so 0 has largest stake.
         let stakes: Vec<u64> = (1u64..=10).rev().map(|x| x.saturating_mul(100)).collect();
-        let genesis =
+        let mut genesis =
             create_genesis_config_with_vote_accounts(1_000_000_000, validator_keypairs, stakes);
+        for feature in features {
+            solana_runtime::genesis_utils::activate_feature(&mut genesis.genesis_config, *feature);
+        }
         let bank0 = Bank::new_for_tests(&genesis.genesis_config);
         let bank_forks = BankForks::new_rw_arc(bank0);
 
@@ -547,6 +639,7 @@ mod tests {
             )])),
             vote_history_storage: Arc::new(NullVoteHistoryStorage::default()),
             derived_bls_keypairs: HashMap::new(),
+            configured_bls_keypairs: Arc::default(),
             own_vote_sender,
             own_reward_sender: own_reward_aggregates_sender,
             bls_sender,
@@ -749,6 +842,73 @@ mod tests {
             configured_bls_keypair_key(&on_chain_bls),
             validator_keypairs[my_index].vote_keypair.pubkey()
         );
+    }
+
+    /// X1 SIGAUDIT GD8: under `require_standalone_bls_vote_key` a node whose
+    /// on-chain BLS key is the one derived from its Ed25519 voter does not
+    /// vote; with that key configured from a file it does. Without the gate
+    /// the derived key still votes.
+    #[test]
+    fn test_x1_require_standalone_bls_vote_key() {
+        let validator_keypairs = (0..10)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect::<Vec<_>>();
+        let my_index = 0;
+        let vote = Vote::new_skip_vote(5);
+        let generate = |context: &mut VotingContext| {
+            sync_configured_bls_keypairs(
+                &context.configured_bls_keypairs.read().unwrap(),
+                &mut context.derived_bls_keypairs,
+            );
+            generate_vote_tx(
+                vote,
+                &context.sharable_banks.root(),
+                context.vote_account_pubkey,
+                context.cluster_info.my_shred_version(),
+                &context.identity_keypair,
+                &context.authorized_voter_keypairs,
+                context.wait_to_vote_slot,
+                &mut context.derived_bls_keypairs,
+            )
+        };
+        for gate in [false, true] {
+            let features = if gate {
+                vec![agave_feature_set::require_standalone_bls_vote_key::id()]
+            } else {
+                vec![]
+            };
+            let (mut context, _forks, _rewards) = setup_voting_context_with_features(
+                EvictingSender::new_bounded(1024).0,
+                &validator_keypairs,
+                my_index,
+                &features,
+            );
+            let derived = generate(&mut context);
+            if gate {
+                assert!(matches!(derived, GenerateVoteTxResult::NonVoting));
+            } else {
+                assert!(matches!(derived, GenerateVoteTxResult::Vote(_)));
+            }
+            // The same key, loaded from a file (admin RPC or the flag), is
+            // standalone: it votes.
+            let standalone = Arc::new(
+                BLSKeypair::derive_from_signer(
+                    &validator_keypairs[my_index].vote_keypair,
+                    BLS_KEYPAIR_DERIVE_SEED,
+                )
+                .unwrap(),
+            );
+            context.derived_bls_keypairs.clear();
+            context
+                .configured_bls_keypairs
+                .write()
+                .unwrap()
+                .push(standalone);
+            assert!(matches!(
+                generate(&mut context),
+                GenerateVoteTxResult::Vote(_)
+            ));
+        }
     }
 
     /// X1 (gap 3, review M2): without a configured keypair the derived path

@@ -450,7 +450,7 @@ pub struct ReplayStageConfig {
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files, for the
     /// Alpenglow genesis vote (see `VotorConfig`).
-    pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
     /// X1 (correction A of `docs/x1-pq`): the gossip ML-DSA identity binding
     /// cache (`enforce_mldsa_identity_binding`).
     pub mldsa_identity_cache:
@@ -1861,7 +1861,9 @@ impl ReplayStage {
         vote_account: Pubkey,
         identity_keypair: &Arc<Keypair>,
         authorized_voter_keypairs: &Arc<std::sync::RwLock<Vec<Arc<Keypair>>>>,
-        authorized_voter_bls_keypairs: &[Arc<solana_bls_signatures::keypair::Keypair>],
+        authorized_voter_bls_keypairs: &std::sync::RwLock<
+            Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
+        >,
         own_vote_sender: &EvictingSender<VoteMessage>,
         bls_sender: &Sender<BLSOp>,
     ) -> bool {
@@ -1879,7 +1881,9 @@ impl ReplayStage {
             identity_keypair,
             authorized_voter_keypairs,
             None,
-            &mut voting_utils::bls_keypairs_with_configured(authorized_voter_bls_keypairs),
+            &mut voting_utils::bls_keypairs_with_configured(
+                &authorized_voter_bls_keypairs.read().unwrap(),
+            ),
         ) {
             GenerateVoteTxResult::Vote(vote_msg) => {
                 // Send vote to ConsensusPool and rest of cluster

@@ -270,6 +270,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     require_mldsa_feature_governance::ID,
     enable_mldsa_checkpoint_consensus::ID,
     require_mldsa_transaction_signers::ID,
+    require_standalone_bls_vote_key::ID,
     x1_reissued::require_mldsa_identity_anchor::ID,
     x1_reissued::disable_classical_signature_verifiers::ID,
     x1_reissued::enforce_mldsa_identity_binding::ID,
@@ -286,6 +287,11 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     x1_reissued::enable_mldsa_server_attestation::ID,
     x1_reissued::enable_mldsa_repair_ping::ID,
 ];
+
+/// X1 phase 16 (SIGAUDIT NC4-NC9, GD6-GD10): opt-in gates activated on a
+/// live cluster once its operators are ready (each gate's docs say for
+/// what); `--activate-x1-pq-features` (genesis) leaves them off.
+pub const X1_PHASE16_FEATURES: &[Pubkey] = &[require_standalone_bls_vote_key::ID];
 
 /// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
 /// ([`x1_reissued`]) that only the ML-DSA governance key can create
@@ -370,6 +376,10 @@ pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
     (
         "enable_mldsa_repair_ping",
         x1_reissued::enable_mldsa_repair_ping::ID,
+    ),
+    (
+        "require_standalone_bls_vote_key",
+        require_standalone_bls_vote_key::ID,
     ),
 ];
 
@@ -535,6 +545,10 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     (
         enable_mldsa_fec_signatures::ID,
         &[enable_mldsa_identity_anchor::ID],
+    ),
+    (
+        require_standalone_bls_vote_key::ID,
+        &[bls_pubkey_management_in_vote_account::ID],
     ),
 ];
 
@@ -2512,6 +2526,19 @@ pub mod require_mldsa_transaction_signers {
     solana_pubkey::declare_id!("Daw5YF3LTbdRwh4nm7Wqo78nzfDUSyRjJLwfrsZsnYXT");
 }
 
+pub mod require_standalone_bls_vote_key {
+    //! X1 SIGAUDIT GD8 (opt-in, phase 16): a validator votes only with a BLS
+    //! keypair loaded from a file (`--authorized-voter-bls-keypair`, or admin
+    //! RPC `addAuthorizedVoterBls`), never with one derived from its Ed25519
+    //! voter key (a forger of the Ed25519 key would also have the BLS key).
+    //! Node-side rule (`votor::voting_utils::generate_vote_tx`): with the gate
+    //! active a validator whose on-chain BLS key matches only a derived key does
+    //! not vote. Activate only after every staked validator has registered a
+    //! standalone key (`mldsa-cli bls keygen`, `mldsa-cli vote authorize-bls`).
+    //! Seed `require_standalone_bls_vote_/0`.
+    solana_pubkey::declare_id!("CJd75Z3H5kfxJRjR7suJ5UdkTSHFEwiSbGSY8naxJPEY");
+}
+
 pub mod x1_reissued {
     //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
     //! governance address (`super::x1_feature_governance`, seed in each
@@ -3917,6 +3944,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_transaction_signers::id(),
             "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            require_standalone_bls_vote_key::id(),
+            "X1: vote only with a standalone BLS key file, never an Ed25519-derived one (opt-in)",
         ),
         (
             x1_reissued::require_mldsa_identity_anchor::id(),

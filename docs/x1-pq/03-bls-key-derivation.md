@@ -36,16 +36,18 @@ set is replaced by W, and the node is `NonVoting` (V's cached derived key is not
 ## 3. Migration for an operator
 
 1. Generate a fresh BLS keypair from the OS RNG, **not** from any Ed25519 key, and keep it like the vote authority:
-   0600, off the box when possible. `solana-bls-signatures` writes the JSON format (`Keypair::new()` +
-   `write_json_file_secret`). An `mldsa-cli bls-keygen` wrapper is a planned follow-up.
-2. Register it on the vote account with `Authorize(VoterWithBLS)`, carrying the new BLS public key and its PoP
-   (`create_bls_proof_of_possession(vote_account, &keypair)`), signed by the current authorized voter or withdrawer.
-   With gap 2 active, an anchored account also needs the anchored ML-DSA key
-   (`authority_change_authorization`). The stock `solana vote-authorize-voter-checked` still derives the BLS key from
-   the new voter. A `--bls-keypair` option for it is a follow-up; until then build the instruction with
-   `vote_instruction::authorize_checked(..., VoteAuthorize::VoterWithBLS(..))`.
-3. Restart the validator with `--authorized-voter-bls-keypair <file>`. Keep `--authorized-voter` as before: the
-   node still needs an authorized voter to be a voting node.
+   0600, off the box when possible: `mldsa-cli bls keygen --out <file>` (phase 16; `Keypair::new()` +
+   `write_json_file_secret`; prints the public key only).
+2. Register it on the vote account with `Authorize(VoterWithBLS)`, carrying the new BLS public key and its PoP over
+   `"ALPENGLOW" || vote account` (the vote program's `generate_pop_message`), signed by the current authorized voter
+   or withdrawer: `mldsa-cli vote authorize-bls --vote-account V --new-voter P --bls-keypair <file>
+   (--authority <ed25519> | --authority-mldsa <ML-DSA key>) [--key <anchored identity key>]`. With gap 2 active,
+   an anchored account also needs the anchored ML-DSA key (`authority_change_authorization`, added by the command
+   when the account holds an active record). The stock `solana vote-authorize-voter-checked` still derives the BLS key
+   from the new voter.
+3. Load it with `--authorized-voter-bls-keypair <file>` at the next restart, or at run time with
+   `agave-validator authorized-voter add-bls <file>` (admin RPC `addAuthorizedVoterBls`, SIGAUDIT NC6; used from the
+   next vote on). Keep `--authorized-voter` as before: the node still needs an authorized voter to be a voting node.
 
 **Failover with the admin RPCs.** A configured BLS keypair is not tied to any authorized voter:
 * `removeAllAuthorizedVoters` stops voting, because `generate_vote_tx` returns `NonVoting` for an empty voter set.
@@ -54,14 +56,30 @@ set is replaced by W, and the node is `NonVoting` (V's cached derived key is not
 * So for failover, the standby must not run with the same `--authorized-voter-bls-keypair` file until it is meant to
   vote, exactly as with the identity keypair: two nodes signing with one BLS key double-vote.
 
-## 4. Why no feature gate
+## 4. Refusing derived keys (SIGAUDIT GD8, phase 16)
+
+* **Warning.** On a cluster with `enable_mldsa_identity_anchor` active, a node whose vote is signed with a BLS key
+  derived from an Ed25519 voter key logs a warning (at most once per 1,000 slots) and the datapoint
+  `x1-derived-bls-vote-key`.
+* **Gate `require_standalone_bls_vote_key`** (opt-in, governance-derived id, `X1_PHASE16_FEATURES`; prerequisite
+  `bls_pubkey_management_in_vote_account`). With it active on the root bank, `generate_vote_tx` signs only with a
+  configured keypair (file or admin RPC) whose public key is the vote account's on-chain BLS key. If only a derived
+  key matches, the node does not vote (`NonVoting`) and logs an error. A configured file holding the very key that
+  derivation would give still counts as standalone: the node cannot tell, and the operator who generated it with
+  `mldsa-cli bls keygen` knows it is random.
+* It is a node-side rule: nothing in a block changes, and a node built without it still votes. Activate it only when
+  every staked validator has registered a standalone key, or those that have not stop voting.
+* Test: `votor::voting_utils::tests::test_x1_require_standalone_bls_vote_key` (gate off: the derived key votes; gate
+  on: `NonVoting`; the same key configured: votes).
+
+## 5. Why no feature gate for the flag itself
 
 The derivation is local key management. It never enters a block, a vote's wire format or any consensus rule: the
 cluster only sees the BLS public key in the vote account and BLS signatures under it. A feature gate would also not
 help an operator, because switching to a new BLS key needs an on-chain `VoterWithBLS` either way. The safe default is
 "off" (no flag), which is the upstream behaviour.
 
-## 5. Limits
+## 6. Limits
 
 * This does **not** make votes post-quantum. The BLS public key is on chain and Shor recovers the BLS secret key from
   it directly. It only closes the cheaper Ed25519→BLS route and makes the BLS key independent, so it can be rotated

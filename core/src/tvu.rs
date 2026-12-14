@@ -157,7 +157,7 @@ pub struct TvuConfig {
     pub(crate) replay_arena: Option<Arena>,
     /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files
     /// (`--authorized-voter-bls-keypair`).
-    pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
     /// X1 (correction A of `docs/x1-pq`): the gossip ML-DSA identity binding
     /// cache that `MlDsaIdentityService` fills; replay checks unanchored
     /// leaders' slot signatures against it (`enforce_mldsa_identity_binding`).
@@ -190,7 +190,7 @@ impl Default for TvuConfig {
             turbine_xdp_sender: None,
             repair_xdp_sender: None,
             replay_arena: None,
-            authorized_voter_bls_keypairs: Vec::new(),
+            authorized_voter_bls_keypairs: Arc::default(),
             mldsa_identity_cache: None,
             mldsa_peer_attestation: None,
             mldsa_repair_sessions: None,

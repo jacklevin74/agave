@@ -340,6 +340,7 @@ pub fn execute(
                 .map_err(|err| format!("BLS keypair {path}: {err}"))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let authorized_voter_bls_keypairs = Arc::new(RwLock::new(authorized_voter_bls_keypairs));
     let authorized_voter_keypairs = keypairs_of(matches, "authorized_voter_keypairs")
         .map(|keypairs| keypairs.into_iter().map(Arc::new).collect())
         .unwrap_or_else(|| vec![Arc::new(keypair_of(matches, "identity").expect("identity"))]);
@@ -703,6 +704,7 @@ pub fn execute(
             validator_exit_backpressure: validator_config.validator_exit_backpressure.clone(),
             start_progress: start_progress.clone(),
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            authorized_voter_bls_keypairs: validator_config.authorized_voter_bls_keypairs.clone(),
             post_init: admin_service_post_init.clone(),
             tower_storage: validator_config.tower_storage.clone(),
             vote_history_storage: validator_config.vote_history_storage.clone(),

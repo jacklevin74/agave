@@ -52,6 +52,51 @@ pub fn command<'a>() -> App<'a, 'a> {
                 ),
         )
         .subcommand(
+            SubCommand::with_name("add-bls")
+                .about(
+                    "Add a standalone BLS voting keypair file (mldsa-cli bls keygen; SIGAUDIT \
+                     NC6, GD8)",
+                )
+                .arg(
+                    Arg::with_name("bls_keypair")
+                        .index(1)
+                        .value_name("BLS_KEYPAIR")
+                        .required(true)
+                        .takes_value(true)
+                        .help("Path to the BLS keypair file"),
+                )
+                .after_help(
+                    "Note: the keypair only applies to the currently running validator instance; \
+                     also pass it with --authorized-voter-bls-keypair",
+                ),
+        )
+        .subcommand(
+            SubCommand::with_name("set-mldsa-identity")
+                .about(
+                    "Replace the ML-DSA identity key at run time (SIGAUDIT NC6); refused unless a \
+                     key opens the vote account's anchor",
+                )
+                .arg(
+                    Arg::with_name("mldsa_identity")
+                        .index(1)
+                        .value_name("KEY_FILE")
+                        .required(true)
+                        .takes_value(true)
+                        .help("Path to the ML-DSA identity key file"),
+                )
+                .arg(
+                    Arg::with_name("mldsa_identity_next")
+                        .long("next")
+                        .value_name("KEY_FILE")
+                        .takes_value(true)
+                        .help("Path to the next ML-DSA identity key file (rotation)"),
+                )
+                .after_help(
+                    "Note: the key only applies to the currently running validator instance; also \
+                     update --mldsa-identity",
+                ),
+        )
+        .subcommand(
             SubCommand::with_name("remove-all")
                 .about("Remove all authorized voters")
                 .after_help(
@@ -100,6 +145,35 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
                         .await
                 })?;
             }
+        }
+        ("add-bls", Some(subcommand_matches)) => {
+            let path = fs::canonicalize(value_t!(subcommand_matches, "bls_keypair", String)?)?;
+            println!("Adding BLS voting keypair path: {}", path.display());
+            let admin_client = admin_rpc_service::connect(ledger_path);
+            admin_rpc_service::runtime().block_on(async move {
+                admin_client
+                    .await?
+                    .add_authorized_voter_bls(path.display().to_string())
+                    .await
+            })?;
+        }
+        ("set-mldsa-identity", Some(subcommand_matches)) => {
+            let key = fs::canonicalize(value_t!(subcommand_matches, "mldsa_identity", String)?)?;
+            let next = value_t!(subcommand_matches, "mldsa_identity_next", String)
+                .ok()
+                .map(fs::canonicalize)
+                .transpose()?;
+            println!("Setting the ML-DSA identity key: {}", key.display());
+            let admin_client = admin_rpc_service::connect(ledger_path);
+            admin_rpc_service::runtime().block_on(async move {
+                admin_client
+                    .await?
+                    .set_mldsa_identity(
+                        key.display().to_string(),
+                        next.map(|path| path.display().to_string()),
+                    )
+                    .await
+            })?;
         }
         ("remove-all", _) => {
             let admin_client = admin_rpc_service::connect(ledger_path);

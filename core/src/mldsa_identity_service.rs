@@ -253,6 +253,42 @@ pub fn load_identity_key(path: &Path) -> Result<Arc<MlDsaIdentityKeypair>, Strin
     Ok(Arc::new(key))
 }
 
+/// X1 SIGAUDIT NC6 (admin RPC `setMldsaIdentity`): refuse identity keys
+/// none of which opens the active anchor record of `vote_account` for
+/// `identity` in `bank` (no record: any key). The first key is the current
+/// one, the second (optional) the next.
+pub fn check_identity_keys_against_anchor(
+    bank: &solana_runtime::bank::Bank,
+    identity: &Pubkey,
+    vote_account: &Pubkey,
+    keys: &[Arc<MlDsaIdentityKeypair>],
+) -> Result<(), String> {
+    use solana_account::ReadableAccount;
+    if keys.is_empty() || keys.len() > 2 {
+        return Err(String::from(
+            "one current and at most one next ML-DSA identity key",
+        ));
+    }
+    let Some(account) = bank.get_account(vote_account) else {
+        return Ok(());
+    };
+    let Some(record) =
+        x1_mldsa_identity::anchor::AnchorRecord::for_identity(account.data(), identity)
+    else {
+        return Ok(());
+    };
+    if keys.iter().any(|key| {
+        x1_mldsa_identity::anchor::anchor_commitment(key, identity, vote_account)
+            == record.commitment
+    }) {
+        Ok(())
+    } else {
+        Err(format!(
+            "none of the keys opens the ML-DSA identity anchor of vote account {vote_account}"
+        ))
+    }
+}
+
 struct Published {
     identity: Pubkey,
     /// Commitment of the published key.
@@ -325,6 +361,23 @@ pub(crate) fn attestation_outside_window(wallclock: u64, now: u64) -> bool {
 }
 
 impl State {
+    /// X1 SIGAUDIT NC6 (admin RPC `setMldsaIdentity`): take the keys now in
+    /// the slot signer. If they changed, the binding and the CRDS
+    /// attestations are signed again with them.
+    pub(crate) fn set_keys(&mut self, keys: Vec<Arc<MlDsaIdentityKeypair>>) {
+        let same = keys.len() == self.keys.len()
+            && keys
+                .iter()
+                .zip(&self.keys)
+                .all(|(a, b)| a.level() == b.level() && a.public_key() == b.public_key());
+        if !same {
+            info!("ML-DSA identity keys replaced ({} key(s))", keys.len());
+            self.keys = keys;
+            self.published = None;
+            self.attested.clear();
+        }
+    }
+
     pub(crate) fn new(
         keys: Vec<Arc<MlDsaIdentityKeypair>>,
         cache: Arc<RwLock<MlDsaIdentityCache>>,
@@ -896,6 +949,13 @@ impl MlDsaIdentityService {
                     let active = root_bank
                         .feature_set
                         .is_active(&feature_set::enable_mldsa_identity_binding::id());
+                    // SIGAUDIT NC6: the keys may have been replaced at run
+                    // time (admin RPC `setMldsaIdentity` swaps the slot
+                    // signer, which every other ML-DSA user reads).
+                    if let Some(signer) = cluster_info.mldsa_slot_signer().read().unwrap().as_ref()
+                    {
+                        state.set_keys(signer.keys.clone());
+                    }
                     // Review 15 M1: the staked set before the attested set.
                     state.set_staked_nodes(root_bank.current_epoch_staked_nodes());
                     state.run_once(&cluster_info, active, Instant::now());
@@ -1197,6 +1257,73 @@ mod tests {
                 .commitment,
             next.commitment()
         );
+    }
+
+    /// SIGAUDIT NC6: keys replaced at run time (admin RPC
+    /// `setMldsaIdentity`) are published again; the same keys change
+    /// nothing. The admin check refuses keys that do not open the anchor.
+    #[test]
+    fn identity_keys_replaced_at_run_time() {
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let (old, new) = (key(Level::MlDsa44, 7), key(Level::MlDsa44, 8));
+        let mut state = State::new(vec![old.clone()], cache);
+        let t0 = Instant::now();
+        state.run_once(&cluster_info, true, t0);
+        assert_eq!(
+            state.published.as_ref().unwrap().commitment,
+            old.commitment()
+        );
+        state.set_keys(vec![old.clone()]);
+        assert!(state.published.is_some());
+        state.set_keys(vec![new.clone()]);
+        assert!(state.published.is_none());
+        cluster_info.flush_push_queue();
+        state.run_once(&cluster_info, true, t0);
+        assert_eq!(
+            state.published.as_ref().unwrap().commitment,
+            new.commitment()
+        );
+
+        // The anchor check of the admin RPC.
+        let solana_runtime::genesis_utils::GenesisConfigInfo {
+            mut genesis_config,
+            voting_keypair,
+            validator_pubkey,
+            ..
+        } = solana_runtime::genesis_utils::create_genesis_config_with_leader(
+            1_000_000_000,
+            &node.pubkey(),
+            1_000_000,
+        );
+        let vote = voting_keypair.pubkey();
+        let bank = solana_runtime::bank::Bank::new_for_tests(&genesis_config);
+        // Unanchored: any key.
+        check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[new.clone()])
+            .unwrap();
+        solana_runtime::genesis_utils::anchor_genesis_vote_account(
+            &mut genesis_config,
+            &vote,
+            old.level().as_u8(),
+            old.public_key(),
+        )
+        .unwrap();
+        let bank = solana_runtime::bank::Bank::new_for_tests(&genesis_config);
+        check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[old.clone()])
+            .unwrap();
+        check_identity_keys_against_anchor(
+            &bank,
+            &validator_pubkey,
+            &vote,
+            &[new.clone(), old.clone()],
+        )
+        .unwrap();
+        assert!(
+            check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[new.clone()])
+                .is_err()
+        );
+        assert!(check_identity_keys_against_anchor(&bank, &validator_pubkey, &vote, &[]).is_err());
     }
 
     /// F-5: with `--mldsa-identity-next`, the service publishes the key

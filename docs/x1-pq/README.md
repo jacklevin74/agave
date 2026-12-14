@@ -113,6 +113,24 @@ M4). Therefore, with `require_mldsa_feature_governance` active, a pending accoun
 activated on the cluster (`--x1-allow-unimplemented-v41-feature ID`, repeatable; logged as a warning). Whether any
 of the 12 has an account on X1 mainnet has not been checked; if one does, this version needs that flag there.
 
+**Operator tooling (SIGAUDIT NC6, phase 16).** Every authorization the gates demand has a command:
+
+| Need | Command | Gate that needs it |
+|---|---|---|
+| Voter, withdrawer, voter with BLS key, commission, partial withdraw of an anchored vote account | `mldsa-cli vote authorize / authorize-bls / commission / withdraw` (`--key` = anchored identity key; the authority as `--authority` Ed25519 or `--authority-mldsa` native ML-DSA account) | `enable_mldsa_anchor_authority`, `require_mldsa_identity_anchor` |
+| Identity change, close | `mldsa-cli identity-change`, `vote-close` (earlier) | same |
+| Stake authorize, delegate, deactivate, withdraw by a native ML-DSA authority | `mldsa-cli stake authorize / delegate / deactivate / withdraw --authority-mldsa <key>` | `require_mldsa_stake_authority` |
+| Re-key record register, replace, a transfer under the sunset | `mldsa-cli rekey register / replace / transfer / show` | `enable_mldsa_account_rekey`, `require_mldsa_rekey_signature` |
+| Standalone BLS voting key | `mldsa-cli bls keygen`, `vote authorize-bls`, `--authorized-voter-bls-keypair` | `require_standalone_bls_vote_key` (GD8) |
+| Governance activation and approval | `mldsa-cli governance activate / approve / ids` | `require_mldsa_feature_governance` |
+| Load keys into a running validator | `agave-validator authorized-voter add-bls <file>` (admin RPC `addAuthorizedVoterBls`), `agave-validator authorized-voter set-mldsa-identity <file> [--next <file>]` (admin RPC `setMldsaIdentity`: refused unless a key opens the vote account's active anchor; the identity service re-signs its binding and attestations) | all |
+
+Each command takes `--blockhash` and `--dry-run` (sign offline and print the transaction). A transaction with an
+ML-DSA-87 identity key and a native ML-DSA authority does not fit in 8 KB; use an ML-DSA-44 identity key or an
+Ed25519 authority there. Hardware wallets stay Ed25519 only. Tests: `x1-mldsa-cli` `authority::tests` (each
+authorization signs exactly the instruction at the record's position; stake operations by a native authority; the
+re-key proof of possession and replacement signature verify), `bls::tests`, `governance::tests`; `agave-validator`
+`test_x1_add_bls_keypair_and_set_mldsa_identity`; `solana-core` `identity_keys_replaced_at_run_time`.
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
 epoch boundary, after checking its precondition.
@@ -121,7 +139,7 @@ epoch boundary, after checking its precondition.
    `enable_mldsa_identity_anchor`, `enable_mldsa_slot_signatures`.
 2. **`enable_mldsa_anchor_authority`** (gap 2). It only affects anchored vote accounts. Precondition: operator tooling
    for authority changes with the anchored key (`x1_mldsa_identity::anchor::authority_change_authorization`) has been
-   released.
+   released: `mldsa-cli vote` (phase 16, below).
 3. **Operator migration window**, with no gate. Each validator:
    * moves its vote withdrawer to a native ML-DSA account;
    * anchors its ML-DSA identity;

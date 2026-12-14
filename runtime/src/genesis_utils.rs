@@ -430,7 +430,9 @@ fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut Genes
 /// leaves them off. Returns the gates activated. Not the reissued ids
 /// (`X1_REISSUED_FEATURES`, aliases of gates activated here) and not
 /// `require_mldsa_transaction_signers` (the final sunset, activated on a
-/// live cluster once users have re-keyed; SIGAUDIT GD2 step 2).
+/// live cluster once users have re-keyed; SIGAUDIT GD2 step 2), and not the
+/// phase 16 gates (`X1_PHASE16_FEATURES`, activated on a live cluster once
+/// its operators are ready).
 pub fn activate_x1_pq_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
     x1_pq_genesis_features()
         .into_iter()
@@ -444,6 +446,7 @@ pub fn x1_pq_genesis_features() -> Vec<Pubkey> {
         .iter()
         .filter(|feature_id| {
             **feature_id != agave_feature_set::require_mldsa_transaction_signers::id()
+                && !agave_feature_set::X1_PHASE16_FEATURES.contains(feature_id)
                 && !agave_feature_set::X1_REISSUED_FEATURES
                     .iter()
                     .any(|(_, reissued)| reissued == *feature_id)
@@ -948,8 +951,11 @@ mod tests {
         // reissued ids (SIGAUDIT NC1, GD2 step 2).
         assert_eq!(
             X1_OPT_IN_FEATURES.len(),
-            17 + 1 + X1_REISSUED_FEATURES.len()
+            17 + 1 + agave_feature_set::X1_PHASE16_FEATURES.len() + X1_REISSUED_FEATURES.len()
         );
+        for id in agave_feature_set::X1_PHASE16_FEATURES {
+            assert!(X1_OPT_IN_FEATURES.contains(id));
+        }
         assert!(X1_OPT_IN_FEATURES.contains(&require_mldsa_transaction_signers::id()));
         for (original, reissued) in X1_REISSUED_FEATURES {
             assert!(X1_OPT_IN_FEATURES.contains(original));

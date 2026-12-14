@@ -430,7 +430,7 @@ pub struct ValidatorConfig {
     /// voters' Ed25519 keys. Votor signs with the one whose public key is
     /// the vote account's on-chain BLS key, before it derives one from an
     /// authorized voter (upstream).
-    pub authorized_voter_bls_keypairs: Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
 }
 
 impl ValidatorConfig {
@@ -516,7 +516,7 @@ impl ValidatorConfig {
             mldsa_identity: None,
             mldsa_identity_next: None,
             x1_allowed_unimplemented_v41_features: HashSet::new(),
-            authorized_voter_bls_keypairs: Vec::new(),
+            authorized_voter_bls_keypairs: Arc::default(),
         }
     }
 
