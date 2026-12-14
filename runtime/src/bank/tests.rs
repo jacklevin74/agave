@@ -16189,7 +16189,9 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
         feature_set::enable_mldsa_accounts::id(),
     ];
     if gate {
-        activate.push(feature_set::require_mldsa_identity_anchor::id());
+        // Active already: a pending account would stay pending here, since
+        // no stake is anchored (activation guard, external audit R2-M2).
+        bank.activate_feature(&feature_set::require_mldsa_identity_anchor::id());
     }
     for id in &activate {
         bank.store_account(id, &feature::create_account(&Feature::default(), 42));
@@ -16412,6 +16414,44 @@ fn test_require_mldsa_identity_anchor_vote_weight(gate: bool) {
     } else {
         assert_eq!(top(&[0, 1]), all);
     }
+}
+
+/// External audit R2-M2: a pending `require_mldsa_identity_anchor` account
+/// activates only once at least 95 % of the stake of this epoch and the next
+/// is anchored (2 of 3 equal validators: 67 %, stays pending; 3 of 3:
+/// activates). Activation at genesis is unaffected.
+#[test]
+fn test_require_mldsa_identity_anchor_activation_guard() {
+    let keypairs: Vec<_> = (0..3).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
+    let votes: Vec<Pubkey> = keypairs.iter().map(|k| k.vote_keypair.pubkey()).collect();
+    let gate = feature_set::require_mldsa_identity_anchor::id();
+    let pending_after_request = |anchored: &[usize]| {
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_vote_accounts(
+            1_000_000_000_000,
+            &keypairs,
+            vec![100_000_000_000; 3],
+        );
+        for index in anchored {
+            crate::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis_config,
+                &votes[*index],
+                44,
+                &[*index as u8 + 1; x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
+            )
+            .unwrap();
+        }
+        let bank = Bank::new_for_tests(&genesis_config);
+        assert!(!bank.feature_set.is_active(&gate));
+        bank.store_account(&gate, &feature::create_account(&Feature::default(), 42));
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert_eq!(active.is_active(&gate), pending.contains(&gate));
+        (bank.x1_anchored_stake_suffices(), active.is_active(&gate))
+    };
+    assert_eq!(pending_after_request(&[]), (false, false));
+    assert_eq!(pending_after_request(&[0, 1]), (false, false));
+    assert_eq!(pending_after_request(&[0, 1, 2]), (true, true));
 }
 
 /// X1 `disable_classical_signature_verifiers` (gap 10 of `docs/x1-pq`):

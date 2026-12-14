@@ -70,7 +70,13 @@ Steps in order:
    for that leader, not a safety problem.
    * Tool (TODO, operational): `solana-ledger-tool` / RPC scan that lists staked vote accounts without an active
      record (`AnchorRecord::for_identity`).
-5. Activate `require_mldsa_identity_anchor` at an epoch boundary.
+5. Activate `require_mldsa_identity_anchor` at an epoch boundary. **Enforced** (external audit R2-M2,
+   `Bank::x1_anchored_stake_suffices`): a pending feature account for the gate stays pending, epoch after epoch,
+   until at least 95 % (`X1_REQUIRE_ANCHOR_MIN_PERCENT`) of the delegated stake of the current epoch and of the next
+   (where known) sits on vote accounts whose current data holds an active anchor for their current node identity.
+   The check reads bank state only, so every node decides the same. Without it, activating with no anchors made every
+   block dead, and (after GD4) an unanchored account with an Ed25519 withdrawer could never anchor again. Activation
+   at genesis (`activated_at: 0`) is not pending and is unaffected; it has its own check (`solana-genesis`).
 
 Existing clusters see no change until the gate is activated. Dev clusters and the upstream test suites keep the
 unanchored behaviour (opt-in gate).
@@ -157,6 +163,8 @@ anchors itself:
 * `runtime`: `test_require_mldsa_identity_anchor_vote_weight` (SIGAUDIT GD4), gate on and off: three staked
   validators, two anchored in genesis; under the gate the top epoch stakes hold only the two (fails without the
   filter); with none anchored nothing is dropped.
+* `runtime`: `test_require_mldsa_identity_anchor_activation_guard` (external audit R2-M2): with none or two of three
+  equal validators anchored the pending gate stays pending; with all three it activates.
 * `vote program`: `require_gate_freezes_unanchored_accounts` (SIGAUDIT GD4): `Authorize` (voter, withdrawer),
   `UpdateCommission`, partial and full `Withdraw` and `UpdateValidatorIdentity` are refused on an unanchored or
   retired-record account under the gate; anchored accounts, the gate off and votes are unaffected.

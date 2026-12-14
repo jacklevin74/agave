@@ -6752,6 +6752,19 @@ impl Bank {
                     {
                         // Stays pending until the governance key approves it.
                     }
+                    None if include_pending
+                        && *feature_id
+                            == agave_feature_set::require_mldsa_identity_anchor::id()
+                        && !self.x1_anchored_stake_suffices() =>
+                    {
+                        // External audit R2-M2: stays pending until enough
+                        // stake is anchored.
+                        warn!(
+                            "require_mldsa_identity_anchor stays pending: less than \
+                             {X1_REQUIRE_ANCHOR_MIN_PERCENT}% of the stake of this epoch and the \
+                             next has an active ML-DSA identity anchor"
+                        );
+                    }
                     None if include_pending => {
                         // Feature activation is pending
                         pending.insert(*feature_id);
@@ -6785,6 +6798,42 @@ impl Bank {
         }
 
         (FeatureSet::new(active, inactive), pending)
+    }
+
+    /// External audit R2-M2: whether at least
+    /// [`X1_REQUIRE_ANCHOR_MIN_PERCENT`] of the stake of this epoch and of
+    /// the next (where known) sits on vote accounts whose current data holds
+    /// an active ML-DSA identity anchor for their current node identity.
+    /// State-derived, so every node decides the same.
+    pub(crate) fn x1_anchored_stake_suffices(&self) -> bool {
+        let epochs: Vec<_> = [self.epoch(), self.epoch().saturating_add(1)]
+            .into_iter()
+            .filter_map(|epoch| self.epoch_stakes(epoch))
+            .collect();
+        !epochs.is_empty()
+            && epochs.into_iter().all(|epoch_stakes| {
+                let vote_accounts = epoch_stakes.stakes().vote_accounts();
+                let (mut total, mut anchored) = (0u128, 0u128);
+                for (vote_pubkey, stake) in vote_accounts.delegated_stakes() {
+                    total = total.saturating_add(u128::from(stake));
+                    let is_anchored = self
+                        .get_account(vote_pubkey)
+                        .and_then(|account| VoteAccount::try_from(account).ok())
+                        .is_some_and(|account| {
+                            x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                                account.account().data(),
+                                account.node_pubkey(),
+                            )
+                            .is_some()
+                        });
+                    if is_anchored {
+                        anchored = anchored.saturating_add(u128::from(stake));
+                    }
+                }
+                total > 0
+                    && anchored.saturating_mul(100)
+                        >= total.saturating_mul(u128::from(X1_REQUIRE_ANCHOR_MIN_PERCENT))
+            })
     }
 
     /// X1 (external audit R2-M1): gates of X1 v4.1 this version does not
@@ -7805,3 +7854,8 @@ pub(crate) fn x1_unverified_rekey_auth(transaction: &impl TransactionWithMeta) -
             .program_instructions_iter()
             .any(|(program_id, _)| x1_mldsa_account::check_id(program_id))
 }
+
+/// External audit R2-M2: `require_mldsa_identity_anchor` activates only once
+/// this share (percent) of the stake of the activation epoch and the next is
+/// anchored ([`Bank::x1_anchored_stake_suffices`]).
+pub const X1_REQUIRE_ANCHOR_MIN_PERCENT: u64 = 95;
