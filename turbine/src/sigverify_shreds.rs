@@ -418,9 +418,10 @@ fn run_shred_sigverify(
     let mut x1_relay = Vec::new();
     if let Some(fec_roots) = mldsa_fec_roots.filter(|roots| roots.is_active()) {
         let context = x1_ingest.context(fec_roots);
-        x1_relay = x1_ingest
-            .ingest
-            .on_packets(x1_signature_packets, &context, fec_roots);
+        x1_relay =
+            x1_ingest
+                .ingest
+                .on_packets(x1_signature_packets, &context, fec_roots, Instant::now());
         extracted = x1_ingest.ingest.admit(extracted, &context, fec_roots, now);
         extracted.extend(
             x1_ingest
@@ -697,6 +698,11 @@ impl ShredSigVerifyStats {
             ("num_x1_fec_hold_expired", self.x1_fec.num_hold_expired, i64),
             ("num_x1_fec_hold_stale", self.x1_fec.num_hold_stale, i64),
             (
+                "num_x1_fec_dropped_ahead",
+                self.x1_fec.num_dropped_ahead,
+                i64
+            ),
+            (
                 "num_x1_fec_sigs_refused",
                 self.x1_fec.num_signatures_refused,
                 i64
@@ -909,9 +915,15 @@ mod tests {
         const FORGED: usize = 100;
         const SLOT: Slot = 1;
         let leader = Arc::new(Keypair::new());
-        let bank = Bank::new_for_tests(
-            &create_genesis_config_with_leader(100, &leader.pubkey(), 10).genesis_config,
-        );
+        // A long slot (about a minute): a debug build streams the 200 FEC
+        // sets slower than a real slot, and a set past the slot's expected
+        // end would time out under load (correctly, but not what this test
+        // checks).
+        let mut genesis_config =
+            create_genesis_config_with_leader(100, &leader.pubkey(), 10).genesis_config;
+        genesis_config.ticks_per_slot = genesis_config.ticks_per_slot.saturating_mul(200);
+        let bank = Bank::new_for_tests(&genesis_config);
+        assert!(bank.ns_per_slot >= 30_000_000_000, "{}", bank.ns_per_slot);
         let genesis_hash = bank.genesis_hash().to_bytes();
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
         let bank_forks = BankForks::new_rw_arc(bank);
@@ -1048,6 +1060,10 @@ mod tests {
             .unwrap_or_else(|_| panic!("run_shred_sigverify failed"));
         };
         let mut signature_packets_sent = Vec::new();
+        // Signed up front (debug-build ML-DSA signing is slow): under load,
+        // signing inside the loop could take longer than the hold timeout of
+        // a reached set past the slot's end.
+        let mut signatures: Vec<Vec<Vec<u8>>> = sets.iter().map(|set| signature(set)).collect();
         for (i, set) in sets.iter().enumerate() {
             if i == FORGED {
                 run(&mut x1_ingest, shreds(&forged));
@@ -1058,7 +1074,7 @@ mod tests {
                 assert!(x1_ingest.ingest.num_held() >= set.len(), "set {i}");
             }
             std::thread::sleep(Duration::from_millis(1));
-            let packets = signature(set);
+            let packets = std::mem::take(&mut signatures[i]);
             signature_packets_sent.extend(packets.clone());
             run(&mut x1_ingest, packets);
             assert_eq!(x1_ingest.ingest.num_held(), 0, "set {i}");

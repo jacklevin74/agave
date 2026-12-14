@@ -255,6 +255,14 @@ impl MlDsaFecRoots {
     }
 
     /// Whether `slot` is tracked (gate on, past the root, not too far ahead).
+    /// Whether `slot` is past what is tracked ahead of the root, with the
+    /// gate active (review 7 M1: a signing leader's shreds there are
+    /// dropped by the ingest, not passed unchecked).
+    pub fn beyond_tracked(&self, slot: Slot) -> bool {
+        let root_plus_one = self.root.load(Ordering::Acquire);
+        self.is_active() && slot > root_plus_one.saturating_add(MAX_SLOTS_AHEAD)
+    }
+
     pub fn tracks(&self, slot: Slot) -> bool {
         let root_plus_one = self.root.load(Ordering::Acquire);
         self.is_active()

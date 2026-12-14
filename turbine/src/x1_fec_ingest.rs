@@ -11,7 +11,7 @@
 //! * reassembles them per (slot, FEC set, root, chunk hashes, tree) (at
 //!   most [`MAX_REASSEMBLIES_PER_SET`] per FEC set,
 //!   [`MAX_REASSEMBLIES_PER_SLOT`] per slot and [`MAX_REASSEMBLIES`] in all,
-//!   evicting from the slot farthest from the latest verified signature's),
+//!   evicting the oldest in the table when it is full, never refusing),
 //!   refuses slots more than [`MAX_SIGNATURE_LEAD`] past the lead clock,
 //!   checks every chunk
 //!   against its hash, and verifies each signature once against the
@@ -49,7 +49,13 @@
 //! Verification is not refused for a FEC set because others failed: past
 //! [`MAX_INVALID_PER_SET`] failures its signatures are verified last
 //! (review 5 M1); a full queue still evicts or refuses the lowest class.
-//! A slot past the lead limit is neither verified nor held (review 6 M1).
+//! A slot past the lead limit is not verified, and a signing leader's
+//! turbine shreds for it, or for a slot past what `MlDsaFecRoots` tracks
+//! ahead of the root, are dropped (review 7 M1): no signature could decide
+//! them in time, and an honest leader never broadcasts that far ahead. The
+//! lead clock follows wall time, so it is never behind the tip for a node
+//! that was once near it (review 6 M1), and comes back by the median of
+//! how far it is ahead of recent signed slots (review 7 M2).
 //!
 //! Shreds that block-id repair fetches into the alternate column are never
 //! held nor filtered, and a slot released by block-id repair
@@ -90,8 +96,16 @@ pub const STALE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A signature for a slot more than this many slots past the lead clock (a
 /// root, plus the slots elapsed since this node saw it at the nominal slot
 /// duration; see [`FecSignatureIngest::set_root`]) is refused unverified
-/// (review 5 M2), and the slot is not held.
+/// (review 5 M2), and a signing leader's turbine shreds for the slot are
+/// dropped (review 7 M1).
 pub const MAX_SIGNATURE_LEAD: Slot = 64;
+/// Lead clock offsets kept (review 7 M2).
+const LEAD_OFFSET_SAMPLES: usize = 16;
+/// Offsets needed before the lead clock is moved back.
+const LEAD_OFFSET_MIN_SAMPLES: usize = 8;
+/// Slots the lead clock may run ahead of the signed slots before it is
+/// moved back.
+const LEAD_OFFSET_SLACK: i128 = 2;
 /// Timeouts of reached sets after which a slot is no longer held.
 pub const MAX_TIMEOUTS_PER_SLOT: u32 = 3;
 /// Shreds held at most. Past it the held set of the latest slot is dropped
@@ -104,8 +118,8 @@ pub const MAX_HELD_SHREDS_PER_SLOT: usize = 8_192;
 pub const MAX_HELD_ROOTS_PER_SET: usize = 4;
 /// A FEC set's data and coding shreds.
 const SHREDS_PER_SET: usize = 2 * DATA_SHREDS_PER_FEC_BLOCK;
-/// Signatures being reassembled at most. Past it the slot farthest from
-/// the latest verified signature's loses its oldest (review 5 M1).
+/// Signatures being reassembled at most. Past it the oldest in the table
+/// goes, and a newcomer is never refused (review 7 M2).
 pub const MAX_REASSEMBLIES: usize = 8_192;
 /// Signatures being reassembled per slot at most (the slot's oldest is
 /// evicted).
@@ -143,6 +157,8 @@ type ReassemblyKey = (Slot, u32, [u8; 32], [u8; 32], u8);
 struct Reassembly {
     count: usize,
     packets: Vec<Option<Bytes>>,
+    /// Its place in the arrival order.
+    seq: u64,
 }
 
 struct Candidate {
@@ -196,6 +212,9 @@ pub struct FecIngestStats {
     pub num_hold_stale: usize,
     /// Shreds dropped over a hold cap.
     pub num_hold_full: usize,
+    /// A signing leader's turbine shreds dropped for a slot past the lead
+    /// limit or past what is tracked ahead of the root (review 7 M1).
+    pub num_dropped_ahead: usize,
 }
 
 impl FecIngestStats {
@@ -213,6 +232,7 @@ impl FecIngestStats {
         self.num_hold_expired += other.num_hold_expired;
         self.num_hold_stale += other.num_hold_stale;
         self.num_hold_full += other.num_hold_full;
+        self.num_dropped_ahead += other.num_dropped_ahead;
     }
 }
 
@@ -226,6 +246,13 @@ enum Outcome {
     /// No committee or leader known for the slot (this node is behind).
     Unverifiable,
     Invalid,
+}
+
+/// `anchor`'s slot plus the slots elapsed since at `duration`.
+fn project_slot((slot, seen): (Slot, Instant), now: Instant, duration: Duration) -> Slot {
+    let elapsed = now.saturating_duration_since(seen).as_nanos();
+    let slots = elapsed / duration.as_nanos().max(1);
+    slot.saturating_add(Slot::try_from(slots).unwrap_or(Slot::MAX))
 }
 
 fn remember(set: &mut HashSet<VerifiedKey>, order: &mut VecDeque<VerifiedKey>, id: VerifiedKey) {
@@ -272,9 +299,12 @@ pub struct FecSignatureIngest {
     /// at or past the slot it projects for now (review 6 M1), so it never
     /// falls behind wall time while the node replays behind the tip.
     lead_anchor: Option<(Slot, Instant)>,
-    /// The slot of the latest verified signature: the reassembly table
-    /// keeps the slots nearest it.
-    last_verified_slot: Option<Slot>,
+    /// How far the lead clock was ahead of recent signed slots (review 7 M2).
+    lead_offsets: VecDeque<i128>,
+    /// Reassemblies in arrival order, with their `seq` (stale entries are
+    /// skipped).
+    reassembly_order: VecDeque<(ReassemblyKey, u64)>,
+    reassembly_seq: u64,
     slot_duration: Duration,
     pub stats: FecIngestStats,
 }
@@ -297,7 +327,9 @@ impl Default for FecSignatureIngest {
             anchors: BTreeMap::new(),
             root_anchor: None,
             lead_anchor: None,
-            last_verified_slot: None,
+            lead_offsets: VecDeque::new(),
+            reassembly_order: VecDeque::new(),
+            reassembly_seq: 0,
             slot_duration: Duration::from_millis(400),
             stats: FecIngestStats::default(),
         }
@@ -315,14 +347,10 @@ impl FecSignatureIngest {
         packets: impl IntoIterator<Item = Bytes>,
         context: &impl FecIngestContext,
         fec_roots: &MlDsaFecRoots,
+        now: Instant,
     ) -> Vec<Bytes> {
         self.slot_duration = context.slot_duration();
-        let now = Instant::now();
         let lead_limit = self.lead_limit(now);
-        let reference = self
-            .present_slot(now)
-            .or(self.last_verified_slot)
-            .or(self.root_anchor.map(|(root, _)| root));
         let mut relay = Vec::new();
         for bytes in packets {
             self.stats.num_packets += 1;
@@ -357,9 +385,7 @@ impl FecSignatureIngest {
             }
             let key = (slot, fec_set_index, root, packet.digest, packet.tree);
             let count = usize::from(packet.count);
-            if !self.reassemblies.contains_key(&key)
-                && !self.start_reassembly(key, count, reference)
-            {
+            if !self.reassemblies.contains_key(&key) && !self.start_reassembly(key, count) {
                 self.stats.num_signatures_refused =
                     self.stats.num_signatures_refused.saturating_add(1);
                 continue;
@@ -380,23 +406,17 @@ impl FecSignatureIngest {
             let packets: Vec<Bytes> = reassembly.packets.into_iter().flatten().collect();
             self.queue_candidate(Candidate { key, packets });
         }
-        relay.extend(self.verify_pending(context, fec_roots));
+        relay.extend(self.verify_pending(context, fec_roots, now));
         relay
     }
 
     /// Starts reassembling `key`: at most [`MAX_REASSEMBLIES_PER_SET`] per FEC
     /// set and [`MAX_REASSEMBLIES_PER_SLOT`] per slot (the oldest evicted),
-    /// and [`MAX_REASSEMBLIES`] in all: then the slot farthest (either way)
-    /// from `reference` (the lead clock's present slot) loses its oldest
-    /// (review 5 M1: a flood for other slots, earlier or later, never crowds
-    /// out the slot being received). Returns false if `key`'s slot is itself
-    /// the farthest.
-    fn start_reassembly(
-        &mut self,
-        key: ReassemblyKey,
-        count: usize,
-        reference: Option<Slot>,
-    ) -> bool {
+    /// and [`MAX_REASSEMBLIES`] in all: then the oldest in the whole table
+    /// goes (review 7 M2: no clock decides, and a newcomer is never refused;
+    /// an honest signature's packets arrive within milliseconds, so evicting
+    /// it takes that many new entries in that time). Always true.
+    fn start_reassembly(&mut self, key: ReassemblyKey, count: usize) -> bool {
         let slot = key.0;
         if let Some(keys) = self.slot_reassemblies.get_mut(&slot) {
             let in_set = keys.iter().filter(|k| k.1 == key.1).count();
@@ -412,29 +432,28 @@ impl FecSignatureIngest {
             }
         }
         while self.reassemblies.len() >= MAX_REASSEMBLIES {
-            let reference = reference.unwrap_or(slot);
-            let distance = |other: Slot| other.abs_diff(reference);
-            let first = self.slot_reassemblies.keys().next().copied();
-            let last = self.slot_reassemblies.keys().next_back().copied();
-            let Some(farthest) = [first, last]
-                .into_iter()
-                .flatten()
-                .max_by_key(|s| distance(*s))
-            else {
+            let Some((oldest, seq)) = self.reassembly_order.pop_front() else {
                 break;
             };
-            if farthest != slot && distance(slot) > distance(farthest) {
-                return false;
+            // Entries of reassemblies that ended or were evicted are stale.
+            if self
+                .reassemblies
+                .get(&oldest)
+                .is_some_and(|reassembly| reassembly.seq == seq)
+            {
+                self.end_reassembly(&oldest);
             }
-            let Some(keys) = self.slot_reassemblies.get_mut(&farthest) else {
-                break;
-            };
-            if let Some(evicted) = keys.pop_front() {
-                self.reassemblies.remove(&evicted);
-            }
-            if keys.is_empty() {
-                self.slot_reassemblies.remove(&farthest);
-            }
+        }
+        let seq = self.reassembly_seq;
+        self.reassembly_seq = self.reassembly_seq.wrapping_add(1);
+        self.reassembly_order.push_back((key, seq));
+        if self.reassembly_order.len() > 4 * MAX_REASSEMBLIES {
+            let reassemblies = &self.reassemblies;
+            self.reassembly_order.retain(|(key, seq)| {
+                reassemblies
+                    .get(key)
+                    .is_some_and(|reassembly| reassembly.seq == *seq)
+            });
         }
         self.slot_reassemblies
             .entry(slot)
@@ -445,6 +464,7 @@ impl FecSignatureIngest {
             Reassembly {
                 count,
                 packets: vec![None; count],
+                seq,
             },
         );
         true
@@ -467,10 +487,46 @@ impl FecSignatureIngest {
     /// behind the tip for a node that was once near it). None before the
     /// first root.
     fn present_slot(&self, now: Instant) -> Option<Slot> {
-        let (root, seen) = self.lead_anchor?;
-        let elapsed = now.saturating_duration_since(seen).as_nanos();
-        let slots = elapsed / self.slot_duration.as_nanos().max(1);
-        Some(root.saturating_add(Slot::try_from(slots).unwrap_or(Slot::MAX)))
+        Some(project_slot(self.lead_anchor?, now, self.slot_duration))
+    }
+
+    /// Review 7 M2: the lead clock only moves ahead by itself (skipped
+    /// windows and standstills are slower than nominal). Each slot's first
+    /// verified signature records how far the clock is ahead of that slot;
+    /// once [`LEAD_OFFSET_MIN_SAMPLES`] of the last [`LEAD_OFFSET_SAMPLES`]
+    /// are in and their median is over [`LEAD_OFFSET_SLACK`], the clock goes
+    /// back by the median, never below the newest root's own projection.
+    /// The median: a leader signing ahead cannot hold the clock ahead
+    /// without signing most slots; nothing here moves it ahead; a node cut
+    /// off sees no signatures and keeps the wall-time clock (review 6 M1).
+    fn track_lead_offset(&mut self, slot: Slot, now: Instant) {
+        let Some(present) = self.present_slot(now) else {
+            return;
+        };
+        let offset = i128::from(present) - i128::from(slot);
+        self.lead_offsets.push_back(offset);
+        while self.lead_offsets.len() > LEAD_OFFSET_SAMPLES {
+            self.lead_offsets.pop_front();
+        }
+        if self.lead_offsets.len() < LEAD_OFFSET_MIN_SAMPLES {
+            return;
+        }
+        let mut sorted: Vec<i128> = self.lead_offsets.iter().copied().collect();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        if median <= LEAD_OFFSET_SLACK {
+            return;
+        }
+        let back = Slot::try_from(median).unwrap_or(Slot::MAX);
+        let floor = self
+            .root_anchor
+            .map(|anchor| project_slot(anchor, now, self.slot_duration))
+            .unwrap_or_default();
+        let target = present.saturating_sub(back).max(floor);
+        if target < present {
+            self.lead_anchor = Some((target, now));
+            self.lead_offsets.clear();
+        }
     }
 
     /// The highest slot a signature may be for now: [`MAX_SIGNATURE_LEAD`]
@@ -525,6 +581,7 @@ impl FecSignatureIngest {
         &mut self,
         context: &impl FecIngestContext,
         fec_roots: &MlDsaFecRoots,
+        now: Instant,
     ) -> Vec<Bytes> {
         let mut relay = Vec::new();
         let mut verifications = 0;
@@ -542,7 +599,7 @@ impl FecSignatureIngest {
             // the committee this node has, which changes.
             if !self.verified.contains(&id) {
                 verifications += 1;
-                match self.verify(&packets, context, fec_roots) {
+                match self.verify(&packets, context, fec_roots, now) {
                     Outcome::Relay => {}
                     Outcome::Ignored => continue,
                     // The node is behind (no committee or leader for the
@@ -576,6 +633,7 @@ impl FecSignatureIngest {
         packets: &[Bytes],
         context: &impl FecIngestContext,
         fec_roots: &MlDsaFecRoots,
+        now: Instant,
     ) -> Outcome {
         let parsed: Vec<_> = packets
             .iter()
@@ -617,8 +675,8 @@ impl FecSignatureIngest {
         if recorded == Recorded::Ignored {
             return Outcome::Ignored;
         }
-        let now = Instant::now();
         let state = self.slots.entry(slot).or_default();
+        let first_of_slot = state.first_signed_at.is_none();
         state.first_signed_at.get_or_insert(now);
         state.invalid.remove(&fec_set_index);
         state.highest_signed = Some(
@@ -627,7 +685,9 @@ impl FecSignatureIngest {
                 .map_or(fec_set_index, |highest| highest.max(fec_set_index)),
         );
         self.anchors.entry(slot).or_insert(now);
-        self.last_verified_slot = Some(slot);
+        if first_of_slot {
+            self.track_lead_offset(slot, now);
+        }
         let last = self.signing_leaders.entry(leader).or_default();
         *last = (*last).max(slot);
         self.dirty.insert(slot);
@@ -726,6 +786,25 @@ impl FecSignatureIngest {
         self.expected_ends(slots)
     }
 
+    /// Whether `slot` is past the lead limit or past what is tracked ahead of
+    /// the root, and its leader signs (the leader looked up without caching
+    /// it in `slots`: the shred filter accepts 30,000 slots ahead).
+    fn signing_leader_far_ahead(
+        &self,
+        slot: Slot,
+        context: &impl FecIngestContext,
+        fec_roots: &MlDsaFecRoots,
+        now: Instant,
+    ) -> bool {
+        fec_roots.is_active()
+            && (self.lead_limit(now).is_some_and(|limit| slot > limit)
+                || fec_roots.beyond_tracked(slot))
+            && context
+                .leader(slot)
+                .and_then(|leader| self.signing_leaders.get(&leader))
+                .is_some_and(|signed| slot <= signed.saturating_add(SIGNING_LEADER_MEMORY_SLOTS))
+    }
+
     fn should_hold(
         &mut self,
         slot: Slot,
@@ -737,7 +816,8 @@ impl FecSignatureIngest {
             return false;
         }
         // Its signature would be refused (review 6 M1): nothing could decide
-        // the set, so it passes, as for an unsigned leader.
+        // the set. (A signing leader's turbine shreds this far ahead were
+        // already dropped in `admit`, review 7 M1.)
         if self.lead_limit(now).is_some_and(|limit| slot > limit) {
             return false;
         }
@@ -781,7 +861,24 @@ impl FecSignatureIngest {
             verdicts[*index] = verdict;
         }
         let mut ready = Vec::with_capacity(shreds.len());
+        let mut far_ahead = HashMap::new();
         for ((shred, location), verdict) in shreds.into_iter().zip(verdicts) {
+            // Review 7 M1: a signing leader's turbine shred for a slot past
+            // the lead limit, or past what is tracked ahead of the root, can
+            // never be decided by its signature in time: dropped, not passed
+            // (an honest leader never broadcasts that far ahead of wall
+            // time, and the lead clock is never behind the tip for a node
+            // that was once near it).
+            if location.is_none()
+                && matches!(verdict, Verdict::Unfiltered | Verdict::Unverified)
+                && let Some(slot) = shred::layout::get_slot(shred.as_ref())
+                && *far_ahead
+                    .entry(slot)
+                    .or_insert_with(|| self.signing_leader_far_ahead(slot, context, fec_roots, now))
+            {
+                self.stats.num_dropped_ahead += 1;
+                continue;
+            }
             match verdict {
                 Verdict::Drop => self.stats.num_dropped += 1,
                 Verdict::Unfiltered => ready.push((shred, location)),
@@ -984,6 +1081,7 @@ impl FecSignatureIngest {
         self.pending.clear();
         self.reassemblies.clear();
         self.slot_reassemblies.clear();
+        self.reassembly_order.clear();
         self.num_held = 0;
         for state in self.slots.values_mut() {
             state.held_shreds = 0;
@@ -1042,6 +1140,7 @@ impl FecSignatureIngest {
         self.dirty = self.dirty.split_off(&root.saturating_add(1));
         self.relayed.retain(|(slot, ..)| *slot > root);
         self.reassemblies.retain(|(slot, ..), _| *slot > root);
+        self.reassembly_order.retain(|((slot, ..), _)| *slot > root);
         self.slot_reassemblies = self.slot_reassemblies.split_off(&root.saturating_add(1));
         self.anchors = self.anchors.split_off(&root.saturating_add(1));
         self.pending.retain(|_, candidate| candidate.key.0 > root);
@@ -1298,7 +1397,7 @@ mod tests {
             }
             let timer = Instant::now();
             relayed += ingest
-                .on_packets(signatures[i].clone(), &context, &roots)
+                .on_packets(signatures[i].clone(), &context, &roots, Instant::now())
                 .len();
             verify_time += timer.elapsed();
             passed.extend(ingest.poll(&context, &roots, now));
@@ -1321,7 +1420,7 @@ mod tests {
         assert_eq!(relayed, NUM_SETS * 6);
         assert!(
             ingest
-                .on_packets(signatures[0].clone(), &context, &roots)
+                .on_packets(signatures[0].clone(), &context, &roots, Instant::now())
                 .is_empty()
         );
         // Exactly the honest shreds went on, each once; no forged one.
@@ -1356,9 +1455,20 @@ mod tests {
         context: &impl FecIngestContext,
         roots: &MlDsaFecRoots,
     ) -> usize {
-        let mut relayed = ingest.on_packets(packets, context, roots).len();
+        deliver_at(ingest, packets, context, roots, Instant::now())
+    }
+
+    /// [`deliver`] at `now`.
+    fn deliver_at(
+        ingest: &mut FecSignatureIngest,
+        packets: Vec<Bytes>,
+        context: &impl FecIngestContext,
+        roots: &MlDsaFecRoots,
+        now: Instant,
+    ) -> usize {
+        let mut relayed = ingest.on_packets(packets, context, roots, now).len();
         while !ingest.pending.is_empty() {
-            relayed += ingest.on_packets([], context, roots).len();
+            relayed += ingest.on_packets([], context, roots, now).len();
         }
         relayed
     }
@@ -1376,7 +1486,13 @@ mod tests {
         let roots = active_roots();
         let mut ingest = FecSignatureIngest::default();
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert_eq!(
             ingest.admit(payloads(&sets[0]), &context, &roots, t0).len(),
             sets[0].len()
@@ -1394,7 +1510,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ingest.num_held(), forged.len());
-        deliver(&mut ingest, leader.signature(&sets[1]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[1]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_millis(251))
@@ -1420,7 +1542,13 @@ mod tests {
                 .poll(&context, &roots, t0 + Duration::from_millis(1_300))
                 .is_empty()
         );
-        deliver(&mut ingest, leader.signature(&next[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&next[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_millis(1_301))
@@ -1444,7 +1572,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let (sets, _) = make_slot(&leader.identity, 8, 0);
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         // Forged versions of FEC sets 3, 4 and 5 (indices 96 to 160).
         let mut num_forged = 0;
         for (i, seed) in [(3, 31), (4, 41), (5, 51)] {
@@ -1479,7 +1613,13 @@ mod tests {
         // The leader's last set verified: a set past it is dropped.
         let (short, _) = make_slot_at(SLOT + 1, &leader.identity, 1, 0, 9_999);
         assert!(short[0].iter().any(|shred| shred.last_in_slot()));
-        deliver(&mut ingest, leader.signature(&short[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&short[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert_eq!(
             ingest
                 .admit(payloads(&short[0]), &context, &roots, late)
@@ -1507,7 +1647,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let (sets, _) = make_slot(&leader.identity, 1, 0);
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         let later = SLOT + 4;
         let (real, forged) = make_slot_at(later, &leader.identity, 1, 0, 88);
         assert!(
@@ -1526,7 +1672,13 @@ mod tests {
                 .signing_leaders
                 .contains_key(&leader.identity.pubkey())
         );
-        deliver(&mut ingest, leader.signature(&real[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&real[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_secs(10))
@@ -1552,7 +1704,7 @@ mod tests {
         // Sets 0, 1 and 2 signed; the signatures of sets 3, 5 and 7 lost
         // (each reached: one past a signed set).
         for set in &sets[..3] {
-            deliver(&mut ingest, leader.signature(set), &context, &roots);
+            deliver_at(&mut ingest, leader.signature(set), &context, &roots, t0);
             ingest.admit(payloads(set), &context, &roots, t0);
         }
         assert!(
@@ -1565,7 +1717,13 @@ mod tests {
         let released = ingest.poll(&context, &roots, end + Duration::from_millis(150));
         assert_eq!(released.len(), sets[3].len());
         for i in [4, 6] {
-            deliver(&mut ingest, leader.signature(&sets[i]), &context, &roots);
+            deliver_at(
+                &mut ingest,
+                leader.signature(&sets[i]),
+                &context,
+                &roots,
+                t0,
+            );
             ingest.admit(payloads(&sets[i]), &context, &roots, t0);
             assert!(
                 ingest
@@ -1635,7 +1793,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let (sets, _) = make_slot(&leader.identity, 1, 0);
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         let mut held = 0;
         for seed in 0..5u32 {
             let (_, forged) = make_slot_at(SLOT, &leader.identity, 2, 1, 500 + seed);
@@ -1662,7 +1826,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ingest.take_stats().num_hold_full, honest[1].len());
-        deliver(&mut ingest, leader.signature(&honest[1]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&honest[1]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(ingest.poll(&context, &roots, t0).is_empty());
         assert_eq!(ingest.num_held(), 0);
         assert_eq!(ingest.take_stats().num_dropped, held);
@@ -1679,7 +1849,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let (sets, forged) = make_slot(&leader.identity, 3, 1);
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         ingest.admit(payloads(&sets[0]), &context, &roots, t0);
         assert!(
             ingest
@@ -1693,7 +1869,13 @@ mod tests {
         );
         ingest.take_stats();
         // Set 1's signature is lost; set 2's arrives, then its shreds.
-        deliver(&mut ingest, leader.signature(&sets[2]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[2]),
+            &context,
+            &roots,
+            t0,
+        );
         let ready = ingest.admit(payloads(&sets[2]), &context, &roots, t0);
         assert_eq!(ready.len(), sets[2].len());
         let released = ingest.poll(&context, &roots, t0);
@@ -1716,7 +1898,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let (sets, _) = make_slot(&leader.identity, 2, 0);
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         ingest.admit(payloads(&sets[0]), &context, &roots, t0);
         assert!(
             ingest
@@ -1742,7 +1930,7 @@ mod tests {
         // 200 invalid signatures for other sets, then the honest one.
         let mut packets: Vec<Bytes> = (0..200u32).flat_map(|i| invalid(64 + 32 * i, 1)).collect();
         packets.extend(leader.signature(&sets[1]));
-        let relayed = ingest.on_packets(packets, &context, &roots);
+        let relayed = ingest.on_packets(packets, &context, &roots, Instant::now());
         assert_eq!(relayed.len(), 6);
         assert_eq!(
             roots.verified_root(SLOT, sets[1][0].fec_set_index()),
@@ -1756,7 +1944,7 @@ mod tests {
         assert_eq!(ingest.poll(&context, &roots, t0).len(), sets[1].len());
         // The rest are worked off over later calls.
         while ingest.has_work() {
-            ingest.on_packets([], &context, &roots);
+            ingest.on_packets([], &context, &roots, Instant::now());
         }
         assert_eq!(
             stats.num_signatures_invalid + ingest.take_stats().num_signatures_invalid,
@@ -1765,16 +1953,15 @@ mod tests {
         // Six invalid signatures for one set: all six are tried (at the
         // lowest priority past the fourth), none refused (review 5 M1).
         let flood: Vec<Bytes> = (0..6u8).flat_map(|r| invalid(9_600, r + 10)).collect();
-        deliver(&mut ingest, flood, &context, &roots);
+        deliver_at(&mut ingest, flood, &context, &roots, t0);
         let stats = ingest.take_stats();
         assert_eq!(
             (stats.num_signatures_invalid, stats.num_signatures_refused),
             (6, 0)
         );
-        // Partial signatures for later slots fill the reassembly table; the
-        // slot farthest from the latest verified one (`SLOT`) loses its
-        // oldest for a nearer slot's signature; a partial for a slot farther
-        // still is refused.
+        // Partial signatures for later slots fill the reassembly table; each
+        // newcomer, whatever its slot, evicts the oldest in the table and is
+        // never refused (review 7 M2).
         let first = invalid(0, 1).swap_remove(0);
         let partial = |slot: Slot, fec_set_index: u32| -> Bytes {
             let mut packet = first.to_vec();
@@ -1785,34 +1972,48 @@ mod tests {
         let flood: Vec<Bytes> = (2..=9)
             .flat_map(|ahead| (0..1_024u32).map(move |k| partial(SLOT + ahead, 32 * k)))
             .collect();
-        assert!(ingest.on_packets(flood, &context, &roots).is_empty());
+        assert!(
+            ingest
+                .on_packets(flood, &context, &roots, Instant::now())
+                .is_empty()
+        );
         assert_eq!(ingest.reassemblies.len(), MAX_REASSEMBLIES);
         assert!(
             ingest
-                .on_packets([partial(SLOT + 10, 0)], &context, &roots)
+                .on_packets([partial(SLOT + 10, 0)], &context, &roots, Instant::now())
                 .is_empty()
         );
-        assert_eq!(ingest.take_stats().num_signatures_refused, 1);
+        assert_eq!(ingest.take_stats().num_signatures_refused, 0);
         let (next, _) = make_slot_at(SLOT + 1, &leader.identity, 1, 0, 9_999);
         assert_eq!(
-            deliver(&mut ingest, leader.signature(&next[0]), &context, &roots),
+            deliver_at(
+                &mut ingest,
+                leader.signature(&next[0]),
+                &context,
+                &roots,
+                t0
+            ),
             6
         );
         assert_eq!(
             roots.verified_root(SLOT + 1, 0),
             next[0][0].merkle_root().ok()
         );
-        assert!(
-            !ingest
-                .reassemblies
-                .keys()
-                .any(|key| (key.0, key.1) == (SLOT + 9, 0))
-        );
-        assert_eq!(ingest.slot_reassemblies[&(SLOT + 9)].len(), 1_023);
+        // The oldest in the table went, one per newcomer (review 7 M2).
+        for fec_set_index in [0, 32] {
+            assert!(
+                !ingest
+                    .reassemblies
+                    .keys()
+                    .any(|key| (key.0, key.1) == (SLOT + 2, fec_set_index))
+            );
+        }
+        assert_eq!(ingest.slot_reassemblies[&(SLOT + 2)].len(), 1_022);
+        assert!(ingest.slot_reassemblies.contains_key(&(SLOT + 10)));
         // A FEC set index no slot has: refused before reassembly.
         assert!(
             ingest
-                .on_packets(invalid(33, 1), &context, &roots)
+                .on_packets(invalid(33, 1), &context, &roots, Instant::now())
                 .is_empty()
         );
         assert_eq!(ingest.take_stats().num_bad_packets, 3);
@@ -1853,7 +2054,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let (sets, _) = make_slot(&leader.identity, 3, 0);
         let t0 = Instant::now();
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         ingest.admit(payloads(&sets[0]), &context, &roots, t0);
         assert!(
             ingest
@@ -1861,10 +2068,16 @@ mod tests {
                 .is_empty()
         );
         let garbage_for_set_1: Vec<Bytes> = (0..4u8).flat_map(|v| garbage(SLOT, 32, v)).collect();
-        assert!(deliver(&mut ingest, garbage_for_set_1, &context, &roots) == 0);
+        assert!(deliver_at(&mut ingest, garbage_for_set_1, &context, &roots, t0) == 0);
         assert_eq!(ingest.take_stats().num_signatures_invalid, 4);
         assert_eq!(
-            deliver(&mut ingest, leader.signature(&sets[1]), &context, &roots),
+            deliver_at(
+                &mut ingest,
+                leader.signature(&sets[1]),
+                &context,
+                &roots,
+                t0
+            ),
             6
         );
         assert_eq!(ingest.poll(&context, &roots, t0).len(), sets[1].len());
@@ -1875,7 +2088,7 @@ mod tests {
         let (next, _) = make_slot_at(SLOT + 1, &leader.identity, 3, 0, 9_999);
         for index in (0..MAX_DATA_SHREDS_PER_SLOT as u32).step_by(SET as usize) {
             let packets: Vec<Bytes> = (0..4u8).flat_map(|v| garbage(SLOT + 1, index, v)).collect();
-            deliver(&mut ingest, packets, &context, &roots);
+            deliver_at(&mut ingest, packets, &context, &roots, t0);
         }
         let stats = ingest.take_stats();
         assert_eq!(stats.num_signatures_invalid, 4 * 1_024);
@@ -1883,7 +2096,7 @@ mod tests {
         for set in &next {
             assert!(ingest.admit(payloads(set), &context, &roots, t0).is_empty());
             assert_eq!(
-                deliver(&mut ingest, leader.signature(set), &context, &roots),
+                deliver_at(&mut ingest, leader.signature(set), &context, &roots, t0),
                 6
             );
             assert_eq!(
@@ -1897,8 +2110,8 @@ mod tests {
     }
 
     /// Review 5 M1: partial signatures for earlier slots filling the
-    /// reassembly table do not refuse the slot being received (that of the
-    /// latest verified signature): the farthest slot loses its oldest.
+    /// reassembly table do not refuse the slot being received: the oldest in
+    /// the table goes (review 7 M2).
     #[test]
     fn reassembly_flood_for_earlier_slots_does_not_refuse_the_current() {
         let leader = Leader::new();
@@ -1918,7 +2131,7 @@ mod tests {
         let flood: Vec<Bytes> = (0..8)
             .flat_map(|slot| (0..1_024u32).map(move |k| partial(SLOT + slot, 32 * k)))
             .collect();
-        ingest.on_packets(flood, &context, &roots);
+        ingest.on_packets(flood, &context, &roots, Instant::now());
         assert_eq!(ingest.reassemblies.len(), MAX_REASSEMBLIES);
         assert_eq!(
             deliver(&mut ingest, leader.signature(&sets[1]), &context, &roots),
@@ -1932,7 +2145,12 @@ mod tests {
         assert_eq!(ingest.slot_reassemblies[&SLOT].len(), 1_023);
         // A slot at its own cap loses its oldest.
         let oldest = ingest.slot_reassemblies[&(SLOT + 3)][0];
-        ingest.on_packets([garbage(SLOT + 3, 0, 7).swap_remove(0)], &context, &roots);
+        ingest.on_packets(
+            [garbage(SLOT + 3, 0, 7).swap_remove(0)],
+            &context,
+            &roots,
+            Instant::now(),
+        );
         assert_eq!(
             ingest.slot_reassemblies[&(SLOT + 3)].len(),
             MAX_REASSEMBLIES_PER_SLOT
@@ -1954,12 +2172,18 @@ mod tests {
         let t0 = Instant::now();
         ingest.set_root(SLOT - 1, t0);
         let (sets, _) = make_slot(&leader.identity, 1, 0);
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         ingest.take_stats();
         // Slot + 1,000, signed now: refused.
         let (far, _) = make_slot_at(SLOT + 1_000, &leader.identity, 1, 0, 9_999);
         assert_eq!(
-            deliver(&mut ingest, leader.signature(&far[0]), &context, &roots),
+            deliver_at(&mut ingest, leader.signature(&far[0]), &context, &roots, t0),
             0
         );
         assert_eq!(roots.verified_root(SLOT + 1_000, 0), None);
@@ -1971,7 +2195,13 @@ mod tests {
         // Slot + 40, signed now: accepted.
         let (ahead, _) = make_slot_at(SLOT + 40, &leader.identity, 1, 0, 9_999);
         assert_eq!(
-            deliver(&mut ingest, leader.signature(&ahead[0]), &context, &roots),
+            deliver_at(
+                &mut ingest,
+                leader.signature(&ahead[0]),
+                &context,
+                &roots,
+                t0
+            ),
             6
         );
         let (real, forged) = make_slot_at(SLOT + 6, &leader.identity, 1, 0, 77);
@@ -1987,7 +2217,13 @@ mod tests {
                 .poll(&context, &roots, t0 + Duration::from_millis(2_300))
                 .is_empty()
         );
-        deliver(&mut ingest, leader.signature(&real[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&real[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_millis(2_301))
@@ -2015,7 +2251,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let t0 = Instant::now();
         let (sets, _) = make_slot(&leader.identity, 1, 0);
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         // Slots + 1 to + 10 skipped; slot + 11 projected to end at 2.4 s,
         // really starts at 4.2 s.
         let (real, forged) = make_slot_at(SLOT + 11, &leader.identity, 1, 0, 77);
@@ -2029,7 +2271,13 @@ mod tests {
                 .poll(&context, &roots, t0 + Duration::from_millis(4_200))
                 .is_empty()
         );
-        deliver(&mut ingest, leader.signature(&real[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&real[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_millis(4_201))
@@ -2079,7 +2327,13 @@ mod tests {
         let mut ingest = FecSignatureIngest::default();
         let t0 = Instant::now();
         let (sets, _) = make_slot(&leader.identity, 1, 0);
-        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
         let (lost, _) = make_slot_at(SLOT + 1, &leader.identity, 1, 0, 9_999);
         assert!(
             ingest
@@ -2087,7 +2341,13 @@ mod tests {
                 .is_empty()
         );
         let (later, _) = make_slot_at(SLOT + 2, &leader.identity, 1, 0, 9_999);
-        deliver(&mut ingest, leader.signature(&later[0]), &context, &roots);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&later[0]),
+            &context,
+            &roots,
+            t0,
+        );
         assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_millis(1_300))
@@ -2109,52 +2369,215 @@ mod tests {
 
     /// Review 6 M1: a node whose root falls behind the tip (it stalled, then
     /// replays) keeps verifying current signatures: a new root replaces the
-    /// lead clock only at or past the slot it projects. A slot past the lead
-    /// limit is not held (its signature would be refused). A node whose
-    /// root catches up takes it.
+    /// lead clock only at or past the slot it projects. A signing leader's
+    /// shreds for a slot past the lead limit are dropped (review 7 M1). A
+    /// node whose root catches up takes it.
     #[test]
     fn lagging_root_keeps_current_signatures() {
         let leader = Leader::new();
         let context = Context(&leader);
         let roots = active_roots();
         let mut ingest = FecSignatureIngest::default();
-        // Root `SLOT - 1` seen 61 s ago: the lead clock is near `SLOT + 304`.
-        let seen = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
-        ingest.set_root(SLOT - 1, seen);
+        // Root `SLOT - 1` seen at `t0`; 61 s later the lead clock is near
+        // `SLOT + 304`.
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(61);
+        ingest.set_root(SLOT - 1, t0);
         let (first, _) = make_slot_at(SLOT + 150, &leader.identity, 1, 0, 9_999);
         assert_eq!(
-            deliver(&mut ingest, leader.signature(&first[0]), &context, &roots),
+            deliver_at(
+                &mut ingest,
+                leader.signature(&first[0]),
+                &context,
+                &roots,
+                later
+            ),
             6
         );
-        // The node replays: its root moves to `SLOT` now. The lead clock
-        // stays.
-        ingest.set_root(SLOT, Instant::now());
-        assert!(ingest.lead_limit(Instant::now()).unwrap() >= SLOT + 300);
+        // The node replays: its root moves to `SLOT`. The lead clock stays.
+        ingest.set_root(SLOT, later);
+        assert!(ingest.lead_limit(later).unwrap() >= SLOT + 300);
         let (current, _) = make_slot_at(SLOT + 152, &leader.identity, 2, 0, 9_999);
-        let now = Instant::now();
         assert!(
             ingest
-                .admit(payloads(&current[1]), &context, &roots, now)
+                .admit(payloads(&current[1]), &context, &roots, later)
                 .is_empty()
         );
         assert_eq!(
-            deliver(&mut ingest, leader.signature(&current[1]), &context, &roots),
+            deliver_at(
+                &mut ingest,
+                leader.signature(&current[1]),
+                &context,
+                &roots,
+                later
+            ),
             6
         );
-        assert_eq!(ingest.poll(&context, &roots, now).len(), current[1].len());
+        assert_eq!(ingest.poll(&context, &roots, later).len(), current[1].len());
         assert_eq!(ingest.take_stats().num_signatures_refused, 0);
-        // Past the lead limit: not held.
+        // Past the lead limit, the signing leader's shreds are dropped
+        // (review 7 M1).
         let (beyond, _) = make_slot_at(SLOT + 400, &leader.identity, 1, 0, 9_999);
-        assert_eq!(
+        assert!(
             ingest
-                .admit(payloads(&beyond[0]), &context, &roots, now)
-                .len(),
-            beyond[0].len()
+                .admit(payloads(&beyond[0]), &context, &roots, later)
+                .is_empty()
         );
+        assert_eq!(ingest.take_stats().num_dropped_ahead, beyond[0].len());
         assert_eq!(ingest.num_held(), 0);
         // A root at or past the lead clock's slot replaces it.
-        ingest.set_root(SLOT + 1_000, Instant::now());
-        assert!(ingest.lead_limit(Instant::now()).unwrap() >= SLOT + 1_000 + MAX_SIGNATURE_LEAD);
+        ingest.set_root(SLOT + 1_000, later);
+        assert!(ingest.lead_limit(later).unwrap() >= SLOT + 1_000 + MAX_SIGNATURE_LEAD);
+    }
+
+    /// Review 7 M1: a forged FEC set of a signing leader sent for a slot past
+    /// the lead limit, or past what is tracked ahead of the root, is dropped
+    /// by `admit` and never comes out of `poll`; a leader that does not sign
+    /// is not affected; when the slot comes the leader's own shreds go
+    /// through.
+    #[test]
+    fn far_ahead_forgeries_are_dropped() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        ingest.set_root(SLOT - 1, t0);
+        let (sets, _) = make_slot(&leader.identity, 1, 0);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
+        let limit = ingest.lead_limit(t0).unwrap();
+        let ahead = limit + 65;
+        let (real, forged) = make_slot_at(ahead, &leader.identity, 1, 0, 77);
+        assert!(
+            ingest
+                .admit(payloads(&forged), &context, &roots, t0)
+                .is_empty()
+        );
+        let (_, untracked) = make_slot_at(SLOT - 1 + 5_000, &leader.identity, 1, 0, 78);
+        assert!(roots.beyond_tracked(SLOT - 1 + 5_000));
+        assert!(
+            ingest
+                .admit(payloads(&untracked), &context, &roots, t0)
+                .is_empty()
+        );
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_dropped_ahead, forged.len() + untracked.len());
+        assert_eq!(ingest.num_held(), 0);
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_secs(60))
+                .is_empty()
+        );
+        // Another leader, that does not sign: passes as before.
+        let other = Leader::new();
+        let (unsigned, _) = make_slot_at(ahead, &other.identity, 1, 0, 9_999);
+        assert_eq!(
+            ingest
+                .admit(payloads(&unsigned[0]), &Context(&other), &roots, t0)
+                .len(),
+            unsigned[0].len()
+        );
+        // The slot comes (at the nominal duration): the leader's shreds are
+        // held, then released by its signature; nothing forged stayed.
+        let when = t0 + Duration::from_millis(200) * u32::try_from(ahead - SLOT).unwrap();
+        assert!(
+            ingest
+                .admit(payloads(&real[0]), &context, &roots, when)
+                .is_empty()
+        );
+        assert_eq!(
+            deliver_at(
+                &mut ingest,
+                leader.signature(&real[0]),
+                &context,
+                &roots,
+                when
+            ),
+            6
+        );
+        assert_eq!(ingest.poll(&context, &roots, when).len(), real[0].len());
+        assert_eq!(ingest.take_stats().num_dropped, 0);
+    }
+
+    /// Review 7 M2: the lead clock moves only ahead by itself. With slots
+    /// twice the nominal duration (and roots one slot behind), it would run
+    /// ahead of the signed slots by one slot per slot; the median of how far
+    /// it is ahead of each slot's first verified signature brings it back,
+    /// never below the newest root's own projection.
+    #[test]
+    fn lead_clock_comes_back_after_slow_slots() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        let slot_time = Duration::from_millis(400);
+        ingest.set_root(SLOT - 1, t0);
+        let mut at = t0;
+        for j in 0..40u64 {
+            at = t0 + slot_time * u32::try_from(j).unwrap();
+            if j >= 2 {
+                ingest.set_root(SLOT + j - 2, at);
+            }
+            let (sets, _) = make_slot_at(SLOT + j, &leader.identity, 1, 0, 9_999);
+            deliver_at(
+                &mut ingest,
+                leader.signature(&sets[0]),
+                &context,
+                &roots,
+                at,
+            );
+        }
+        let present = ingest.present_slot(at).unwrap();
+        // Without the correction it would be `SLOT + 77`.
+        assert!(present <= SLOT + 39 + 8, "{present}");
+        assert!(present >= SLOT + 37, "{present}");
+    }
+
+    /// Review 7 M2: with the lead clock 20 slots ahead of the slot being
+    /// received, 8,192 partial signatures for slots near the clock do not
+    /// keep the current slot's signature from verifying.
+    #[test]
+    fn reassembly_flood_near_a_drifted_clock() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        ingest.set_root(SLOT - 1, t0);
+        let now = t0 + Duration::from_millis(200) * 21;
+        let first = garbage(SLOT, 0, 0).swap_remove(0);
+        let partial = |slot: Slot, fec_set_index: u32| -> Bytes {
+            let mut packet = first.to_vec();
+            packet[8..16].copy_from_slice(&slot.to_le_bytes());
+            packet[16..20].copy_from_slice(&fec_set_index.to_le_bytes());
+            Bytes::from(packet)
+        };
+        let flood: Vec<Bytes> = (20..28)
+            .flat_map(|ahead| (0..1_024u32).map(move |k| partial(SLOT + ahead, 32 * k)))
+            .collect();
+        ingest.on_packets(flood, &context, &roots, now);
+        assert_eq!(ingest.reassemblies.len(), MAX_REASSEMBLIES);
+        assert_eq!(ingest.present_slot(now), Some(SLOT + 20));
+        let (sets, _) = make_slot(&leader.identity, 1, 0);
+        assert_eq!(
+            deliver_at(
+                &mut ingest,
+                leader.signature(&sets[0]),
+                &context,
+                &roots,
+                now
+            ),
+            6
+        );
+        assert_eq!(roots.verified_root(SLOT, 0), sets[0][0].merkle_root().ok());
+        assert_eq!(ingest.take_stats().num_signatures_refused, 0);
     }
 
     /// Review 3 M2 under the hold: shreds that block-id repair fetches into
@@ -2169,7 +2592,7 @@ mod tests {
         let roots = active_roots();
         let mut ingest = FecSignatureIngest::default();
         let now = Instant::now();
-        ingest.on_packets(leader.signature(&sets[0]), &context, &roots);
+        ingest.on_packets(leader.signature(&sets[0]), &context, &roots, Instant::now());
         // FEC set 1 (forged version) by repair into the alternate column:
         // passed on; into the original column: not held (unverified) .
         let alternate = Some(BlockLocation::Alternate {
@@ -2198,7 +2621,7 @@ mod tests {
         assert!(roots.stop_filtering(SLOT));
         assert_eq!(ingest.poll(&context, &roots, now).len(), forged.len());
         // And the slot is no longer held or filtered.
-        ingest.on_packets(leader.signature(&sets[1]), &context, &roots);
+        ingest.on_packets(leader.signature(&sets[1]), &context, &roots, Instant::now());
         assert_eq!(
             ingest.admit(with(None), &context, &roots, now).len(),
             forged.len()
@@ -2241,13 +2664,13 @@ mod tests {
         packets[0] = Bytes::from(tampered);
         assert!(
             ingest
-                .on_packets(packets, &Context(&leader), &roots)
+                .on_packets(packets, &Context(&leader), &roots, Instant::now())
                 .is_empty()
         );
         let forged = data_tree(impostor.clone());
         assert!(
             ingest
-                .on_packets(forged, &Context(&leader), &roots)
+                .on_packets(forged, &Context(&leader), &roots, Instant::now())
                 .is_empty()
         );
         // The schedule names another leader.
@@ -2257,7 +2680,8 @@ mod tests {
                 .on_packets(
                     data_tree(leader.signature(&sets[0])),
                     &Context(&other),
-                    &roots
+                    &roots,
+                    Instant::now()
                 )
                 .is_empty()
         );
@@ -2273,14 +2697,20 @@ mod tests {
                 .on_packets(
                     data_tree(leader.signature(&sets[0])),
                     &Context(&leader),
-                    &roots
+                    &roots,
+                    Instant::now()
                 )
                 .len(),
             3
         );
         assert!(
             ingest
-                .on_packets(code_tree(impostor.clone()), &Context(&leader), &roots)
+                .on_packets(
+                    code_tree(impostor.clone()),
+                    &Context(&leader),
+                    &roots,
+                    Instant::now()
+                )
                 .is_empty()
         );
         assert_eq!(
@@ -2288,7 +2718,8 @@ mod tests {
                 .on_packets(
                     code_tree(leader.signature(&sets[0])),
                     &Context(&leader),
-                    &roots
+                    &roots,
+                    Instant::now()
                 )
                 .len(),
             3
@@ -2300,7 +2731,12 @@ mod tests {
         let inactive = MlDsaFecRoots::default();
         assert!(
             FecSignatureIngest::default()
-                .on_packets(leader.signature(&sets[0]), &Context(&leader), &inactive)
+                .on_packets(
+                    leader.signature(&sets[0]),
+                    &Context(&leader),
+                    &inactive,
+                    Instant::now()
+                )
                 .is_empty()
         );
     }
