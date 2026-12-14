@@ -744,10 +744,15 @@ impl X1Ingest {
                 .unwrap_or_else(|| {
                     i128::from(root_bank.clock().unix_timestamp).saturating_mul(1_000_000_000)
                 });
-            let root_nanos = u128::try_from(root_nanos).unwrap_or_default();
-            let root_age = Duration::from_nanos(
-                u64::try_from(now_nanos.saturating_sub(root_nanos)).unwrap_or(u64::MAX),
-            );
+            // A root time below zero or later than now gives an age of zero,
+            // the narrow side (review 10 S2).
+            let root_age = u128::try_from(root_nanos)
+                .map(|root_nanos| {
+                    Duration::from_nanos(
+                        u64::try_from(now_nanos.saturating_sub(root_nanos)).unwrap_or(u64::MAX),
+                    )
+                })
+                .unwrap_or(Duration::ZERO);
             let slot_duration =
                 Duration::from_nanos(u64::try_from(root_bank.ns_per_slot).unwrap_or(u64::MAX));
             self.ingest

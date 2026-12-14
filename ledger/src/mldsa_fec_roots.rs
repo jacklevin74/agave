@@ -25,7 +25,11 @@
 //! * any other shred is [`Verdict::Unverified`]: the ingest holds a
 //!   signing leader's turbine shreds until the set is decided (or a
 //!   timeout past the slot's expected end), and lets everything else pass,
-//!   as before.
+//!   as before;
+//! * a shred of a slot past the root that is not tracked (more than
+//!   [`MAX_SLOTS_AHEAD`] ahead, or no room among the [`MAX_SLOTS`] kept) is
+//!   [`Verdict::Untracked`]: the ingest drops a signing leader's turbine
+//!   shreds for it while its root is fresh (reviews 9 M1, 10 M1 and M2).
 //!
 //! Rollout and liveness: nothing is dropped for a FEC set without a
 //! verified root (shreds of a signing leader are only held, or dropped over
@@ -192,9 +196,16 @@ pub enum Verdict {
     Verified,
     /// Nothing is known yet for this FEC set.
     Unverified,
-    /// The slot is not filtered (gate off, outside the window, released by
-    /// block-id repair, or the leader equivocated).
+    /// The slot is not filtered (gate off, at or below the root, released
+    /// by block-id repair, or the leader equivocated).
     Unfiltered,
+    /// The slot is past the root but not tracked: more than
+    /// [`MAX_SLOTS_AHEAD`] past it, or no room among the [`MAX_SLOTS`]
+    /// tracked slots (the lowest are kept). Nothing can be verified for it
+    /// here; the shred ingest drops a signing leader's turbine shreds for
+    /// such a slot while its root is fresh (reviews 9 M1, 10 M1 and M2),
+    /// and everything else passes as [`Self::Unfiltered`].
+    Untracked,
 }
 
 impl Verdict {
@@ -252,15 +263,6 @@ impl MlDsaFecRoots {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
-    }
-
-    /// Whether `slot` is past what is tracked ahead of the root, with the
-    /// gate active (reviews 7 M1, 9 M1: a signing leader's turbine shreds
-    /// there are dropped by the ingest, not passed unchecked, whatever its
-    /// lead clock says).
-    pub fn beyond_tracked(&self, slot: Slot) -> bool {
-        let root_plus_one = self.root.load(Ordering::Acquire);
-        self.is_active() && slot > root_plus_one.saturating_add(MAX_SLOTS_AHEAD)
     }
 
     /// Whether `slot` is tracked (gate on, past the root, not too far ahead).
@@ -442,13 +444,16 @@ impl MlDsaFecRoots {
             return vec![Verdict::Unfiltered; shreds.len()];
         }
         let mut slots = self.slots.lock().unwrap();
+        let root_plus_one = self.root.load(Ordering::Acquire);
         shreds
             .iter()
             .map(|shred| {
-                if self.tracks(shred.slot) {
-                    self.classify_locked(&mut slots, shred)
-                } else {
+                if shred.slot < root_plus_one {
                     Verdict::Unfiltered
+                } else if shred.slot > root_plus_one.saturating_add(MAX_SLOTS_AHEAD) {
+                    Verdict::Untracked
+                } else {
+                    self.classify_locked(&mut slots, shred)
                 }
             })
             .collect()
@@ -467,7 +472,8 @@ impl MlDsaFecRoots {
             last_in_slot,
         } = *shred;
         let Some(roots) = Self::slot_entry(slots, slot) else {
-            return Verdict::Unfiltered;
+            // No room (review 10 M1): as untracked as a slot past the window.
+            return Verdict::Untracked;
         };
         if roots.equivocated {
             return Verdict::Unfiltered;
@@ -657,6 +663,16 @@ mod tests {
         Hash::new_from_array([n; 32])
     }
 
+    fn untracked_check(slot: Slot) -> ShredCheck {
+        ShredCheck {
+            slot,
+            fec_set_index: 0,
+            root: h(1),
+            chained_root: h(0),
+            last_in_slot: false,
+        }
+    }
+
     /// A slot of FEC sets 0, 32, 64, 96 with roots 1..=4 chained in order
     /// (FEC set 0 chains to the parent's root 0).
     const CHAIN: [(u32, u8, u8); 4] = [(0, 1, 0), (32, 2, 1), (64, 3, 2), (96, 4, 3)];
@@ -672,14 +688,24 @@ mod tests {
             roots.record_verified(12 + MAX_SLOTS_AHEAD, 0, h(1)),
             Recorded::Ignored
         );
-        assert!(!roots.beyond_tracked(11 + MAX_SLOTS_AHEAD));
-        assert!(roots.beyond_tracked(12 + MAX_SLOTS_AHEAD));
+        assert_ne!(
+            roots.classify(&untracked_check(11 + MAX_SLOTS_AHEAD)),
+            Verdict::Untracked
+        );
+        assert_eq!(
+            roots.classify(&untracked_check(12 + MAX_SLOTS_AHEAD)),
+            Verdict::Untracked
+        );
+        assert_eq!(roots.classify(&untracked_check(10)), Verdict::Unfiltered);
         assert_eq!(roots.record_verified(11, 0, h(1)), Recorded::New);
         assert!(!roots.keep(11, 0, h(9), h(0)));
         // Gate off again: everything passes.
         roots.set_root(10, false);
         assert!(roots.keep(11, 0, h(9), h(0)));
-        assert!(!roots.beyond_tracked(12 + MAX_SLOTS_AHEAD));
+        assert_eq!(
+            roots.classify(&untracked_check(12 + MAX_SLOTS_AHEAD)),
+            Verdict::Unfiltered
+        );
         assert_eq!(roots.verified_root(11, 0), None);
     }
 
@@ -975,6 +1001,13 @@ mod tests {
         // The oldest are kept, the newest refused.
         assert_eq!(roots.verified_root(1, 0), Some(h(1)));
         assert_eq!(roots.verified_root(MAX_SLOTS as Slot + 10, 0), None);
+        // A slot with no room is untracked (review 10 M1), a tracked one is
+        // still classified.
+        assert_eq!(
+            roots.classify(&untracked_check(MAX_SLOTS as Slot + 10)),
+            Verdict::Untracked
+        );
+        assert_eq!(roots.classify(&untracked_check(1)), Verdict::Verified);
         for i in 0..(MAX_ROOTS_PER_SLOT as u32 + 10) {
             let mut root = [0u8; 32];
             root[..4].copy_from_slice(&i.to_le_bytes());

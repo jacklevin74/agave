@@ -200,7 +200,8 @@ each FEC set before its shreds are retransmitted or inserted.
     fastest slots go). A new root replaces it only if that is at or past the slot the clock projects for now
     (review 6 M1). So a node that stalls and then replays behind the tip keeps accepting current signatures: its
     new roots, lagging, do not pull the limit back. A restarted node's clock starts at the tip, not at its old
-    root (review 8 M1), so it verifies current signatures while it catches up. The root bank's timestamp is the
+    root (review 8 M1), so it verifies current signatures while it catches up (if its root is within about 1,024
+    slots of the tip; farther behind, current slots are not tracked, below). The root bank's timestamp is the
     block footer's (nanoseconds; the clock sysvar's seconds before the footer clock exists), which is checked only
     against its parent: later than it, and at most twice the nominal duration of the slots since. It is not checked
     against wall time, so after a cluster halt of D the chain clock is D behind wall time for at least D of running
@@ -217,26 +218,40 @@ each FEC set before its shreds are retransmitted or inserted.
     those floors. One first seen late for a higher slot (the slots a node missed in a cut) does lower the last
     floor (review 9 S1), and then the root-age floor alone holds the clock at the tip, which it does unless the
     local clock is more than 64 slots' time slow; the clock then falls behind the tip and the node drops a signing
-    leader's current shreds and repairs them (liveness only). A floor at the highest projection of any signed slot
-    would close that, but after slower-than-nominal slots it follows the oldest signature and keeps the clock
-    ahead for good, undoing review 7 M2; the node cannot tell a cut from slow slots. A leader signing its slots
+    leader's current shreds and repairs them (liveness only). One signed anchor kept across roots, replaced only by
+    a higher projection (tried in review 9), would close that, but after slower-than-nominal slots it follows the
+    oldest signature and keeps the clock ahead for good, undoing review 7 M2; the highest projection over the
+    signed slots above the root (pruned at every root) stops helping once the root passes the last slot signed
+    before the cut. The node cannot tell a cut from slow slots. A leader signing its slots
     ahead cannot hold the clock ahead without signing most slots (and raises the last floor for at most 64 slots),
     nothing here moves it ahead, and a node cut off sees no signatures and keeps the wall-time clock. The clock
     therefore stays within a few slots of the slots being signed, and the limit about 64 slots past the tip. After
     a restart from an old snapshot the root-age floor may be ahead of the tip by the skipped share of the gap,
     until the roots catch up; after a cluster halt it is ahead by the halt (above). That only widens the limit,
     and the tracked-range drop below bounds what a wider limit lets in (review 9 M1).
-  * A signing leader's turbine shred for a slot past the lead limit, or past what `MlDsaFecRoots` tracks (4,096
-    slots past the root), is **dropped** and counted (`num_dropped_ahead`), not passed and not held (reviews 7 M1,
-    9 M1): its signature would be refused or not tracked, so nothing could decide it, and an honest leader never
-    broadcasts that far ahead. The lead-limit drop needs the lead clock not to be behind the tip at a node that
-    knows a signing leader: anyone can replay a recorded signature to make a leader known, which is why a restarted
-    node's clock starts at the tip (review 8 M1). The tracked-range drop does not depend on any clock, so a lead
-    clock far ahead of the tip (a chain clock behind wall time after a halt, a fast local clock) never lets a
-    forged set through. Its cost: a node whose root is more than 4,096 slots behind the tip (about 27 minutes at
-    400 ms, 14 at 200 ms) drops the current turbine shreds of leaders it knows to sign and gets them by repair, as
-    it gets everything else until it has caught up. The leader is looked up without caching (the shred filter
-    accepts 30,000 slots ahead). A leader not known to sign is not affected.
+  * A signing leader's turbine shred for a slot past the lead limit is **dropped** and counted
+    (`num_dropped_ahead`), not passed and not held (review 7 M1). So is one for a slot `MlDsaFecRoots` does not
+    track (`Verdict::Untracked`: more than 4,096 slots past the root, or no room among the 1,024 slots it keeps,
+    the lowest ones) while this node's root is **fresh**: first seen less than 512 nominal slot durations ago
+    (reviews 9 M1, 10 M1 and M2). Its signature would be refused, or verified and not recorded, so nothing could
+    decide it, and an honest leader never broadcasts that far ahead. The lead-limit drop needs the lead clock not
+    to be behind the tip at a node that knows a signing leader: anyone can replay a recorded signature to make a
+    leader known, which is why a restarted node's clock starts at the tip (review 8 M1). The tracked-range drop
+    depends on no clock, so a lead clock far ahead of the tip (a chain clock behind wall time after a halt, a fast
+    local clock) does not let a forged set through, and a forger that fills the table with one shred for each of
+    1,024 slots below its target only makes the target untracked, which is dropped too. A held set whose slot
+    loses its entry to lower slots stays held. The costs:
+    * a node whose root is about 1,024 or more slots behind the tip (7 minutes at 400 ms, 3.4 at 200 ms; the
+      slots it repairs take the table) drops the current turbine shreds of leaders it knows to sign and gets them
+      by repair, as it gets everything else until it has caught up;
+    * when the cluster has not finalized for a while, every node's root is behind and repair could not recover
+      the shreds, so after 512 nominal slots without a new root the drop of untracked slots stops until the root
+      moves (exposure item 9). Only a new root moves the freshness: no clock, timestamp or signature. The table
+      fills only once more than 1,024 slots past the root carry shreds, which takes at least 1,024 slot durations,
+      so an honest stall never reaches the drop.
+
+    The leader is looked up without caching (the shred filter accepts 30,000 slots ahead). A leader not known to
+    sign is not affected.
   * A leader can sign at most two roots for one FEC set that count: the second is its own equivocation, which stops
     the filtering for the slot, and nothing more of that slot is verified or relayed.
   * A complete signature goes into a bounded verification queue (2,048). Signatures for a FEC set with held shreds,
@@ -300,9 +315,10 @@ each FEC set before its shreds are retransmitted or inserted.
 * **Requires the Votor checkpoint service.** Committees are published only by the PQ checkpoint service
   (`--mldsa-identity` and the anchored identity cache). A node without them publishes no committee: as a leader it
   signs nothing, and as a receiver it verifies nothing and holds nothing (every leader is unsigned to it).
-* **Bounds.** 1,024 slots past the root, 4,096 roots per slot, slots at most 4,096 ahead of the root (past that,
-  a signing leader's turbine shreds are dropped, above; others are not filtered); committees for 4 epochs; pruned
-  at every root. Datapoints:
+* **Bounds.** 1,024 slots past the root (the lowest are kept), 4,096 roots per slot, slots at most 4,096 ahead of
+  the root. A slot past that window, or above the 1,024 kept, is untracked: a signing leader's turbine shreds for
+  it are dropped while the root is fresh (above), its signatures are verified but not recorded or relayed, and
+  everything else of it passes unfiltered. Committees for 4 epochs; pruned at every root. Datapoints:
   * `x1_mldsa_fec_roots`, per root: drops, verified roots, leader equivocations, a full signing queue, roots
     skipped (no committee or key, or the gate off on the root bank), stale roots, failed sends;
   * `shred_sigverify` counters: signature packets, bad packets, verified, invalid and refused signatures, relayed
@@ -409,15 +425,24 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    filtered. Block-id repair into the alternate column fetches the certified block by its id.
 8. **Unsigned leaders.** A leader that does not sign is never filtered: no `--mldsa-identity`, an unanchored key, no
    published committee (no checkpoint service or identity cache, or the first seconds after a restart), or the gate
-   inactive. (For any node, a signing leader's turbine shreds past the lead limit or past the 4,096 slots
-   `MlDsaFecRoots` tracks are dropped, not passed: a forged set sent far ahead does not get through, whatever the
-   node's lead clock. A node more than 4,096 slots behind the tip repairs those leaders' current shreds instead,
-   liveness only, review 9 M1. A restarted node's lead clock starts at the tip, review 8 M1, so short of that it
-   verifies and holds current slots.)
+   inactive. A node whose root is about 1,024 or more slots behind the tip does not track current slots: their
+   signatures are verified but not recorded or relayed to its children, so it learns no signing leader from them.
+   If it knows none (it restarted that far behind and nobody replayed it a signature) every current shred passes
+   unfiltered until its root is within that distance; if it knows some, their current turbine shreds are dropped
+   and repaired (review 10 S1). (For any node with a fresh root, a signing leader's turbine shreds past the lead
+   limit or for an untracked slot are dropped, not passed: a forged set sent far ahead does not get through,
+   whatever the node's lead clock. A restarted node's lead clock starts at the tip, review 8 M1, so short of about
+   1,024 slots behind it verifies and holds current slots.)
+9. **No finalization for 512 slots (review 10 M2).** Once this node's newest root was first seen 512 nominal slot
+   durations ago (3.4 minutes at 400 ms), a signing leader's turbine shreds for an untracked slot inside the lead
+   limit pass unfiltered, until the root moves. Untracked current slots occur in that state only once more than
+   1,024 slots past the root carry shreds (honest or forged), or with a lead clock far ahead of the tip (after a
+   halt). Without this a cluster that went 1,024 slots without finalizing would drop every signing leader's block
+   at every node and never notarize again (review 10 M2).
 
 In every case step 1 (suspect slot, block-id repair of the certified block) recovers the node as before.
 
-**Tests (phase 4, reviews 4 to 9).** No test runs the signer thread into shred fetch and shred sigverify end to
+**Tests (phase 4, reviews 4 to 10).** No test runs the signer thread into shred fetch and shred sigverify end to
 end: the sigverify test below builds the leader's packets with the signer's own `signature_packets`.
 * `x1-mldsa-pq`, `fec_signature::shred_path_packets`:
   * 3 / 5 packets per tree, every one ≤ 1,232 B with byte 64 = 0, for all four trees;
@@ -495,6 +520,14 @@ end: the sigverify test below builds the leader's packets with the signer's own 
   * `untracked_forgeries_are_dropped_under_a_clock_far_ahead` (review 9 M1): a lead clock 5,000 slots past the
     root; a signing leader's forged set for root + 4,500 (inside the limit, not tracked) is dropped by `admit`, one
     for root + 4,000 (tracked) is held, and nothing comes out of `poll`.
+  * `full_tracker_does_not_pass_far_ahead_forgeries` (review 10 M1): the same clock; one shred for each of 1,089
+    slots fills the 1,024 entries below a target of root + 2,000. The signing leader's forged set there is
+    untracked and dropped by `admit`, never out of `poll` (fails if no room gives `Unfiltered`); a held set at
+    root + 1,100 that lost its entry stays held when re-examined (fails if `poll` takes `Untracked` as decided);
+    another leader's shreds there pass.
+  * `stale_root_lets_untracked_slots_through` (review 10 M2): 4,200 nominal slots after the last root, a signing
+    leader's shreds for root + 4,200 are returned by `admit` (fails without the freshness check); at 511 slots,
+    or after a new root, they are dropped.
   * `certified_block_shreds_are_never_held` (review 3 M2):
     * alternate-column repair shreds pass;
     * original-column repair shreds are not held;
