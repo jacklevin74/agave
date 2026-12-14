@@ -933,15 +933,16 @@ mod tests {
     #[test]
     fn test_x1_opt_in_features_need_explicit_activation() {
         use agave_feature_set::{
-            X1_OPT_IN_FEATURES, disable_classical_signature_verifiers, enable_mldsa_account_rekey,
-            enable_mldsa_anchor_authority, enable_mldsa_crds_attestation,
+            X1_OPT_IN_FEATURES, X1_REISSUED_FEATURES, disable_classical_signature_verifiers,
+            enable_mldsa_account_rekey, enable_mldsa_anchor_authority,
+            enable_mldsa_checkpoint_consensus, enable_mldsa_crds_attestation,
             enable_mldsa_fec_signatures, enable_mldsa_finality_checkpoints,
             enable_mldsa_peer_attestation, enable_mldsa_repair_ping, enable_mldsa_repair_sessions,
             enable_mldsa_server_attestation, enable_mldsa_shred_equivocation_proofs,
-            enable_mlkem_hybrid_kex, enforce_mldsa_identity_binding, require_mldsa_identity_anchor,
-            enable_mldsa_checkpoint_consensus, require_mldsa_feature_governance,
+            enable_mlkem_hybrid_kex, enforce_mldsa_identity_binding,
+            require_mldsa_feature_governance, require_mldsa_identity_anchor,
             require_mldsa_rekey_signature, require_mldsa_stake_authority,
-            require_mldsa_transaction_signers, X1_REISSUED_FEATURES,
+            require_mldsa_transaction_signers,
         };
         // The opt-in list: the genesis gates, the final sunset, the
         // reissued ids (SIGAUDIT NC1, GD2 step 2).

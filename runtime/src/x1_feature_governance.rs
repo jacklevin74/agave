@@ -20,10 +20,7 @@
 //! With the governance gate inactive and no reissued id active (every
 //! existing cluster) nothing changes.
 
-use {
-    agave_feature_set::x1_feature_governance::GOVERNANCE,
-    solana_pubkey::Pubkey,
-};
+use {agave_feature_set::x1_feature_governance::GOVERNANCE, solana_pubkey::Pubkey};
 
 /// Seed prefix of the approval addresses.
 pub const APPROVAL_SEED_PREFIX: &str = "x1-feature-approval/";
@@ -63,15 +60,17 @@ pub fn activation_instruction(
     lamports: u64,
 ) -> Option<solana_instruction::Instruction> {
     let (seed, id) = derive_feature_id(governance, name)?;
-    Some(solana_system_interface::instruction::create_account_with_seed(
-        governance,
-        &id,
-        governance,
-        &seed,
-        lamports,
-        solana_feature_gate_interface::Feature::size_of() as u64,
-        &solana_sdk_ids::feature::id(),
-    ))
+    Some(
+        solana_system_interface::instruction::create_account_with_seed(
+            governance,
+            &id,
+            governance,
+            &seed,
+            lamports,
+            solana_feature_gate_interface::Feature::size_of() as u64,
+            &solana_sdk_ids::feature::id(),
+        ),
+    )
 }
 
 /// Tooling: the instruction that approves the pending activation of the
@@ -86,15 +85,20 @@ pub fn approval_instruction(
     lamports: u64,
 ) -> Option<solana_instruction::Instruction> {
     let (seed, address) = approval_seed_and_address(governance, feature_id)?;
-    Some(solana_system_interface::instruction::create_account_with_seed(
-        governance, &address, governance, &seed, lamports, 0, feature_id,
-    ))
+    Some(
+        solana_system_interface::instruction::create_account_with_seed(
+            governance, &address, governance, &seed, lamports, 0, feature_id,
+        ),
+    )
 }
 
 /// Whether a pending feature account at `feature_id` may activate under
 /// `require_mldsa_feature_governance`: an off-curve id, or an approval
 /// account (owned by `feature_id`, with lamports) at its approval address.
-pub fn approved(feature_id: &Pubkey, get_account: impl Fn(&Pubkey) -> Option<(u64, Pubkey)>) -> bool {
+pub fn approved(
+    feature_id: &Pubkey,
+    get_account: impl Fn(&Pubkey) -> Option<(u64, Pubkey)>,
+) -> bool {
     !feature_id.is_on_curve()
         || approval_address(feature_id)
             .and_then(|address| get_account(&address))
@@ -120,24 +124,75 @@ pub fn derive_feature_id(governance: &Pubkey, name: &str) -> Option<(String, Pub
 pub fn derived_feature_ids() -> Vec<(&'static str, Pubkey)> {
     use agave_feature_set::{x1_reissued as r, *};
     vec![
-        ("require_mldsa_feature_governance", require_mldsa_feature_governance::id()),
-        ("enable_mldsa_checkpoint_consensus", enable_mldsa_checkpoint_consensus::id()),
-        ("require_mldsa_transaction_signers", require_mldsa_transaction_signers::id()),
-        ("require_mldsa_identity_anchor", r::require_mldsa_identity_anchor::id()),
-        ("disable_classical_signature_verifiers", r::disable_classical_signature_verifiers::id()),
-        ("enforce_mldsa_identity_binding", r::enforce_mldsa_identity_binding::id()),
-        ("require_mldsa_stake_authority", r::require_mldsa_stake_authority::id()),
-        ("enable_mldsa_finality_checkpoints", r::enable_mldsa_finality_checkpoints::id()),
-        ("enable_mldsa_account_rekey", r::enable_mldsa_account_rekey::id()),
-        ("require_mldsa_rekey_signature", r::require_mldsa_rekey_signature::id()),
-        ("enable_mldsa_shred_equivocation_proofs", r::enable_mldsa_shred_equivocation_proofs::id()),
-        ("enable_mldsa_crds_attestation", r::enable_mldsa_crds_attestation::id()),
-        ("enable_mldsa_peer_attestation", r::enable_mldsa_peer_attestation::id()),
-        ("enable_mldsa_repair_sessions", r::enable_mldsa_repair_sessions::id()),
-        ("enable_mldsa_fec_signatures", r::enable_mldsa_fec_signatures::id()),
+        (
+            "require_mldsa_feature_governance",
+            require_mldsa_feature_governance::id(),
+        ),
+        (
+            "enable_mldsa_checkpoint_consensus",
+            enable_mldsa_checkpoint_consensus::id(),
+        ),
+        (
+            "require_mldsa_transaction_signers",
+            require_mldsa_transaction_signers::id(),
+        ),
+        (
+            "require_mldsa_identity_anchor",
+            r::require_mldsa_identity_anchor::id(),
+        ),
+        (
+            "disable_classical_signature_verifiers",
+            r::disable_classical_signature_verifiers::id(),
+        ),
+        (
+            "enforce_mldsa_identity_binding",
+            r::enforce_mldsa_identity_binding::id(),
+        ),
+        (
+            "require_mldsa_stake_authority",
+            r::require_mldsa_stake_authority::id(),
+        ),
+        (
+            "enable_mldsa_finality_checkpoints",
+            r::enable_mldsa_finality_checkpoints::id(),
+        ),
+        (
+            "enable_mldsa_account_rekey",
+            r::enable_mldsa_account_rekey::id(),
+        ),
+        (
+            "require_mldsa_rekey_signature",
+            r::require_mldsa_rekey_signature::id(),
+        ),
+        (
+            "enable_mldsa_shred_equivocation_proofs",
+            r::enable_mldsa_shred_equivocation_proofs::id(),
+        ),
+        (
+            "enable_mldsa_crds_attestation",
+            r::enable_mldsa_crds_attestation::id(),
+        ),
+        (
+            "enable_mldsa_peer_attestation",
+            r::enable_mldsa_peer_attestation::id(),
+        ),
+        (
+            "enable_mldsa_repair_sessions",
+            r::enable_mldsa_repair_sessions::id(),
+        ),
+        (
+            "enable_mldsa_fec_signatures",
+            r::enable_mldsa_fec_signatures::id(),
+        ),
         ("enable_mlkem_hybrid_kex", r::enable_mlkem_hybrid_kex::id()),
-        ("enable_mldsa_server_attestation", r::enable_mldsa_server_attestation::id()),
-        ("enable_mldsa_repair_ping", r::enable_mldsa_repair_ping::id()),
+        (
+            "enable_mldsa_server_attestation",
+            r::enable_mldsa_server_attestation::id(),
+        ),
+        (
+            "enable_mldsa_repair_ping",
+            r::enable_mldsa_repair_ping::id(),
+        ),
     ]
 }
 
@@ -178,7 +233,8 @@ mod tests {
         assert!(!approved(&feature, |_| None));
         assert!(approved(&feature, |a| (*a == address).then_some((1, feature))));
         // Wrong owner, no lamports, wrong address: not an approval.
-        assert!(!approved(&feature, |a| (*a == address).then_some((1, Pubkey::default()))));
+        assert!(!approved(&feature, |a| (*a == address)
+            .then_some((1, Pubkey::default()))));
         assert!(!approved(&feature, |a| (*a == address).then_some((0, feature))));
         assert!(!approved(&feature, |a| (*a != address).then_some((1, feature))));
         // Off-curve ids need nothing.
