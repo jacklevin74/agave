@@ -243,9 +243,15 @@ each FEC set before its shreds are retransmitted or inserted.
     no room are not reassembled or verified (counted, `num_x1_fec_sig_packets_no_room`). A held set whose slot
     loses its entry to lower slots stays held until its deadline. The same rule (dropped while the root is fresh,
     else released, neither counted as a timeout nor demoting its leader) applies there if the slot is still
-    untracked (review 11 S1), or if it was untracked while this node held its shreds and has no recorded
-    signature, even though it has room again (review 12 S1: its signatures may have been skipped, not missing).
-    For a slot with no recorded signature the deadline follows the root clock, so such a set is normally held
+    untracked (review 11 S1), or if it has no recorded signature and was untracked at some point: while this node
+    had state for it (review 12 S1), or as part of the range of slots this node has seen untracked, at or below
+    the lead limit when seen (review 13 S1: a set that arrives after the slot has room again). When the tracker
+    has no room for a slot it has none for any slot above it, so every slot in that range was untracked at a
+    moment its signature could have been arriving and skipped. The range is two numbers, so unauthenticated
+    packets create no per-slot state; it is cleared once the root passes its top, and a node near the tip never
+    has one. A slot with a recorded signature keeps the timeout rules: a later set of it whose signature was
+    skipped is a signature lost at the node (exposure item 2), and no demotion follows. For a slot with no
+    recorded signature the deadline follows the root clock, so such a set is normally held
     until the root passes it and pruned (`num_x1_fec_hold_pruned`). The costs:
     * a node whose root is about 1,024 or more slots behind the tip (7 minutes at 400 ms, 3.4 at 200 ms; the
       slots it repairs take the table) drops the current turbine shreds of leaders it knows to sign and gets them
@@ -450,11 +456,13 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    limit pass unfiltered, until the root moves. Untracked current slots occur in that state only once more than
    1,024 slots past the root carry shreds (honest or forged), or with a lead clock far ahead of the tip (after a
    halt). Without this a cluster that went 1,024 slots without finalizing would drop every signing leader's block
-   at every node and never notarize again (review 10 M2).
+   at every node and never notarize again (review 10 M2). A node restarted during such a stall reads its root as
+   fresh for its first 512 slot durations, and drops a known signing leader's untracked turbine shreds for that
+   long (it knows one that early only if one of its signatures was replayed to it): liveness only, one node.
 
 In every case step 1 (suspect slot, block-id repair of the certified block) recovers the node as before.
 
-**Tests (phase 4, reviews 4 to 12).** No test runs the signer thread into shred fetch and shred sigverify end to
+**Tests (phase 4, reviews 4 to 13).** No test runs the signer thread into shred fetch and shred sigverify end to
 end: the sigverify test below builds the leader's packets with the signer's own `signature_packets`.
 * `x1-mldsa-pq`, `fec_signature::shred_path_packets`:
   * 3 / 5 packets per tree, every one ≤ 1,232 B with byte 64 = 0, for all four trees;
@@ -546,6 +554,10 @@ end: the sigverify test below builds the leader's packets with the signer's own 
     1,100 with no recorded signature, the slot evicted, the leader's signature skipped for no room; the node and
     the tracker move their root to root + 1,095, so the slot has room at its deadline. The set is dropped, not
     released, and the leader is still known to sign (fails without the rule).
+  * `forged_set_after_room_comes_back_is_not_released` (review 13 S1): the signature skipped for no room while the
+    node has no state for the slot; both roots move to five slots below it; only then a forged set is held. At
+    its deadline it is dropped, not released, and the leader is still known (fails without the range); a root
+    past the range clears it.
   * `evicted_signed_slot_drops_its_held_set_at_the_deadline` (review 12 S1): a slot with a recorded signature for
     set 0, a forged later set held, the slot evicted; past the deadline with a fresh root the set is dropped
     (fails without the review 11 rule).
