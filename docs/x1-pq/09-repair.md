@@ -176,11 +176,11 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
   a new port (an idle mapping that expired) has the same effect as a requester restart: the next grant is pinged at
   the new port.
 * Review 19 nit 4, Review 20 nit 4: a cookie (§7) must come from the IP the Ed25519 pong came from (the repair
-  sockets'). The grant socket is therefore bound to the address its repair sockets are bound to: the node's first
-  bind address (`--bind-address`), which the repair sockets took at startup (Review 21 nit 2: not the active one,
-  which a multihoming switch can change before the first grant), not to the unspecified address. Behind a NAT with an address pool, which can map the
-  two sockets to different public addresses, the cookie never matches; such a requester gets its ML-DSA pings from
-  the general budget only, which a grant flood can use up.
+  sockets'). The grant socket is therefore bound to the address its repair sockets are bound to: the node's first bind
+  address (`--bind-address`), which the repair sockets took at startup (Review 21 nit 2: not the active one, which a
+  multihoming switch can change before the first grant), not to the unspecified address. Behind a NAT with an address
+  pool, which can map the two sockets to different public addresses, the cookie never matches; such a requester gets
+  its ML-DSA pings from the general budget only, which a grant flood can use up.
 * Review 20 nit 1: the per-address reassembler completes a one-fragment message (a cookie) at once, without evicting
   the pending fragments of other messages from that address (two validators behind one address, or a grant resend
   and a pong with its grant).
@@ -283,13 +283,16 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
     ping of that server. Review 21 S1: only a resend counts toward the interval, not the immediate send with a pong,
     so a requester that keeps asking a server (a new Ed25519 ping, pong and cookie with each request) still resends
     every 2 s; a cookie whose immediate send failed, or that was kept before the session existed, goes with the next
-    due resend. A resend arrives after the pong was decoded, so it matches the round trip directly, without a
-    deferred slot (below). Review 21 S2: a kept cookie is dropped 30 s after its pong (`COOKIE_LIFETIME_MS`; an
-    unserved requester gets a new cookie with every Ed25519 ping of that server), and a server with none left is
-    forgotten. Replayed pings can only rotate the 4 kept cookies; the real one already left with its pong. Only
-    servers in the committee get cookies, and only
-    while `require_mldsa_repair_pong` is on (Review 19 nit 1: without it no server records round trips, and every
-    cookie would be refused).
+    due resend. Review 22 nit 4: a resend leaves out a cookie sent in the last 2 s (with its pong, usually within the
+    previous request's round trip): the server spent the real one, so a copy right behind it would only be refused
+    and counted in `repair_cookies_refused`. A resend arrives after the pong was decoded, so it matches the round trip
+    directly, without a deferred slot (below). Review 21 S2: a kept cookie is dropped 30 s after its pong
+    (`COOKIE_LIFETIME_MS`; an unserved requester gets a new cookie with every Ed25519 ping of that server), and a
+    server with none left is forgotten. Review 22 nit 5: the cookies of every server are also aged when a cookie is
+    kept (at most every 30 s), so those of a server without a session, never on the resend path, do not stay until
+    evicted. Replayed pings can only rotate the 4 kept cookies; the real one already left with its pong. Only servers
+    in the committee get cookies, and only while `require_mldsa_repair_pong` is on (Review 19 nit 1: without it no
+    server records round trips, and every cookie would be refused).
   * **Server.** It checks the cookie first (a comparison, no budget): its own identity, a live round trip of that
     requester at the source address holding that hash. If it matches, the server pings that exact socket from a
     **cookie budget** (`MAX_COOKIE_PINGS_PER_SECOND`, 64, at most `MAX_COOKIE_PINGS_PER_REQUESTER_PER_SECOND`, 4, per

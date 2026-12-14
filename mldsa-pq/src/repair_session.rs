@@ -1417,14 +1417,25 @@ impl RequesterPings {
 struct RequesterCookies {
     map: HashMap<Pubkey, KeptCookies>,
     order: VecDeque<Pubkey>,
+    /// Review 22 nit 5: when every server's cookies were last aged.
+    aged_ms: u64,
 }
 
-/// Review 20 S1: a server's latest cookies, and when they were last sent.
+/// Review 20 S1: a server's latest cookies, and when they were last resent.
 #[derive(Default)]
 struct KeptCookies {
-    /// Review 21 S2: each with the time its pong was answered.
-    hashes: VecDeque<([u8; 32], u64)>,
+    hashes: VecDeque<KeptCookie>,
     last_sent_ms: Option<u64>,
+}
+
+/// A kept cookie.
+#[derive(Clone, Copy)]
+struct KeptCookie {
+    hash: [u8; 32],
+    /// Review 21 S2: when its pong was answered.
+    answered_ms: u64,
+    /// Review 22 nit 4: when it was last sent (with its pong, or resent).
+    sent_ms: Option<u64>,
 }
 
 /// The node's repair session state (`enable_mldsa_repair_sessions`), shared
@@ -1618,27 +1629,50 @@ impl MlDsaRepairSessions {
             return None;
         }
         let session = self.requester.lock().unwrap().sessions.contains_key(server);
-        self.keep_cookie(server, pong_hash, now_ms);
-        session
+        let packet = session
             .then(|| Self::cookie_packet(&config, server, pong_hash))
-            .flatten()
+            .flatten();
+        self.keep_cookie(server, pong_hash, now_ms, packet.is_some());
+        packet
     }
 
-    /// Keep `pong_hash` for `server`, answered at `now_ms`. Review 21 S1:
-    /// the immediate send with the pong does not count as a resend, so
-    /// pongs (honest or replayed) never postpone the resend.
-    fn keep_cookie(&self, server: &Pubkey, pong_hash: [u8; 32], now_ms: u64) {
+    /// Keep `pong_hash` for `server`, answered at `now_ms` (and sent with
+    /// its pong if `sent`). Review 21 S1: the immediate send with the pong
+    /// does not count as a resend, so pongs (honest or replayed) never
+    /// postpone the resend; Review 22 nit 4: but that cookie itself is
+    /// resent only [`COOKIE_RESEND_INTERVAL_MS`] after it was sent. Review
+    /// 22 nit 5: every server's cookies are aged here too, at most once per
+    /// [`COOKIE_LIFETIME_MS`], also for servers without a session.
+    fn keep_cookie(&self, server: &Pubkey, pong_hash: [u8; 32], now_ms: u64, sent: bool) {
         let mut cookies = self.requester_cookies.lock().unwrap();
-        let RequesterCookies { map, order } = &mut *cookies;
+        let RequesterCookies {
+            map,
+            order,
+            aged_ms,
+        } = &mut *cookies;
+        if now_ms.saturating_sub(*aged_ms) >= COOKIE_LIFETIME_MS {
+            *aged_ms = now_ms;
+            map.retain(|_, kept| {
+                kept.hashes.retain(|cookie| {
+                    now_ms.saturating_sub(cookie.answered_ms) <= COOKIE_LIFETIME_MS
+                });
+                !kept.hashes.is_empty()
+            });
+            order.retain(|server| map.contains_key(server));
+        }
         let kept = map.entry(*server).or_insert_with(|| {
             order.push_back(*server);
             KeptCookies::default()
         });
-        kept.hashes.retain(|(hash, _)| *hash != pong_hash);
+        kept.hashes.retain(|cookie| cookie.hash != pong_hash);
         if kept.hashes.len() >= MAX_COOKIES_PER_PAIR {
             kept.hashes.pop_front();
         }
-        kept.hashes.push_back((pong_hash, now_ms));
+        kept.hashes.push_back(KeptCookie {
+            hash: pong_hash,
+            answered_ms: now_ms,
+            sent_ms: sent.then_some(now_ms),
+        });
         while map.len() > MAX_REQUESTER_COOKIES {
             let Some(oldest) = order.pop_front() else {
                 break;
@@ -1672,7 +1706,7 @@ impl MlDsaRepairSessions {
             return vec![];
         };
         kept.hashes
-            .retain(|(_, answered)| now_ms.saturating_sub(*answered) <= COOKIE_LIFETIME_MS);
+            .retain(|cookie| now_ms.saturating_sub(cookie.answered_ms) <= COOKIE_LIFETIME_MS);
         if kept.hashes.is_empty() {
             drop(cookies);
             self.forget_cookies(server);
@@ -1684,18 +1718,33 @@ impl MlDsaRepairSessions {
         {
             return vec![];
         }
-        kept.last_sent_ms = Some(now_ms);
-        kept.hashes
-            .iter()
-            .filter_map(|(hash, _)| Self::cookie_packet(&config, server, *hash))
-            .collect()
+        // Review 22 nit 4: not a cookie sent in the last interval (with its
+        // pong, usually within the last request's round trip): the server
+        // spent it, and a copy would only be refused and counted.
+        let mut packets = vec![];
+        for cookie in kept.hashes.iter_mut() {
+            if cookie
+                .sent_ms
+                .is_some_and(|sent| now_ms.saturating_sub(sent) < COOKIE_RESEND_INTERVAL_MS)
+            {
+                continue;
+            }
+            if let Some(packet) = Self::cookie_packet(&config, server, cookie.hash) {
+                cookie.sent_ms = Some(now_ms);
+                packets.push(packet);
+            }
+        }
+        if !packets.is_empty() {
+            kept.last_sent_ms = Some(now_ms);
+        }
+        packets
     }
 
     /// Review 20 S1: this node answered an ML-DSA ping of `server`; its
     /// cookies for `server` are done. Review 21 nit 1: out of the order too.
     fn forget_cookies(&self, server: &Pubkey) {
         let mut cookies = self.requester_cookies.lock().unwrap();
-        let RequesterCookies { map, order } = &mut *cookies;
+        let RequesterCookies { map, order, .. } = &mut *cookies;
         if map.remove(server).is_some() {
             order.retain(|kept| kept != server);
         }
@@ -2513,10 +2562,12 @@ mod tests {
         let replayed = client
             .on_ed25519_pong(&server, [0x55; 32], at + 30)
             .unwrap();
-        // Both are kept and resent with the next request (Review 21 S1: the
-        // send with the pong does not postpone the resend), then not again
-        // before the interval.
-        assert_eq!(client.take_cookie_packets(&server, at + 30).len(), 2);
+        // Both are kept, but (Review 22 nit 4) not resent within 2 s of
+        // leaving with their pong: the server spends the real one, so a copy
+        // right behind it would only be refused. After that, both go
+        // (Review 21 S1: the send with the pong does not postpone the
+        // resend of the list).
+        assert!(client.take_cookie_packets(&server, at + 30).is_empty());
         assert!(client.take_cookie_packets(&server, at + 31).is_empty());
         serving.on_packet_from(honest, &replayed, at + 30, &mut token);
         serving.on_packet_from(honest, &cookie, at + 30, &mut token);
@@ -3099,10 +3150,10 @@ mod tests {
                 resends.push((t, packets.len()));
             }
         }
-        assert_eq!(
-            resends,
-            vec![(0, 1), (2_000, 3), (4_000, MAX_COOKIES_PER_PAIR)]
-        );
+        // Still every 2 s (Review 21 S1), but (Review 22 nit 4) without the
+        // cookies that left with their pong in the last 2 s: at 2 s the
+        // first one, at 4 s those of the pongs at 1 and 2 s.
+        assert_eq!(resends, vec![(2_000, 1), (4_000, 2)]);
         // Review 21 S2: no new pong; after the lifetime nothing is resent
         // and the server is forgotten.
         let last = 5_000;
@@ -3124,5 +3175,15 @@ mod tests {
         }
         client.on_ed25519_pong(&server, [7; 32], 200_000);
         assert_eq!(client.requester_cookies.lock().unwrap().order.len(), 1);
+        // Review 22 nit 5: cookies of a server without a session (never on
+        // the resend path) are aged when another cookie is kept.
+        let other = Pubkey::new_unique();
+        client.keep_cookie(&other, [8; 32], 201_000, false);
+        assert_eq!(client.requester_cookies.lock().unwrap().map.len(), 2);
+        client.keep_cookie(&other, [9; 32], 201_000 + COOKIE_LIFETIME_MS + 1, false);
+        let cookies = client.requester_cookies.lock().unwrap();
+        assert_eq!(cookies.map.len(), 1);
+        assert_eq!(cookies.order.iter().collect::<Vec<_>>(), vec![&other]);
+        assert_eq!(cookies.map[&other].hashes.len(), 1);
     }
 }

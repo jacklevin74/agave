@@ -2387,19 +2387,30 @@ mod test {
             let hash = expected(token);
             assert!(cookie.windows(32).any(|window| window == hash));
         }
-        // Review 20 S1, Review 21 S1: both are kept and sent again with the
-        // next request (the send with the pong does not postpone it), then
-        // every 2 s.
+        // Review 20 S1: both are kept and sent again with a later request,
+        // but (Review 22 nit 4) only 2 s after they left with their pongs,
+        // then every 2 s.
         let now = timestamp();
-        assert_eq!(sessions.take_cookie_packets(&server.pubkey(), now).len(), 2);
         assert!(
             sessions
-                .take_cookie_packets(&server.pubkey(), now + 1)
+                .take_cookie_packets(&server.pubkey(), now)
+                .is_empty()
+        );
+        let resend_at = now + COOKIE_RESEND_INTERVAL_MS;
+        assert_eq!(
+            sessions
+                .take_cookie_packets(&server.pubkey(), resend_at)
+                .len(),
+            2
+        );
+        assert!(
+            sessions
+                .take_cookie_packets(&server.pubkey(), resend_at + 1)
                 .is_empty()
         );
         assert_eq!(
             sessions
-                .take_cookie_packets(&server.pubkey(), now + COOKIE_RESEND_INTERVAL_MS)
+                .take_cookie_packets(&server.pubkey(), resend_at + COOKIE_RESEND_INTERVAL_MS)
                 .len(),
             2
         );

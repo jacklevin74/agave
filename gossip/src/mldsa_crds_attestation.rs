@@ -88,10 +88,30 @@ pub struct CrdsAttestationTable {
     /// (origin, kind) → the newest values dropped for lack of a matching
     /// attestation (at most [`MAX_HELD_PER_KEY`], attested origins only).
     held: HashMap<(Pubkey, CrdsKind), Vec<CrdsValue>>,
-    /// Cold start: when this node last pulled from each origin whose
-    /// ContactInfo it holds ([`Self::take_held_pull_targets`]).
-    held_pulled: HashMap<Pubkey, u64>,
+    /// Cold start: the pull attempts at each origin whose ContactInfo this
+    /// node holds ([`Self::take_held_pull_targets`]).
+    held_pulled: HashMap<Pubkey, HeldPulls>,
 }
+
+/// Cold start: the pull attempts at one origin whose ContactInfo is held.
+#[derive(Clone, Copy, Debug)]
+struct HeldPulls {
+    /// Start of the pull window: when the newest held ContactInfo of the
+    /// origin was first seen.
+    first_ms: u64,
+    /// The gossip wallclock of that ContactInfo.
+    wallclock: u64,
+    /// The last attempt (a ping or a pull).
+    last_ms: Option<u64>,
+}
+
+/// Review 22 S2: how long a held ContactInfo is pulled from. A cold start
+/// needs about 90 s (doc 07 §6). After this (an anchored validator that is
+/// offline or runs without `--mldsa-identity`, or a value its origin never
+/// attested) the origin is not pulled from again until a newer ContactInfo
+/// of it is held, which only its key can sign: a validator that comes up
+/// later is pulled from again.
+pub const MAX_HELD_PULL_MS: u64 = 10 * 60 * 1_000;
 
 impl CrdsAttestationTable {
     pub fn set_active(&mut self, active: bool) {
@@ -185,6 +205,10 @@ impl CrdsAttestationTable {
         kind: CrdsKind,
         value_hash: &[u8; 32],
     ) -> Option<CrdsValue> {
+        if kind == CrdsKind::ContactInfo {
+            // Review 22 nit 3.
+            self.held_pulled.remove(origin);
+        }
         self.held
             .remove(&(*origin, kind))?
             .into_iter()
@@ -222,50 +246,78 @@ impl CrdsAttestationTable {
     }
 
     /// Cold start, second half: the gossip addresses of up to `max` origins
-    /// whose ContactInfo (with `shred_version`) is held, not pulled from in
-    /// the last `throttle_ms`, to pull from as upstream pulls from an
-    /// entrypoint. Upstream chooses pull peers among the ContactInfos in the
-    /// table, so a node that only holds a peer's ContactInfo (a bootstrap
-    /// node with no entrypoint, which learns its peers from their pull
-    /// requests) never pulled the peer's attestation chunks, which are
-    /// pushed once (and then hourly). Bounded by the attested origins.
+    /// whose ContactInfo (with `shred_version`) is held, to pull from as
+    /// upstream pulls from an entrypoint. Upstream chooses pull peers among
+    /// the ContactInfos in the table, so a node that only holds a peer's
+    /// ContactInfo (a bootstrap node with no entrypoint, which learns its
+    /// peers from their pushed ContactInfos) never pulled the peer's
+    /// attestation chunks, which are pushed once (and then hourly).
+    ///
+    /// An origin is attempted at most every `throttle_ms`, and only within
+    /// [`MAX_HELD_PULL_MS`] of when its newest held ContactInfo was first
+    /// seen (Review 22 S2). `ready` is the attempt: it decides whether to
+    /// pull (Review 22 S1, S2, nit 3: the address space, the origin not in
+    /// the CRDS table, a pong from that address, else a ping). Every attempt
+    /// counts toward `max` and starts the throttle. Bounded by the attested
+    /// origins.
     pub fn take_held_pull_targets(
         &mut self,
         shred_version: u16,
         now: u64,
         throttle_ms: u64,
         max: usize,
+        mut ready: impl FnMut(&Pubkey, SocketAddr) -> bool,
     ) -> Vec<SocketAddr> {
         if !self.active {
             return Vec::new();
         }
+        let mut attempts = 0;
         let mut targets = Vec::new();
         for ((origin, kind), values) in &self.held {
-            if targets.len() >= max {
+            if attempts >= max {
                 break;
             }
-            if *kind != CrdsKind::ContactInfo
-                || self
-                    .held_pulled
-                    .get(origin)
-                    .is_some_and(|pulled| now < pulled.saturating_add(throttle_ms))
+            if *kind != CrdsKind::ContactInfo {
+                continue;
+            }
+            let Some((wallclock, gossip)) = values
+                .iter()
+                .filter_map(|value| match value.data() {
+                    CrdsData::ContactInfo(node) if node.shred_version() == shred_version => {
+                        Some((value.wallclock(), node.gossip()?))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(wallclock, _)| *wallclock)
+            else {
+                continue;
+            };
+            let pulls = self.held_pulled.entry(*origin).or_insert(HeldPulls {
+                first_ms: now,
+                wallclock,
+                last_ms: None,
+            });
+            if wallclock > pulls.wallclock {
+                *pulls = HeldPulls {
+                    first_ms: now,
+                    wallclock,
+                    last_ms: pulls.last_ms,
+                };
+            }
+            if now >= pulls.first_ms.saturating_add(MAX_HELD_PULL_MS)
+                || pulls
+                    .last_ms
+                    .is_some_and(|last| now < last.saturating_add(throttle_ms))
             {
                 continue;
             }
-            let gossip = values.iter().find_map(|value| match value.data() {
-                CrdsData::ContactInfo(node) if node.shred_version() == shred_version => {
-                    node.gossip()
-                }
-                _ => None,
-            });
-            if let Some(gossip) = gossip {
-                targets.push((*origin, gossip));
+            attempts += 1;
+            pulls.last_ms = Some(now);
+            if ready(origin, gossip) {
+                targets.push(gossip);
             }
         }
-        for (origin, _) in &targets {
-            self.held_pulled.insert(*origin, now);
-        }
-        targets.into_iter().map(|(_, gossip)| gossip).collect()
+        targets
     }
 
     /// The newest verified attestation of `origin`'s value of `kind`.

@@ -1907,59 +1907,105 @@ impl ClusterInfo {
                 .into_iter()
                 .flatten()
         };
+        let (pulls, unknown_entrypoint) =
+            self.append_entrypoint_to_pulls(thread_pool, max_bloom_filter_bytes, pulls);
+        let pulls: Vec<_> = pulls.collect();
+        // X1 (cold-start deadlock): also pull from peers whose ContactInfo is
+        // held for its attestation, once they answered a ping.
+        let held_pulls =
+            self.mldsa_held_pulls(thread_pool, max_bloom_filter_bytes, now, &pulls, &mut pings);
         let pings = pings
             .into_iter()
             .map(|(addr, ping)| (addr, Protocol::PingMessage(ping)));
-        let (pulls, unknown_entrypoint) =
-            self.append_entrypoint_to_pulls(thread_pool, max_bloom_filter_bytes, pulls);
-        // X1 (cold-start deadlock): also pull from peers whose ContactInfo is
-        // held for its attestation, as from an entrypoint.
-        let held_pulls = self.mldsa_held_pulls(thread_pool, max_bloom_filter_bytes, now);
         // Push our contact info along with the pull request to an entrypoint not yet in CRDS.
         let intro = unknown_entrypoint.and_then(|addr| {
             let label = CrdsValueLabel::ContactInfo(keypair.pubkey());
             let value = self.gossip.crds.read().get::<&CrdsValue>(&label)?.clone();
             Some((addr, Protocol::PushMessage(keypair.pubkey(), vec![value])))
         });
-        let pulls = pulls.chain(held_pulls).map(move |(gossip_addr, filter)| {
-            let request = Protocol::PullRequest(filter, self_info.clone());
-            (gossip_addr, request)
-        });
+        let pulls = pulls
+            .into_iter()
+            .chain(held_pulls)
+            .map(move |(gossip_addr, filter)| {
+                let request = Protocol::PullRequest(filter, self_info.clone());
+                (gossip_addr, request)
+            });
         intro.into_iter().chain(pulls).chain(pings)
     }
 
-    /// X1 (cold-start deadlock): pull requests to up to 8 peers whose
-    /// ContactInfo, with this node's shred version, is held for lack of an
-    /// attestation, each at most every 7.5 s (the entrypoint throttle).
+    /// X1 (cold-start deadlock): pull requests to peers whose ContactInfo,
+    /// with this node's shred version, is held for lack of an attestation.
     /// Their pull responses carry their attestation chunks, which a held
     /// ContactInfo admits (`matches_shred_version`); without this a node
-    /// that learned a peer only from its pull requests never got them.
+    /// that learned a peer only from its pushed ContactInfo never got them.
+    ///
+    /// Up to 8 attempts a round, each origin at most every 7.5 s (the
+    /// entrypoint throttle) and for at most `MAX_HELD_PULL_MS` after its
+    /// newest held ContactInfo was first seen (Review 22 S2). An attempt
+    /// skips an origin already in the CRDS table (an ordinary pull peer,
+    /// Review 22 S2) and an address outside the address space; otherwise,
+    /// as upstream for any pull peer, it pulls only from an address that
+    /// answered a ping as that origin, and else sends the ping (Review 22
+    /// S1). A pulled peer gets every filter of this round (at least 8), as
+    /// a round with that one peer would; the filters are this round's
+    /// (Review 22 nit 2), built only if the round has none.
     fn mldsa_held_pulls(
         &self,
         thread_pool: &ThreadPool,
         max_bloom_filter_bytes: usize,
         now: u64,
+        pulls: &[(SocketAddr, CrdsFilter)],
+        pings: &mut Vec<(SocketAddr, Ping)>,
     ) -> Vec<(SocketAddr, CrdsFilter)> {
         const THROTTLE_MS: u64 = CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2;
-        const MAX_TARGETS: usize = 8;
-        let targets: Vec<SocketAddr> = self
-            .mldsa_crds_attestations
-            .write()
-            .take_held_pull_targets(self.my_shred_version(), now, THROTTLE_MS, MAX_TARGETS)
-            .into_iter()
-            .filter(|addr| self.socket_addr_space.check(addr))
-            .collect();
+        const MAX_ATTEMPTS: usize = 8;
+        let keypair = self.keypair();
+        let mut rng = rand::rng();
+        let instant = Instant::now();
+        let targets = {
+            // Lock order: attestation table, then CRDS, then ping cache.
+            let mut table = self.mldsa_crds_attestations.write();
+            let crds = self.gossip.crds.read();
+            let mut ping_cache = self.ping_cache.lock().unwrap();
+            table.take_held_pull_targets(
+                self.my_shred_version(),
+                now,
+                THROTTLE_MS,
+                MAX_ATTEMPTS,
+                |origin, gossip| {
+                    if !self.socket_addr_space.check(&gossip)
+                        || crds.get::<&ContactInfo>(*origin).is_some()
+                    {
+                        return false;
+                    }
+                    let (check, ping) =
+                        ping_cache.check(&mut rng, &keypair, instant, (*origin, gossip));
+                    if let Some(ping) = ping {
+                        pings.push((gossip, ping));
+                    }
+                    check
+                },
+            )
+        };
         if targets.is_empty() {
             return Vec::new();
         }
         self.stats
             .pull_from_entrypoint_count
             .add_relaxed(targets.len() as u64);
-        let filters = self.gossip.pull.build_crds_filters(
-            thread_pool,
-            &self.gossip.crds,
-            max_bloom_filter_bytes,
-        );
+        let mut masks = HashSet::new();
+        let mut filters: Vec<CrdsFilter> = pulls
+            .iter()
+            .filter(|(_, filter)| masks.insert(filter.x1_mask()))
+            .map(|(_, filter)| filter.clone())
+            .collect();
+        if filters.is_empty() {
+            filters = self.gossip.pull.build_crds_filters(
+                thread_pool,
+                &self.gossip.crds,
+                max_bloom_filter_bytes,
+            );
+        }
         targets
             .into_iter()
             .flat_map(|addr| filters.iter().cloned().map(move |filter| (addr, filter)))
@@ -3241,7 +3287,11 @@ fn check_pull_request_shred_version(self_shred_version: u16, caller: &CrdsValue)
 // its ML-DSA attestation verifies (`CrdsAttestationTable::
 // held_contact_info_origins`). Their attestation and binding chunks count it
 // as the record; without that, the chunks that verify the ContactInfo were
-// never admitted, and validators that are all anchored never met.
+// never admitted, and validators that are all anchored never met. Once one
+// chunk is in the table, `has_records` admits the origin's other values too
+// (votes, EpochSlots) while its ContactInfo is still held: the standard
+// upstream applies (a signed ContactInfo with this shred version was seen);
+// no attested kind passes this way (Review 22 nit 1).
 fn matches_shred_version(
     value: &CrdsValue,
     self_shred_version: u16,
@@ -5428,31 +5478,75 @@ mod mldsa_crds_attestation_tests {
         );
         assert_eq!(chunks_held(&peer.pubkey()), 0);
         // Second half: a node that knows the peer only by its held
-        // ContactInfo (a bootstrap node, no entrypoint) pulls from it, as
-        // from an entrypoint, at most every 7.5 s.
+        // ContactInfo (a bootstrap node, no entrypoint) pulls from it, at
+        // most every 7.5 s, once the peer answered a ping (Review 22 S1).
         let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let peer_gossip = match contact_info.data() {
             CrdsData::ContactInfo(node) => node.gossip().unwrap(),
             _ => unreachable!(),
         };
+        let throttle = CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2;
+        let held_pulls = |now: u64, round: &[(SocketAddr, CrdsFilter)]| {
+            let mut pings = vec![];
+            let pulls = cluster_info.mldsa_held_pulls(&thread_pool, 1_000, now, round, &mut pings);
+            (pulls, pings)
+        };
         let now = timestamp();
-        let held_pulls = cluster_info.mldsa_held_pulls(&thread_pool, 1_000, now);
-        assert!(!held_pulls.is_empty());
-        assert!(held_pulls.iter().all(|(addr, _)| *addr == peer_gossip));
-        assert!(
-            cluster_info
-                .mldsa_held_pulls(&thread_pool, 1_000, now + 1)
-                .is_empty()
-        );
+        // No pong yet: a ping, no pull request.
+        let (pulls, pings) = held_pulls(now, &[]);
+        assert!(pulls.is_empty());
+        assert_eq!(pings.len(), 1);
+        assert_eq!(pings[0].0, peer_gossip);
+        // Within the throttle: neither.
+        let (pulls, more_pings) = held_pulls(now + 1, &[]);
+        assert!(pulls.is_empty() && more_pings.is_empty());
+        // Another key answering from that address does not count.
+        let pong = Pong::new(&pings[0].1, &stranger);
         assert!(
             !cluster_info
-                .mldsa_held_pulls(
-                    &thread_pool,
-                    1_000,
-                    now + CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2
-                )
-                .is_empty()
+                .ping_cache
+                .lock()
+                .unwrap()
+                .add(&pong, peer_gossip, Instant::now())
         );
+        // The peer answers; the next attempt pulls, with every filter.
+        let pong = Pong::new(&pings[0].1, &peer);
+        assert!(
+            cluster_info
+                .ping_cache
+                .lock()
+                .unwrap()
+                .add(&pong, peer_gossip, Instant::now())
+        );
+        let (pulls, more_pings) = held_pulls(now + throttle, &[]);
+        assert!(more_pings.is_empty());
+        assert!(pulls.len() >= 8);
+        assert!(pulls.iter().all(|(addr, _)| *addr == peer_gossip));
+        // Review 22 nit 2: the round's filters are reused, each once (the
+        // entrypoint gets copies of the peers' filters).
+        let filters = cluster_info.gossip.pull.build_crds_filters(
+            &thread_pool,
+            &cluster_info.gossip.crds,
+            1_000,
+        );
+        let entrypoint: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let round: Vec<_> = filters
+            .iter()
+            .chain(filters.iter())
+            .map(|filter| (entrypoint, filter.clone()))
+            .collect();
+        let (pulls, _) = held_pulls(now + 2 * throttle, &round);
+        assert_eq!(pulls.len(), filters.len());
+        // Review 22 S2: pulled for at most MAX_HELD_PULL_MS ...
+        let late = now + crate::mldsa_crds_attestation::MAX_HELD_PULL_MS;
+        let (pulls, more_pings) = held_pulls(late, &[]);
+        assert!(pulls.is_empty() && more_pings.is_empty());
+        // ... unless a newer ContactInfo of the peer (only its key signs one)
+        // is held: a validator that comes up later is pulled from again.
+        let newer = contact_info_value(&peer, timestamp() + 1_000, shred_version);
+        pull_round(vec![newer]);
+        let (pulls, _) = held_pulls(late + throttle, &[]);
+        assert!(!pulls.is_empty());
         // Round 2 (the next pull): the chunks of the held peer are
         // admitted, its binding too; the stranger's (no ContactInfo
         // anywhere) are still dropped.
@@ -5474,11 +5568,25 @@ mod mldsa_crds_attestation_tests {
         );
         // Not held any more: no more pulls by this path (the upstream pull
         // peers include it now).
-        assert!(
+        let (pulls, more_pings) = held_pulls(late + 2 * throttle, &[]);
+        assert!(pulls.is_empty() && more_pings.is_empty());
+        // Review 22 S2: a ContactInfo of it held again (an older copy, one
+        // before its attestation, a forgery) is not pulled from either: the
+        // origin is in the table.
+        pull_round(vec![contact_info_value(
+            &peer,
+            timestamp() + 5_000,
+            shred_version,
+        )]);
+        assert_eq!(
             cluster_info
-                .mldsa_held_pulls(&thread_pool, 1_000, now + 60_000)
-                .is_empty()
+                .mldsa_crds_attestations
+                .read()
+                .held_contact_info_origins(shred_version),
+            HashSet::from([peer.pubkey()])
         );
+        let (pulls, more_pings) = held_pulls(late + 3 * throttle, &[]);
+        assert!(pulls.is_empty() && more_pings.is_empty());
         // A ContactInfo held with another shred version admits nothing (the
         // shred-version check drops it before it can be held).
         let other = Keypair::new();
