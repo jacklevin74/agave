@@ -262,3 +262,66 @@ it). Unpinned bootstraps are unchanged. Snapshot archives still travel over plai
   compared with the rooted chain by bank hash, independently of the committee (M8), so once the node roots the
   certified slot on another chain PQ finality halts; without a usable boot certificate nothing does. Closing it
   needs an attested hash that also covers the serialized bank fields (at least the epoch stakes).
+
+## 8. Gossip control messages, wait-for-supermajority, shred version (SIGAUDIT NC4, phase 16)
+
+**Wait-for-supermajority (built).**
+* **The gap.** `--wait-for-supermajority` counted a staked node as online if gossip held a ContactInfo of it with a
+  gossip wallclock under 15 s. The wallclock is covered by the Ed25519 signature only, so a quantum attacker forges
+  fresh ContactInfos (or re-pushes an attested one with a new wallclock) for offline validators. A restarting
+  cluster could then leave the wait without a real supermajority.
+* **The gate.** `require_mldsa_wfsm_attestation` (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisite
+  `enable_mldsa_crds_attestation`), read from the bank the node waits on. A staked node counts only if:
+  * its current ContactInfo matches the newest recorded ML-DSA attestation of it (gap 7; the hash covers the content
+    with the wallclock zeroed);
+  * that attestation's own wallclock, which the ML-DSA signature covers, is at most `X1_WFSM_MAX_ATTESTATION_AGE_MS`
+    old: the hourly refresh plus 5 minutes.
+
+  This node counts itself. The identity service, which records attestations, starts before the wait.
+* **Residual.** A validator that went offline less than about 65 minutes ago can still be counted, through a replay
+  of its last attested ContactInfo with a forged wallclock.
+* **Precondition.** Unanchored stake no longer counts, so the wait needs 80% of the stake anchored and online.
+  Activate only when the anchored stake is well above that.
+* Test: `solana-core` `validator::tests::test_x1_wfsm_counts_only_attested_stake`.
+  * Without the gate, 100%.
+  * With it: no attestation 50%; an attestation of other content 50%; a matching one 100%.
+  * The same attestation is refused once older than the bound.
+
+**`--expected-shred-version` (document).**
+* The shred version is derived from the genesis hash and the hard forks. A node learns it from the entrypoint over
+  plain TCP (`get_cluster_shred_version`, no authentication) unless `--expected-shred-version` is given. A
+  man-in-the-middle (no quantum attacker needed) can feed a wrong one, and the node then joins a different cluster.
+* Operators should always pass `--expected-shred-version` and `--expected-genesis-hash`, taken from a source they
+  trust (the cluster's release notes, signed with `mldsa-cli release sign`). Both are already required by the NC3
+  pins (§7).
+
+**LowestSlot and Restart\* values (document).**
+* These are origin-signed CRDS values relayed by every node, like ContactInfo, so they fit the gap 7 attestation
+  pattern (a new `CrdsKind` per value) rather than per-peer session tokens.
+* `LowestSlot` steers repair (a forged one makes peers avoid or prefer a node). `RestartLastVotedForkSlots` /
+  `RestartHeaviestFork` drive the wen-restart protocol (a forged one can split or stall a coordinated restart).
+* Neither is attested yet. A coordinated restart under quantum threat should run with `--wait-for-supermajority`
+  under the gate above and an operator-agreed restart slot and hash (`--expected-bank-hash`), which do not depend on
+  these values.
+
+**Prune, ping/pong, pull requests: ML-DSA session tokens (not built, deferred).**
+* **The gap.** These are point-to-point messages signed with Ed25519.
+  * A forged prune makes a node stop pushing an origin's values to a peer: an eclipse aid.
+  * A forged pong passes the gossip ping check: traffic amplification toward an address.
+  * A forged pull request gets responses sent to it.
+* **The design.** It reuses gap 9: one ML-DSA grant per peer (`SessionGrant`, fragmented, under a new context added
+  to `PQ_PROTOCOL_CONTEXTS`), then a 32-byte hash-chain token in a 39-byte envelope on each message. A receiver drops
+  messages of an anchored peer without a valid token.
+* **Why deferred.**
+  * Every gossip push and pull payload is packed to the 1,232-byte packet by `split_gossip_messages`; the envelope
+    needs every payload limit shrunk by 39 bytes. That changes how many values fit in each packet for every node,
+    and is a wire change that older nodes would refuse (a cluster-wide switch at activation, not an opt-in per node).
+  * Gossip has no per-peer request/response path to carry grants, so it needs a new message kind as well.
+  * Pull requests come from any node, including unstaked ones, so grants must be bounded as in gap 9 phase 3
+    (ping gating), in the gossip hot path.
+  * This is a protocol change of gap 9's size, and it needs its own review round. It is not a gate that can be added
+    safely next to the others in this round.
+* **What limits the gap today.**
+  * Gap 7 already keeps forged ContactInfo and SnapshotHashes of anchored origins out of the table.
+  * Turbine and repair do not trust gossip for the data they carry (gap 6, gap 9).
+  * Pruning only affects push. Pull still reaches every value.

@@ -280,6 +280,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     require_mldsa_repair_pong::ID,
     require_mldsa_fec_signatures::ID,
     require_mldsa_tpu_identity::ID,
+    require_mldsa_wfsm_attestation::ID,
     x1_reissued::require_mldsa_identity_anchor::ID,
     x1_reissued::disable_classical_signature_verifiers::ID,
     x1_reissued::enforce_mldsa_identity_binding::ID,
@@ -307,6 +308,7 @@ pub const X1_PHASE16_FEATURES: &[Pubkey] = &[
     require_mldsa_repair_pong::ID,
     require_mldsa_fec_signatures::ID,
     require_mldsa_tpu_identity::ID,
+    require_mldsa_wfsm_attestation::ID,
 ];
 
 /// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
@@ -406,6 +408,10 @@ pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
         require_mldsa_fec_signatures::ID,
     ),
     ("require_mldsa_tpu_identity", require_mldsa_tpu_identity::ID),
+    (
+        "require_mldsa_wfsm_attestation",
+        require_mldsa_wfsm_attestation::ID,
+    ),
 ];
 
 /// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
@@ -608,6 +614,10 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
             enable_mldsa_server_attestation::ID,
             enable_mlkem_hybrid_kex::ID,
         ],
+    ),
+    (
+        require_mldsa_wfsm_attestation::ID,
+        &[enable_mldsa_crds_attestation::ID],
     ),
 ];
 
@@ -2665,6 +2675,19 @@ pub mod require_mldsa_tpu_identity {
     solana_pubkey::declare_id!("76wT4e6mwxrCmjufDbwJo3eLBdcikuW7raDd4csTq3XT");
 }
 
+pub mod require_mldsa_wfsm_attestation {
+    //! X1 SIGAUDIT NC4 (opt-in, phase 16): `--wait-for-supermajority` counts a
+    //! staked validator as online only if its ContactInfo in gossip matches a
+    //! recorded ML-DSA attestation (gap 7) signed within the attestation refresh
+    //! interval plus a margin; this node counts itself. Without it any Ed25519
+    //! ContactInfo with a fresh gossip wallclock counts, which a quantum attacker
+    //! forges for offline validators. Unanchored stake no longer counts: activate
+    //! only when well over 80% of the stake is anchored. See
+    //! `docs/x1-pq/07-gossip-crds.md`.
+    //! Seed `require_mldsa_wfsm_attestati/0`.
+    solana_pubkey::declare_id!("4A1rtBtyhGMo1YzS9rC2u5xk1xAa8cFLcSFzitqjieoC");
+}
+
 pub mod x1_reissued {
     //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
     //! governance address (`super::x1_feature_governance`, seed in each
@@ -4070,6 +4093,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_transaction_signers::id(),
             "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            require_mldsa_wfsm_attestation::id(),
+            "X1: wait-for-supermajority counts only ML-DSA-attested stake (opt-in)",
         ),
         (
             require_mldsa_tpu_identity::id(),

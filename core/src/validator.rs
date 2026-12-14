@@ -3365,6 +3365,28 @@ fn wait_for_supermajority(
 }
 
 // Get the activated stake percentage (based on the provided bank) that is visible in gossip
+/// X1 SIGAUDIT NC4: how old the ML-DSA attestation of a ContactInfo may be
+/// for wait-for-supermajority to count its node: the attestation refresh
+/// interval (every anchored node re-signs at least that often, and at
+/// start-up, since its ContactInfo changes) plus five minutes.
+pub const X1_WFSM_MAX_ATTESTATION_AGE_MS: u64 =
+    crate::mldsa_identity_service::BINDING_REFRESH_INTERVAL.as_millis() as u64 + 300_000;
+
+/// X1 SIGAUDIT NC4: whether `node` (a fresh ContactInfo in gossip) is
+/// backed by a recorded ML-DSA attestation of exactly this content, signed
+/// at most [`X1_WFSM_MAX_ATTESTATION_AGE_MS`] before `now`.
+fn x1_wfsm_attested(cluster_info: &ClusterInfo, node: &ContactInfo, now: u64) -> bool {
+    use solana_gossip::{crds_data::CrdsData, mldsa_crds_attestation::attested_value_hash};
+    let Some((kind, hash)) = attested_value_hash(&CrdsData::ContactInfo(node.clone())) else {
+        return false;
+    };
+    cluster_info
+        .mldsa_crds_attestation(node.pubkey(), kind)
+        .is_some_and(|(wallclock, attested)| {
+            attested == hash && now.saturating_sub(wallclock) <= X1_WFSM_MAX_ATTESTATION_AGE_MS
+        })
+}
+
 fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: bool) -> u64 {
     let mut online_stake = 0;
     let mut offline_stake = 0;
@@ -3386,6 +3408,11 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
         .map(|node| (*node.pubkey(), node))
         .collect();
     let my_id = cluster_info.id();
+    // X1 SIGAUDIT NC4: under `require_mldsa_wfsm_attestation` only stake
+    // whose ContactInfo is ML-DSA-attested, recently, counts.
+    let attested_only = bank
+        .feature_set
+        .is_active(&agave_feature_set::require_mldsa_wfsm_attestation::id());
 
     let staked_nodes = bank
         .epoch_staked_nodes(bank.epoch())
@@ -3395,7 +3422,10 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
         let activated_stake = *activated_stake;
         total_activated_stake += activated_stake;
 
-        if peers.contains_key(node_pubkey) {
+        let visible = peers
+            .get(node_pubkey)
+            .is_some_and(|node| !attested_only || x1_wfsm_attested(cluster_info, node, now));
+        if visible {
             trace!("observed {node_pubkey} in gossip, (activated_stake={activated_stake})");
             online_stake += activated_stake;
         } else if *node_pubkey == my_id {
@@ -3987,6 +4017,67 @@ mod tests {
         for path in ledger_paths {
             remove_dir_all(path).unwrap();
         }
+    }
+
+    /// X1 SIGAUDIT NC4: under `require_mldsa_wfsm_attestation` a peer's
+    /// stake counts only with a recent ML-DSA attestation of its exact
+    /// ContactInfo; this node always counts itself; without the gate any
+    /// fresh ContactInfo counts.
+    #[test]
+    fn test_x1_wfsm_counts_only_attested_stake() {
+        use {
+            solana_gossip::{crds_data::CrdsData, mldsa_crds_attestation::attested_value_hash},
+            solana_runtime::genesis_utils::{
+                ValidatorVoteKeypairs, activate_feature, create_genesis_config_with_vote_accounts,
+            },
+            std::collections::HashSet,
+        };
+        let keypairs: Vec<_> = (0..2)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect();
+        let me = keypairs[0].node_keypair.insecure_clone();
+        let peer = keypairs[1].node_keypair.pubkey();
+        let percent = |gate: bool, attest: Option<bool>| {
+            let mut genesis =
+                create_genesis_config_with_vote_accounts(1_000_000_000, &keypairs, vec![100, 100]);
+            if gate {
+                activate_feature(
+                    &mut genesis.genesis_config,
+                    agave_feature_set::require_mldsa_wfsm_attestation::id(),
+                );
+            }
+            let bank = Bank::new_for_tests(&genesis.genesis_config);
+            let cluster_info = ClusterInfo::new(
+                ContactInfo::new_localhost(&me.pubkey(), timestamp()),
+                Arc::new(me.insecure_clone()),
+                SocketAddrSpace::Unspecified,
+            );
+            let peer_info = ContactInfo::new_localhost(&peer, timestamp());
+            if let Some(matching) = attest {
+                cluster_info.set_mldsa_crds_attestation_active(true);
+                cluster_info.set_mldsa_attested_origins(HashSet::from([peer]));
+                let (kind, hash) =
+                    attested_value_hash(&CrdsData::ContactInfo(peer_info.clone())).unwrap();
+                let hash = if matching { hash } else { [7; 32] };
+                assert!(cluster_info.record_mldsa_crds_attestation(peer, kind, timestamp(), hash));
+            }
+            cluster_info.insert_info(peer_info.clone());
+            let percent = get_stake_percent_in_gossip(&bank, &cluster_info, false);
+            if attest == Some(true) {
+                // Too old an attestation does not count.
+                assert!(x1_wfsm_attested(&cluster_info, &peer_info, timestamp()));
+                assert!(!x1_wfsm_attested(
+                    &cluster_info,
+                    &peer_info,
+                    timestamp() + X1_WFSM_MAX_ATTESTATION_AGE_MS + 1_000
+                ));
+            }
+            percent
+        };
+        assert_eq!(percent(false, None), 100);
+        assert_eq!(percent(true, None), 50);
+        assert_eq!(percent(true, Some(false)), 50);
+        assert_eq!(percent(true, Some(true)), 100);
     }
 
     #[test]
