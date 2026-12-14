@@ -91,7 +91,12 @@ test('signing is always deterministic; an options argument (e.g. { hedged }) is 
 
 test('reserved signing context x1-mldsa-account-v1 is refused by the public signing APIs', async () => {
   const sdk = await import('../src/index.js');
-  assert.deepEqual([...sdk.RESERVED_SIGNING_CONTEXTS], ['x1-mldsa-account-v1']);
+  assert.equal(sdk.RESERVED_SIGNING_CONTEXTS[0], 'x1-mldsa-account-v1');
+  // External audit R2-M4: the re-key context and the identity contexts too.
+  for (const ctx of ['x1-mldsa-rekey-v1', 'x1-mldsa-pq-finality-v1', 'x1-mldsa-identity-binding-v1']) {
+    assert.ok(sdk.isReservedSigningContext(ctx), ctx);
+  }
+  assert.equal(sdk.RESERVED_SIGNING_CONTEXTS.length, 13);
   assert.ok(Object.isFrozen(sdk.RESERVED_SIGNING_CONTEXTS));
   assert.ok(sdk.isReservedSigningContext(sdk.NATIVE_SIGNING_CONTEXT));
   assert.ok(sdk.isReservedSigningContext('x1-mldsa-account-v1'));
@@ -106,6 +111,7 @@ test('reserved signing context x1-mldsa-account-v1 is refused by the public sign
     const kp = new MlDsaKeypair(p, SEED);
     assert.throws(() => kp.sign(m, sdk.NATIVE_SIGNING_CONTEXT), /reserved/);
     assert.throws(() => kp.sign(m, ctx), /reserved/);
+    assert.throws(() => kp.sign(m, new TextEncoder().encode('x1-mldsa-rekey-v1')), /reserved/);
     assert.throws(() => sdk.signedMldsaInstruction(kp, m, ctx), /reserved/);
     assert.throws(() => buildVerifyTx({ payer, keypair: kp, message: m, context: ctx, recentBlockhash: BLOCKHASH }), /reserved/);
     assert.throws(() => buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: m, context: ctx, recentBlockhash: BLOCKHASH }), /reserved/);

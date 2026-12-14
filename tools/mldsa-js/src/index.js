@@ -640,12 +640,29 @@ export async function readSolanaKeypair(path) {
 export const NATIVE_AUTH_PROGRAM_ID = 'MLDSAAccountAuth111111111111111111111111111';
 export const NATIVE_SIGNING_CONTEXT = utf8('x1-mldsa-account-v1');
 /**
- * Signing contexts reserved for protocol payloads. `x1-mldsa-account-v1` is
- * the native-account transaction context: `MlDsaKeypair.sign`,
- * `signedMldsaInstruction`, `buildVerifyTx` and `buildHybridTx` refuse it, so
- * an application-level signature can never double as a transaction signature.
+ * Signing contexts reserved for protocol payloads: `MlDsaKeypair.sign`,
+ * `signedMldsaInstruction`, `buildVerifyTx` and `buildHybridTx` refuse them,
+ * so an application-level signature can never double as a protocol one.
+ * `x1-mldsa-account-v1` is the native-account transaction context;
+ * `x1-mldsa-rekey-v1` the re-key context (a signature over chosen bytes under
+ * it is a valid re-key `replace`, which moves the address's record to another
+ * key for good); the others are the validator identity contexts.
  */
-export const RESERVED_SIGNING_CONTEXTS = Object.freeze(['x1-mldsa-account-v1']);
+export const RESERVED_SIGNING_CONTEXTS = Object.freeze([
+  'x1-mldsa-account-v1',
+  'x1-mldsa-rekey-v1',
+  'x1-mldsa-identity-binding-v1',
+  'x1-mldsa-identity-rotation-v1',
+  'x1-mldsa-slot-root-v1',
+  'x1-mldsa-identity-anchor-v1',
+  'x1-mldsa-pq-finality-v1',
+  'x1-mldsa-pq-crds-attestation-v1',
+  'x1-mldsa-pq-peer-attestation-v1',
+  'x1-mldsa-pq-repair-session-v1',
+  'x1-mldsa-fec-root-v1',
+  'x1-mldsa-repair-ping-v1',
+  'x1-mldsa-repair-pong-v1',
+]);
 export const NATIVE_DEFAULT_CONFIG = Object.freeze({ computeUnitLimit: 1_000, loadedAccountsDataSizeLimit: 64 * 1024 });
 /** Native scheme tags: 1 = ML-DSA-44, 3 = ML-DSA-87 (2 is reserved for ML-DSA-65 and rejected). */
 export const NATIVE_SCHEME_MLDSA_44 = 1;

@@ -26,9 +26,12 @@ use {
     x1_mldsa_program::MlDsaParameterSet,
 };
 
-/// Signing contexts reserved for protocol use: the precompile, the syscall
-/// and this client refuse to sign or verify arbitrary messages with them.
-pub const RESERVED_SIGNING_CONTEXTS: &[&[u8]] = &[b"x1-mldsa-account-v1"];
+/// Signing contexts reserved for protocol use, which this client refuses to
+/// sign arbitrary messages with: the native account context (also refused by
+/// the precompile and the syscall) and the re-key context (external audit
+/// R2-M4: a signature over chosen bytes under it is a valid re-key
+/// `replace`, which moves the address's record to another key for good).
+pub const RESERVED_SIGNING_CONTEXTS: &[&[u8]] = &[b"x1-mldsa-account-v1", b"x1-mldsa-rekey-v1"];
 
 /// Whether `context` is a reserved protocol signing context: the native
 /// account context ([`RESERVED_SIGNING_CONTEXTS`]) or one of the validator
@@ -308,11 +311,31 @@ mod tests {
         let err = a.sign(b"m", b"x1-mldsa-account-v1").unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");
         assert!(a.sign_any_context(b"m", b"x1-mldsa-account-v1").is_ok());
-        // So are the validator identity contexts.
+        // So are the re-key context and the validator identity contexts.
+        let err = a.sign(b"m", b"x1-mldsa-rekey-v1").unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
         for ctx in x1_mldsa_identity::IDENTITY_SIGNING_CONTEXTS {
             let err = a.sign(b"m", ctx).unwrap_err();
             assert!(err.to_string().contains("reserved"), "{err}");
         }
+    }
+
+    /// External audit R2-M4: the JS SDK reserves the same contexts.
+    #[test]
+    fn js_sdk_reserves_the_same_contexts() {
+        let js = include_str!("../../mldsa-js/src/index.js");
+        let start = js.find("export const RESERVED_SIGNING_CONTEXTS").unwrap();
+        let list = &js[start..start + js[start..].find("]);").unwrap()];
+        let contexts = RESERVED_SIGNING_CONTEXTS
+            .iter()
+            .chain(x1_mldsa_identity::IDENTITY_SIGNING_CONTEXTS);
+        let mut count = 0;
+        for ctx in contexts {
+            let ctx = std::str::from_utf8(ctx).unwrap();
+            assert!(list.contains(&format!("'{ctx}'")), "{ctx}");
+            count += 1;
+        }
+        assert_eq!(list.matches("'x1-").count(), count);
     }
 
     /// Known-answer value shared with the JS SDK test (`ts/test`): the first
