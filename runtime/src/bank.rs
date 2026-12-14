@@ -6902,11 +6902,26 @@ impl Bank {
     /// implement (`agave_feature_set::X1_V41_ONLY_FEATURES`) that have a
     /// feature account here: name, id and activation slot (`None`: pending).
     pub fn x1_unimplemented_v41_features(&self) -> Vec<(&'static str, Pubkey, Option<Slot>)> {
+        // Review 15 M4: with `require_mldsa_feature_governance` active, a
+        // pending account without the governance approval never activates
+        // (anyone can create one at these Ed25519 keypair ids): skipped.
+        let governance = self
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_feature_governance::id());
         agave_feature_set::X1_V41_ONLY_FEATURES
             .iter()
             .filter_map(|(name, id)| {
                 let account = self.get_account(id)?;
                 let feature = feature::state::from_account(&account)?;
+                if feature.activated_at.is_none()
+                    && governance
+                    && !crate::x1_feature_governance::approved(id, |address| {
+                        self.get_account(address)
+                            .map(|account| (account.lamports(), *account.owner()))
+                    })
+                {
+                    return None;
+                }
                 Some((*name, *id, feature.activated_at))
             })
             .collect()

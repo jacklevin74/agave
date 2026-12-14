@@ -421,6 +421,10 @@ pub struct ValidatorConfig {
     /// (`--mldsa-identity-next`). The broadcast stage signs each slot with
     /// whichever of the two keys is anchored for it.
     pub mldsa_identity_next: Option<Arc<crate::mldsa_identity_service::MlDsaIdentityKeypair>>,
+    /// X1 (Review 15 M4): X1 v4.1-only feature ids whose feature account
+    /// does not stop this validator from starting
+    /// (`--x1-allow-unimplemented-v41-feature`).
+    pub x1_allowed_unimplemented_v41_features: HashSet<Pubkey>,
     /// X1 (gap 3 of `docs/x1-pq`): BLS voting keypairs loaded from files
     /// (`--authorized-voter-bls-keypair`), independent of the authorized
     /// voters' Ed25519 keys. Votor signs with the one whose public key is
@@ -511,6 +515,7 @@ impl ValidatorConfig {
             snapshot_packager_niceness_adj: 0,
             mldsa_identity: None,
             mldsa_identity_next: None,
+            x1_allowed_unimplemented_v41_features: HashSet::new(),
             authorized_voter_bls_keypairs: Vec::new(),
         }
     }
@@ -1039,15 +1044,32 @@ impl Validator {
 
         // X1 (external audit R2-M1): a chain that uses a gate of X1 v4.1
         // this version does not implement would diverge; refuse to start.
-        let unimplemented = bank_forks
+        // Review 15 M4: anyone can create a pending account at these
+        // (Ed25519 keypair) ids, so the operator can allow an id after
+        // checking it (`--x1-allow-unimplemented-v41-feature`).
+        let unimplemented: Vec<_> = bank_forks
             .read()
             .unwrap()
             .root_bank()
-            .x1_unimplemented_v41_features();
+            .x1_unimplemented_v41_features()
+            .into_iter()
+            .filter(|(name, id, activation_slot)| {
+                let allowed = config.x1_allowed_unimplemented_v41_features.contains(id);
+                if allowed {
+                    warn!(
+                        "X1 v4.1 gate {name} ({id}, activation slot {activation_slot:?}) has a \
+                         feature account this version does not implement; allowed by \
+                         --x1-allow-unimplemented-v41-feature"
+                    );
+                }
+                !allowed
+            })
+            .collect();
         if !unimplemented.is_empty() {
             return Err(ValidatorError::Other(format!(
                 "this chain has feature accounts for X1 v4.1 gates this version does not \
-                 implement (name, id, activation slot): {unimplemented:?}; refusing to start"
+                 implement (name, id, activation slot): {unimplemented:?}; refusing to start \
+                 (after checking, --x1-allow-unimplemented-v41-feature ID allows one)"
             ))
             .into());
         }

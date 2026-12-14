@@ -6812,6 +6812,27 @@ fn test_x1_unimplemented_v41_features() {
         bank.x1_unimplemented_v41_features(),
         vec![(name, id, Some(0))]
     );
+
+    // Review 15 M4: with the governance gate active, a pending account
+    // without approval (anyone can create one) is not reported; an approved
+    // or activated one is.
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    crate::genesis_utils::activate_feature(
+        &mut genesis_config,
+        feature_set::require_mldsa_feature_governance::id(),
+    );
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    assert!(bank.x1_unimplemented_v41_features().is_empty());
+    let approval = crate::x1_feature_governance::approval_address(&id).unwrap();
+    bank.store_account(&approval, &AccountSharedData::new(1, 0, &id));
+    assert_eq!(bank.x1_unimplemented_v41_features(), vec![(name, id, None)]);
+    bank.store_account(&approval, &AccountSharedData::default());
+    bank.store_account(&id, &feature::create_account(&active, 42));
+    assert_eq!(
+        bank.x1_unimplemented_v41_features(),
+        vec![(name, id, Some(0))]
+    );
 }
 
 /// X1 SIGAUDIT NC1: with `require_mldsa_feature_governance` active a

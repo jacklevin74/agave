@@ -159,6 +159,20 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             ),
     )
     .arg(
+        Arg::with_name("x1_allow_unimplemented_v41_feature")
+            .long("x1-allow-unimplemented-v41-feature")
+            .value_name("FEATURE_ID")
+            .takes_value(true)
+            .multiple(true)
+            .validator(is_pubkey)
+            .help(
+                "X1: start even though the chain has a feature account at this X1 v4.1-only \
+                 feature id (which this version does not implement). Anyone can create a \
+                 pending account at these ids; use only after checking that the gate is not \
+                 and will not be activated on this cluster. May be repeated.",
+            ),
+    )
+    .arg(
         Arg::with_name("mldsa_identity_next")
             .long("mldsa-identity-next")
             .value_name("KEYFILE")

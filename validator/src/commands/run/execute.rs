@@ -632,6 +632,15 @@ pub fn execute(
         ),
         mldsa_identity,
         mldsa_identity_next,
+        x1_allowed_unimplemented_v41_features: if matches
+            .is_present("x1_allow_unimplemented_v41_feature")
+        {
+            values_t_or_exit!(matches, "x1_allow_unimplemented_v41_feature", Pubkey)
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        },
         authorized_voter_bls_keypairs,
     };
 
