@@ -87,7 +87,10 @@ impl ShredFetchStage {
                     &repair_context.repair_socket,
                     &repair_context.cluster_info.keypair(),
                     &mut shred_filter_ctx.stats,
-                    repair_context.x1_sessions.as_deref(),
+                    repair_context
+                        .x1_sessions
+                        .as_deref()
+                        .map(|sessions| (sessions, &*repair_context.cluster_info)),
                 );
             }
 

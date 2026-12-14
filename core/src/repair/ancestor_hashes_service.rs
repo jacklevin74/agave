@@ -19,6 +19,7 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded},
     dashmap::{DashMap, mapref::entry::Entry::Occupied},
     solana_clock::Slot,
+    solana_gossip::cluster_info::ClusterInfo,
     solana_gossip::{contact_info::Protocol, ping_pong::Pong},
     solana_keypair::{Keypair, Signer, signable::Signable},
     solana_ledger::blockstore::Blockstore,
@@ -254,7 +255,9 @@ impl AncestorHashesService {
                         &retryable_slots_sender,
                         &keypair,
                         &ancestor_socket,
-                        x1_sessions.as_deref(),
+                        x1_sessions
+                            .as_deref()
+                            .map(|sessions| (sessions, &*cluster_info)),
                     );
                     match result {
                         Ok(_) | Err(RecvTimeoutError::Timeout) => (),
@@ -285,7 +288,7 @@ impl AncestorHashesService {
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
-        x1_sessions: Option<&MlDsaRepairSessions>,
+        x1_cookies: Option<(&MlDsaRepairSessions, &ClusterInfo)>,
     ) -> Result<(), RecvTimeoutError> {
         let timeout = Duration::new(1, 0);
         let mut packet_batches = vec![response_receiver.recv_timeout(timeout)?];
@@ -316,7 +319,7 @@ impl AncestorHashesService {
                 retryable_slots_sender,
                 keypair,
                 ancestor_socket,
-                x1_sessions,
+                x1_cookies,
             );
         }
         packet_threshold.update(total_packets, timer.elapsed());
@@ -334,7 +337,7 @@ impl AncestorHashesService {
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
-        x1_sessions: Option<&MlDsaRepairSessions>,
+        x1_cookies: Option<(&MlDsaRepairSessions, &ClusterInfo)>,
     ) {
         packet_batch.iter().for_each(|packet| {
             let ancestor_request_decision = Self::verify_and_process_ancestor_response(
@@ -345,7 +348,7 @@ impl AncestorHashesService {
                 blockstore,
                 keypair,
                 ancestor_socket,
-                x1_sessions,
+                x1_cookies,
             );
             if let Some(ancestor_request_decision) = ancestor_request_decision {
                 Self::handle_ancestor_request_decision(
@@ -368,7 +371,7 @@ impl AncestorHashesService {
         blockstore: &Blockstore,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
-        x1_sessions: Option<&MlDsaRepairSessions>,
+        x1_cookies: Option<(&MlDsaRepairSessions, &ClusterInfo)>,
     ) -> Option<AncestorRequestDecision> {
         let from_addr = packet.meta().socket_addr();
         let Some(packet_data) = packet.data(..) else {
@@ -455,14 +458,19 @@ impl AncestorHashesService {
                 }
                 stats.ping_count += 1;
                 let pong = Pong::new(&ping, keypair);
-                // X1 Review 18 M1: the pong hash is this node's cookie for
-                // the server that pinged it.
-                if let Some(sessions) = x1_sessions {
-                    sessions.note_ed25519_pong(&ping.pubkey(), pong.hash().to_bytes());
+                let pong_hash = pong.hash().to_bytes();
+                if let Ok(bytes) = wincode::serialize(&RepairProtocol::Pong(pong)) {
+                    let _ = ancestor_socket.send_to(&bytes, from_addr);
                 }
-                let pong = RepairProtocol::Pong(pong);
-                if let Ok(pong) = wincode::serialize(&pong) {
-                    let _ = ancestor_socket.send_to(&pong, from_addr);
+                // X1 Review 18 M1, Review 19 M1: the cookie for this pong,
+                // right behind it.
+                if let Some((sessions, cluster_info)) = x1_cookies {
+                    crate::repair::serve_repair::x1_send_cookie(
+                        sessions,
+                        cluster_info,
+                        &ping.pubkey(),
+                        pong_hash,
+                    );
                 }
                 None
             }
@@ -2255,5 +2263,125 @@ mod test {
 
         // The actionable update must have been processed in the same call
         assert!(repairable_dead_slot_pool.contains(&actionable_slot));
+    }
+
+    /// X1 Review 19 M1, ancestor path: the requester answers a server's
+    /// Ed25519 ping and, with a session with it, sends the cookie for that
+    /// pong at once from its grant socket to the server's repair address. A
+    /// ping the server signed for someone else, replayed right after, sends
+    /// its own (useless) cookie; it does not displace the first one, which
+    /// already left, and nothing is kept to be overwritten.
+    #[test]
+    fn test_x1_ancestor_ping_sends_cookie_at_once() {
+        use {
+            solana_gossip::ping_pong::{Ping, Pong},
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{committee::Committee, peer_attestation::PeerAttestationConfig},
+        };
+        let requester = Arc::new(Keypair::new());
+        let server = Keypair::new();
+        let cluster_info = ClusterInfo::new(
+            ContactInfo::new_localhost(&requester.pubkey(), timestamp()),
+            requester.clone(),
+            SocketAddrSpace::Unspecified,
+        );
+        let server_socket = bind_to_localhost_unique().unwrap();
+        server_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut server_info = ContactInfo::new_localhost(&server.pubkey(), timestamp());
+        server_info
+            .set_serve_repair(Protocol::UDP, server_socket.local_addr().unwrap())
+            .unwrap();
+        cluster_info.insert_info(server_info);
+
+        let mut committee = Committee::new(200);
+        let requester_key =
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let server_key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[2; 32]).unwrap();
+        for (identity, key) in [
+            (requester.pubkey(), &*requester_key),
+            (server.pubkey(), &server_key),
+        ] {
+            let vote = Pubkey::new_unique();
+            committee
+                .insert_anchored(
+                    identity,
+                    100,
+                    &AnchoredKey {
+                        vote_account: vote,
+                        level: key.level().as_u8(),
+                        commitment: anchor::anchor_commitment(key, &identity, &vote),
+                    },
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        let sessions = MlDsaRepairSessions::default();
+        sessions.set(Some(PeerAttestationConfig {
+            genesis_hash: [4; 32],
+            identity: requester.pubkey(),
+            key: Some(requester_key),
+            committee,
+        }));
+        sessions.set_ping_gating(true);
+        sessions.set_refuse_ed25519_pong(true);
+        let _ = sessions.wrap_request(&server.pubkey(), vec![1; 10], timestamp(), || [1; 32]);
+
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let statuses = DashMap::new();
+        let outstanding = RwLock::new(OutstandingAncestorHashesRepairs::default());
+        let ancestor_socket = bind_to_localhost_unique().unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let expected = |token| {
+            Pong::new(&Ping::new(token, &server), &requester)
+                .hash()
+                .to_bytes()
+        };
+        let mut stats = AncestorHashesResponsesStats::default();
+        for token in [[0x11; 32], [0x22; 32]] {
+            let ping = AncestorHashesResponse::Ping(Ping::new(token, &server));
+            let packet =
+                BytesPacket::from_bytes(Some(&server_addr), wincode::serialize(&ping).unwrap());
+            assert_eq!(
+                AncestorHashesService::verify_and_process_ancestor_response(
+                    &packet,
+                    &statuses,
+                    &mut stats,
+                    &outstanding,
+                    &blockstore,
+                    &requester,
+                    &ancestor_socket,
+                    Some((&sessions, &cluster_info)),
+                ),
+                None
+            );
+        }
+        assert_eq!(stats.ping_count, 2);
+        // The server gets the pong (from the ancestor socket) and the
+        // cookie (from the grant socket) of each ping, in that order.
+        let grant_socket = sessions
+            .grant_socket(solana_net_utils::bind_to_unspecified)
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut buf = [0u8; 2048];
+        let mut cookies = vec![];
+        for _ in 0..4 {
+            let (size, from) = server_socket.recv_from(&mut buf).unwrap();
+            if from.port() == grant_socket {
+                cookies.push(buf[..size].to_vec());
+            }
+        }
+        assert_eq!(cookies.len(), 2);
+        for (cookie, token) in cookies.iter().zip([[0x11; 32], [0x22; 32]]) {
+            let hash = expected(token);
+            assert!(cookie.windows(32).any(|window| window == hash));
+        }
+        // Nothing is kept to be overwritten.
+        assert!(sessions.take_cookie_packet(&server.pubkey()).is_none());
     }
 }

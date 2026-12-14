@@ -697,10 +697,9 @@ impl BlockIdRepairService {
             return;
         }
         let pong = Pong::new(ping, keypair);
-        // X1 Review 18 M1: the pong hash is this node's cookie for the server.
-        state.serve_repair.x1_note_ed25519_pong(&sender, &pong);
-        let pong = RepairProtocol::Pong(pong);
-        let pong_bytes = wincode::serialize(&pong).expect("Pong serialization should not fail");
+        let pong_hash = pong.hash().to_bytes();
+        let pong_bytes = wincode::serialize(&RepairProtocol::Pong(pong))
+            .expect("Pong serialization should not fail");
 
         match block_id_repair_socket.send_to(&pong_bytes, addr) {
             Ok(bytes_sent) if bytes_sent == pong_bytes.len() => {
@@ -722,6 +721,9 @@ impl BlockIdRepairService {
                 state.response_stats.dropped_pong_responses += 1;
             }
         }
+        // X1 Review 18 M1, Review 19 M1: the cookie for this pong, right
+        // behind it.
+        state.serve_repair.x1_note_ed25519_pong(&sender, pong_hash);
     }
 
     /// Decide if we should keep a pending repair event or if we should act

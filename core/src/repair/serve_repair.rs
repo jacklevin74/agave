@@ -675,6 +675,33 @@ pub(crate) enum RepairResponse {
     Ping(Ping),
 }
 
+/// X1 Review 18 M1, Review 19 M1, requester side: this node answered
+/// `server`'s Ed25519 repair ping with a pong of hash `pong_hash` (the
+/// cookie for that pong); with a session with `server` it is sent at once, from the
+/// node's grant socket to `server`'s repair address in gossip, so a replayed
+/// ping of `server` cannot displace it (it only costs `server` one refused
+/// packet). Otherwise, or if the send fails, it is kept for the next request.
+pub(crate) fn x1_send_cookie(
+    sessions: &MlDsaRepairSessions,
+    cluster_info: &ClusterInfo,
+    server: &Pubkey,
+    pong_hash: [u8; 32],
+) {
+    let hash = pong_hash;
+    let Some(cookie) = sessions.on_ed25519_pong(server, hash) else {
+        return;
+    };
+    let sent = cluster_info
+        .lookup_contact_info(server, |node| node.serve_repair(Protocol::UDP))
+        .flatten()
+        .zip(sessions.grant_socket(solana_net_utils::bind_to_unspecified))
+        .is_some_and(|(addr, socket)| socket.send_to(&cookie, addr).is_ok());
+    if !sent {
+        debug!("ML-DSA repair cookie to {server} not sent");
+        sessions.cookie_not_sent(server, hash);
+    }
+}
+
 /// Repair response pings held until we have time to answer them.
 const MAX_PENDING_REPAIR_PINGS: usize = 256;
 
@@ -728,7 +755,7 @@ impl PendingRepairPingRingBuffer {
         repair_socket: &UdpSocket,
         keypair: &Keypair,
         stats: &mut ShredFetchStats,
-        x1_sessions: Option<&MlDsaRepairSessions>,
+        x1_cookies: Option<(&MlDsaRepairSessions, &ClusterInfo)>,
     ) {
         let Some((ping, addr)) = self.pings.pop_front() else {
             return;
@@ -739,19 +766,19 @@ impl PendingRepairPingRingBuffer {
         }
         stats.ping_count += 1;
         let pong = Pong::new(&ping, keypair);
-        // X1 Review 18 M1: the pong hash is this node's cookie for the
-        // server that pinged it.
-        if let Some(sessions) = x1_sessions {
-            sessions.note_ed25519_pong(&ping.pubkey(), pong.hash().to_bytes());
-        }
-        let pong = RepairProtocol::Pong(pong);
-        let Ok(bytes) = wincode::serialize(&pong) else {
+        let pong_hash = pong.hash().to_bytes();
+        let Ok(bytes) = wincode::serialize(&RepairProtocol::Pong(pong)) else {
             debug_assert!(false, "Pong serialization should never fail");
             return;
         };
         if let Err(err) = repair_socket.send_to(&bytes, addr) {
             stats.pong_send_error_count += 1;
             debug!("failed to send pong to {addr}: {err:?}");
+        }
+        // X1 Review 18 M1, Review 19 M1: the cookie for this pong, right
+        // behind it.
+        if let Some((sessions, cluster_info)) = x1_cookies {
+            x1_send_cookie(sessions, cluster_info, &ping.pubkey(), pong_hash);
         }
     }
 }
@@ -970,8 +997,8 @@ impl ServeRepair {
             return request;
         };
         let wrapped = sessions.wrap_request(recipient, request, timestamp(), rand::random);
-        // Review 18 M1: a new cookie (this node's Ed25519 pong hash for the
-        // recipient) goes out from the grant socket once, after the grant.
+        // Review 18 M1: a kept cookie (an Ed25519 pong answered before the
+        // session existed) goes out from the grant socket, after the grant.
         let cookie = sessions.take_cookie_packet(recipient);
         if wrapped.grant.is_some() || cookie.is_some() {
             match self
@@ -987,13 +1014,19 @@ impl ServeRepair {
                     {
                         debug!("ML-DSA repair session grant to {recipient} not sent");
                     }
-                    if let Some(cookie) = &cookie
+                    if let Some((hash, cookie)) = &cookie
                         && !socket.is_some_and(|socket| socket.send_to(cookie, addr).is_ok())
                     {
                         debug!("ML-DSA repair cookie to {recipient} not sent");
+                        sessions.cookie_not_sent(recipient, *hash);
                     }
                 }
-                None => debug!("no repair address for {recipient}: grant not sent"),
+                None => {
+                    debug!("no repair address for {recipient}: grant not sent");
+                    if let Some((hash, _)) = cookie {
+                        sessions.cookie_not_sent(recipient, hash);
+                    }
+                }
             }
         }
         self.x1_answer_pings(sessions);
@@ -1001,11 +1034,11 @@ impl ServeRepair {
     }
 
     /// X1 Review 18 M1, requester side: this node answered `server`'s
-    /// Ed25519 repair ping with `pong`; its hash becomes the cookie for
-    /// `server`.
-    pub(crate) fn x1_note_ed25519_pong(&self, server: &Pubkey, pong: &Pong) {
+    /// Ed25519 repair ping with a pong of hash `pong_hash`; see
+    /// [`x1_send_cookie`].
+    pub(crate) fn x1_note_ed25519_pong(&self, server: &Pubkey, pong_hash: [u8; 32]) {
         if let Some(sessions) = &self.mldsa_repair_sessions {
-            sessions.note_ed25519_pong(server, pong.hash().to_bytes());
+            x1_send_cookie(sessions, &self.cluster_info, server, pong_hash);
         }
     }
 
@@ -1620,32 +1653,6 @@ impl ServeRepair {
 
         stats.total_requests += total_requests;
 
-        // X1 gap 9, phase 3: the ML-DSA pings answering grants from
-        // addresses without a pong (sent from the repair socket).
-        if let Some(sessions) = x1_sessions {
-            let outbox = sessions.take_outbox();
-            if !outbox.is_empty() {
-                let packets: Vec<_> = outbox
-                    .into_iter()
-                    .map(|(addr, packet)| {
-                        // `BytesPacket::from_bytes` is dev-context only.
-                        let buffer = bytes::Bytes::from(packet);
-                        let mut meta = solana_perf::packet::Meta::default();
-                        meta.size = buffer.len();
-                        meta.set_socket_addr(&addr);
-                        BytesPacket::new(buffer, meta)
-                    })
-                    .collect();
-                let num_packets = packets.len();
-                if response_sender
-                    .try_send(BytesPacketBatch::from(packets).into())
-                    .is_err()
-                {
-                    stats.total_dropped_response_packets += num_packets;
-                }
-            }
-        }
-
         // Check if we are currently a leader, so we can limit the service rate
         // If information is not available, assume we are not a leader.
         let is_leader = self
@@ -1680,6 +1687,36 @@ impl ServeRepair {
                 stats,
             )
         };
+        // X1 gap 9, phase 3: the ML-DSA pings answering grants from
+        // addresses without a pong (sent from the repair socket). Review 19
+        // S1: after the Ed25519 pongs are decoded, so a cookie that came in
+        // this iteration before its pong's round trip is checked again
+        // first.
+        if let Some(sessions) = x1_sessions {
+            sessions.recheck_cookies(timestamp(), &mut rand::random);
+            let outbox = sessions.take_outbox();
+            if !outbox.is_empty() {
+                let packets: Vec<_> = outbox
+                    .into_iter()
+                    .map(|(addr, packet)| {
+                        // `BytesPacket::from_bytes` is dev-context only.
+                        let buffer = bytes::Bytes::from(packet);
+                        let mut meta = solana_perf::packet::Meta::default();
+                        meta.size = buffer.len();
+                        meta.set_socket_addr(&addr);
+                        BytesPacket::new(buffer, meta)
+                    })
+                    .collect();
+                let num_packets = packets.len();
+                if response_sender
+                    .try_send(BytesPacketBatch::from(packets).into())
+                    .is_err()
+                {
+                    stats.total_dropped_response_packets += num_packets;
+                }
+            }
+        }
+
         let whitelisted_request_count = decoded_requests.iter().filter(|r| r.whitelisted).count();
         stats.decode_time_us += decode_start.elapsed().as_micros() as u64;
         stats.whitelisted_requests += whitelisted_request_count.min(MAX_REQUESTS_PER_ITERATION);
@@ -4460,6 +4497,7 @@ mod tests {
         let client_sessions = Arc::new(MlDsaRepairSessions::default());
         client_sessions.set(Some(config(requester.pubkey(), Some(requester_key))));
         client_sessions.set_ping_gating(true);
+        client_sessions.set_refuse_ed25519_pong(true);
         let server_sessions = MlDsaRepairSessions::default();
         server_sessions.set(Some(config(server_pk, Some(server_key))));
         server_sessions.set_ping_gating(true);
@@ -4545,12 +4583,14 @@ mod tests {
                 let packet = BytesPacket::from_bytes(Some(&source), packet);
                 assert!(x1_intake(Some(&server_sessions), &packet, t0).is_none());
             }
+            // Listen iterations send the outbox (Review 19 S2: general
+            // pings fill at most half of it per iteration).
+            server_sessions.take_outbox();
         }
         assert_eq!(
             server_sessions.num_pings_sent.load(Ordering::Relaxed),
             u64::from(MAX_PINGS_PER_SECOND)
         );
-        server_sessions.take_outbox();
 
         // The first grant, in the same second: refused unverified, and no
         // ping (the budget is spent, and its address has no round trip).
@@ -4564,15 +4604,67 @@ mod tests {
         );
         assert!(server_sessions.take_outbox().is_empty());
 
-        // GD10: the requester's Ed25519 pong (from its repair socket, same
-        // address) is refused: it does not enter the ping cache. Review 16
-        // M2: verified, it is a round trip of the requester at that
-        // address. Review 18 M1: its hash is the requester's cookie (noted
-        // where the requester answers Ed25519 pings).
+        // GD10: the server pings the requester (Ed25519, upstream) at its
+        // repair socket. The requester answers through the shred fetch
+        // path (`maybe_handle_oldest_ping`): the pong, and (Review 19 M1)
+        // right behind it, from its grant socket, the cookie for that pong.
         let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
-        let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &from_addr);
-        serve_repair.x1_note_ed25519_pong(&server_pk, &pong);
-        let pong = pong_packet(pong, &from_addr);
+        let real_ping = {
+            let request = RepairProtocol::WindowIndex {
+                header: RepairRequestHeader::new(requester.pubkey(), server_pk, timestamp(), 0),
+                slot: 1,
+                shred_index: 0,
+            };
+            let (check, ping_packet) = ServeRepair::check_ping_cache(
+                &mut ping_cache,
+                &request,
+                &from_addr,
+                &server_keypair,
+            );
+            assert!(!check);
+            let RepairResponse::Ping(ping) = ping_packet
+                .unwrap()
+                .data(..)
+                .map(wincode::deserialize)
+                .unwrap()
+                .unwrap();
+            ping
+        };
+        // Review 19 M1: a ping the server signed for someone else (any
+        // node can collect them), replayed to the requester right after.
+        let replayed_ping = Ping::new([0x5a; REPAIR_PING_TOKEN_SIZE], &server_keypair);
+        let pong_sink = bind_to_localhost_unique().unwrap();
+        pong_sink
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let repair_socket = bind_to_localhost_unique().unwrap();
+        let mut pending = PendingRepairPingRingBuffer::new();
+        let sink = pong_sink.local_addr().unwrap();
+        pending.pings.push_back((real_ping, sink));
+        pending.pings.push_back((replayed_ping, sink));
+        let mut fetch_stats = ShredFetchStats::default();
+        for _ in 0..2 {
+            pending.maybe_handle_oldest_ping(
+                &repair_socket,
+                &requester,
+                &mut fetch_stats,
+                Some((&client_sessions, &*cluster_info)),
+            );
+        }
+        let mut pong_buf = [0u8; 2048];
+        let (size, _) = pong_sink.recv_from(&mut pong_buf).unwrap();
+        let pong = BytesPacket::from_bytes(Some(&from_addr), pong_buf[..size].to_vec());
+        // Review 19 S1: both cookies reach the server in the same listen
+        // iteration as the pong, before the pong is decoded: kept until
+        // the iteration's end.
+        assert_eq!(serve(2, timestamp()), grant_socket);
+        assert_eq!(
+            server_sessions.num_cookies_accepted.load(Ordering::Relaxed)
+                + server_sessions.num_cookies_refused.load(Ordering::Relaxed),
+            0
+        );
+        // Review 16 M2: the verified pong is refused as a pong (not in the
+        // ping cache), and is a round trip of the requester at its address.
         assert!(decode(pong.clone(), &mut ping_cache, &server_sessions).is_empty());
         assert_eq!(
             server_sessions
@@ -4595,8 +4687,20 @@ mod tests {
             (requester.pubkey(), from_addr),
         );
         assert!(!verified);
-        // No ping yet: a round trip alone spends no budget.
-        assert!(server_sessions.take_outbox().is_empty());
+        // At the iteration's end the cookies are checked again: the real
+        // one matches the round trip and the server pings the requester's
+        // grant socket from the cookie budget, which the flood cannot
+        // reach; the replayed ping's cookie is refused and displaced
+        // nothing.
+        server_sessions.recheck_cookies(timestamp(), &mut rand::random);
+        assert_eq!(
+            server_sessions.num_cookies_accepted.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            server_sessions.num_cookies_refused.load(Ordering::Relaxed),
+            1
+        );
         // Review 18 M1: a forged cookie from the requester's address is
         // refused before any budget.
         let forged_cookie = x1_mldsa_pq::repair_session::RepairCookie {
@@ -4609,19 +4713,10 @@ mod tests {
             let packet = BytesPacket::from_bytes(Some(&grant_socket), packet);
             assert!(x1_intake(Some(&server_sessions), &packet, timestamp()).is_none());
         }
+        server_sessions.recheck_cookies(timestamp(), &mut rand::random);
         assert_eq!(
             server_sessions.num_cookies_refused.load(Ordering::Relaxed),
-            1
-        );
-        assert!(server_sessions.take_outbox().is_empty());
-        // The requester's next request sends its cookie from its grant
-        // socket; the server pings that socket from the cookie budget,
-        // which the flood cannot reach.
-        request(2);
-        assert_eq!(serve(1, timestamp()), grant_socket);
-        assert_eq!(
-            server_sessions.num_cookies_accepted.load(Ordering::Relaxed),
-            1
+            2
         );
         let pings = server_sessions.take_outbox();
         assert_eq!(pings.len(), 3);

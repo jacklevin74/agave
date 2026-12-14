@@ -658,6 +658,13 @@ const MAX_COOKIES_PER_PAIR: usize = 4;
 pub const KIND_COOKIE: u8 = 0xa3;
 /// Review 18 M1: servers whose cookie a requester keeps.
 const MAX_REQUESTER_COOKIES: usize = 1_024;
+/// Review 19 S1: cookies that matched no round trip when they came in, kept
+/// to the end of the listen iteration (the Ed25519 pong that records the
+/// round trip is decoded after the grant path) and checked again then.
+const MAX_DEFERRED_COOKIES: usize = 4_096;
+/// Review 19 S2: outbox packets that pings for grants from the general
+/// budget may fill; the rest is room for validated and cookie pings.
+const MAX_GENERAL_OUTBOX_PACKETS: usize = MAX_OUTBOX_PACKETS / 2;
 /// Review 17 M1: addresses with a round trip kept per requester (the
 /// oldest goes), so one anchored member cannot fill the table.
 pub const MAX_ROUND_TRIP_ADDRESSES_PER_REQUESTER: usize = 4;
@@ -859,6 +866,8 @@ pub struct ServerSessions {
     /// Review 18 M1: pings answering cookies, and their shares.
     cookie_budget: LimitBudget<MAX_COOKIE_PINGS_PER_SECOND>,
     cookie_shares: Shares,
+    /// Review 19 S1: see [`MAX_DEFERRED_COOKIES`].
+    deferred_cookies: Vec<(RepairCookie, SocketAddr)>,
     /// Review 16 M2: pong verifications.
     pong_budget: LimitBudget<MAX_PONG_VERIFICATIONS_PER_SECOND>,
     /// Review 16 M2, Review 17 M1: `(requester, address)` pairs whose
@@ -1006,14 +1015,17 @@ impl ServerSessions {
         {
             return false;
         }
-        // Room for a whole ping (4 packets at ML-DSA-87) first.
-        if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS {
+        // Room for a whole ping (4 packets at ML-DSA-87) first. Review 19
+        // S2: general pings fill at most half the outbox, so a flood's pings
+        // leave room for validated and cookie pings.
+        let filled = self.outbox.len().saturating_add(4);
+        if filled > MAX_OUTBOX_PACKETS {
             return false;
         }
         let budgeted = match cause {
             PingCause::Grant => {
                 self.take_validated_ping(requester, source, now_ms)
-                    || self.ping_budget.0.take(now_ms)
+                    || (filled <= MAX_GENERAL_OUTBOX_PACKETS && self.ping_budget.0.take(now_ms))
             }
             PingCause::Cookie => {
                 self.cookie_shares.take(
@@ -1157,6 +1169,20 @@ impl ServerSessions {
         Ok(cookie.requester)
     }
 
+    /// Review 19 S1: check the deferred cookies again (their round trips
+    /// may have come in since); each is then accepted or refused for good.
+    fn recheck_cookies(
+        &mut self,
+        config: &PeerAttestationConfig,
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) -> Vec<Result<Pubkey, SessionError>> {
+        std::mem::take(&mut self.deferred_cookies)
+            .into_iter()
+            .map(|(cookie, source)| self.on_cookie(config, &cookie, source, now_ms, token))
+            .collect()
+    }
+
     /// Phase 3: check an ML-DSA pong from `source`.
     fn on_pong(
         &mut self,
@@ -1214,9 +1240,17 @@ impl ServerSessions {
             let Some(cookie) = RepairCookie::decode(&assembled) else {
                 return Some(Intake::Cookie(Err(SessionError::UnmatchedCookie)));
             };
-            return Some(Intake::Cookie(
-                self.on_cookie(config, &cookie, source, now_ms, token),
-            ));
+            // Review 19 S1: a cookie that came before its round trip (in the
+            // same listen iteration) is checked again at the iteration's end.
+            return match self.on_cookie(config, &cookie, source, now_ms, token) {
+                Err(SessionError::UnmatchedCookie)
+                    if self.deferred_cookies.len() < MAX_DEFERRED_COOKIES =>
+                {
+                    self.deferred_cookies.push((cookie, source));
+                    None
+                }
+                result => Some(Intake::Cookie(result)),
+            };
         }
         if assembled.first() == Some(&KIND_PONG) {
             if !gating {
@@ -1356,10 +1390,11 @@ impl RequesterPings {
     }
 }
 
-/// Review 18 M1: a requester's cookies by server, in insertion order.
+/// Review 18 M1: a requester's unsent cookies by server, in insertion
+/// order (Review 19 M1: only pongs answered without a session).
 #[derive(Default)]
 struct RequesterCookies {
-    map: HashMap<Pubkey, ([u8; 32], bool)>,
+    map: HashMap<Pubkey, [u8; 32]>,
     order: VecDeque<Pubkey>,
 }
 
@@ -1384,8 +1419,8 @@ pub struct MlDsaRepairSessions {
     /// Ed25519 pongs of anchored requesters recorded as round trips.
     pub num_ed25519_round_trips: AtomicU64,
     requester_pings: Mutex<RequesterPings>,
-    /// Review 18 M1, requester side: the latest Ed25519 pong hash per
-    /// server (the cookie), and whether it was sent.
+    /// Review 18 M1, requester side: unsent cookies (Ed25519 pong hashes)
+    /// per server.
     requester_cookies: Mutex<RequesterCookies>,
     /// Review 18 S1: see [`Self::grant_socket`].
     grant_socket: std::sync::OnceLock<Option<UdpSocket>>,
@@ -1505,16 +1540,63 @@ impl MlDsaRepairSessions {
         }
     }
 
-    /// Review 18 M1, requester side: this node answered `server`'s Ed25519
-    /// repair ping with a pong of hash `pong_hash`. The hash is this node's
-    /// cookie for `server` ([`Self::take_cookie_packet`]). Kept only with
-    /// ping gating and an anchored key.
-    pub fn note_ed25519_pong(&self, server: &Pubkey, pong_hash: [u8; 32]) {
-        if !self.is_ping_gating() || self.config().is_none_or(|config| config.key.is_none()) {
-            return;
+    /// Review 18 M1, Review 19 nit 1: whether this node shows cookies: it
+    /// runs `require_mldsa_repair_pong` (the servers that keep round trips),
+    /// ping gating, and an anchored key. The config, if so.
+    fn cookie_config(&self) -> Option<Arc<PeerAttestationConfig>> {
+        if !self.refuse_ed25519_pong.load(Ordering::Relaxed) || !self.is_ping_gating() {
+            return None;
         }
+        self.config().filter(|config| config.key.is_some())
+    }
+
+    fn cookie_packet(
+        config: &PeerAttestationConfig,
+        server: &Pubkey,
+        cookie: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        let message = RepairCookie {
+            requester: config.identity,
+            server: *server,
+            cookie,
+        }
+        .encode();
+        let mut fragments = fragment::fragment(&message, fragment::PACKET_MTU).ok()?;
+        (fragments.len() == 1).then(|| fragments.remove(0))
+    }
+
+    /// Review 18 M1, Review 19 M1, requester side: this node answered
+    /// `server`'s Ed25519 repair ping with a pong of hash `pong_hash`, the
+    /// cookie for that pong. With a session with `server` (it answers the
+    /// ML-DSA ping the cookie brings) the cookie packet is returned, to be
+    /// sent at once from [`Self::grant_socket`]: each pong's cookie goes
+    /// out with it, so a replayed ping of `server` (signed, but for a token
+    /// `server` issued to someone else) costs one refused packet and
+    /// displaces nothing. Without a session it is kept for
+    /// [`Self::take_cookie_packet`]. Only for anchored servers.
+    pub fn on_ed25519_pong(&self, server: &Pubkey, pong_hash: [u8; 32]) -> Option<Vec<u8>> {
+        let config = self.cookie_config()?;
+        if !config.expects(server) {
+            return None;
+        }
+        if self.requester.lock().unwrap().sessions.contains_key(server) {
+            return Self::cookie_packet(&config, server, pong_hash);
+        }
+        self.keep_cookie(server, pong_hash);
+        None
+    }
+
+    /// Review 19 S1, requester side: the cookie `pong_hash` for `server`
+    /// was not sent; keep it for the next request.
+    pub fn cookie_not_sent(&self, server: &Pubkey, pong_hash: [u8; 32]) {
+        if self.cookie_config().is_some() {
+            self.keep_cookie(server, pong_hash);
+        }
+    }
+
+    fn keep_cookie(&self, server: &Pubkey, pong_hash: [u8; 32]) {
         let mut cookies = self.requester_cookies.lock().unwrap();
-        if cookies.map.insert(*server, (pong_hash, false)).is_none() {
+        if cookies.map.insert(*server, pong_hash).is_none() {
             cookies.order.push_back(*server);
         }
         while cookies.map.len() > MAX_REQUESTER_COOKIES {
@@ -1529,30 +1611,17 @@ impl MlDsaRepairSessions {
         }
     }
 
-    /// Review 18 M1, requester side: the cookie packet for `server`, once
-    /// per new cookie, while this node has a session with it (it then
-    /// answers the ML-DSA ping the cookie brings). Sent from
-    /// [`Self::grant_socket`], the socket that ping goes to.
-    pub fn take_cookie_packet(&self, server: &Pubkey) -> Option<Vec<u8>> {
-        let config = self.config()?;
-        config.key.as_ref()?;
+    /// Review 18 M1, requester side: a kept cookie for `server` (a pong
+    /// answered before this node had a session with it), taken once it
+    /// has one, with its packet. If the send fails, the caller hands it back
+    /// ([`Self::cookie_not_sent`]).
+    pub fn take_cookie_packet(&self, server: &Pubkey) -> Option<([u8; 32], Vec<u8>)> {
+        let config = self.cookie_config()?;
         if !self.requester.lock().unwrap().sessions.contains_key(server) {
             return None;
         }
-        let mut cookies = self.requester_cookies.lock().unwrap();
-        let (cookie, sent) = cookies.map.get_mut(server)?;
-        if *sent {
-            return None;
-        }
-        *sent = true;
-        let message = RepairCookie {
-            requester: config.identity,
-            server: *server,
-            cookie: *cookie,
-        }
-        .encode();
-        let mut fragments = fragment::fragment(&message, fragment::PACKET_MTU).ok()?;
-        (fragments.len() == 1).then(|| fragments.remove(0))
+        let cookie = self.requester_cookies.lock().unwrap().map.remove(server)?;
+        Some((cookie, Self::cookie_packet(&config, server, cookie)?))
     }
 
     /// Review 18 S1: the node's one grant socket (non-blocking, bound on
@@ -1759,6 +1828,29 @@ impl MlDsaRepairSessions {
             }
         }
         true
+    }
+
+    /// Review 19 S1, server side: at the end of a listen iteration (after
+    /// the Ed25519 pongs are decoded, before the outbox is sent), check the
+    /// cookies that came in before their round trip again.
+    pub fn recheck_cookies(&self, now_ms: u64, token: &mut dyn FnMut() -> [u8; 32]) {
+        let Some(config) = self.config() else {
+            self.server.lock().unwrap().deferred_cookies.clear();
+            return;
+        };
+        let results = self
+            .server
+            .lock()
+            .unwrap()
+            .recheck_cookies(&config, now_ms, token);
+        for result in results {
+            if result.is_ok() {
+                self.num_cookies_accepted.fetch_add(1, Ordering::Relaxed);
+                self.num_pings_sent.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.num_cookies_refused.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Server side: whether a verified request from `requester` keeps the
@@ -2244,6 +2336,7 @@ mod tests {
         let client = MlDsaRepairSessions::default();
         client.set(Some(config(requester, requester_key.clone())));
         client.set_ping_gating(true);
+        client.set_refuse_ed25519_pong(true);
         let mut tokens = (0u32..).map(|i| {
             let mut token = [0; 32];
             token[..4].copy_from_slice(&i.to_le_bytes());
@@ -2327,25 +2420,35 @@ mod tests {
                 serving.on_packet_from(SocketAddr::new(honest.ip(), port), &f, at + 20, &mut token);
             }
         }
+        // Review 19 S1: unmatched cookies wait for the end of the listen
+        // iteration, then are refused.
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 0);
+        serving.recheck_cookies(at + 20, &mut token);
         assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 50);
         assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), sent);
-        // The requester noted the hash when it answered the Ed25519 ping; it
-        // sends the cookie once, from its grant socket, and is pinged there
-        // from the cookie budget in the same second.
-        client.note_ed25519_pong(&server, pong_hash);
-        let cookie = client.take_cookie_packet(&server).unwrap();
+        // Review 19 M1: the requester answered the server's Ed25519 ping;
+        // with a session, the cookie for that pong is to be sent at once,
+        // not kept. A replayed ping of the server (a token it issued to
+        // someone else) right after makes a second cookie, which displaces
+        // nothing: both are sent, the replayed one first, in one iteration.
+        let cookie = client.on_ed25519_pong(&server, pong_hash).unwrap();
+        let replayed = client.on_ed25519_pong(&server, [0x55; 32]).unwrap();
         assert!(client.take_cookie_packet(&server).is_none());
+        serving.on_packet_from(honest, &replayed, at + 30, &mut token);
         serving.on_packet_from(honest, &cookie, at + 30, &mut token);
         assert_eq!(serving.num_cookies_accepted.load(Ordering::Relaxed), 1);
+        serving.recheck_cookies(at + 30, &mut token);
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 51);
         let outbox = serving.take_outbox();
         assert!(!outbox.is_empty() && outbox.iter().all(|(to, _)| *to == honest));
         // The cookie is spent: a copy is refused.
         serving.on_packet_from(honest, &cookie, at + 40, &mut token);
-        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 51);
         // From another address it never matched.
         let elsewhere = SocketAddr::new(IpAddr::from([10, 9, 9, 9]), 8_000);
         serving.on_packet_from(elsewhere, &cookie, at + 40, &mut token);
-        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 52);
+        serving.recheck_cookies(at + 40, &mut token);
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 53);
+        assert_eq!(serving.num_cookies_accepted.load(Ordering::Relaxed), 1);
         let mut reply = vec![];
         for (_, f) in &outbox {
             reply = client.on_requester_packet(server_addr, f, 5_500 + PING_INTERVAL_MS);
@@ -2672,5 +2775,117 @@ mod tests {
         assert!(!sessions.reassemblers.contains_key(&source(0)));
         assert!(sessions.reassemblers.contains_key(&source(1)));
         assert_eq!(sessions.sources.len(), MAX_GRANT_SOURCES);
+    }
+
+    /// Review 19 S1, S2, M1 at ML-DSA-87 (4-packet pings):
+    /// * a flood's general pings fill at most half the outbox, so with no
+    ///   `take_outbox` between the flood and the cookie, the cookie ping
+    ///   still fits;
+    /// * a cookie that comes in before its round trip (pong and cookie in
+    ///   one listen iteration, the pong decoded later) is accepted when the
+    ///   iteration's cookies are checked again; one without a round trip is
+    ///   refused then;
+    /// * a pong answered without a session is kept, sent with the next
+    ///   request, and kept again if that send fails.
+    #[test]
+    fn cookie_before_round_trip_and_outbox_room_at_mldsa_87() {
+        let (committee, mut keys) = make_committee(Level::MlDsa87, &[10, 5]);
+        let (server, server_key) = keys.pop().unwrap();
+        let (requester, requester_key) = keys.pop().unwrap();
+        let forger = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[98; 32]).unwrap();
+        let config = |identity, key| PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity,
+            key: Some(key),
+            committee: committee.clone(),
+        };
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(config(server, Arc::new(server_key))));
+        serving.set_ping_gating(true);
+        serving.set_refuse_ed25519_pong(true);
+        let client = MlDsaRepairSessions::default();
+        client.set(Some(config(requester, Arc::new(requester_key))));
+        client.set_ping_gating(true);
+
+        // Review 19 nit 1: no cookies without `require_mldsa_repair_pong`.
+        assert!(client.on_ed25519_pong(&server, [1; 32]).is_none());
+        client.set_refuse_ed25519_pong(true);
+        // No session yet: the cookie is kept, not sent.
+        let pong_hash = [42u8; 32];
+        assert!(client.on_ed25519_pong(&server, pong_hash).is_none());
+        assert!(client.take_cookie_packet(&server).is_none());
+        let _ = client.wrap_request(&server, vec![1; 100], 1_000, || [1; 32]);
+        let (hash, _) = client.take_cookie_packet(&server).unwrap();
+        assert_eq!(hash, pong_hash);
+        assert!(client.take_cookie_packet(&server).is_none());
+        // The send failed: kept for the next request.
+        client.cookie_not_sent(&server, hash);
+        let (_, cookie) = client.take_cookie_packet(&server).unwrap();
+
+        let mut tokens = (0u32..).map(|i| {
+            let mut token = [0; 32];
+            token[..4].copy_from_slice(&i.to_le_bytes());
+            token
+        });
+        let mut token = || tokens.next().unwrap();
+        let now = 5_000;
+        for i in 0..200u32 {
+            let chain = SessionChain::new([(i % 251) as u8; 32], 10);
+            let grant =
+                SessionGrant::sign(&forger, &GENESIS, requester, server, &chain, 60_000).encode();
+            let source = SocketAddr::new(IpAddr::from((i + 1).to_be_bytes()), 1);
+            for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(source, &f, now, &mut token);
+            }
+        }
+        let flood_pings = serving.num_pings_sent.load(Ordering::Relaxed);
+        assert_eq!(
+            flood_pings as usize,
+            MAX_GENERAL_OUTBOX_PACKETS / 4,
+            "the flood's pings stop at half the outbox"
+        );
+
+        // The cookie first, then the pong's round trip, in one iteration.
+        let honest: SocketAddr = "10.9.0.1:8000".parse().unwrap();
+        serving.on_packet_from(honest, &cookie, now + 1, &mut token);
+        // A cookie of another requester's address, with no round trip.
+        let stray = RepairCookie {
+            requester,
+            server,
+            cookie: [9; 32],
+        }
+        .encode();
+        let stray = fragment::fragment(&stray, fragment::PACKET_MTU).unwrap();
+        serving.on_packet_from(
+            "10.9.0.7:8000".parse().unwrap(),
+            &stray[0],
+            now + 1,
+            &mut token,
+        );
+        assert_eq!(serving.num_cookies_accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 0);
+        serving.record_round_trip(&requester, honest.ip(), pong_hash, now + 2);
+        serving.recheck_cookies(now + 3, &mut token);
+        assert_eq!(serving.num_cookies_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_cookies_refused.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            serving.num_pings_sent.load(Ordering::Relaxed),
+            flood_pings + 1
+        );
+        let outbox = serving.take_outbox();
+        assert!(outbox.len() <= MAX_OUTBOX_PACKETS);
+        let to_honest: Vec<_> = outbox.iter().filter(|(to, _)| *to == honest).collect();
+        assert_eq!(to_honest.len(), 4);
+        // The requester answers the ping: pong and grant are accepted.
+        let mut reply = vec![];
+        for (_, f) in to_honest {
+            reply = client.on_requester_packet("10.9.0.2:8008".parse().unwrap(), f, now + 4);
+        }
+        assert!(!reply.is_empty());
+        for f in &reply {
+            serving.on_packet_from(honest, f, now + 5, &mut token);
+        }
+        assert_eq!(serving.num_pongs_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
     }
 }
