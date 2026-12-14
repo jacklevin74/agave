@@ -2152,7 +2152,7 @@ mod tests {
                     &mut genesis.genesis_config,
                     &v.vote_keypair.pubkey(),
                     44,
-                    &[i as u8 + 1; x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
+                    &[(i as u8).wrapping_add(1); x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
                 )
                 .unwrap();
             }

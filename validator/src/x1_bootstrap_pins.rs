@@ -85,8 +85,9 @@ impl FromStr for MlDsaPin {
 fn parse_commitment(s: &str) -> Option<[u8; 32]> {
     if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+        let (pairs, _) = s.as_bytes().as_chunks::<2>();
+        for (byte, pair) in out.iter_mut().zip(pairs) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
         }
         return Some(out);
     }
@@ -239,6 +240,7 @@ pub fn verify_boot_certificate(
 }
 
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use {
         super::*,

@@ -494,7 +494,7 @@ mod tests {
         let keep = |full: &[Slot]| {
             *retained.lock().unwrap() = RetainedArchives {
                 full: full.iter().copied().collect(),
-                incremental: Default::default(),
+                incremental: HashSet::default(),
             };
         };
         let in_crds = || {

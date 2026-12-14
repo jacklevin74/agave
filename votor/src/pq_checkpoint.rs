@@ -914,7 +914,7 @@ impl PqCheckpointService {
         // SIGAUDIT NC3: the certificate a pinned bootstrap left, applied once
         // checkpoints are active and its committee is known.
         let mut boot_certificate = status.boot_certificate();
-        let boot_deadline = Instant::now() + BOOT_CERTIFICATE_TIMEOUT;
+        let boot_started = Instant::now();
         let send_one = |send: PqSend| {
             let (peer, object) = match send {
                 PqSend::All(object) => (None, object),
@@ -1015,7 +1015,7 @@ impl PqCheckpointService {
                         boot_certificate = None;
                         status.remove_boot_certificate();
                     }
-                    Err(err) if Instant::now() > boot_deadline => {
+                    Err(err) if boot_started.elapsed() > BOOT_CERTIFICATE_TIMEOUT => {
                         // Not a halt: the committee may still lack bindings.
                         // A verified certificate that contradicts the rooted
                         // chain halts through `check_against_own`.
