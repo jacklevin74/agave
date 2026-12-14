@@ -1391,18 +1391,32 @@ impl Blockstore {
         // incompatible with already-persisted metadata, keep the slot from
         // being replayed rather than letting validators derive different
         // parents from different shred arrival orders.
+        // X1 SIGAUDIT GD6: as for the other dead marks, an anchored leader's
+        // slot is kept alive (suspect) without an ML-DSA equivocation proof,
+        // under `require_mldsa_fec_signatures`: a forged marker (Ed25519
+        // only) cannot kill it. The marker itself is still refused.
+        let kept_alive = matches!(location, BlockLocation::Original)
+            && self.mldsa_shred_guard.keeps_alive_on_parent_marker(slot);
         datapoint_error!(
             "blockstore_error",
             (
                 "error",
                 format!(
-                    "Invalid parent info in slot {slot} location {location}: {:?}. Marking slot \
-                     as dead",
+                    "Invalid parent info in slot {slot} location {location}: {:?}. {}",
                     parent_info,
+                    // Review 16 nit 10: say what happens.
+                    if kept_alive {
+                        "Slot kept alive (anchored leader, no ML-DSA equivocation proof)"
+                    } else {
+                        "Marking slot as dead"
+                    },
                 ),
                 String
             )
         );
+        if kept_alive {
+            return Ok(());
+        }
         if !matches!(location, BlockLocation::Original) {
             error!(
                 "Shreds being inserted to the alternate column {location:?} for slot {slot} have \
@@ -1412,15 +1426,6 @@ impl Blockstore {
                  has gone disastrously wrong and we might not be able to recover. Marking the \
                  slot as dead.",
             );
-        }
-        // X1 SIGAUDIT GD6: as for the other dead marks, an anchored leader's
-        // slot is kept alive (suspect) without an ML-DSA equivocation proof,
-        // under `require_mldsa_fec_signatures`: a forged marker (Ed25519
-        // only) cannot kill it. The marker itself is still refused.
-        if matches!(location, BlockLocation::Original)
-            && self.mldsa_shred_guard.keeps_alive_on_parent_marker(slot)
-        {
-            return Ok(());
         }
         self.dead_slots_cf.put_in_batch(write_batch, slot, &true)
     }

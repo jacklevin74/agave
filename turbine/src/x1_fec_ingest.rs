@@ -942,14 +942,31 @@ impl FecSignatureIngest {
                 || context.leader_required(slot))
     }
 
-    /// SIGAUDIT GD6: [`FecIngestContext::leader_required`], once per slot.
-    fn leader_required(&mut self, slot: Slot, context: &impl FecIngestContext) -> bool {
-        *self
+    /// SIGAUDIT GD6: [`FecIngestContext::leader_required`]. Review 16 nits
+    /// 8 and 9: nothing is looked up or created while signatures are not
+    /// required, and only `true` is cached for the slot (a `false` seen
+    /// before the committee or the gate was known is asked again).
+    fn leader_required(
+        &mut self,
+        slot: Slot,
+        context: &impl FecIngestContext,
+        fec_roots: &MlDsaFecRoots,
+    ) -> bool {
+        if !fec_roots.is_required() {
+            return false;
+        }
+        if self
             .slots
-            .entry(slot)
-            .or_default()
-            .required
-            .get_or_insert_with(|| context.leader_required(slot))
+            .get(&slot)
+            .is_some_and(|state| state.required == Some(true))
+        {
+            return true;
+        }
+        let required = context.leader_required(slot);
+        if required {
+            self.slots.entry(slot).or_default().required = Some(true);
+        }
+        required
     }
 
     /// Review 12 S1: `slot` is untracked; remember it if this node has state
@@ -1009,7 +1026,7 @@ impl FecSignatureIngest {
         }
         // SIGAUDIT GD6: a leader that must sign is always held to it (no
         // hold-off after timeouts, no demotion).
-        if self.leader_required(slot, context) {
+        if self.leader_required(slot, context, fec_roots) {
             return true;
         }
         let state = self.slots.entry(slot).or_default();
@@ -1106,7 +1123,7 @@ impl FecSignatureIngest {
                     // for a leader that must sign (SIGAUDIT GD6); the
                     // alternate column never gets here.
                     let repaired = location.is_some();
-                    if (repaired && !self.leader_required(check.slot, context))
+                    if (repaired && !self.leader_required(check.slot, context, fec_roots))
                         || !self.should_hold(check.slot, context, fec_roots, now)
                     {
                         ready.push((shred, location));
@@ -1280,7 +1297,7 @@ impl FecSignatureIngest {
             }
             // SIGAUDIT GD6: a leader that must sign: dropped, never released
             // unchecked (repair or the certified block bring it back).
-            if self.leader_required(slot, context) {
+            if self.leader_required(slot, context, fec_roots) {
                 self.stats.num_dropped_required += self.take_held(key).len();
                 continue;
             }
@@ -1803,11 +1820,21 @@ mod tests {
             forged.len()
         );
         assert_eq!(ingest.num_held(), 0);
+        // Review 16 nit 8: a context that would require the leader changes
+        // nothing while the roots do not require signatures (gate off).
+        let mut ingest = FecSignatureIngest::default();
+        let context = RequiredContext(&leader);
+        assert_eq!(
+            ingest.admit(repaired(&forged), &context, &roots, t0).len(),
+            forged.len()
+        );
+        assert_eq!(ingest.num_held(), 0);
+        assert!(ingest.slots.is_empty());
 
         // With it.
         let roots = active_roots();
+        roots.set_required(true);
         let mut ingest = FecSignatureIngest::default();
-        let context = RequiredContext(&leader);
         assert!(
             ingest
                 .admit(payloads(&forged), &context, &roots, t0)

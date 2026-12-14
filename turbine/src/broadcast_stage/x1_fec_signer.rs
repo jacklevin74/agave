@@ -20,6 +20,7 @@ use {
     super::{CLUSTER_NODES_CACHE_NUM_EPOCH_CAP, CLUSTER_NODES_CACHE_TTL},
     crate::cluster_nodes::ClusterNodesCache,
     crossbeam_channel::RecvTimeoutError,
+    solana_clock::Slot,
     solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
     solana_ledger::{
         leader_schedule_cache::LeaderScheduleCache,
@@ -95,6 +96,15 @@ pub fn signature_packets(
     Some(out)
 }
 
+/// Whether the signer drops `own` as stale with the working bank at
+/// `working_slot` (review 4 S3: a backlog is not signed late). Review 16
+/// S10: under `require_mldsa_fec_signatures` (`required`) a slot's last
+/// root is signed anyway, since gated nodes drop every set past the last
+/// signed one and nobody else could complete the slot.
+pub(crate) fn drops_as_stale(own: &OwnFecRoot, working_slot: Slot, required: bool) -> bool {
+    own.slot.saturating_add(1) < working_slot && !(required && own.last_in_slot)
+}
+
 /// Signer threads sharing the queue. Measured in a release build (review 4
 /// S3): about 0.5 ms per signature with its packets at ML-DSA-44 and 0.8 ms
 /// at ML-DSA-87, so a 200-FEC-set slot at 200 ms (1,000 signatures per
@@ -112,13 +122,12 @@ pub(crate) fn spawn(
     Builder::new()
         .name("solX1FecSign".to_string())
         .spawn(move || {
-            let receiver = fec_roots.sign_receiver();
             let cluster_nodes_cache = ClusterNodesCache::<super::BroadcastStage>::new(
                 CLUSTER_NODES_CACHE_NUM_EPOCH_CAP,
                 CLUSTER_NODES_CACHE_TTL,
             );
             while !exit.load(Ordering::Relaxed) {
-                let own = match receiver.recv_timeout(Duration::from_secs(1)) {
+                let own = match fec_roots.next_own(Duration::from_secs(1)) {
                     Ok(own) => own,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -133,9 +142,12 @@ pub(crate) fn spawn(
                     fec_roots.note_sign_skipped();
                     continue;
                 }
-                if own.slot.saturating_add(1) < working_bank.slot() {
+                if drops_as_stale(&own, working_bank.slot(), fec_roots.is_required()) {
                     fec_roots.note_sign_stale();
                     continue;
+                }
+                if own.slot.saturating_add(1) < working_bank.slot() {
+                    fec_roots.note_sign_stale_last_kept();
                 }
                 let keys = cluster_info
                     .mldsa_slot_signer()
@@ -192,4 +204,26 @@ pub(crate) fn spawn(
             }
         })
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, solana_hash::Hash};
+
+    /// Review 16 S10: a backlog is dropped, except a slot's last root while
+    /// signatures are required.
+    #[test]
+    fn stale_last_roots_are_kept_when_required() {
+        let own = |slot, last_in_slot| OwnFecRoot {
+            slot,
+            fec_set_index: 0,
+            merkle_root: Hash::default(),
+            last_in_slot,
+        };
+        assert!(!drops_as_stale(&own(10, false), 11, false));
+        assert!(drops_as_stale(&own(10, false), 12, false));
+        assert!(drops_as_stale(&own(10, false), 12, true));
+        assert!(drops_as_stale(&own(10, true), 12, false));
+        assert!(!drops_as_stale(&own(10, true), 12, true));
+    }
 }

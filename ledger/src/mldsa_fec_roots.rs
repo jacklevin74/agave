@@ -52,7 +52,7 @@
 //! path, outside the Votor budget).
 
 use {
-    crossbeam_channel::{Receiver, Sender, TrySendError},
+    crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError},
     solana_clock::Slot,
     solana_hash::Hash,
     std::{
@@ -74,6 +74,9 @@ pub const MAX_ROOTS_PER_SLOT: usize = 4_096;
 pub const MAX_SLOTS_AHEAD: Slot = 4_096;
 /// Own roots waiting to be signed.
 pub const SIGN_QUEUE_SIZE: usize = 8_192;
+/// Review 16 S10: the queue of slots' last FEC set roots, which the signer
+/// takes first (one per slot: a few hundred cover a long backlog).
+pub const LAST_SIGN_QUEUE_SIZE: usize = 512;
 
 /// A FEC set root this node broadcast as leader, to sign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +176,10 @@ pub struct MlDsaFecRoots {
     root: AtomicU64,
     slots: Mutex<BTreeMap<Slot, SlotRoots>>,
     sign_queue: (Sender<OwnFecRoot>, Receiver<OwnFecRoot>),
+    /// Review 16 S10: last-in-slot roots, signed before the others.
+    last_sign_queue: (Sender<OwnFecRoot>, Receiver<OwnFecRoot>),
+    /// Review 16 S10: stale last-in-slot roots signed anyway (required).
+    num_sign_stale_last_kept: AtomicU64,
     num_dropped: AtomicU64,
     num_verified: AtomicU64,
     num_equivocations: AtomicU64,
@@ -239,6 +246,8 @@ impl Default for MlDsaFecRoots {
             root: AtomicU64::default(),
             slots: Mutex::default(),
             sign_queue: crossbeam_channel::bounded(SIGN_QUEUE_SIZE),
+            last_sign_queue: crossbeam_channel::bounded(LAST_SIGN_QUEUE_SIZE),
+            num_sign_stale_last_kept: AtomicU64::default(),
             num_dropped: AtomicU64::default(),
             num_verified: AtomicU64::default(),
             num_equivocations: AtomicU64::default(),
@@ -385,6 +394,19 @@ impl MlDsaFecRoots {
     /// working bank (review 4 S3: a backlog is not signed late).
     pub fn note_sign_stale(&self) {
         self.num_sign_stale.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Review 16 S10: the signer signed a stale last-in-slot root anyway
+    /// (`require_mldsa_fec_signatures`: without it no gated node completes
+    /// the slot).
+    pub fn note_sign_stale_last_kept(&self) {
+        self.num_sign_stale_last_kept
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stale last-in-slot roots signed anyway since the last call.
+    pub fn take_num_sign_stale_last_kept(&self) -> u64 {
+        self.num_sign_stale_last_kept.swap(0, Ordering::Relaxed)
     }
 
     /// A signature packet the signer could not send.
@@ -610,9 +632,15 @@ impl MlDsaFecRoots {
             .copied()
     }
 
-    /// Leader side: a FEC set root this node broadcast, to sign.
+    /// Leader side: a FEC set root this node broadcast, to sign. A slot's
+    /// last root goes to a queue of its own (Review 16 S10).
     pub fn queue_own(&self, own: OwnFecRoot) {
-        if let Err(TrySendError::Full(_)) = self.sign_queue.0.try_send(own) {
+        let queue = if own.last_in_slot {
+            &self.last_sign_queue.0
+        } else {
+            &self.sign_queue.0
+        };
+        if let Err(TrySendError::Full(_)) = queue.try_send(own) {
             self.num_sign_queue_full.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -620,6 +648,20 @@ impl MlDsaFecRoots {
     /// The signer's end of [`Self::queue_own`].
     pub fn sign_receiver(&self) -> Receiver<OwnFecRoot> {
         self.sign_queue.1.clone()
+    }
+
+    /// The signer's next root: a queued last-in-slot root first (Review 16
+    /// S10: it vouches for the whole slot), else the next one, waiting at
+    /// most `timeout`.
+    pub fn next_own(&self, timeout: std::time::Duration) -> Result<OwnFecRoot, RecvTimeoutError> {
+        if let Ok(own) = self.last_sign_queue.1.try_recv() {
+            return Ok(own);
+        }
+        crossbeam_channel::select! {
+            recv(self.last_sign_queue.1) -> own => own.map_err(|_| RecvTimeoutError::Disconnected),
+            recv(self.sign_queue.1) -> own => own.map_err(|_| RecvTimeoutError::Disconnected),
+            default(timeout) => Err(RecvTimeoutError::Timeout),
+        }
     }
 
     /// (dropped, verified, equivocations, sign queue full) since the last
@@ -1083,5 +1125,18 @@ mod tests {
         }
         assert_eq!(roots.sign_receiver().len(), SIGN_QUEUE_SIZE);
         assert_eq!(roots.take_counters().3, 5);
+        // Review 16 S10: a slot's last root is taken first, even behind a
+        // full queue.
+        let last = OwnFecRoot {
+            slot: 501,
+            fec_set_index: 9_999,
+            merkle_root: h(2),
+            last_in_slot: true,
+        };
+        roots.queue_own(last);
+        assert_eq!(roots.take_counters().3, 0);
+        let timeout = std::time::Duration::from_millis(10);
+        assert_eq!(roots.next_own(timeout).unwrap(), last);
+        assert!(!roots.next_own(timeout).unwrap().last_in_slot);
     }
 }

@@ -632,8 +632,25 @@ rule change.
   `UpdateParent` marker) no longer marks an anchored leader's slot dead without an ML-DSA equivocation proof
   (`MlDsaShredGuard::keeps_alive_on_parent_marker`; the slot becomes suspect and block-id repair fetches the certified
   version). The marker itself is still refused, as with the other dead marks of §6.
-* **Rollout.** Activate only once every staked anchored validator signs its FEC sets (`num_sign_skipped` zero across
-  the cluster). An anchored leader that does not sign gets its slots only through block-id repair on gated nodes.
+* **Rollout** (Review 16 S11). Activate only once every staked anchored validator signs its FEC sets
+  (`num_sign_skipped` zero across the cluster). While some nodes are ungated, an anchored leader that does not sign
+  gets its slots only through block-id repair on gated nodes (the ungated ones still certify the block). **With the
+  gate on every node, an anchored leader that does not sign loses every slot**: no node completes it, so no
+  certificate starts block-id repair. The same holds for a leader whose loaded ML-DSA key differs from its anchor, so
+  rotate keys well away from the node's leader slots (`solana leader-schedule`): rotate the anchor on chain
+  (`mldsa-cli identity-anchor --new-key`), then load the new key into the running node at once (`agave-validator
+  authorized-voter set-mldsa-identity <new key file>`). Leader slots between the two steps are lost.
+* **The signer under the gate** (Review 16 S10). A slot's last root goes to a queue of its own
+  (`LAST_SIGN_QUEUE_SIZE`) that the signer takes first, and under the gate it is signed even when the signer is behind
+  (`num_sign_stale_last_kept`): a signed last set vouches for every earlier set through the chained roots, while sets
+  past the last signed one are dropped by every gated node. Other stale roots are still dropped (`num_sign_stale`).
+* **Catching up** (Review 16 S9). Signatures travel on turbine only; they are not stored and not served by repair. A
+  node that missed a slot's signatures (it was down or lagging) holds that slot's repaired shreds and drops them past
+  the deadline; the slot opens only when block-id repair fetches the certified block (`FetchBlock` calls
+  `stop_filtering`), one parent at a time. Recovery therefore rests entirely on block-id repair. This was reasoned
+  through, **not run**: no restart or lagging-node test with the gate on exists yet. Held shreds of such slots also
+  count against `MAX_HELD_SHREDS`, whose eviction drops the highest slots (the tip) first. Not done: dropping at once,
+  and skipping eager repair for, slots below the tip that have no signature anchor.
 
 **Not done: the trailing set in the signed root.** The slot signature covers the entry FEC sets, not the trailing
 set that carries the record (it cannot: the record holds the signature). Replay checks that the trailing set holds
@@ -665,3 +682,7 @@ Tests:
   * An unsigned set 2 is dropped past its deadline, not released.
 * `solana-ledger` `mldsa_shred_guard::tests::parent_marker_dead_mark_guard`: kept alive only with both gates and an
   anchored leader; `MlDsaFecRoots::is_required` follows the gate.
+* Review 16: the same ingest test also checks that a context requiring the leader holds nothing while the roots do
+  not require signatures (nit 8); `x1_fec_signer::tests::stale_last_roots_are_kept_when_required` and the last-root
+  queue in `mldsa_fec_roots::tests` (S10). The real `leader_required` of `sigverify_shreds` and the blockstore guard
+  path are still exercised only through these units, not end to end (Review 16 S20).
