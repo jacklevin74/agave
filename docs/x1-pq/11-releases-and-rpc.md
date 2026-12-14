@@ -56,15 +56,18 @@ Otherwise nothing is extracted and the command fails. Without the options, `agav
   semver releases come from `<base>/v<version>/solana-release-<target>.tar.bz2` and channels from
   `<base>/<channel>/solana-release-<target>.{yml,tar.bz2}`. An X1 host has no release listing: `update` on the semver
   path only re-checks the pinned version; move to a new one with `init <new version>`.
-* **Cached releases** (Review 16 S19). After a verified extraction the release directory gets a marker
-  `.x1-verified-<key id>`. Under a pin, a release directory without the marker of the pinned key (left by an
-  unpinned install, or by another key) is treated as absent and downloaded and verified again, and nothing without
-  it is activated.
+* **Cached releases** (Review 16 S19, Review 17 S3). A verified extraction leaves a marker
+  `<data dir>/x1-verified/<release dir name>.<key id>`. The marker is kept outside the extracted tree, so an archive
+  installed without a pin cannot ship it, and outside the releases directory, whose directories `gc` takes for
+  releases. A release's markers are removed before each extraction, pinned or not. Under a pin, a release directory
+  without the marker of the pinned key (left by an unpinned install, or by another key) is treated as absent and
+  downloaded and verified again, and nothing without it is activated.
 * **The channel path: residual.** The channel's `version.yml` (unsigned) picks the release id, and the manifest is not
   bound to it: a host that can serve files can roll a channel back to an older genuinely signed release. Use the
   semver path for validators; a signed, monotonic channel sequence kept in the config is not built.
 * `init` without `--mldsa-release-key` keeps a pinned key and URL (Review 16 nit 4); remove them by editing the
-  config file. Manifests and signatures are read up to 1 MiB (nit 5).
+  config file. `init --mldsa-release-key <new id>` without `--mldsa-release-url` keeps the stored URL (Review 17 nit
+  1). Manifests and signatures are read up to 1 MiB (nit 5).
 
 Publishing a release: build the archives, `mldsa-cli release manifest` over them, sign it on the machine that holds
 the release key, upload `<archive>.x1-manifest` and `<archive>.x1-manifest.sig` next to each archive (one manifest
@@ -78,7 +81,8 @@ another file, the reserved context); `agave-install` `x1_release::tests::verifie
 (manifests from `mldsa-cli` verify in the installer; another archive, name, size, key id, an edited manifest and a
 signature by another key are refused; Review 16: a manifest of another release is refused when the version is
 requested); `command::x1_tests::x1_release_urls_and_verified_cache` (URLs under the base, a cached release used under a
-pin only with its key's marker); `config::test::test_save` (config files without the key are unchanged).
+pin only with its key's marker, which a file inside the release tree does not replace, and markers dropped before a
+release is extracted again); `config::test::test_save` (config files without the key are unchanged).
 
 ## 3. RPC behind a PQ-hybrid TLS terminator
 

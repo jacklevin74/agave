@@ -475,6 +475,16 @@ pub fn init(
         config.x1_release_key = current_config.x1_release_key.clone();
         config.x1_release_url = current_config.x1_release_url.clone();
     }
+    // Review 17 nit 1: a new key without `--mldsa-release-url` keeps the
+    // stored URL.
+    if config.x1_release_key.is_some()
+        && config.x1_release_url.is_none()
+        && let Ok(current_config) = &current_config
+        && let Some(url) = &current_config.x1_release_url
+    {
+        println!("  {WRAPPED_PRESENT}Keeping the X1 release URL {url}");
+        config.x1_release_url = Some(url.clone());
+    }
     if let Ok(current_config) = current_config {
         // Write new config file only if different, so that running |agave-install init|
         // repeatedly doesn't unnecessarily re-download
@@ -544,8 +554,42 @@ fn release_channel_version_url(x1_base: Option<&str>, release_channel: &str) -> 
 
 /// X1 SIGAUDIT NC9 (Review 16 S19): the marker written into a release
 /// directory once its archive was verified against the pinned key.
+/// Review 17 S3: kept outside the extracted tree (an archive installed
+/// without a pin could carry a file of that name), and outside
+/// `releases_dir` (whose directories `gc` takes for releases):
+/// `<data dir>/x1-verified/<release dir name>.<key id>`.
+fn x1_verified_dir(release_dir: &Path) -> PathBuf {
+    release_dir
+        .parent()
+        .unwrap_or(release_dir)
+        .with_file_name("x1-verified")
+}
+
 fn x1_verified_marker(release_dir: &Path, key_id: &str) -> PathBuf {
-    release_dir.join(format!(".x1-verified-{}", key_id.to_ascii_lowercase()))
+    let name = release_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    x1_verified_dir(release_dir).join(format!("{name}.{}", key_id.to_ascii_lowercase()))
+}
+
+/// Review 17 S3: drop every marker of `release_dir` (before it is
+/// extracted again, pinned or not).
+fn x1_forget_verified(release_dir: &Path) {
+    let Some(name) = release_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    if let Ok(entries) = fs::read_dir(x1_verified_dir(release_dir)) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Whether `release_dir` can be used as is: it exists and, with a pinned
@@ -1036,12 +1080,15 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
             )?;
             println!("  {WRAPPED_PRESENT}ML-DSA release signature verified ({key_id})");
         }
+        x1_forget_verified(&release_dir);
         extract_release_archive(&temp_archive, &release_dir).map_err(|err| {
             format!("Unable to extract {temp_archive:?} to {release_dir:?}: {err}")
         })?;
         if let Some(key_id) = &config.x1_release_key {
             let marker = x1_verified_marker(&release_dir, key_id);
-            fs::write(&marker, b"").map_err(|err| format!("Unable to write {marker:?}: {err}"))?;
+            fs::create_dir_all(x1_verified_dir(&release_dir))
+                .and_then(|()| fs::write(&marker, b""))
+                .map_err(|err| format!("Unable to write {marker:?}: {err}"))?;
         }
     }
 
@@ -1257,10 +1304,24 @@ mod x1_tests {
         let key_id = "ab".repeat(32);
         config.x1_release_key = Some(key_id.to_uppercase());
         assert!(!x1_release_cached(&config, &release_dir));
-        fs::write(x1_verified_marker(&release_dir, &key_id), b"").unwrap();
+        // Review 17 S3: a marker inside the extracted tree (an unpinned
+        // archive can carry one) does not count.
+        fs::write(release_dir.join(format!(".x1-verified-{key_id}")), b"").unwrap();
+        assert!(!x1_release_cached(&config, &release_dir));
+        let marker = x1_verified_marker(&release_dir, &key_id);
+        assert!(!marker.starts_with(&release_dir) && !marker.starts_with(&config.releases_dir));
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"").unwrap();
         assert!(x1_release_cached(&config, &release_dir));
         // Another pinned key: verified again.
         config.x1_release_key = Some("cd".repeat(32));
         assert!(!x1_release_cached(&config, &release_dir));
+        // Extracted again: its markers are gone, another release's stay.
+        let other_dir = config.release_dir("4.1.0-x1-other");
+        fs::create_dir_all(&other_dir).unwrap();
+        let other_marker = x1_verified_marker(&other_dir, &key_id);
+        fs::write(&other_marker, b"").unwrap();
+        x1_forget_verified(&release_dir);
+        assert!(!marker.exists() && other_marker.exists());
     }
 }

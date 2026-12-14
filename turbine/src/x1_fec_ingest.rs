@@ -944,8 +944,9 @@ impl FecSignatureIngest {
 
     /// SIGAUDIT GD6: [`FecIngestContext::leader_required`]. Review 16 nits
     /// 8 and 9: nothing is looked up or created while signatures are not
-    /// required, and only `true` is cached for the slot (a `false` seen
-    /// before the committee or the gate was known is asked again).
+    /// required. `true` is cached for the slot, and (Review 17 nit 2)
+    /// `false` once the slot's committee is known; a `false` seen before
+    /// that is asked again.
     fn leader_required(
         &mut self,
         slot: Slot,
@@ -955,16 +956,12 @@ impl FecSignatureIngest {
         if !fec_roots.is_required() {
             return false;
         }
-        if self
-            .slots
-            .get(&slot)
-            .is_some_and(|state| state.required == Some(true))
-        {
-            return true;
+        if let Some(required) = self.slots.get(&slot).and_then(|state| state.required) {
+            return required;
         }
         let required = context.leader_required(slot);
-        if required {
-            self.slots.entry(slot).or_default().required = Some(true);
+        if required || context.committee(slot).is_some() {
+            self.slots.entry(slot).or_default().required = Some(required);
         }
         required
     }

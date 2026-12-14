@@ -384,6 +384,18 @@ struct LoadedWithdrawer {
 
 impl LoadedWithdrawer {
     fn read(args: &WithdrawerArgs, net: &NetArgs) -> Result<Self> {
+        // Review 17 nit 5: options that would be ignored are refused.
+        if net.payer.is_some()
+            && (args.withdrawer_mldsa.is_some() || args.withdrawer_rekey_key.is_some())
+        {
+            bail!(
+                "--payer is not used with --withdrawer-mldsa or --withdrawer-rekey-key (the \
+                 withdrawer pays)"
+            );
+        }
+        if args.withdrawer_rekey_key.is_some() && args.withdrawer.is_none() {
+            bail!("--withdrawer-rekey-key needs --withdrawer (the re-keyed Ed25519 withdrawer)");
+        }
         Ok(match (&args.withdrawer, &args.withdrawer_mldsa) {
             (Some(path), None) if args.withdrawer_rekey_key.is_some() => Self {
                 ed25519: None,
