@@ -303,7 +303,10 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      rooting it, and every 10 s after that, up to `MAX_CATCH_UP_REQUESTS` (30) times, it broadcasts a
      `PqObject::Request { interval_index }` (kind 3, 8-byte body: one fragment of 34 B);
    * a peer answers with its own signed vote for that interval, unicast (`EgressMessage::Unicast`) to the
-     QUIC-authenticated sender. Each node keeps its own votes of the last 64 intervals for this. Answers are limited to
+     QUIC-authenticated sender. Each node keeps its own votes of about the last 16 hours for this (57,600 slots, at
+     least 64 intervals: 64 at the 900-slot interval, 900 at 64; Review 15 M5). Under the consensus binding (item 10)
+     the requester does not give up after the 30 requests: it pauses 60 s and asks again, since its root may be held
+     at the cap until that checkpoint is certified. Answers are limited to
      one per peer per 2 s (`ANSWER_INTERVAL_PER_SOURCE`) and 64 per second in all (`MAX_ANSWERS_PER_SECOND`), and the
      request is unsigned because its only effect is that bounded answer;
    * the requester aggregates the answers like live votes, builds the certificate and becomes PQ-final. Only the
@@ -331,10 +334,32 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       of the binding) + MAX_ROOT_INTERVALS_PAST_PQ_FINAL · I` (8 · 64 = 512 slots, about 3.4 minutes), and only on the
       newest certified checkpoint's chain. Honest certification takes one interval plus a few seconds, so the cap is
       never reached while checkpoints arrive normally; a stalled certification stops rooting there (no fallback).
-    * **Fork choice.** A block at or after the newest certified checkpoint's slot that does not descend from it
-      (`PqFinalityStatus::admits_block`, recorded from every verified certificate) is not notarized; its window
-      times out to Skip as for any block not voted on. Rooting re-checks descent, so a pending block admitted before
-      the certificate arrived is never rooted off the certified chain.
+      **The cap applies to committee members only** (Review 15 M5; `PqFinalityStatus::set_consensus_member`, set by
+      the service from the root epoch's committee): a node outside the committee (an RPC node, an unstaked node)
+      receives no checkpoint votes, so nothing would ever move its cap. Such a node still stops on a halt and
+      follows the certified chain for every certificate it does receive.
+    * **Fork choice.** A block that is not on the newest certified checkpoint's chain (`PqFinalityStatus::admits_block`,
+      recorded from every verified certificate) is not notarized: at or after the certified slot it must descend
+      from the certified block; below it (Review 15 M6) it must be an ancestor of the certified block when this node
+      holds that block (looked up in BankForks). Every notarize path checks it: the block event, the pending blocks
+      (`try_notar`) and notarize-fallback (Review 15 S4). Its window times out to Skip as for any block not voted on.
+      Rooting re-checks it, so a pending block admitted before the certificate arrived is never rooted off the
+      certified chain.
+    * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
+      (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
+      Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
+      chosen); and a block below a certified slot whose certified block this node does not hold.
+    * **Below the keyed-stake margin the binding is off** (Review 15 S5): `is_consensus_active` needs checkpoints
+      active (item 11), so if anchored stake falls under 80 % at an epoch boundary (anchors retired, or unanchored
+      stake added) the binding switches off cluster-wide for that epoch and Votor roots on BLS alone. Watch
+      `x1_epoch_anchored_stake_bps` before each boundary.
+    * **Recovery from a cap stall** (Review 15 S5): while certification is stalled (fewer than 60 % of all stake
+      voting checkpoints), committee members stop rooting at the cap and the root never reaches the next epoch
+      boundary, so the margin cannot change by itself. Operators restore certification (bring anchored validators
+      back, check gossip bindings and `x1-pq-finality-stalled`). A cluster restart from the last root (new shred
+      version, so a new checkpoint domain) gives every node a new cap base, but certification must be restored
+      before the cap is reached again; there is no in-protocol switch that turns the binding off on a running
+      cluster.
     * Gate off, or checkpoints inactive: every check answers yes and Votor behaves as upstream.
     * Notarize and Skip certificates stay BLS: a forger can still stall the chain (§7), but no longer root a forged
       fork past the cap or vote on one past a certificate.
@@ -348,11 +373,16 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     error and emits `x1-pq-finality-stalled` (once per interval).
 
 12. **Certificates for bootstrapping nodes (SIGAUDIT NC3).** When a checkpoint becomes PQ-final, the service writes
-    its certificate to `<ledger>/x1-pq-checkpoint-certificate.bin` (whole, then renamed); RPC serves it at
-    `/x1-pq-checkpoint-certificate.bin` when it serves snapshots. A node that bootstraps with
-    `--known-validator-mldsa` pins checks it against the pinned keys and leaves it in its ledger
-    (`x1-pq-boot-certificate.bin`); the service then verifies it against the full committee, and the node's rooted
-    chain must reach its checkpoint or PQ finality halts (doc 07 §7).
+    its certificate to `<ledger>/x1-pq-checkpoint-certificate.bin` (whole, then renamed); every node with checkpoints
+    active writes it, RPC serves it at `/x1-pq-checkpoint-certificate.bin` when it serves snapshots. The file is
+    removed at service start, when enforcement stops and on a domain change (Review 15 M7), so a node never serves a
+    certificate of another domain or from before its restart. A node that bootstraps with `--known-validator-mldsa`
+    pins checks it against the pinned keys and leaves it in its ledger (`x1-pq-boot-certificate.bin`). The service
+    then (Review 15 M8) compares the checkpoint with the rooted chain by bank hash, as soon as the root reaches its
+    slot and whether or not the committee is known (`boot_checkpoint_on_chain`: the root bank itself, else its
+    SlotHashes), and halts PQ finality on a mismatch; separately it verifies the certificate against the full
+    committee (every 30 s, for 10 minutes from the first active iteration; then an error and
+    `x1-pq-boot-certificate-unverified`). The file is removed once both are settled (doc 07 §7).
 
 **Tests (phase 3).**
 * `agave-votor`, `pq_checkpoint`:
@@ -395,6 +425,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 * `agave-votor` `event_handler::tests::test_x1_pq_consensus_binding` (GD1, through the event handler): a block off
   the certified checkpoint's chain is not notarized, one on it is; halted, a skip vote is neither sent nor recorded
   and the finalized block is not rooted.
+* Review 15: `x1_pq_finality::tests::consensus_binding` also covers the committee-member cap (M5) and candidates
+  below the certified slot (M6); `event_handler::tests::test_x1_pq_consensus_binding_pending_and_fallback` (S4: the
+  pending-block path and notarize-fallback; fails without the `try_notar` check);
+  `pq_checkpoint::tests::catch_up_is_rate_limited` (catch-up continues under the binding; votes kept ~16 h);
+  `pq_checkpoint::tests::boot_checkpoint_against_the_rooted_chain` (M8).
 * `agave-votor` `pq_checkpoint::tests::activation_needs_anchor_gate_and_keyed_stake` (M5 and GD1): checkpoints off
   without the anchor gate or with 60 % anchored, on at 80 %; the binding needs checkpoints on and selects the 64-slot
   interval.
@@ -412,6 +447,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   second checkpoint for the same interval. Since `CHECKPOINT_VERSION` 2 (external audit M4) the two votes carry
   different shred versions in their domain, so the pre-restart vote does not verify after the restart and is never
   counted or logged as equivocation; a slashing program must likewise compare votes of one domain only.
+
+**Upgrade order (Review 15 S6).** `CHECKPOINT_VERSION` 2 (external audit M4) and the 80 % margin (item 11) are not
+gated: on a cluster already running `enable_mldsa_finality_checkpoints`, nodes of this version and older nodes
+cannot form certificates together, so `finalized` and advertised snapshots stall while between about 40 % and 60 %
+of the stake has upgraded, and upgraded nodes may switch checkpoints off (below the margin) while older ones enforce.
+Upgrade every node before `enable_mldsa_finality_checkpoints` is activated; on a cluster where it is already active,
+upgrade as quickly as possible and expect `finalized` to stall during the mixed period.
 
 **Activation.** Gates 2, 4 and A come first, so that ≥ 80 % of stake has protected anchors and gossip bindings (item
 11). Then `enable_mldsa_finality_checkpoints`, and only once PQ finality has run without stalls,

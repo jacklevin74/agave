@@ -105,7 +105,9 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   intervals) ago is not recorded, so an old genuine attestation (of a ContactInfo whose address an attacker now
   holds) cannot be replayed to a node that starts fresh. Every node re-signs its values at least hourly. An attestation
   dated more than 60 s ahead of the receiver's clock is not recorded either (external audit L5): only newer
-  attestations replace a recorded one, so a future-dated one would freeze the origin's values until that time.
+  attestations replace a recorded one, so a future-dated one would freeze the origin's values until that time. So an
+  origin whose clock is more than 60 s fast has its values refused by every node until its clock is fixed (Review 15
+  nit 4).
 * **Binding cache on disk** (SIGAUDIT GD5). The anchored bindings are saved to `<ledger>/mldsa-identity-bindings.bin`
   (at most once a minute, when changed; temporary file then rename) and read at start. An entry is restored only
   once the on-chain anchors are loaded and only if its key opens a current anchor of its identity, so the file is not
@@ -139,10 +141,19 @@ too), such a ContactInfo is dropped and remembered (`ClusterInfo::filter_duplica
 only once an attestation of that ContactInfo (its content hash, this identity, ContactInfo kind, this cluster's genesis
 hash) verifies under one of the node's **own** ML-DSA keys (`check_mldsa_duplicate_instance`, checked after every
 batch for 60 s). A real second instance runs with the same key and attests its ContactInfo, so the operator safeguard
-still works. Without `--mldsa-identity`, with the gate off or with an unanchored key, as upstream.
+still works. Without `--mldsa-identity`, with the gate off or with an unanchored key, as upstream. **A second
+instance started without `--mldsa-identity` is not detected** (Review 15 S12): it never attests, so the first
+instance drops its ContactInfo and keeps running, and both vote with the same BLS key. The first instance logs the
+dropped duplicate at error level (once per pending duplicate) with the datapoint
+`x1-gossip-unattested-duplicate-instance`; operators must act on it.
 
 **Not covered.**
 * Unanchored origins (RPC nodes, unanchored known validators): unchanged, Ed25519 only.
+* **Anchored origins without stake in the current epoch** (Review 15 M1): not attested, so Ed25519 only. The binding
+  cache and the staked-only chunk filter keep staked identities only, so such an origin's attestations could never be
+  checked; attesting it would refuse all its values (a new validator between `OP_SET` and its first staked epoch, a
+  validator whose stake was withdrawn). The attested set is the anchored identities with stake in the root bank's
+  current epoch (`State::set_staked_nodes`); such a node does not count itself as attested either (NC2).
 * A node that bootstraps without `--known-validator-mldsa` pins (§7) has no bank, hence no anchors, so its snapshot
   choice does not check SnapshotHashes: Ed25519 only, as upstream.
 * Values other than ContactInfo and SnapshotHashes: unchanged.
@@ -150,7 +161,9 @@ still works. Without `--mldsa-identity`, with the gate off or with an unanchored
 * **Attestation chunks are Ed25519-signed CRDS values** (review 2 S2). A forger can overwrite an origin's chunk values
   with newer-wallclock garbage. That does not let a forged ContactInfo or SnapshotHashes in, but it stops new
   attestations of that origin from assembling. Its attested values then stay frozen at the last verified ones: a
-  denial of updates, not a redirection.
+  denial of updates, not a redirection. Since GD5 the denial is larger (Review 15 S13): at a node that does not hold
+  the origin's binding (fresh ledger, lost bindings file) the origin's values are not accepted at all, and a restarted
+  origin's new ContactInfo is refused everywhere while its attestation chunks are overwritten. Still denial only.
 
 **Tests.**
 * `solana-gossip`, `cluster_info::mldsa_crds_attestation_tests`:
@@ -187,7 +200,9 @@ validator and a ContactInfo pointing at itself; the node loads a state the attac
 enforced, reports its start root as `finalized`.
 
 **Fix (local opt-in, `agave-validator --known-validator-mldsa IDENTITY:VOTE_ACCOUNT:COMMITMENT`, needs
-`--expected-genesis-hash`; without pins nothing changes).** `validator/src/x1_bootstrap_pins.rs`:
+`--expected-genesis-hash` and `--expected-shred-version` (Review 15 S10: the certificate's domain must not come from
+the entrypoint over plain TCP); without pins nothing changes).** Pins need the cluster's identity-binding and
+CRDS-attestation gates active (the pinned validators publish bindings and attestations only then). `validator/src/x1_bootstrap_pins.rs`:
 * The operator pins each known validator by the commitment its vote account anchors on chain
   (`identity_anchor::commitment` of level, ML-DSA public key, node identity and vote account; 64 hex digits or
   base58). The vote account is part of the pin because the commitment covers it.
@@ -195,31 +210,55 @@ enforced, reports its start root as `finalized`.
 * A pinned validator's SnapshotHashes count only if its gossip binding verifies and opens the pinned commitment and
   an attestation by that key, inside the age bound (and at most 60 s ahead), attests exactly that SnapshotHashes value
   (`pinned_snapshot_hashes`). With pins, the pinned validators are the known validators for snapshot choice; known
-  validators without a pin no longer count. An Ed25519 forger can still hide values (denial), not substitute them.
+  validators without a pin no longer count (the upstream rule applies to them: a snapshot advertised by any one pin
+  is taken once no newer one appears within 60 s). An attestation up to 3 hours old is accepted, so a pin's
+  attested SnapshotHashes can be replayed for that long. An Ed25519 forger can still hide values (denial), not
+  substitute them. Several pins for one identity count once in the certificate check.
 * **Checkpoint certificate.** An RPC node writes the certificate of its latest PQ-final checkpoint to
   `<ledger>/x1-pq-checkpoint-certificate.bin` and serves it at `/x1-pq-checkpoint-certificate.bin`, next to its
-  snapshot archives (doc 01 §6 item 12). After the snapshot download the booting node fetches it and verifies it
-  against the pinned keys (`verify_boot_certificate`): more than half of the pins signed it, every pinned signature
-  verifies under this cluster's domain (genesis hash, shred version, the 900- or 64-slot interval), and its checkpoint
-  is at or after the snapshot slot (snapshots are advertised only at or below the PQ-finalized slot). An invalid
-  certificate fails that RPC node, and the bootstrap moves on to another one. A missing certificate fails it too with
-  `--require-pq-checkpoint-certificate`; without that flag it is logged, and the snapshot rests on the pinned
-  attestations alone.
-* The verified certificate stays in the ledger (`x1-pq-boot-certificate.bin`). Once checkpoints are active the
-  checkpoint service verifies it again against the full committee (60 % of the stake) and records it as certified:
-  the node's rooted chain must reach its checkpoint, or PQ finality halts (doc 01 §6 item 6). If it does not verify
-  within 10 minutes (the committee needs the gossip bindings), an error and `x1-pq-boot-certificate-unverified` are
-  raised and the file is dropped.
+  snapshot archives (doc 01 §6 item 12); the file is removed at service start, when enforcement stops and on a
+  domain change (Review 15 M7). After the snapshot download the booting node fetches it (at most 8 MiB, Review 15
+  S10) and verifies it against the pinned keys (`verify_boot_certificate`): more than half of the pins whose keys are
+  known (at least one; Review 15 S9) signed it, every pinned signature verifies under this cluster's domain (genesis
+  hash, shred version, the 900- or 64-slot interval), and its checkpoint is at or after the snapshot slot.
+  * An **invalid** certificate (malformed, another domain, a pinned signature that does not verify) fails that RPC
+    node, and the bootstrap moves on to another one.
+  * One that **cannot vouch** for the snapshot (below it, or too few pins signed; Review 15 M7) is treated like a
+    missing one. Both are normal for honest nodes: the certificate is written only at PQ-final checkpoints, while
+    snapshots are not capped at the PQ-finalized slot after a restart or while checkpoints are inactive, and a
+    certificate is cut at 60 % of the stake, so a given pin is absent from many honest ones. Pins should therefore be
+    voting committee members with a large share of the stake. With `--require-pq-checkpoint-certificate` these fail
+    the RPC node; without it they are logged and the snapshot rests on the pinned attestations alone.
+  * The pinned keys are kept across attempts (gossip restarts with an empty table after a failed one; Review 15 S8).
+* The verified certificate stays in the ledger (`x1-pq-boot-certificate.bin`). The checkpoint service (Review 15 M8)
+  compares its checkpoint with the rooted chain by bank hash as soon as the root reaches its slot (the root bank, else
+  its SlotHashes; `boot_checkpoint_on_chain`), whether or not the committee is known yet, and halts PQ finality on a
+  mismatch; the comparison is logged only once made. Separately, once checkpoints are active, it verifies the
+  certificate against the full committee (60 % of the stake; every 30 s for 10 minutes from the first active
+  iteration) and records it as certified for the consensus binding; on timeout an error and
+  `x1-pq-boot-certificate-unverified` are raised. The file is removed once both are settled.
 
 **Tests.** `agave-validator`, `x1_bootstrap_pins::tests` (`pin_parses`; `snapshot_hashes_need_the_pinned_key`: a pinned
 value is accepted; another genesis, another commitment, an unattested newer value (what an Ed25519 forger can push),
-an over-age attestation and a missing binding are refused; `boot_certificate_against_pins`: half the pins, another
-shred version, a checkpoint below the snapshot and a forged pinned signature are refused) and
+an over-age attestation and a missing binding are refused; `boot_certificate_against_pins`: half the pins and a
+checkpoint below the snapshot are unusable, another shred version and a forged pinned signature invalid; counted
+against pins with known keys) and
 `verify_args_struct_by_command_run_with_known_validator_mldsa`. `agave-votor`,
 `boot_certificate_and_latest_certificate_file`: the latest PQ-final certificate is written; a boot certificate is
 verified against the committee, makes the matching chain PQ-final and halts a node on another chain.
-`x1-mldsa-pq`, `certificate_verify_pinned`. `solana-rpc`, `test_is_file_get_path`.
+`boot_checkpoint_against_the_rooted_chain` (Review 15 M8: at, past and off the checkpoint's slot).
+`x1-mldsa-pq`, `certificate_verify_pinned`. `solana-rpc`, `test_is_file_get_path`. Not tested end to end: the
+pinned branch of `get_peer_snapshot_hashes`, `x1_check_boot_certificate` and the service's boot loop (Review 15
+S14).
 
 **Not covered.** The genesis download stays trust-on-first-use without `--expected-genesis-hash` (the pins require
-it). Unpinned bootstraps are unchanged. Snapshot archives still travel over plain HTTP; the archive hash is checked
-against the attested SnapshotHashes.
+it). Unpinned bootstraps are unchanged. Snapshot archives still travel over plain HTTP.
+* **The attested snapshot hash covers the accounts only** (Review 15 M9; `Bank::get_snapshot_hash` is the accounts
+  lattice checksum, and the load checks which epoch stakes are present, not their content). Any peer whose
+  SnapshotHashes equal the attested value may serve the archive; one with the genuine accounts and rewritten bank
+  fields (epoch stakes, bank hash, blockhash queue) passes every load check. The BLS committee, the ML-DSA committee
+  and the anchored-stake share all read those epoch stakes, so an attacker holding one anchored vote account can give
+  it the stake and certify its own chain to that node. What still stops it: the boot certificate's checkpoint is
+  compared with the rooted chain by bank hash, independently of the committee (M8), so once the node roots the
+  certified slot on another chain PQ finality halts; without a usable boot certificate nothing does. Closing it
+  needs an attested hash that also covers the serialized bank fields (at least the epoch stakes).

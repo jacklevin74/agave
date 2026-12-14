@@ -97,9 +97,12 @@ the address.
    key. Activation note:
    * **What breaks.** Every Ed25519 keypair without a record, at its first transaction after activation: user
      wallets, fee payers of services (faucets, bots, relayers, bridges, oracles), program upgrade and mint
-     authorities, durable-nonce authorities and multisig members that sign with Ed25519. Registration is closed
-     under the sunset, so such an address can never transact again; its funds and authorities are frozen for good.
-     Program-derived signers (CPI `invoke_signed`) are not transaction signers and are unaffected.
+     authorities, durable-nonce authorities and multisig members that sign with Ed25519. Also (Review 15 nit 3)
+     **validator node identities** (they sign `OP_SET`, vote-account creation and `UpdateValidatorIdentity`) and
+     **feature-id keypairs** (no feature account at an on-curve id can be created once the gate is on; X1 gates use
+     governance-derived ids). Registration is closed under the sunset, so such an address can never transact again;
+     its funds and authorities are frozen for good. Program-derived signers (CPI `invoke_signed`) are not transaction
+     signers and are unaffected.
    * **Migrate first.** Before the sunset (registration window): register a record for every Ed25519 address that
      must keep working, or move its funds and authorities to a native ML-DSA account. Publish the share of value
      held by addresses without a record (step 3) and pick the date only when it is negligible.
@@ -147,7 +150,9 @@ the address.
 * Replay (SIGAUDIT GD2) routes such transactions to the same verifier, so a block never holds one whose entry was not
   verified.
 * **Activation boundary** (external audit M3). While re-key auth is off, sigverify drops an Ed25519-only v1
-  transaction with an auth instruction (the bank would refuse it anyway). Banking re-checks a transaction sanitized in
+  transaction with an auth instruction (the bank would refuse it anyway). This is leader policy only, and it also
+  drops that shape while `enable_mldsa_accounts` is off, where the bank used to process it (the instruction failed
+  and the fee was paid; Review 15 nit 5). Banking re-checks a transaction sanitized in
   an earlier epoch (`resanitize_transaction_minimally`): if re-key auth activated since, an Ed25519-only v1
   transaction with an auth instruction is refused, because its entry was never verified and replay would mark the
   block dead. Tests: `solana-perf` `test_verify_packet_drops_unverified_rekey_auth`, `solana-runtime`

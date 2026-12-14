@@ -62,7 +62,11 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   only an ML-DSA signature can act for. **The address in the tree is a placeholder with no known key**: the owner
   generates the key offline, puts only its address in `GOVERNANCE` and re-derives the ids below (`cargo test -p
   solana-runtime --lib print_governance_feature_ids -- --ignored`, `X1_GOVERNANCE_ADDRESS=<address>`; it needs the
-  address only). Until then nobody can activate the governance-derived ids on a live cluster.
+  address only). Until then nobody can activate the governance-derived ids on a live cluster, and `solana-genesis
+  --activate-x1-pq-features` refuses to run (`GOVERNANCE_IS_PLACEHOLDER`, Review 15 S1: such a genesis would activate
+  the governance gate against an address nobody controls, and setting the real address later changes every
+  governance-derived id). Set the constant to false with the real address; the ignored test
+  `governance_address_is_set` checks it before a release.
 * **New and reissued ids.** The gates added for the signature audit (`require_mldsa_feature_governance`,
   `enable_mldsa_checkpoint_consensus`, `require_mldsa_transaction_signers`) and a reissued id of every earlier X1
   opt-in gate (`agave_feature_set::x1_reissued`, pairs in `X1_REISSUED_FEATURES`) are `create_with_seed(GOVERNANCE,
@@ -74,14 +78,20 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   (every upstream gate, the original X1 ids) activates only if the governance key approved it: an account owned by the
   feature id at its approval address, the first off-curve `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>",
   feature id)` (`approval_instruction`). Otherwise it stays pending. A squatter who funds the approval address first
-  makes a system account, which does not count; the governance key can still `assign_with_seed` it.
+  makes a system account, which does not count; the governance key can still `assign_with_seed` it
+  (`activation_instruction` and `approval_instruction` themselves fail on a pre-funded address; Review 15 nit 9).
+  Approvals cannot be revoked and are not tied to a pending account: **approve only an existing pending account**
+  whose creator and purpose are known. `Bank::compute_pending_activation_slot` still answers "next epoch" for a gate
+  held by governance or by the anchor-stake guard (Review 15 nit 8).
 * **Pinned bank hashes** do not change: with the governance gate inactive and no reissued id created, activation is
   as before (tests `test_bank_hash_consistency`, `test_x1_feature_governance` gate-off case).
 * Genesis (`activate_x1_pq_features`, `--activate-x1-pq-features`) activates the original ids, not the reissued
   aliases.
 * **Order.** Activate `require_mldsa_feature_governance` itself through its governance-derived id, as the first X1
   gate after the governance address is set. After that, every upstream or X1 activation at an on-curve id needs an
-  approval transaction too.
+  approval transaction too. It applies from the boundary at which it activates itself (Review 15 S2): a pending
+  account at an on-curve id created in that epoch without approval does not activate alongside it. Until that
+  boundary, pending accounts at on-curve ids activate as upstream.
 * Tests: `x1_feature_governance::tests` (derived ids off-curve and in `X1_OPT_IN_FEATURES`, approval address and
   owner checks), `bank::tests::test_x1_feature_governance` (approval needed only under the gate, wrong owner refused,
   reissued id activates the original), `test_x1_feature_governance_transactions` (a test governance key creates a
@@ -91,7 +101,12 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
 `enable_tx_v1` `4uvXM3…`, 111 gates in all). The 12 v4.1 gates this version does not implement
 (`agave_feature_set::X1_V41_ONLY_FEATURES`: `vote_min_stake_*_xnt`, `enable_native_mint_wrap_account`,
 `committed_update`, ...) are not ported; a validator refuses to start on a chain with a feature account for any of
-them (`Bank::x1_unimplemented_v41_features`).
+them (`Bank::x1_unimplemented_v41_features`). These ids are ordinary keypair addresses, so anyone who can sign for
+one (or forge its Ed25519 signature) can create a pending account there and stop every node that restarts (Review 15
+M4). Therefore, with `require_mldsa_feature_governance` active, a pending account without the governance approval
+(it never activates) does not count; and the operator can allow an id after checking that it is not and will not be
+activated on the cluster (`--x1-allow-unimplemented-v41-feature ID`, repeatable; logged as a warning). Whether any
+of the 12 has an account on X1 mainnet has not been checked; if one does, this version needs that flag there.
 
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an

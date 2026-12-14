@@ -34,12 +34,18 @@ genesis leaves it off.
    epoch boundary like the rest of the filter, so an `OP_SET` in epoch N counts from the epoch stakes computed after
    it. If **no** staked account is anchored (the gate activated against the precondition below) the filter is not
    applied and a warning is logged, so the cluster keeps a committee instead of panicking on zero total stake.
+   Epoch stakes computed before the gate activated are not filtered (Review 15 nit 2): an unanchored account keeps
+   its weight for up to two epochs after activation, and loses that epoch's vote rewards at the first boundary.
 4. **Unanchored accounts are frozen (SIGAUDIT GD4).** With the gate (and `enable_mldsa_identity_anchor`), on a vote
    account without an active record every authority change (`Authorize*`, commission and collector updates),
    `UpdateValidatorIdentity` and every `Withdraw` fail with `MissingRequiredSignature`
    (`mldsa_identity_anchor::require_anchored`). Its withdrawer, voter, BLS key and funds would otherwise answer to
    Ed25519 signatures alone. It can still vote (with no weight) and be anchored with `OP_SET`, which needs an
-   ML-DSA withdrawer; an unanchored account whose withdrawer is an Ed25519 key stays frozen.
+   ML-DSA withdrawer; an unanchored account whose withdrawer is an Ed25519 key stays frozen. So that no anchored
+   account falls into that state, **an anchored account whose withdrawer is an Ed25519 (on-curve) key cannot change
+   its node identity** under the gate (`IncorrectAuthority`, Review 15 M2): the change would retire the record and
+   leave an unanchored account with an Ed25519 withdrawer. Move the withdrawer to an ML-DSA account first (while
+   anchored, that needs the anchored key under `enable_mldsa_anchor_authority`).
 5. **New vote accounts.** Creating and anchoring a vote account in **one** transaction does not fit: with the ML-DSA
    withdrawer `OP_SET` needs, `InitializeAccount` plus `OP_SET` carry two ML-DSA-44 signatures (the anchor key's
    precompile instruction and the withdrawer's auth entry, about 3.7 KB each) and exceed the 8,192-byte v1 limit.
@@ -71,10 +77,13 @@ Steps in order:
    * Tool (TODO, operational): `solana-ledger-tool` / RPC scan that lists staked vote accounts without an active
      record (`AnchorRecord::for_identity`).
 5. Activate `require_mldsa_identity_anchor` at an epoch boundary. **Enforced** (external audit R2-M2,
-   `Bank::x1_anchored_stake_suffices`): a pending feature account for the gate stays pending, epoch after epoch,
-   until at least 95 % (`X1_REQUIRE_ANCHOR_MIN_PERCENT`) of the delegated stake of the current epoch and of the next
-   (where known) sits on vote accounts whose current data holds an active anchor for their current node identity.
-   The check reads bank state only, so every node decides the same. Without it, activating with no anchors made every
+   `Bank::x1_anchored_stake_suffices`): a pending feature account for the gate, at its original id or at its
+   reissued (governance-derived) id (Review 15 M3), stays pending, epoch after epoch, until at least 95 %
+   (`X1_REQUIRE_ANCHOR_MIN_PERCENT`) of the delegated stake of the current epoch's epoch stakes and of the stakes
+   cache (what the next epochs' stakes are taken from: at the boundary's feature activation the next epoch's stakes
+   do not exist yet; Review 15 S3) sits on vote accounts whose current data holds an active anchor for their current
+   node identity. It is evaluated at the epoch boundary's activation only (forecasts, such as the program cache's,
+   leave the gate pending without the stake scan). The check reads bank state only, so every node decides the same. Without it, activating with no anchors made every
    block dead, and (after GD4) an unanchored account with an Ed25519 withdrawer could never anchor again. Activation
    at genesis (`activated_at: 0`) is not pending and is unaffected; it has its own check (`solana-genesis`).
 
@@ -121,13 +130,19 @@ anchors itself:
   * Without this gate the leader stays unanchored after the change, as before.
 * **Bounded by the schedule:** the old identity has slots only while stake still points to it. A retired record never
   gives anyone else a slot: an attacker can only produce slots for which it holds the anchored ML-DSA key.
-* **Operator procedure:**
-  * keep a node running as the old identity, with the same `--mldsa-identity` key file, until the schedule turns over
-    (or accept missing those slots);
-  * anchor the new identity (`OP_SET`) before the schedule picks it up, **on another vote account, or after the old
-    identity's scheduled slots are over**. An `OP_SET` on the same vote account overwrites the retired record, which
-    ends this fallback: the old identity's remaining slots are then dead (review 2 nit).
-  * For a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby.
+* **Operator procedure** (rewritten for the gate, Review 15 M2):
+  * move the vote account's withdrawer to an ML-DSA account **before** the change (with an Ed25519 withdrawer the
+    change is refused under the gate);
+  * `UpdateValidatorIdentity` (authorized by the anchored key) and the new identity's `OP_SET` do not fit one
+    transaction (two ML-DSA signatures). In between, the account is unanchored: under rule 3 it has no vote weight
+    in any epoch whose boundary it crosses unanchored, and under rule 4 its authorities are frozen. Send the
+    `OP_SET` in the next transaction, within the same epoch;
+  * that `OP_SET` overwrites the retired record, which ends the fallback above: the old identity's remaining
+    scheduled slots are then dead. So either accept missing them, or anchor the new identity on **another** vote
+    account and move the stake there, keeping a node running as the old identity (same `--mldsa-identity` key) until
+    the schedule turns over;
+  * for a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby. This
+    is the only change without a gap in vote weight.
 * Not covered: the gossip binding and gap 6/7/8/9 consumers treat the old identity as unanchored once its record is
   retired (they use active records only). That is acceptable for an identity on its way out.
 * Test: ledger `test_x1_identity_change_keeps_scheduled_slots_under_the_gate`:
@@ -147,8 +162,10 @@ anchors itself:
 * **Identity change:** the old identity's remaining slots need a node still running it with the same ML-DSA key (§3).
 * **A cluster restart** with `ledger-tool create-snapshot --bootstrap-validator` rebuilds every vote account. Since
   SIGAUDIT NC7 a kept validator (the same node identity at the same vote address) keeps its BLS key and its anchor
-  record; one given a new vote address must anchor again (the record's commitment binds the vote address), and
-  `ledger-tool` warns about it.
+  record and (Review 15 S11) its withdrawer; one given a new vote address must anchor again (the record's
+  commitment binds the vote address), and `ledger-tool` warns about it. With `require_mldsa_identity_anchor` active
+  in the bank, `create-snapshot` refuses a bootstrap validator it cannot keep anchored: the recreated account's
+  withdrawer would be the Ed25519 node identity, so it could never anchor again.
 
 ## 5. Tests
 
@@ -163,8 +180,12 @@ anchors itself:
 * `runtime`: `test_require_mldsa_identity_anchor_vote_weight` (SIGAUDIT GD4), gate on and off: three staked
   validators, two anchored in genesis; under the gate the top epoch stakes hold only the two (fails without the
   filter); with none anchored nothing is dropped.
-* `runtime`: `test_require_mldsa_identity_anchor_activation_guard` (external audit R2-M2): with none or two of three
-  equal validators anchored the pending gate stays pending; with all three it activates.
+* `runtime`: `test_require_mldsa_identity_anchor_activation_guard` (external audit R2-M2, Review 15 M3, S3): stakes
+  94 / 5 / 1 %; the gate stays pending with 0 %, 94 % and 6 % anchored and activates with 99 % and 100 %, both at
+  the original and at the reissued id (fails at the reissued id without M3); a forecast never activates it; the
+  threshold function at 94 % / 94.99 % / 95 %.
 * `vote program`: `require_gate_freezes_unanchored_accounts` (SIGAUDIT GD4): `Authorize` (voter, withdrawer),
   `UpdateCommission`, partial and full `Withdraw` and `UpdateValidatorIdentity` are refused on an unanchored or
-  retired-record account under the gate; anchored accounts, the gate off and votes are unaffected.
+  retired-record account under the gate; anchored accounts, the gate off and votes are unaffected. Review 15 M2: an
+  anchored account with an on-curve withdrawer cannot change identity (`IncorrectAuthority`); with an off-curve
+  withdrawer the change goes on to need the anchored key.

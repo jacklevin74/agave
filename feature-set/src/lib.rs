@@ -411,6 +411,11 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
         enable_mldsa_checkpoint_consensus::ID,
         &[enable_mldsa_finality_checkpoints::ID],
     ),
+    // Review 15 nit 9: the governance key signs through ML-DSA accounts.
+    (
+        require_mldsa_feature_governance::ID,
+        &[enable_mldsa_accounts::ID],
+    ),
     (
         enable_mldsa_crds_attestation::ID,
         &[
