@@ -51,6 +51,10 @@ set is replaced by W, and the node is `NonVoting` (V's cached derived key is not
 
 **Failover with the admin RPCs.** A configured BLS keypair is not tied to any authorized voter:
 * `removeAllAuthorizedVoters` stops voting, because `generate_vote_tx` returns `NonVoting` for an empty voter set.
+  It leaves the configured BLS keypairs loaded, and there is no `remove-bls` (Review 16 nit 13): to drop a BLS key
+  from a running node, restart it without the file.
+* In `solana-test-validator` the admin RPC gets a BLS keypair list of its own, not the one the voting loop reads, so
+  `add-bls` there has no effect; pass the keypair at start.
 * After `addAuthorizedVoter` of **any** key, the node votes again **with the file BLS key**, whichever voter was
   added.
 * So for failover, the standby must not run with the same `--authorized-voter-bls-keypair` file until it is meant to

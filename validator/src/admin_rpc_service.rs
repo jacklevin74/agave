@@ -663,7 +663,9 @@ impl AdminRpc for AdminRpcImpl {
             .collect::<Result<Vec<_>>>()?;
         meta.with_post_init(|post_init| {
             let root_bank = post_init.bank_forks.read().unwrap().root_bank();
-            solana_core::mldsa_identity_service::check_identity_keys_against_anchor(
+            // The key that opens the anchor record comes first (Review 16
+            // nit 14).
+            let keys = solana_core::mldsa_identity_service::check_identity_keys_against_anchor(
                 &root_bank,
                 &post_init.cluster_info.id(),
                 &post_init.vote_account,

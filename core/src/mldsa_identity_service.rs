@@ -262,7 +262,7 @@ pub fn check_identity_keys_against_anchor(
     identity: &Pubkey,
     vote_account: &Pubkey,
     keys: &[Arc<MlDsaIdentityKeypair>],
-) -> Result<(), String> {
+) -> Result<Vec<Arc<MlDsaIdentityKeypair>>, String> {
     use solana_account::ReadableAccount;
     if keys.is_empty() || keys.len() > 2 {
         return Err(String::from(
@@ -270,18 +270,24 @@ pub fn check_identity_keys_against_anchor(
         ));
     }
     let Some(account) = bank.get_account(vote_account) else {
-        return Ok(());
+        return Ok(keys.to_vec());
     };
     let Some(record) =
         x1_mldsa_identity::anchor::AnchorRecord::for_identity(account.data(), identity)
     else {
-        return Ok(());
+        return Ok(keys.to_vec());
     };
-    if keys.iter().any(|key| {
+    let opens = |key: &Arc<MlDsaIdentityKeypair>| {
         x1_mldsa_identity::anchor::anchor_commitment(key, identity, vote_account)
             == record.commitment
-    }) {
-        Ok(())
+    };
+    if let Some(position) = keys.iter().position(opens) {
+        // Review 16 nit 14: the key that opens the record now comes first
+        // (the current key, which endorses the rotation binding of the
+        // next one), whatever order the keys were given in.
+        let mut keys = keys.to_vec();
+        keys.swap(0, position);
+        Ok(keys)
     } else {
         Err(format!(
             "none of the keys opens the ML-DSA identity anchor of vote account {vote_account}"
@@ -1365,13 +1371,16 @@ mod tests {
             std::slice::from_ref(&old),
         )
         .unwrap();
-        check_identity_keys_against_anchor(
+        // Review 16 nit 14: the key that opens the record comes first.
+        let ordered = check_identity_keys_against_anchor(
             &bank,
             &validator_pubkey,
             &vote,
             &[new.clone(), old.clone()],
         )
         .unwrap();
+        assert_eq!(ordered[0].public_key(), old.public_key());
+        assert_eq!(ordered[1].public_key(), new.public_key());
         assert!(
             check_identity_keys_against_anchor(
                 &bank,
