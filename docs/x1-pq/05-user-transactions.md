@@ -111,7 +111,8 @@ the address.
   have a replacement from one replayed on the other.
 * `register`: A signs (Ed25519). The data carries the key and a proof of possession (ML-DSA signature with FIPS 204
   context `x1-mldsa-rekey-v1`, which no transaction signature uses). Only on-curve A. Write-once. Lamports sent to the
-  PDA beforehand do not block it. Refused (`RegistrationClosed`) under `require_mldsa_rekey_signature`.
+  PDA beforehand do not block it. Refused (`RegistrationClosed`) under `require_mldsa_rekey_signature`. Top-level
+  only (external audit L2, `NotTopLevel`): a program that forwards A's signer flag through CPI cannot register for A.
 * `replace`: the committed key signs (new parameter set, new commitment, sequence). No Ed25519 signature: any fee
   payer may submit it. The sequence prevents replay.
 * `prove`: references the record read-only; fails unless it is a record.

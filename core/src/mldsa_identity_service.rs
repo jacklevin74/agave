@@ -305,10 +305,17 @@ pub const BINDINGS_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// cannot be replayed to a node that starts fresh.
 pub const MAX_CRDS_ATTESTATION_AGE_MS: u64 = 3 * BINDING_REFRESH_INTERVAL.as_millis() as u64;
 
-/// SIGAUDIT GD5: whether an attestation signed at `wallclock` (ms) is too
-/// old to be recorded at `now` (ms).
-pub(crate) fn attestation_too_old(wallclock: u64, now: u64) -> bool {
+/// External audit L5: how far ahead of this node's clock an attestation's
+/// wallclock may be (ms). A future-dated attestation would otherwise
+/// outrank every honest one until that time (only newer ones replace it).
+pub(crate) const MAX_CRDS_ATTESTATION_FUTURE_MS: u64 = 60_000;
+
+/// SIGAUDIT GD5, external audit L5: whether an attestation signed at
+/// `wallclock` (ms) is too old, or too far in the future, to be recorded at
+/// `now` (ms).
+pub(crate) fn attestation_outside_window(wallclock: u64, now: u64) -> bool {
     wallclock.saturating_add(MAX_CRDS_ATTESTATION_AGE_MS) < now
+        || wallclock > now.saturating_add(MAX_CRDS_ATTESTATION_FUTURE_MS)
 }
 
 impl State {
@@ -748,10 +755,11 @@ impl State {
                 return;
             }
         };
-        // SIGAUDIT GD5: no attestation older than the age bound.
-        if attestation_too_old(attestation.wallclock, timestamp()) {
+        // SIGAUDIT GD5, external audit L5: no attestation older than the age
+        // bound or more than a minute ahead.
+        if attestation_outside_window(attestation.wallclock, timestamp()) {
             debug!(
-                "ML-DSA attestation of {kind:?} of {} too old",
+                "ML-DSA attestation of {kind:?} of {} too old or future-dated",
                 short_pubkey(origin)
             );
             return;
@@ -1654,10 +1662,22 @@ mod tests {
 
         // The age bound.
         let now = timestamp();
-        assert!(!attestation_too_old(now, now));
-        assert!(!attestation_too_old(now - MAX_CRDS_ATTESTATION_AGE_MS, now));
-        assert!(attestation_too_old(
+        assert!(!attestation_outside_window(now, now));
+        assert!(!attestation_outside_window(
+            now - MAX_CRDS_ATTESTATION_AGE_MS,
+            now
+        ));
+        assert!(attestation_outside_window(
             now - MAX_CRDS_ATTESTATION_AGE_MS - 1,
+            now
+        ));
+        // External audit L5: future-dated.
+        assert!(!attestation_outside_window(
+            now + MAX_CRDS_ATTESTATION_FUTURE_MS,
+            now
+        ));
+        assert!(attestation_outside_window(
+            now + MAX_CRDS_ATTESTATION_FUTURE_MS + 1,
             now
         ));
     }

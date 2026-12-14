@@ -69,6 +69,10 @@ pub enum RekeyError {
     NotOnCurve = 3,
     /// An ML-DSA-87 key while `enable_mldsa_87` is inactive.
     LevelNotEnabled = 4,
+    /// `register` through a cross-program invocation (external audit L2):
+    /// the address's Ed25519 signature must sign the transaction that
+    /// registers, not reach the program as a forwarded signer flag.
+    NotTopLevel = 5,
 }
 
 impl From<RekeyError> for InstructionError {
@@ -274,6 +278,15 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
     }
 });
 
+/// External audit L2: `register` runs only as a top-level instruction.
+fn check_top_level(stack_height: usize) -> Result<(), InstructionError> {
+    if stack_height == solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT {
+        Ok(())
+    } else {
+        Err(RekeyError::NotTopLevel.into())
+    }
+}
+
 fn process_register(
     invoke_context: &mut InvokeContext,
     data: &[u8],
@@ -284,6 +297,7 @@ fn process_register(
     {
         return Err(RekeyError::RegistrationClosed.into());
     }
+    check_top_level(invoke_context.get_stack_height())?;
     let (&parameter_set, rest) = data
         .split_first()
         .ok_or(InstructionError::InvalidInstructionData)?;
@@ -470,6 +484,18 @@ fn process_prove(invoke_context: &mut InvokeContext) -> Result<(), InstructionEr
 #[cfg(test)]
 mod tests {
     use {super::*, x1_mldsa_account::builder::MlDsaAccountKeypair};
+
+    #[test]
+    fn register_is_top_level_only() {
+        assert_eq!(check_top_level(1), Ok(()));
+        for height in [0, 2, 5] {
+            assert_eq!(
+                check_top_level(height),
+                Err(InstructionError::Custom(RekeyError::NotTopLevel as u32))
+            );
+        }
+        assert_eq!(RekeyError::NotTopLevel as u32, 5);
+    }
 
     #[test]
     fn record_layout_and_messages() {

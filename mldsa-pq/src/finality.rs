@@ -323,7 +323,8 @@ impl CheckpointCertificate {
             .ok_or(FinalityError::Malformed("checkpoint"))?;
         let count = usize::from(u16::from_le_bytes([bytes[HEADER - 2], bytes[HEADER - 1]]));
         let mut rest = &bytes[HEADER..];
-        let mut signatures = Vec::with_capacity(count);
+        // External audit I6: no allocation beyond what the bytes can hold.
+        let mut signatures = Vec::with_capacity(count.min(rest.len() / 33));
         for _ in 0..count {
             if rest.len() < 33 {
                 return Err(FinalityError::Malformed("truncated"));

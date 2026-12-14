@@ -98,7 +98,9 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   re-checked when the key becomes known (`checkable_origins`).
 * **Age bound** (SIGAUDIT GD5). An attestation signed more than `MAX_CRDS_ATTESTATION_AGE_MS` (3 hours, three refresh
   intervals) ago is not recorded, so an old genuine attestation (of a ContactInfo whose address an attacker now
-  holds) cannot be replayed to a node that starts fresh. Every node re-signs its values at least hourly.
+  holds) cannot be replayed to a node that starts fresh. Every node re-signs its values at least hourly. An attestation
+  dated more than 60 s ahead of the receiver's clock is not recorded either (external audit L5): only newer
+  attestations replace a recorded one, so a future-dated one would freeze the origin's values until that time.
 * **Binding cache on disk** (SIGAUDIT GD5). The anchored bindings are saved to `<ledger>/mldsa-identity-bindings.bin`
   (at most once a minute, when changed; temporary file then rename) and read at start. An entry is restored only
   once the on-chain anchors are loaded and only if its key opens a current anchor of its identity, so the file is not
