@@ -11953,6 +11953,7 @@ dependencies = [
  "solana-instruction-error 3.1.0",
  "solana-program-runtime",
  "solana-sdk-ids",
+ "solana-svm-feature-set",
  "solana-svm-log-collector",
  "solana-zk-elgamal-proof-interface",
  "solana-zk-sdk",

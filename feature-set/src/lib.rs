@@ -97,6 +97,8 @@ pub struct FeatureSnapshot {
     pub require_mldsa_stake_authority: bool,
     pub require_mldsa_rekey_signature: bool,
     pub require_mldsa_transaction_signers: bool,
+    pub disable_classical_zk_elgamal_proof: bool,
+    pub disable_classical_curve_syscalls: bool,
 }
 
 impl FeatureSnapshot {
@@ -232,6 +234,8 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             require_mldsa_stake_authority: is_active(&require_mldsa_stake_authority::ID),
             require_mldsa_rekey_signature: is_active(&require_mldsa_rekey_signature::ID),
             require_mldsa_transaction_signers: is_active(&require_mldsa_transaction_signers::ID),
+            disable_classical_zk_elgamal_proof: is_active(&disable_classical_zk_elgamal_proof::ID),
+            disable_classical_curve_syscalls: is_active(&disable_classical_curve_syscalls::ID),
         }
     }
 }
@@ -271,6 +275,8 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_checkpoint_consensus::ID,
     require_mldsa_transaction_signers::ID,
     require_standalone_bls_vote_key::ID,
+    disable_classical_zk_elgamal_proof::ID,
+    disable_classical_curve_syscalls::ID,
     x1_reissued::require_mldsa_identity_anchor::ID,
     x1_reissued::disable_classical_signature_verifiers::ID,
     x1_reissued::enforce_mldsa_identity_binding::ID,
@@ -291,13 +297,12 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
 /// X1 phase 16 (SIGAUDIT NC4-NC9, GD6-GD10): opt-in gates activated on a
 /// live cluster once its operators are ready (each gate's docs say for
 /// what); `--activate-x1-pq-features` (genesis) leaves them off.
-pub const X1_PHASE16_FEATURES: &[Pubkey] = &[require_standalone_bls_vote_key::ID];
+pub const X1_PHASE16_FEATURES: &[Pubkey] = &[
+    require_standalone_bls_vote_key::ID,
+    disable_classical_zk_elgamal_proof::ID,
+    disable_classical_curve_syscalls::ID,
+];
 
-/// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
-/// ([`x1_reissued`]) that only the ML-DSA governance key can create
-/// (`x1_feature_governance`); a gate is active once either id is active
-/// (the runtime activates the original id with the reissued one). Pairs of
-/// (original id, reissued id).
 /// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
 /// address (name, id): the gates added for the signature audit and later
 /// phases, and the reissued ids. The id of `name` is the first off-curve
@@ -381,8 +386,21 @@ pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
         "require_standalone_bls_vote_key",
         require_standalone_bls_vote_key::ID,
     ),
+    (
+        "disable_classical_zk_elgamal_proof",
+        disable_classical_zk_elgamal_proof::ID,
+    ),
+    (
+        "disable_classical_curve_syscalls",
+        disable_classical_curve_syscalls::ID,
+    ),
 ];
 
+/// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
+/// ([`x1_reissued`]) that only the ML-DSA governance key can create
+/// (`x1_feature_governance`); a gate is active once either id is active
+/// (the runtime activates the original id with the reissued one). Pairs of
+/// (original id, reissued id).
 pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
     (
         require_mldsa_identity_anchor::ID,
@@ -549,6 +567,14 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     (
         require_standalone_bls_vote_key::ID,
         &[bls_pubkey_management_in_vote_account::ID],
+    ),
+    (
+        disable_classical_zk_elgamal_proof::ID,
+        &[disable_classical_signature_verifiers::ID],
+    ),
+    (
+        disable_classical_curve_syscalls::ID,
+        &[disable_classical_signature_verifiers::ID],
     ),
 ];
 
@@ -775,6 +801,8 @@ impl FeatureSet {
             disable_classical_signature_verifiers: snapshot.disable_classical_signature_verifiers,
             require_mldsa_stake_authority: snapshot.require_mldsa_stake_authority,
             require_mldsa_rekey_signature: snapshot.require_mldsa_rekey_signature,
+            disable_classical_zk_elgamal_proof: snapshot.disable_classical_zk_elgamal_proof,
+            disable_classical_curve_syscalls: snapshot.disable_classical_curve_syscalls,
         }
     }
 }
@@ -2539,6 +2567,32 @@ pub mod require_standalone_bls_vote_key {
     solana_pubkey::declare_id!("CJd75Z3H5kfxJRjR7suJ5UdkTSHFEwiSbGSY8naxJPEY");
 }
 
+pub mod disable_classical_zk_elgamal_proof {
+    //! X1 SIGAUDIT NC8 (opt-in, phase 16): the `zk-elgamal-proof` builtin refuses
+    //! every instruction (its proofs rest on the curve25519 discrete log, which a
+    //! quantum attacker solves), whatever the upstream disable / re-enable gates
+    //! say. A new gate rather than a change of
+    //! `disable_classical_signature_verifiers`, whose meaning on clusters that
+    //! activated it must not change. Breaks confidential token balances (Token-2022
+    //! confidential transfers): see `docs/x1-pq/10-classical-precompiles.md`.
+    //! Seed `disable_classical_zk_elgamal/3`.
+    solana_pubkey::declare_id!("EYwHw9wN47n6wkzek1GfBZv5M2ygzgfs7XHc3uq2qeaG");
+}
+
+pub mod disable_classical_curve_syscalls {
+    //! X1 SIGAUDIT GD9 (opt-in, phase 16; the second, later gate after
+    //! `disable_classical_signature_verifiers`): the curve and pairing syscalls
+    //! (`sol_curve_validate_point`, `sol_curve_group_op`,
+    //! `sol_curve_multiscalar_mul`, `sol_curve_decompress`,
+    //! `sol_curve_pairing_map`: curve25519, secp256r1, BLS12-381;
+    //! `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`: BN254; and
+    //! `sol_big_mod_exp`: RSA) fail when called (`InvalidAttribute`). They stay
+    //! registered, so a program that imports one still loads and only the call
+    //! fails. Program inventory: `docs/x1-pq/10-classical-precompiles.md`.
+    //! Seed `disable_classical_curve_sysc/0`.
+    solana_pubkey::declare_id!("D1GLyLJUdiBDH6nPWycpiawDsf5e8oUpcyAH1At7dfAL");
+}
+
 pub mod x1_reissued {
     //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
     //! governance address (`super::x1_feature_governance`, seed in each
@@ -3944,6 +3998,14 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_transaction_signers::id(),
             "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            disable_classical_curve_syscalls::id(),
+            "X1: classical curve, pairing and big-mod-exp syscalls fail when called (opt-in)",
+        ),
+        (
+            disable_classical_zk_elgamal_proof::id(),
+            "X1: refuse the zk-elgamal-proof program (curve25519 proofs) (opt-in)",
         ),
         (
             require_standalone_bls_vote_key::id(),

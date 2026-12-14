@@ -60,6 +60,10 @@ pub struct SVMFeatureSet {
     pub disable_classical_signature_verifiers: bool,
     pub require_mldsa_stake_authority: bool,
     pub require_mldsa_rekey_signature: bool,
+    /// X1 SIGAUDIT NC8 (phase 16).
+    pub disable_classical_zk_elgamal_proof: bool,
+    /// X1 SIGAUDIT GD9 (phase 16).
+    pub disable_classical_curve_syscalls: bool,
 }
 
 impl SVMFeatureSet {
@@ -125,6 +129,8 @@ impl SVMFeatureSet {
             disable_classical_signature_verifiers: false,
             require_mldsa_stake_authority: false,
             require_mldsa_rekey_signature: false,
+            disable_classical_zk_elgamal_proof: false,
+            disable_classical_curve_syscalls: false,
         }
     }
 }

@@ -29,7 +29,8 @@ replacements, and stay.
 Not changed by this gate:
 
 * Transaction signatures (Ed25519) and vote/BLS paths. Those are gaps 1, 5 and 6.
-* The curve syscalls stay on. They are group arithmetic and pairings, not signature verifiers.
+* The curve syscalls stay on under this gate (a second gate turns them off, §2b). They are group arithmetic and
+  pairings, not signature verifiers.
   * `curve25519` and BLS12-381: `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul`,
     `sol_curve_decompress` and **`sol_curve_pairing_map`** (`syscalls/src/lib.rs`, "Elliptic Curve Operations"). With
     the pairing map a program can verify BLS signatures on chain.
@@ -41,6 +42,45 @@ Not changed by this gate:
     `disable_classical_signature_verifiers` covers only the three precompiles and `sol_secp256k1_recover`. Programs
     that rely on pairing-based or discrete-log verifiers must move to `sol_mldsa_verify` or a hash-based or STARK
     verifier; this is a documented risk for program authors.
+
+## 2b. The second gates (SIGAUDIT GD9 and NC8, phase 16)
+
+Two later opt-in gates (governance-derived ids, `X1_PHASE16_FEATURES`, prerequisite
+`disable_classical_signature_verifiers`) remove the rest of the classical surface:
+
+* **`disable_classical_curve_syscalls`** (GD9): `sol_curve_validate_point`, `sol_curve_group_op`,
+  `sol_curve_multiscalar_mul`, `sol_curve_decompress`, `sol_curve_pairing_map` (curve25519, secp256r1, BLS12-381),
+  `sol_alt_bn128_group_op`, `sol_alt_bn128_compression` (BN254) and `sol_big_mod_exp` (RSA and other modular
+  arithmetic) fail when called, with `InvalidAttribute`, before any work or charge. They stay **registered**: a
+  program that imports one still loads and deploys, and only fails if it runs the call. Unregistering would instead
+  make every such program fail verification at load, including programs that import the symbol but never reach it
+  (common with shared crates), and it would force a recompilation of the program cache at activation. There is no
+  separate BLS syscall: BLS12-381 goes through the curve syscalls.
+* **`disable_classical_zk_elgamal_proof`** (NC8): the `zk-elgamal-proof` builtin refuses every instruction
+  (`InvalidInstructionData`), whatever the upstream disable / re-enable gates say. Its proofs (ciphertext validity,
+  range proofs, equality) rest on the curve25519 discrete log. A separate gate rather than a new meaning for
+  `disable_classical_signature_verifiers`, so a cluster that already activated that one does not change behaviour.
+  This **breaks Token-2022 confidential transfers** (they need these proofs). Balances already in confidential form
+  can only be moved out by a token program change (a non-confidential withdraw path); plan that before activation.
+
+**Program inventory** (to do before activating either gate, on the target cluster):
+
+| What | How to find it | What breaks |
+|---|---|---|
+| ELF imports of `sol_curve_*`, `sol_alt_bn128_*`, `sol_big_mod_exp` | for every executable account owned by a BPF loader, read the ELF dynamic symbol table (the `syscalls` section of an SBPF v0-v2 ELF, or the static syscall hashes of v3) and match the names | each call fails |
+| Calls of the zk-elgamal-proof program (`ZkE1Gama1Proof11111111111111111111111111111`) | transaction history of the program id, and CPI from Token-2022 (`TokenzQd…`) mints with the confidential transfer extension | confidential transfers, every proof context account |
+| Token-2022 mints with `ConfidentialTransferMint`, accounts with `ConfidentialTransferAccount` | `getProgramAccounts` on Token-2022 with the extension type filter | deposits, transfers, withdrawals of confidential balances |
+| Light clients, bridges, SNARK verifiers (Groth16 on BN254, BLS signature checks) | ELF imports above, plus the program's own docs | verification |
+
+Known users on the Solana side: Groth16 verifiers (Light Protocol, ZK compression), Wormhole-style guardian checks
+use secp256k1 (already covered by `disable_classical_signature_verifiers`), Token-2022 confidential transfers. Each
+must move to `sol_mldsa_verify`, a hash-based scheme or a STARK verifier. X1 mainnet has not been scanned in this
+branch; the scan is the operator's step 1 below.
+
+Tests: `solana-syscalls` `test_x1_disable_classical_curve_syscalls` (without the gate a valid Edwards point validates;
+with it all eight syscalls return `InvalidAttribute`, and they are still in the registry);
+`solana-zk-elgamal-proof-program` `test_x1_disable_classical_zk_elgamal_proof` (a valid pubkey-validity proof
+verifies without the gate and is refused with it).
 
 ## 3. Migration plan
 

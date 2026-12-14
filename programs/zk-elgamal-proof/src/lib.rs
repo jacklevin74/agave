@@ -186,6 +186,17 @@ declare_process_instruction!(Entrypoint, 0, |invoke_context| {
         );
         return Err(InstructionError::InvalidInstructionData);
     }
+    // X1 SIGAUDIT NC8: curve25519 proofs are forgeable by a quantum attacker.
+    if invoke_context
+        .get_feature_set()
+        .disable_classical_zk_elgamal_proof
+    {
+        ic_msg!(
+            invoke_context,
+            "zk-elgamal-proof program is disabled (disable_classical_zk_elgamal_proof)"
+        );
+        return Err(InstructionError::InvalidInstructionData);
+    }
 
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
@@ -323,3 +334,50 @@ declare_process_instruction!(Entrypoint, 0, |invoke_context| {
         }
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        solana_program_runtime::{
+            invoke_context::mock_process_instruction_with_feature_set,
+            solana_sbpf::program::BuiltinFunctionDefinition,
+        },
+        solana_svm_feature_set::SVMFeatureSet,
+        solana_zk_elgamal_proof_interface::instruction::ProofInstruction,
+        solana_zk_sdk::{
+            encryption::elgamal::ElGamalKeypair,
+            zk_elgamal_proof_program::build_pubkey_validity_proof_data,
+        },
+    };
+
+    /// X1 SIGAUDIT NC8: a valid proof verifies without the gate and is
+    /// refused under `disable_classical_zk_elgamal_proof`.
+    #[test]
+    fn test_x1_disable_classical_zk_elgamal_proof() {
+        let keypair = ElGamalKeypair::new_rand();
+        let proof = build_pubkey_validity_proof_data(&keypair).unwrap();
+        let data = ProofInstruction::VerifyPubkeyValidity.encode_verify_proof(None, &proof);
+        for disabled in [false, true] {
+            let feature_set = SVMFeatureSet {
+                disable_classical_zk_elgamal_proof: disabled,
+                ..SVMFeatureSet::all_enabled()
+            };
+            mock_process_instruction_with_feature_set(
+                &solana_sdk_ids::zk_elgamal_proof_program::id(),
+                &data.data,
+                vec![],
+                vec![],
+                if disabled {
+                    Err(InstructionError::InvalidInstructionData)
+                } else {
+                    Ok(())
+                },
+                Entrypoint::register,
+                |_| {},
+                |_| {},
+                &feature_set,
+            );
+        }
+    }
+}
