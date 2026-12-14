@@ -662,6 +662,7 @@ export const RESERVED_SIGNING_CONTEXTS = Object.freeze([
   'x1-mldsa-fec-root-v1',
   'x1-mldsa-repair-ping-v1',
   'x1-mldsa-repair-pong-v1',
+  'x1-release-manifest-v1',
 ]);
 export const NATIVE_DEFAULT_CONFIG = Object.freeze({ computeUnitLimit: 1_000, loadedAccountsDataSizeLimit: 64 * 1024 });
 /** Native scheme tags: 1 = ML-DSA-44, 3 = ML-DSA-87 (2 is reserved for ML-DSA-65 and rejected). */

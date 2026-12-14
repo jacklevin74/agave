@@ -263,6 +263,8 @@ dependencies = [
  "url 2.5.8",
  "winapi",
  "winreg",
+ "x1-mldsa-cli",
+ "x1-mldsa-verify",
 ]
 
 [[package]]

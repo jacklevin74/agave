@@ -96,7 +96,8 @@ test('reserved signing context x1-mldsa-account-v1 is refused by the public sign
   for (const ctx of ['x1-mldsa-rekey-v1', 'x1-mldsa-pq-finality-v1', 'x1-mldsa-identity-binding-v1']) {
     assert.ok(sdk.isReservedSigningContext(ctx), ctx);
   }
-  assert.equal(sdk.RESERVED_SIGNING_CONTEXTS.length, 13);
+  assert.equal(sdk.RESERVED_SIGNING_CONTEXTS.length, 14);
+  assert.ok(sdk.isReservedSigningContext('x1-release-manifest-v1'));
   assert.ok(Object.isFrozen(sdk.RESERVED_SIGNING_CONTEXTS));
   assert.ok(sdk.isReservedSigningContext(sdk.NATIVE_SIGNING_CONTEXT));
   assert.ok(sdk.isReservedSigningContext('x1-mldsa-account-v1'));

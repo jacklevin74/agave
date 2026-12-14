@@ -455,8 +455,10 @@ pub fn init(
     data_dir: &str,
     no_modify_path: bool,
     explicit_release: ExplicitRelease,
+    x1_release_key: Option<String>,
 ) -> Result<(), String> {
-    let config = Config::new(data_dir, explicit_release);
+    let mut config = Config::new(data_dir, explicit_release);
+    config.x1_release_key = x1_release_key;
     if let Ok(current_config) = Config::load(config_file) {
         // Write new config file only if different, so that running |agave-install init|
         // repeatedly doesn't unnecessarily re-download
@@ -745,6 +747,39 @@ pub enum SemverUpdateType {
     _Minor,
 }
 
+/// X1 SIGAUDIT NC9: download `<url>.x1-manifest` and its signature and check
+/// the downloaded archive against them (`crate::x1_release`).
+fn x1_verify_release_archive(
+    key_id: &str,
+    download_url: &str,
+    archive: &Path,
+    archive_sha256: &Hash,
+) -> Result<(), String> {
+    let (manifest_url, signature_url) = crate::x1_release::manifest_urls(download_url);
+    let fetch = |url: &str| -> Result<Vec<u8>, String> {
+        let (_temp_dir, file, _) = download_to_temp(url, None)
+            .map_err(|err| format!("Unable to download {url}: {err}"))?;
+        fs::read(&file).map_err(|err| format!("Unable to read {url}: {err}"))
+    };
+    let manifest = fetch(&manifest_url)?;
+    let signature = fetch(&signature_url)?;
+    let archive_name = Url::parse(download_url)
+        .ok()
+        .and_then(|url| url.path_segments()?.next_back().map(str::to_string))
+        .ok_or_else(|| format!("{download_url}: no archive file name"))?;
+    let archive_size = fs::metadata(archive)
+        .map_err(|err| format!("Unable to read {archive:?}: {err}"))?
+        .len();
+    crate::x1_release::verify(
+        key_id,
+        &manifest,
+        &signature,
+        &archive_name,
+        &archive_sha256.to_bytes(),
+        archive_size,
+    )
+}
+
 pub fn update(config_file: &str, check_only: bool) -> Result<bool, String> {
     init_or_update(config_file, false, check_only)
 }
@@ -882,9 +917,15 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
     }
 
     if let Some((download_url, archive_sha256)) = download_url_and_sha256 {
-        let (_temp_dir, temp_archive, _temp_archive_sha256) =
+        let (_temp_dir, temp_archive, temp_archive_sha256) =
             download_to_temp(&download_url, archive_sha256.as_ref())
                 .map_err(|err| format!("Unable to download {download_url}: {err}"))?;
+        // X1 SIGAUDIT NC9: with a pinned release key, the archive must be in
+        // a manifest that key signed.
+        if let Some(key_id) = &config.x1_release_key {
+            x1_verify_release_archive(key_id, &download_url, &temp_archive, &temp_archive_sha256)?;
+            println!("  {WRAPPED_PRESENT}ML-DSA release signature verified ({key_id})");
+        }
         extract_release_archive(&temp_archive, &release_dir).map_err(|err| {
             format!("Unable to extract {temp_archive:?} to {release_dir:?}: {err}")
         })?;

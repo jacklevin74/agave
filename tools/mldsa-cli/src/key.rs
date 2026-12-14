@@ -31,7 +31,12 @@ use {
 /// the precompile and the syscall) and the re-key context (external audit
 /// R2-M4: a signature over chosen bytes under it is a valid re-key
 /// `replace`, which moves the address's record to another key for good).
-pub const RESERVED_SIGNING_CONTEXTS: &[&[u8]] = &[b"x1-mldsa-account-v1", b"x1-mldsa-rekey-v1"];
+pub const RESERVED_SIGNING_CONTEXTS: &[&[u8]] = &[
+    b"x1-mldsa-account-v1",
+    b"x1-mldsa-rekey-v1",
+    // SIGAUDIT NC9: release manifests (`mldsa-cli release sign` only).
+    b"x1-release-manifest-v1",
+];
 
 /// Whether `context` is a reserved protocol signing context: the native
 /// account context ([`RESERVED_SIGNING_CONTEXTS`]) or one of the validator

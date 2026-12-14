@@ -267,6 +267,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GovernanceCmd,
     },
+    /// ML-DSA-signed release manifests (SIGAUDIT NC9): build, sign and
+    /// verify; `agave-install init --mldsa-release-key <key id>` checks them.
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
+    },
     /// Native ML-DSA accounts (enable_mldsa_accounts), see docs/mldsa/native-accounts.md.
     /// ML-DSA-87 (default) or ML-DSA-44 keys; -87 needs enable_mldsa_87 and enable_tx_v1_8k.
     Account {
@@ -586,6 +592,117 @@ struct GovernanceArgs {
     /// Use this recent blockhash instead of asking the RPC.
     #[arg(long)]
     blockhash: Option<solana_hash::Hash>,
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Write a manifest of FILES (SHA-256 and size of each, by file name).
+    Manifest {
+        /// The release name (no whitespace), e.g. v4.1.0-x1.
+        #[arg(long)]
+        release: String,
+        #[arg(long)]
+        out: PathBuf,
+        files: Vec<PathBuf>,
+    },
+    /// Sign a manifest with the release key (pure ML-DSA, context
+    /// x1-release-manifest-v1). Writes MANIFEST.sig unless --out.
+    Sign {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a manifest's signature against a pinned key id, and FILES
+    /// against the manifest.
+    Verify {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Default: MANIFEST.sig.
+        #[arg(long)]
+        signature: Option<PathBuf>,
+        #[arg(long)]
+        key_id: String,
+        files: Vec<PathBuf>,
+    },
+    /// Print the key id installers pin (public).
+    KeyId {
+        #[arg(long)]
+        key: PathBuf,
+    },
+}
+
+fn run_release(cmd: ReleaseCmd) -> Result<()> {
+    use x1_mldsa_cli::release;
+    let file_name = |path: &PathBuf| -> Result<String> {
+        Ok(path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("{}: no file name", path.display()))?
+            .to_string())
+    };
+    let sig_path = |manifest: &PathBuf| {
+        let mut path = manifest.clone().into_os_string();
+        path.push(".sig");
+        PathBuf::from(path)
+    };
+    match cmd {
+        ReleaseCmd::Manifest {
+            release: name,
+            out,
+            files,
+        } => {
+            let contents = files
+                .iter()
+                .map(|path| Ok((file_name(path)?, std::fs::read(path)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let manifest = release::manifest(
+                &name,
+                contents
+                    .iter()
+                    .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+            )?;
+            std::fs::write(&out, &manifest)?;
+            print!("{manifest}");
+        }
+        ReleaseCmd::Sign { key, manifest, out } => {
+            let key = MlDsaKeypair::read(&key)?;
+            let text = std::fs::read_to_string(&manifest)?;
+            let signature = release::sign(&key, &text)?;
+            let out = out.unwrap_or_else(|| sig_path(&manifest));
+            std::fs::write(&out, signature)?;
+            println!(
+                "wrote {} (key id {})",
+                out.display(),
+                release::key_id(u8::from(key.parameter_set()), &key.public_key())
+            );
+        }
+        ReleaseCmd::Verify {
+            manifest,
+            signature,
+            key_id,
+            files,
+        } => {
+            let text = std::fs::read_to_string(&manifest)?;
+            let signature =
+                std::fs::read_to_string(signature.unwrap_or_else(|| sig_path(&manifest)))?;
+            release::verify(&key_id, &text, &signature)?;
+            for path in &files {
+                release::check_file(&text, &file_name(path)?, &std::fs::read(path)?)?;
+            }
+            println!("ok: signed by {key_id}; {} file(s) match", files.len());
+        }
+        ReleaseCmd::KeyId { key } => {
+            let key = MlDsaKeypair::read(&key)?;
+            println!(
+                "{}",
+                release::key_id(u8::from(key.parameter_set()), &key.public_key())
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -1624,6 +1741,7 @@ fn run(cli: Cli) -> Result<()> {
             })?;
         }
         Cmd::Governance { cmd } => run_governance(cmd)?,
+        Cmd::Release { cmd } => run_release(cmd)?,
         Cmd::Vote { cmd } => run_vote(cmd)?,
         Cmd::Stake { cmd } => run_stake(cmd)?,
         Cmd::Rekey { cmd } => run_rekey(cmd)?,
