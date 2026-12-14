@@ -1579,7 +1579,14 @@ impl ServeRepair {
             if !outbox.is_empty() {
                 let packets: Vec<_> = outbox
                     .into_iter()
-                    .map(|(addr, packet)| BytesPacket::from_bytes(Some(&addr), packet))
+                    .map(|(addr, packet)| {
+                        // `BytesPacket::from_bytes` is dev-context only.
+                        let buffer = bytes::Bytes::from(packet);
+                        let mut meta = solana_perf::packet::Meta::default();
+                        meta.size = buffer.len();
+                        meta.set_socket_addr(&addr);
+                        BytesPacket::new(buffer, meta)
+                    })
                     .collect();
                 let num_packets = packets.len();
                 if response_sender
