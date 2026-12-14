@@ -5,6 +5,8 @@
 
 #![allow(clippy::arithmetic_side_effects)]
 
+pub mod authority;
+pub mod bls;
 pub mod derive;
 pub mod governance;
 pub mod key;

@@ -234,6 +234,33 @@ enum Cmd {
         #[command(flatten)]
         txo: TxArgs,
     },
+    /// Authority changes on a vote account (SIGAUDIT NC6): voter,
+    /// withdrawer, voter with BLS key, commission, partial withdraw. On an
+    /// anchored account (enable_mldsa_anchor_authority) the anchored ML-DSA
+    /// identity key signs the exact instruction too (--key).
+    Vote {
+        #[command(subcommand)]
+        cmd: VoteCmd,
+    },
+    /// Stake operations by the account's authority, which may be a native
+    /// ML-DSA account (require_mldsa_stake_authority) (SIGAUDIT NC6).
+    Stake {
+        #[command(subcommand)]
+        cmd: StakeCmd,
+    },
+    /// Standalone BLS voting keys (SIGAUDIT GD8): `keygen` writes one for
+    /// `agave-validator --authorized-voter-bls-keypair`; register it with
+    /// `vote authorize-bls`.
+    Bls {
+        #[command(subcommand)]
+        cmd: BlsCmd,
+    },
+    /// Re-key records of Ed25519 addresses (x1_mldsa_rekey_program; SIGAUDIT
+    /// NC6, docs/x1-pq/05-user-transactions.md).
+    Rekey {
+        #[command(subcommand)]
+        cmd: RekeyCmd,
+    },
     /// Feature governance (SIGAUDIT NC1, docs/x1-pq/README.md): transactions
     /// signed by the governance ML-DSA key. The key file is only read to sign.
     Governance {
@@ -302,6 +329,243 @@ impl TxArgs {
             priority_fee: (self.priority_fee != 0).then_some(self.priority_fee),
         }
     }
+}
+
+/// The current authority of a vote or stake account and the fee payer.
+#[derive(Args)]
+struct AuthorityArgs {
+    /// JSON-RPC URL.
+    #[arg(long, default_value = "http://127.0.0.1:18899")]
+    url: String,
+    /// The current authority as an Ed25519 keypair file.
+    #[arg(
+        long,
+        required_unless_present = "authority_mldsa",
+        conflicts_with = "authority_mldsa"
+    )]
+    authority: Option<PathBuf>,
+    /// The current authority as a native ML-DSA account key file (it pays
+    /// and signs).
+    #[arg(long)]
+    authority_mldsa: Option<PathBuf>,
+    /// Ed25519 fee payer (with --authority; default: the authority).
+    #[arg(long, conflicts_with = "authority_mldsa")]
+    payer: Option<PathBuf>,
+    /// Use this recent blockhash instead of asking the RPC.
+    #[arg(long)]
+    blockhash: Option<solana_hash::Hash>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum VoteAuthorityKind {
+    Voter,
+    Withdrawer,
+}
+
+#[derive(Subcommand)]
+enum VoteCmd {
+    /// Authorize a new voter or withdrawer.
+    Authorize {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        vote_account: Pubkey,
+        /// The anchored ML-DSA identity key (needed while the account is
+        /// anchored and enable_mldsa_anchor_authority is active).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        kind: VoteAuthorityKind,
+        #[arg(long)]
+        new_authority: Pubkey,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Authorize a new voter together with its BLS key (a standalone BLS
+    /// key file from `bls keygen`, with its proof of possession).
+    AuthorizeBls {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        vote_account: Pubkey,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// The new authorized voter.
+        #[arg(long)]
+        new_voter: Pubkey,
+        /// BLS keypair file (`mldsa-cli bls keygen`).
+        #[arg(long)]
+        bls_keypair: PathBuf,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Update the commission (percent).
+    Commission {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        vote_account: Pubkey,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        commission: u8,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Withdraw part of the balance (all of it closes the account: use
+    /// `vote-close`).
+    Withdraw {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        vote_account: Pubkey,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        lamports: u64,
+        #[arg(long)]
+        recipient: Pubkey,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum StakeAuthorityKind {
+    Staker,
+    Withdrawer,
+}
+
+#[derive(Subcommand)]
+enum StakeCmd {
+    /// Authorize a new staker or withdrawer (e.g. move an Ed25519 authority
+    /// to a native ML-DSA address before require_mldsa_stake_authority).
+    Authorize {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        stake_account: Pubkey,
+        #[arg(long, value_enum)]
+        kind: StakeAuthorityKind,
+        #[arg(long)]
+        new_authority: Pubkey,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Delegate to a vote account (signed by the staker).
+    Delegate {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        stake_account: Pubkey,
+        #[arg(long)]
+        vote_account: Pubkey,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Deactivate (signed by the staker).
+    Deactivate {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        stake_account: Pubkey,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Withdraw (signed by the withdrawer).
+    Withdraw {
+        #[command(flatten)]
+        auth: AuthorityArgs,
+        #[arg(long)]
+        stake_account: Pubkey,
+        #[arg(long)]
+        lamports: u64,
+        #[arg(long)]
+        recipient: Pubkey,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlsCmd {
+    /// Generate a random BLS keypair file (mode 0600). Prints the public key
+    /// only.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the public key of a BLS keypair file and, with --vote-account,
+    /// its proof of possession for that vote account (both public).
+    Pubkey {
+        #[arg(long)]
+        keypair: PathBuf,
+        #[arg(long)]
+        vote_account: Option<Pubkey>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RekeyCmd {
+    /// Register the re-key record of an Ed25519 address (the owner signs;
+    /// the ML-DSA key proves possession). Closed once
+    /// require_mldsa_rekey_signature is active.
+    Register {
+        #[command(flatten)]
+        net: NetArgs,
+        /// The Ed25519 owner keypair (may be the same file as --payer).
+        #[arg(long)]
+        owner: PathBuf,
+        /// The ML-DSA key to commit to (44 or 87).
+        #[arg(long)]
+        key: PathBuf,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Re-point the record to a new ML-DSA key (signed by the committed key
+    /// only; --payer pays).
+    Replace {
+        #[command(flatten)]
+        net: NetArgs,
+        /// The re-keyed Ed25519 address.
+        #[arg(long)]
+        owner_address: Pubkey,
+        /// The currently committed ML-DSA key.
+        #[arg(long)]
+        key: PathBuf,
+        /// The new ML-DSA key.
+        #[arg(long)]
+        new_key: PathBuf,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Transfer by a re-keyed Ed25519 address, as the sunset demands: an
+    /// auth entry by the committed key and `prove` (the owner pays).
+    Transfer {
+        #[arg(long, default_value = "http://127.0.0.1:18899")]
+        url: String,
+        #[arg(long)]
+        owner: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        to: Pubkey,
+        #[arg(long)]
+        lamports: u64,
+        #[arg(long)]
+        blockhash: Option<solana_hash::Hash>,
+        #[command(flatten)]
+        txo: TxArgs,
+    },
+    /// Show the re-key record of an address.
+    Show {
+        #[arg(long, default_value = "http://127.0.0.1:18899")]
+        url: String,
+        #[arg(long)]
+        address: Pubkey,
+    },
 }
 
 #[derive(Args)]
@@ -447,6 +711,346 @@ fn anchor_authorized(
     Ok(vec![build(&key, &genesis_hash, &record).map_err(|e| {
         anyhow!("building the ML-DSA authorization: {e}")
     })?])
+}
+
+/// Compute-unit default of a vote authority change with the anchored key's
+/// precompile signature (ML-DSA-87: 38,400) and a native ML-DSA signer.
+const VOTE_AUTHORITY_CU: u32 = 60_000;
+/// Stake program (core BPF) instructions.
+const STAKE_CU: u32 = 50_000;
+/// Loaded data for the stake program (core BPF) and its accounts.
+const STAKE_LOADED: u32 = 1024 * 1024;
+/// Re-key program instructions (ML-DSA verification inside).
+const REKEY_CU: u32 = 80_000;
+
+struct LoadedAuthority {
+    ed25519: Option<Keypair>,
+    payer: Option<Keypair>,
+    mldsa: Option<MlDsaKeypair>,
+}
+
+impl LoadedAuthority {
+    fn read(args: &AuthorityArgs) -> Result<Self> {
+        Ok(Self {
+            ed25519: args.authority.as_ref().map(read_payer).transpose()?,
+            payer: args.payer.as_ref().map(read_payer).transpose()?,
+            mldsa: args
+                .authority_mldsa
+                .as_ref()
+                .map(|path| MlDsaKeypair::read(path))
+                .transpose()?,
+        })
+    }
+
+    fn get(&self) -> Result<x1_mldsa_cli::authority::Authority<'_>> {
+        use x1_mldsa_cli::authority::Authority;
+        match (&self.ed25519, &self.mldsa) {
+            (Some(authority), None) => Ok(Authority::Ed25519 {
+                authority,
+                payer: self.payer.as_ref(),
+            }),
+            (None, Some(key)) => Ok(Authority::MlDsa(key)),
+            _ => bail!("give exactly one of --authority and --authority-mldsa"),
+        }
+    }
+}
+
+fn blockhash_or_latest(
+    client: &RpcClient,
+    blockhash: Option<solana_hash::Hash>,
+) -> Result<solana_hash::Hash> {
+    match blockhash {
+        Some(h) => Ok(h),
+        None => client.get_latest_blockhash().context("getLatestBlockhash"),
+    }
+}
+
+fn run_vote(cmd: VoteCmd) -> Result<()> {
+    use x1_mldsa_cli::authority::{self as a, VoteOp};
+    let (auth, vote_account, key, op, label, txo) = match cmd {
+        VoteCmd::Authorize {
+            auth,
+            vote_account,
+            key,
+            kind,
+            new_authority,
+            txo,
+        } => {
+            let op = match kind {
+                VoteAuthorityKind::Voter => VoteOp::AuthorizeVoter(new_authority),
+                VoteAuthorityKind::Withdrawer => VoteOp::AuthorizeWithdrawer(new_authority),
+            };
+            (auth, vote_account, key, op, "vote-authorize", txo)
+        }
+        VoteCmd::AuthorizeBls {
+            auth,
+            vote_account,
+            key,
+            new_voter,
+            bls_keypair,
+            txo,
+        } => {
+            let (bls_pubkey, bls_proof_of_possession) =
+                x1_mldsa_cli::bls::registration(&bls_keypair, &vote_account)?;
+            let op = VoteOp::AuthorizeVoterWithBls {
+                new_voter,
+                bls_pubkey,
+                bls_proof_of_possession,
+            };
+            (auth, vote_account, key, op, "vote-authorize-bls", txo)
+        }
+        VoteCmd::Commission {
+            auth,
+            vote_account,
+            key,
+            commission,
+            txo,
+        } => (
+            auth,
+            vote_account,
+            key,
+            VoteOp::Commission(commission),
+            "vote-commission",
+            txo,
+        ),
+        VoteCmd::Withdraw {
+            auth,
+            vote_account,
+            key,
+            lamports,
+            recipient,
+            txo,
+        } => (
+            auth,
+            vote_account,
+            key,
+            VoteOp::Withdraw {
+                lamports,
+                to: recipient,
+            },
+            "vote-withdraw",
+            txo,
+        ),
+    };
+    let loaded = LoadedAuthority::read(&auth)?;
+    let authority = loaded.get()?;
+    let client = rpc(&auth.url);
+    let account = client
+        .get_account(&vote_account)
+        .with_context(|| format!("reading vote account {vote_account}"))?;
+    let record = x1_mldsa_program::identity_anchor::vote_account_node_identity(&account.data)
+        .and_then(|node| {
+            x1_mldsa_identity::anchor::AnchorRecord::for_identity(&account.data, &node)
+        });
+    let identity_key = key
+        .as_ref()
+        .map(|path| {
+            x1_mldsa_identity::MlDsaIdentityKeypair::read_key_file(path)
+                .map_err(|e| anyhow!("reading ML-DSA identity key {}: {e}", path.display()))
+        })
+        .transpose()?;
+    let genesis_hash = client
+        .get_genesis_hash()
+        .with_context(|| format!("getGenesisHash from {}", auth.url))?
+        .to_bytes();
+    let vote_ix = a::vote_instruction(&vote_account, &authority.pubkey()?, &op);
+    let instructions = a::anchor_authorized_vote_instructions(
+        identity_key.as_ref(),
+        &genesis_hash,
+        &vote_account,
+        record.as_ref(),
+        vote_ix,
+    )?;
+    let blockhash = blockhash_or_latest(&client, auth.blockhash)?;
+    let opts = txo.options(VOTE_AUTHORITY_CU, PRECOMPILE_LOADED);
+    let mut tx = authority.build(&instructions, &[], blockhash, &opts)?;
+    if txo.tamper {
+        tx = native::tamper(tx)?;
+    }
+    eprintln!(
+        "{label}: vote account {vote_account}{}",
+        if record.is_some() {
+            " (anchored: with the anchored ML-DSA key)"
+        } else {
+            ""
+        }
+    );
+    finish_send(&client, &tx, &txo, label)
+}
+
+fn run_stake(cmd: StakeCmd) -> Result<()> {
+    use x1_mldsa_cli::authority::{self as a, StakeOp};
+    let (auth, stake_account, op, label, txo) = match cmd {
+        StakeCmd::Authorize {
+            auth,
+            stake_account,
+            kind,
+            new_authority,
+            txo,
+        } => {
+            let op = match kind {
+                StakeAuthorityKind::Staker => StakeOp::AuthorizeStaker(new_authority),
+                StakeAuthorityKind::Withdrawer => StakeOp::AuthorizeWithdrawer(new_authority),
+            };
+            (auth, stake_account, op, "stake-authorize", txo)
+        }
+        StakeCmd::Delegate {
+            auth,
+            stake_account,
+            vote_account,
+            txo,
+        } => (
+            auth,
+            stake_account,
+            StakeOp::Delegate(vote_account),
+            "stake-delegate",
+            txo,
+        ),
+        StakeCmd::Deactivate {
+            auth,
+            stake_account,
+            txo,
+        } => (
+            auth,
+            stake_account,
+            StakeOp::Deactivate,
+            "stake-deactivate",
+            txo,
+        ),
+        StakeCmd::Withdraw {
+            auth,
+            stake_account,
+            lamports,
+            recipient,
+            txo,
+        } => (
+            auth,
+            stake_account,
+            StakeOp::Withdraw {
+                lamports,
+                to: recipient,
+            },
+            "stake-withdraw",
+            txo,
+        ),
+    };
+    let loaded = LoadedAuthority::read(&auth)?;
+    let authority = loaded.get()?;
+    let client = rpc(&auth.url);
+    let ix = a::stake_instruction(&stake_account, &authority.pubkey()?, &op);
+    let blockhash = blockhash_or_latest(&client, auth.blockhash)?;
+    let opts = txo.options(STAKE_CU, STAKE_LOADED);
+    let mut tx = authority.build(&[ix], &[], blockhash, &opts)?;
+    if txo.tamper {
+        tx = native::tamper(tx)?;
+    }
+    eprintln!(
+        "{label}: stake account {stake_account}, authority {}",
+        authority.pubkey()?
+    );
+    finish_send(&client, &tx, &txo, label)
+}
+
+fn run_rekey(cmd: RekeyCmd) -> Result<()> {
+    use x1_mldsa_cli::authority as a;
+    match cmd {
+        RekeyCmd::Register {
+            net,
+            owner,
+            key,
+            txo,
+        } => {
+            let owner = read_payer(&owner)?;
+            let key = MlDsaKeypair::read(&key)?;
+            let genesis_hash = rpc(&net.url)
+                .get_genesis_hash()
+                .context("getGenesisHash")?
+                .to_bytes();
+            let opts = txo.options(REKEY_CU, PRECOMPILE_LOADED);
+            run_send(&net, &txo, "rekey-register", &[&owner], |payer, bh| {
+                let ix = a::rekey_register_instruction(
+                    &payer.pubkey(),
+                    &owner.pubkey(),
+                    &key,
+                    &genesis_hash,
+                )?;
+                tx::build_v1_signed(payer, &[&owner], &[ix], bh, &opts)
+            })
+        }
+        RekeyCmd::Replace {
+            net,
+            owner_address,
+            key,
+            new_key,
+            txo,
+        } => {
+            let key = MlDsaKeypair::read(&key)?;
+            let new_key = MlDsaKeypair::read(&new_key)?;
+            let client = rpc(&net.url);
+            let (record_address, _) = x1_mldsa_rekey_program::record_address(&owner_address);
+            let record = client
+                .get_account(&record_address)
+                .with_context(|| format!("reading the re-key record {record_address}"))?;
+            let sequence = a::rekey_record_commits_to(&record.data, &owner_address, &key)?;
+            let genesis_hash = client
+                .get_genesis_hash()
+                .context("getGenesisHash")?
+                .to_bytes();
+            let ix = a::rekey_replace_instruction(
+                &owner_address,
+                &key,
+                &new_key,
+                &genesis_hash,
+                sequence,
+            )?;
+            let opts = txo.options(REKEY_CU, PRECOMPILE_LOADED);
+            run_send(&net, &txo, "rekey-replace", &[], |payer, bh| {
+                tx::build_v1_signed(payer, &[], &[ix], bh, &opts)
+            })
+        }
+        RekeyCmd::Transfer {
+            url,
+            owner,
+            key,
+            to,
+            lamports,
+            blockhash,
+            txo,
+        } => {
+            let owner = read_payer(&owner)?;
+            let key = MlDsaKeypair::read(&key)?;
+            let client = rpc(&url);
+            let blockhash = blockhash_or_latest(&client, blockhash)?;
+            let d = native::default_options();
+            let opts = txo.options(
+                d.compute_unit_limit.unwrap_or(0),
+                d.loaded_accounts_data_size_limit.unwrap_or(0),
+            );
+            let ix = tx::system_transfer(&owner.pubkey(), &to, lamports);
+            let tx = a::rekeyed_transaction(&owner, &key, &[ix], blockhash, &opts)?;
+            finish_send(&client, &tx, &txo, "rekey-transfer")
+        }
+        RekeyCmd::Show { url, address } => {
+            let (record_address, _) = x1_mldsa_rekey_program::record_address(&address);
+            let account = rpc(&url)
+                .get_account(&record_address)
+                .with_context(|| format!("reading the re-key record {record_address}"))?;
+            let record = x1_mldsa_rekey_program::RecordAccount::decode(&account.data)
+                .ok_or_else(|| anyhow!("{record_address} is not a re-key record"))?;
+            println!(
+                "{}",
+                json!({
+                    "address": address.to_string(),
+                    "record": record_address.to_string(),
+                    "parameter_set": record.record.parameter_set,
+                    "commitment": hex::encode(record.record.commitment),
+                    "registered_slot": record.record.registered_slot,
+                    "sequence": record.sequence,
+                })
+            );
+            Ok(())
+        }
+    }
 }
 
 fn run_governance(cmd: GovernanceCmd) -> Result<()> {
@@ -1020,6 +1624,29 @@ fn run(cli: Cli) -> Result<()> {
             })?;
         }
         Cmd::Governance { cmd } => run_governance(cmd)?,
+        Cmd::Vote { cmd } => run_vote(cmd)?,
+        Cmd::Stake { cmd } => run_stake(cmd)?,
+        Cmd::Rekey { cmd } => run_rekey(cmd)?,
+        Cmd::Bls { cmd } => match cmd {
+            BlsCmd::Keygen { out, force } => {
+                let public = x1_mldsa_cli::bls::keygen(&out, force)?;
+                println!("wrote {} (BLS keypair, mode 0600)", out.display());
+                println!("BLS public key: {}", hex::encode(public));
+            }
+            BlsCmd::Pubkey {
+                keypair,
+                vote_account,
+            } => {
+                let kp = x1_mldsa_cli::bls::read(&keypair)?;
+                let mut out = json!({"bls_pubkey": hex::encode(kp.public.to_bytes_compressed())});
+                if let Some(vote_account) = vote_account {
+                    let (_, proof) = x1_mldsa_cli::bls::registration_for(&kp, &vote_account);
+                    out["vote_account"] = json!(vote_account.to_string());
+                    out["proof_of_possession"] = json!(hex::encode(proof));
+                }
+                println!("{out}");
+            }
+        },
         Cmd::Account { cmd } => match cmd {
             AccountCmd::Airdrop { url, key, lamports } => {
                 let kp = MlDsaKeypair::read(&key)?;
