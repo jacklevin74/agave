@@ -17011,7 +17011,7 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
         );
         let legacy = RuntimeTransaction::from_transaction_for_tests(legacy);
         assert_eq!(
-            bank.check_rekeyed_signers(&legacy, bank.mldsa_account_features()),
+            bank.check_rekeyed_signers(&legacy, bank.mldsa_account_features(), false),
             Err(TransactionError::SignatureFailure)
         );
         let v1 = ed25519_v1(&instructions, &[&owner]);
@@ -17022,7 +17022,7 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
             )
             .unwrap();
         assert_eq!(
-            bank.check_rekeyed_signers(&v1, bank.mldsa_account_features()),
+            bank.check_rekeyed_signers(&v1, bank.mldsa_account_features(), false),
             Ok(())
         );
     }
@@ -17407,4 +17407,165 @@ fn test_resanitize_refuses_unverified_rekey_auth_across_activation() {
         bank1.resanitize_transaction_minimally(&plain, 0, Slot::MAX),
         Ok(())
     );
+}
+
+/// SIGAUDIT GD2 step 2: `require_mldsa_transaction_signers` (with its
+/// prerequisite, the sunset `require_mldsa_rekey_signature`) refuses every
+/// Ed25519 signer without a re-key record, fee payer included and without a
+/// fee. A re-keyed signer with its committed key and a native ML-DSA account
+/// still transact. Without the sunset the gate does nothing.
+#[test_case(true ; "with the sunset")]
+#[test_case(false ; "without the sunset")]
+fn test_require_mldsa_transaction_signers(sunset: bool) {
+    use {
+        solana_message::{VersionedMessage, v1},
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_rekeyed_transaction, transfer},
+        x1_mldsa_pq::rekey::{RekeyRecord, rekey_commitment},
+        x1_mldsa_rekey_program::{RecordAccount, record_address},
+    };
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair: mint,
+        ..
+    } = create_genesis_config_with_leader(
+        1_000_000_000_000_000,
+        &Pubkey::new_from_array([71; 32]),
+        1_000_000_000_000,
+    );
+    genesis_config.rent = Rent::default();
+    let owner = Keypair::new_from_array([72; 32]);
+    let bystander = Keypair::new_from_array([73; 32]);
+    let key = MlDsaAccountKeypair::from_seed_44(&[74; 32]);
+    let native = MlDsaAccountKeypair::from_seed_44(&[75; 32]);
+    for address in [owner.pubkey(), bystander.pubkey(), native.address()] {
+        genesis_config.add_account(
+            address,
+            AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+        );
+    }
+    let record = RecordAccount {
+        record: RekeyRecord {
+            address: owner.pubkey(),
+            parameter_set: 44,
+            commitment: rekey_commitment(44, key.public_key()),
+            registered_slot: 0,
+        },
+        sequence: 0,
+    };
+    let mut account = AccountSharedData::new(
+        genesis_config
+            .rent
+            .minimum_balance(x1_mldsa_rekey_program::RECORD_SIZE),
+        x1_mldsa_rekey_program::RECORD_SIZE,
+        &x1_mldsa_rekey_program::id(),
+    );
+    account.set_data_from_slice(&record.encode());
+    genesis_config.add_account(record_address(&owner.pubkey()).0, account);
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    let mut activate = vec![
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+        feature_set::enable_mldsa_account_rekey::id(),
+        feature_set::require_mldsa_transaction_signers::id(),
+    ];
+    if sunset {
+        activate.push(feature_set::require_mldsa_rekey_signature::id());
+    }
+    for id in &activate {
+        bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_transaction_signers::id())
+    );
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_transaction_signers::id())
+    );
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(400_000),
+        loaded_accounts_data_size_limit: Some(1024 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+    let run = |tx: VersionedTransaction| -> Result<()> {
+        bank.verify_transaction(
+            transaction_view_from_versioned_transaction(tx.clone()).unwrap(),
+            TransactionVerificationMode::FullVerification,
+        )?;
+        process_one(&bank, tx)
+    };
+    let plain = |payer: &Keypair, lamports: u64| {
+        VersionedTransaction::try_new(
+            VersionedMessage::V1(
+                v1::Message::try_compile_with_config(
+                    &payer.pubkey(),
+                    &[system_instruction::transfer(
+                        &payer.pubkey(),
+                        &mint.pubkey(),
+                        lamports,
+                    )],
+                    bank.last_blockhash(),
+                    config,
+                )
+                .unwrap(),
+            ),
+            &[payer],
+        )
+        .unwrap()
+    };
+
+    // A plain Ed25519 transaction of an address without a record: refused,
+    // no fee, under the sunset; accepted without it.
+    let balance = bank.get_balance(&bystander.pubkey());
+    if sunset {
+        assert_eq!(
+            run(plain(&bystander, 1)),
+            Err(TransactionError::SignatureFailure)
+        );
+        assert_eq!(bank.get_balance(&bystander.pubkey()), balance);
+        // Legacy too.
+        let legacy = Transaction::new_signed_with_payer(
+            &[system_instruction::transfer(
+                &bystander.pubkey(),
+                &mint.pubkey(),
+                2,
+            )],
+            Some(&bystander.pubkey()),
+            &[&bystander],
+            bank.last_blockhash(),
+        );
+        assert_eq!(
+            process_one(&bank, legacy.into()),
+            Err(TransactionError::SignatureFailure)
+        );
+    } else {
+        assert_eq!(run(plain(&bystander, 1)), Ok(()));
+    }
+    // The re-keyed address with its committed key and the record: accepted.
+    let tx = build_v1_rekeyed_transaction(
+        &owner,
+        &key,
+        &[
+            system_instruction::transfer(&owner.pubkey(), &mint.pubkey(), 3),
+            x1_mldsa_rekey_program::prove(&owner.pubkey()),
+        ],
+        &[],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert_eq!(run(tx), Ok(()));
+    // A native ML-DSA account: accepted.
+    let tx = transfer(&native, &mint.pubkey(), 4, bank.last_blockhash()).unwrap();
+    assert_eq!(run(tx), Ok(()));
 }

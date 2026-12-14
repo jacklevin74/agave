@@ -92,6 +92,21 @@ the address.
 3. Publish dashboards for protected value (re-key records by lamports and by authority role).
 4. Pick a sunset date with long notice. Activate the sunset gate. Refusing unprotected addresses is a separate
    decision.
+5. **The final gate** (SIGAUDIT GD2 step 2, `require_mldsa_transaction_signers`, opt-in, see §7). Once active, no
+   transaction is authorized by Ed25519 alone: every Ed25519 signer needs a re-key record and its committed ML-DSA
+   key. Activation note:
+   * **What breaks.** Every Ed25519 keypair without a record, at its first transaction after activation: user
+     wallets, fee payers of services (faucets, bots, relayers, bridges, oracles), program upgrade and mint
+     authorities, durable-nonce authorities and multisig members that sign with Ed25519. Registration is closed
+     under the sunset, so such an address can never transact again; its funds and authorities are frozen for good.
+     Program-derived signers (CPI `invoke_signed`) are not transaction signers and are unaffected.
+   * **Migrate first.** Before the sunset (registration window): register a record for every Ed25519 address that
+     must keep working, or move its funds and authorities to a native ML-DSA account. Publish the share of value
+     held by addresses without a record (step 3) and pick the date only when it is negligible.
+   * **Order.** `enable_mldsa_accounts` and `enable_mldsa_account_rekey` (registration window) → the sunset
+     `require_mldsa_rekey_signature` (in a later epoch) → this gate. It does nothing without the sunset (the runtime
+     ANDs them) and genesis never activates it (`activate_x1_pq_features` leaves it out).
+   * Activate it with its governance-derived id (SIGAUDIT NC1), by the governance key.
 
 ## 6. Verified already / open
 
@@ -147,6 +162,14 @@ payer included) unless:
   the transaction's account lock, so a `replace` in a parallel batch cannot race the check.
 * the transaction is v1 (external audit I3): entries of legacy and v0 transactions are never counted, since only v1
   entries are verified by sigverify and replay.
+
+**The final gate** (SIGAUDIT GD2 step 2, `require_mldsa_transaction_signers`, opt-in; effective only together with
+the sunset, its prerequisite). In the same check, an Ed25519 signer **without** a record is refused too
+(`SignatureFailure`, not processed, no fee, fee payer included), for every transaction version. With the sunset every
+Ed25519 signer then needs an auth entry by its committed ML-DSA key: no transaction is authorized by Ed25519 alone.
+Native ML-DSA signers (marker slots) are unaffected. Test: `solana-runtime` `test_require_mldsa_transaction_signers`
+(with and without the sunset: a plain v1 and a legacy Ed25519 transaction refused, no fee; re-keyed and native
+ML-DSA signers accepted; inert without the sunset).
 
 Whether a signer *has* a record is read without a lock. That is deterministic because records are created only
 before the sunset and never closed. Signers without a record are unaffected (the "policy: allowed" row).

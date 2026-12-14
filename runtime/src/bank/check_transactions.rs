@@ -152,7 +152,11 @@ impl Bank {
 
                     x1_rules.check(tx)?;
                     if x1_rules.require_rekey_signature {
-                        self.check_rekeyed_signers(tx, x1_rules.mldsa_account_features)?;
+                        self.check_rekeyed_signers(
+                            tx,
+                            x1_rules.mldsa_account_features,
+                            x1_rules.require_transaction_signers,
+                        )?;
                     }
 
                     let compute_budget_and_limits =
@@ -364,6 +368,10 @@ pub(super) struct X1TransactionRules {
     enable_mldsa_precompile: bool,
     /// `require_mldsa_rekey_signature` (gap 5): `Bank::check_rekeyed_signers`.
     require_rekey_signature: bool,
+    /// SIGAUDIT GD2 step 2, `require_mldsa_transaction_signers` (with the
+    /// sunset, its prerequisite): an Ed25519 signer without a re-key record
+    /// is refused too.
+    require_transaction_signers: bool,
 }
 
 /// X1 gap 5 (review 2 nit): which signers have a re-key record, cached for
@@ -448,10 +456,16 @@ impl Bank {
     /// the first time the bank sees it, then none for a signer without a
     /// record ([`X1RekeyRecordCache`]); one account read for a signer with
     /// one (only while the gate is active).
+    ///
+    /// SIGAUDIT GD2 step 2: with `require_signers`
+    /// (`require_mldsa_transaction_signers`), an Ed25519 signer without a
+    /// record is refused too, so every Ed25519 signer needs its committed
+    /// ML-DSA key: no transaction is authorized by Ed25519 alone.
     pub(super) fn check_rekeyed_signers(
         &self,
         tx: &impl StaticTransactionWithMeta,
         features: AccountFeatures,
+        require_signers: bool,
     ) -> TransactionResult<()> {
         debug_assert!(self.feature_set.snapshot().require_mldsa_rekey_signature);
         let account_keys = tx.static_account_keys();
@@ -469,6 +483,9 @@ impl Bank {
                 self.read_rekey_record(&record_address, signer)
                     .map(|record| (record_address, record))
             }) else {
+                if require_signers {
+                    return Err(TransactionError::SignatureFailure);
+                }
                 continue;
             };
             // External audit I3: auth entries count in v1 transactions only
@@ -507,6 +524,11 @@ impl X1TransactionRules {
                 .feature_set
                 .is_active(&agave_feature_set::enable_mldsa_precompile::id()),
             require_rekey_signature: bank.feature_set.snapshot().require_mldsa_rekey_signature,
+            require_transaction_signers: bank.feature_set.snapshot().require_mldsa_rekey_signature
+                && bank
+                    .feature_set
+                    .snapshot()
+                    .require_mldsa_transaction_signers,
         }
     }
 
