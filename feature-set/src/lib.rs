@@ -265,6 +265,62 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mldsa_repair_ping::ID,
 ];
 
+/// X1 (external audit R2-M1): gates of X1 v4.1 (608203cef9) that this
+/// version does not implement. A node of this version on a chain where one of
+/// them has a feature account (pending or active) would ignore it and
+/// diverge, so the validator refuses to start there
+/// (`Bank::x1_unimplemented_v41_features`). Name and v4.1 id.
+pub const X1_V41_ONLY_FEATURES: &[(&str, Pubkey)] = &[
+    (
+        "stake_minimum_delegation_for_rewards",
+        Pubkey::from_str_const("Ee1LkFn6TgUXQ7Qem6D2peS8BFa2t8sHauuTi6LbjPk8"),
+    ),
+    (
+        "increase_tx_account_lock_limit",
+        Pubkey::from_str_const("A3Waa59UgY6mW9pVhtQmv8o5k1jqTwC8rB4ARL5BaZXD"),
+    ),
+    (
+        "enable_transaction_loading_failure_fees",
+        Pubkey::from_str_const("3Jj3ERJr5E5AwymStVQxwMRk18a9Csnugvf9CGq3VMCN"),
+    ),
+    (
+        "enable_turbine_extended_fanout_experiments",
+        Pubkey::from_str_const("DaDfuqRRqwYpeX1NfAGp84ExR6nUbDiRq8PTyC2h3891"),
+    ),
+    (
+        "create_slashing_program",
+        Pubkey::from_str_const("ABohhqKJdsdDKN1MoZCGinvAjHmaHVM8msDD8fnPYDYx"),
+    ),
+    (
+        "enshrine_slashing_program",
+        Pubkey::from_str_const("BoCtjTc2wXQtDXXDPLjEzqkecRgeXuYCv7Z9EMb1CZbY"),
+    ),
+    (
+        "enable_native_mint_wrap_account",
+        Pubkey::from_str_const("BeCY6VL4CKQR2QUwe9w3iRtNMN91FMW1sXbRzwfc3WYc"),
+    ),
+    (
+        "vote_min_stake_1_xnt",
+        Pubkey::from_str_const("9wZEoMSYpBs2BHrfTMbVV6cspAee2CGgNcMV9qQFHFSh"),
+    ),
+    (
+        "vote_min_stake_10_xnt",
+        Pubkey::from_str_const("AcWov9SoNFKTKDWKTXzqc9tVe38fUCZZuchUii8Ygcuy"),
+    ),
+    (
+        "vote_min_stake_100_xnt",
+        Pubkey::from_str_const("5uSM1tstLq7aeW9xctZPPhuUADtYhWDfbvVnPxr6ayF3"),
+    ),
+    (
+        "committed_update",
+        Pubkey::from_str_const("8fffkYTTU6Xiim2GwzAUcca7cp1E5Dzdyy7L3nuJqpum"),
+    ),
+    (
+        "committed_update::reveal",
+        Pubkey::from_str_const("mJMyHF1UK5vwi2oXq5Ag8VMDMnJgoFDP4KcYvURpHMy"),
+    ),
+];
+
 impl Default for FeatureSet {
     fn default() -> Self {
         // All features disabled

@@ -1037,6 +1037,21 @@ impl Validator {
             check_poh_speed(&bank_forks.read().unwrap().root_bank(), None)?;
         }
 
+        // X1 (external audit R2-M1): a chain that uses a gate of X1 v4.1
+        // this version does not implement would diverge; refuse to start.
+        let unimplemented = bank_forks
+            .read()
+            .unwrap()
+            .root_bank()
+            .x1_unimplemented_v41_features();
+        if !unimplemented.is_empty() {
+            return Err(ValidatorError::Other(format!(
+                "this chain has feature accounts for X1 v4.1 gates this version does not \
+                 implement (name, id, activation slot): {unimplemented:?}; refusing to start"
+            ))
+            .into());
+        }
+
         let (root_slot, hard_forks) = {
             let root_bank = bank_forks.read().unwrap().root_bank();
             (root_bank.slot(), root_bank.hard_forks())

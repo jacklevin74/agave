@@ -6733,6 +6733,20 @@ impl Bank {
         (FeatureSet::new(active, inactive), pending)
     }
 
+    /// X1 (external audit R2-M1): gates of X1 v4.1 this version does not
+    /// implement (`agave_feature_set::X1_V41_ONLY_FEATURES`) that have a
+    /// feature account here: name, id and activation slot (`None`: pending).
+    pub fn x1_unimplemented_v41_features(&self) -> Vec<(&'static str, Pubkey, Option<Slot>)> {
+        agave_feature_set::X1_V41_ONLY_FEATURES
+            .iter()
+            .filter_map(|(name, id)| {
+                let account = self.get_account(id)?;
+                let feature = feature::state::from_account(&account)?;
+                Some((*name, *id, feature.activated_at))
+            })
+            .collect()
+    }
+
     /// If `feature_id` is pending to be activated at the next epoch boundary, return
     /// the first slot at which it will be active (the epoch boundary).
     pub fn compute_pending_activation_slot(&self, feature_id: &Pubkey) -> Option<Slot> {

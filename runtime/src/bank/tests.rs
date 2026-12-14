@@ -5938,9 +5938,9 @@ fn test_bank_hash_consistency(x1_gates: bool) {
             assert_eq!(
                 bank.hash().to_string(),
                 if x1_gates {
-                    "wuLAtLdBXPH8dBtbqxhsfJFeaujPg6JfjjezdSBym7N"
+                    "Fnt2d5B3TG3kbKcv4CD1kWVc49Up6frKtAJ3zUUqRj5F"
                 } else {
-                    "8LtbxAW7FG3s6kVBTRUNswhcqhryNLiv8qEeqeBLSPqv"
+                    "H78QGZmBsGiG7xkFn3PXxXL7N26L99ukPRy5xLPDC1MV"
                 },
             );
         }
@@ -5949,9 +5949,9 @@ fn test_bank_hash_consistency(x1_gates: bool) {
             assert_eq!(
                 bank.hash().to_string(),
                 if x1_gates {
-                    "EEHFj1SYz2ij5rGHT5Sie5xPGwHT6Qqp7yDpPmQdusM8"
+                    "EXNsj6WMVC2qpjT5Nn95fnLGPVPbMyHUACJL5q3bArnh"
                 } else {
-                    "52ETLNaAvEorMWrbVjt2JRyrLcxyHpEYHvZpC2iYEMU6"
+                    "3XiNqGeZRLg1ebLseXr6edim2x8pNqm4hfKLQ4QME4oB"
                 },
             );
             break;
@@ -6271,9 +6271,9 @@ fn test_bank_hash_deterministic_with_stakes_cache(x1_gates: bool) {
     assert_eq!(
         bank2.hash().to_string(),
         if x1_gates {
-            "9m52Le8J58WtEEs2jcDYjoZ7JZ5JFZYGLKepokFJtsho"
+            "AA6Wk33n2uJ6XnnMcxA2tDPW9bQ3hRyTrj4tWQXeZ3Gd"
         } else {
-            "AX81kp8UhwbRDokhJZvz2hTuVAgaMjCERoekZve2iK4U"
+            "5oSNRJEzLSDqNKkAA5gZQd6eTcgbQRQVQuEBdDEr35UK"
         },
     );
 }
@@ -6788,6 +6788,30 @@ fn test_reconfigure_token2_native_mint() {
     let native_mint_account = bank.get_account(&token::native_mint::id()).unwrap();
     assert_eq!(native_mint_account.data().len(), 82);
     assert_eq!(native_mint_account.owner(), &token::id());
+}
+
+/// X1 (external audit R2-M1): feature accounts of X1 v4.1 gates this
+/// version does not implement are reported (the validator refuses to start).
+#[test]
+fn test_x1_unimplemented_v41_features() {
+    let (genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    assert!(bank.x1_unimplemented_v41_features().is_empty());
+    for (_, id) in agave_feature_set::X1_V41_ONLY_FEATURES {
+        assert!(!feature_set::FEATURE_NAMES.contains_key(id));
+    }
+    let (name, id) = agave_feature_set::X1_V41_ONLY_FEATURES[7];
+    assert_eq!(name, "vote_min_stake_1_xnt");
+    bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    assert_eq!(bank.x1_unimplemented_v41_features(), vec![(name, id, None)]);
+    let active = Feature {
+        activated_at: Some(0),
+    };
+    bank.store_account(&id, &feature::create_account(&active, 42));
+    assert_eq!(
+        bank.x1_unimplemented_v41_features(),
+        vec![(name, id, Some(0))]
+    );
 }
 
 #[test]

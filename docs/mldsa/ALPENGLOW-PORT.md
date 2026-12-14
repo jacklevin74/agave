@@ -29,7 +29,7 @@ active on mainnet since epoch 1064 (2026-10-21; shipped in 4.3). **Base = upstre
 
 | gate | id | what |
 |---|---|---|
-| `alpenglow` | `A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS` | SIMD-0326, switches consensus to Votor (migration starts `MIGRATION_SLOT_OFFSET` = 5,000 slots into the activation epoch) |
+| `alpenglow` | `Akbg7s7jHkWBesstQvmYKgaErVo5115aL6etUxb33UJU` | SIMD-0326, switches consensus to Votor (migration starts `MIGRATION_SLOT_OFFSET` = 5,000 slots into the activation epoch) |
 | `alpenglow_fast_leader_handover` | `FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN` | SIMD-0326 fast leader handover (`UpdateParent`) |
 | `vote_state_v4` | `Gx4XFcrVMt4HUvPzTpTSVkdDVgcDSjKhDN1RqRS6KDuZ` | SIMD-0185, V4 vote state (needed for the BLS key) |
 | `bls_pubkey_management_in_vote_account` | `AnAP9zPV4KL7czAPQbFhpDKV2tx7g4UGNbK9wvXwjaRo` | SIMD-0387, BLS public key in the vote account |
