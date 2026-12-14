@@ -722,7 +722,7 @@ impl X1Ingest {
         let root_bank = self.bank_forks.read().unwrap().root_bank();
         if self.last_root != Some(root_bank.slot()) {
             self.last_root = Some(root_bank.slot());
-            self.ingest.prune(root_bank.slot());
+            self.ingest.set_root(root_bank.slot(), Instant::now());
         }
         X1IngestContext {
             root_bank,

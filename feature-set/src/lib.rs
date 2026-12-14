@@ -2036,14 +2036,17 @@ pub mod enable_mldsa_fec_signatures {
     //! of a set until it is decided, by its signature or by the next set's
     //! verified chained root (`solana_turbine::x1_fec_ingest`). Liveness: a
     //! held set is never released unchecked before the slot's expected end
-    //! (set by verified signatures only); after it a set the leader reached
-    //! goes on after 100 ms (3 such in a slot end holding for it), any other
-    //! after a second, and a leader with no verified signature in such a slot
-    //! is no longer held to signing; over the hold caps shreds are dropped,
-    //! never passed; a leader that signs two roots for one FEC set stops the
-    //! filtering for that slot. Nodes need the Votor checkpoint service and
-    //! anchored identity cache, which publish the committees. A certified block always gets through: the
-    //! filter stops for a slot (and releases what it holds) once block-id
+    //! (projected from verified signatures of that slot or earlier ones, and
+    //! the root); after it a set the leader reached goes on after 100 ms (3
+    //! such in a slot end holding for it), any other after a second once its
+    //! slot or a later one is signed, else after 10 s, and a leader with no
+    //! verified signature in such a slot is no longer held to signing; over
+    //! the hold caps shreds are dropped, never passed; a leader that signs
+    //! two roots for one FEC set stops the filtering for that slot.
+    //! Signatures are never refused because others for the same FEC set
+    //! failed. Nodes need the Votor checkpoint service and anchored identity
+    //! cache, which publish the committees. A certified block always gets
+    //! through: the filter stops for a slot (and releases what it holds) once block-id
     //! repair is asked for a certified block of it the node does not hold,
     //! and never applies to the shreds block-id repair fetches. The Votor
     //! vote budget is untouched. Inactive, nothing is signed, sent, held or

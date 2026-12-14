@@ -188,15 +188,20 @@ each FEC set before its shreds are retransmitted or inserted.
 * **Ingest** (`turbine/src/x1_fec_ingest.rs`, `FecSignatureIngest`, on the shred sigverify thread).
   * A signature packet is refused unverified if its FEC set index is not a multiple of 32 or is past the
     per-slot data shred limit, or if its slot is no longer filtered (below the root, released, gate off). Packets
-    are reassembled per (slot, FEC set, root, chunk hashes, tree), at most 4 reassemblies per FEC set and 8,192 in
-    all, evicting from the latest slot (a flood for later slots evicts itself, not the partial signatures of the
-    slot being received), and every chunk is checked against its hash.
+    are reassembled per (slot, FEC set, root, chunk hashes, tree), at most 8 reassemblies per FEC set (four trees
+    for the last set, two roots), 1,024 per slot (the slot's oldest evicted) and 8,192 in all. When the table is
+    full the slot farthest, either way, from the latest verified signature's loses its oldest, so a flood for other
+    slots, earlier or later, never crowds out the slot being received (review 5 M1). Every chunk is checked against
+    its hash. A signature for a slot more than 64 slots past the root clock (the root, plus the slots elapsed at the
+    nominal duration since this node saw it) is refused unverified (review 5 M2).
   * A leader can sign at most two roots for one FEC set that count: the second is its own equivocation, which stops
     the filtering for the slot, and nothing more of that slot is verified or relayed.
   * A complete signature goes into a bounded verification queue (2,048). Signatures for a FEC set with held shreds,
     or for the next set the leader is expected to sign, come first; a full queue evicts its lowest-priority entry.
-    At most 32 verifications run per call of the sigverify loop, and at most 4 failures per FEC set; the rest of
-    that set's signatures are refused unverified. Each signature is verified **once** against the anchored key of
+    At most 32 verifications run per call of the sigverify loop. After 4 failures for a FEC set its signatures go
+    to a third, lowest class, verified last but never refused (anyone can send well-formed garbage, so refusing
+    would let them block the leader's signature, review 5 M1); a verified signature resets the count. A missing
+    committee or unknown slot leader (this node is behind) is not counted as a failure. Each signature is verified **once** against the anchored key of
     the slot's leader in the root bank's schedule. The second tree's copy (same chunk hashes) is not verified again;
     other bytes for the same root are verified, never accepted on the cached result.
   * A verified root is recorded (`MlDsaFecRoots::record_verified`) and its packets are relayed, unless the record
@@ -213,22 +218,28 @@ each FEC set before its shreds are retransmitted or inserted.
       that leader. Otherwise it passes as before.
   * Held FEC sets are released when they are decided: the leader's shreds go on, the others are dropped and never
     retransmitted or inserted. The receive timeout follows the next hold deadline.
-* **Liveness (review 4 M1).** No release depends on arrival time alone, which a forger controls.
-  * A held set is never released unchecked before its slot's **expected end**. That is the arrival of the slot's
-    first verified signature plus one slot duration (from the root bank's `ns_per_slot`), or, before the slot has
-    a verified signature, the latest signed slot's expected end plus the slot duration per slot in between. Both
-    come from verified ML-DSA signatures, which an Ed25519 forger cannot move; so sending a forged set early gains
-    nothing.
+* **Liveness (reviews 4 M1 and 5 M2).** No release depends on the arrival time of a shred, which a forger controls.
+  (A leader this node does not know to sign is not held at all: exposure item 1.)
+  * A held set is never released unchecked before its slot's **expected end**. For a slot with a verified signature
+    that is its first one's arrival plus one slot duration (from the root bank's `ns_per_slot`). For any other slot
+    it is the latest of the projections, at the nominal slot duration, from every signed slot **below** it and
+    from the root clock (the root and when this node first saw it). A signature for a later slot says nothing
+    about the slots before it, and a leader that signs one of its slots early only gives an earlier projection,
+    which the honest ones outweigh. The projection assumes no skipped leader windows, so it can be early after
+    them: see the stale timeout below.
   * Past that end, a set the leader provably **reached** (at most one set past its highest verified set) goes on
     unchecked after `HOLD_TIMEOUT` = 100 ms: its signature and every later one were lost. Such a timeout counts
     toward `MAX_TIMEOUTS_PER_SLOT` = 3, after which the slot is no longer held.
-  * Any other set (beyond what the leader signed) goes on after `UNREACHED_TIMEOUT` = 1 s, counts toward nothing
-    (`num_hold_expired`), and demotes the leader (no longer held to signing) only if the slot has no verified
-    signature at all: a leader that really stopped signing. A forged shred for a later slot of a signing leader
-    therefore neither ends holding nor demotes it.
-  * Caps: at most 4 roots and 64 shreds per held FEC set, 8,192 held shreds per slot and 32,768 in all. Over a cap
-    shreds are **dropped**, latest slot first, never passed unchecked (`num_hold_full`); honest ones come back
-    through repair.
+  * Any other set (beyond what the leader signed) goes on after `UNREACHED_TIMEOUT` = 1 s if its slot or a later
+    slot has a verified signature (the cluster is past it; `num_hold_expired`), else after `STALE_TIMEOUT` = 10 s
+    (`num_hold_stale`): the projection may be early, so the next verified signature of any leader re-anchors it
+    first. Neither counts toward the slot's timeouts. The leader is demoted (no longer held to signing) only if
+    the slot has no verified signature at all: a leader that really stopped signing. A forged shred for a later
+    slot of a signing leader therefore neither ends holding nor demotes it.
+  * Caps: at most 4 roots and 64 shreds per root per held FEC set, 8,192 held shreds per slot and 32,768 in all.
+    Over a cap shreds are **dropped**, latest slot first, never passed unchecked (`num_hold_full`); honest ones
+    come back through repair. A fifth root for a FEC set is dropped even if it is the honest one: see exposure
+    item 3.
   * A leader that signs two roots for one FEC set, a signed root that contradicts a pinned chained root, or a
     signature past its own last set stops the filtering for that slot (its own equivocation); step 1 and replay
     then apply.
@@ -309,19 +320,43 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    100 ms past the slot's expected end; for a set past what the leader signed, until a second past it. An attacker
    upstream of a node in all four trees of the last set, three times in a slot, can turn the hold off for that node
    and slot; it still has to forge and deliver the shreds.
-3. **Over the caps.** A forger can make a node drop (never pass) honest held shreds by filling the per-slot or
-   global hold caps; repair fetches them back. This costs liveness, not safety.
-4. **Original-column repair.** Shreds repaired into the original column are filtered, not held: a forged set
+3. **An unsigned slot after skipped windows (review 5 M2).** A forged set for a slot with no verified signature
+   yet is released past the slot's projected end plus 1 s if a later slot is signed, else plus 10 s. The projection
+   assumes nominal slot times, so after skipped leader windows it is early by the skipped time. A forgery sent
+   ahead is therefore released before the slot's leader signs only if the windows skipped since the latest signed
+   slot took more than 10 s, or more than 1 s while a later slot (at most 64 slots past the root clock) has a
+   signature: a staked accomplice that leads such a slot and signs it ahead. Its leader is then demoted until its
+   next verified signature.
+4. **Over the caps (review 5 S1).** Over a cap the hold drops, never passes, so a forger cannot get a forged set
+   through this way, but it can make a node drop honest shreds:
+   * the per-slot and global caps;
+   * the per-set root cap, cheaply: the leader sends a set's shreds before its signature, so they always pass
+     through the hold at the first hop, and 4 forged shreds (one per forged root) sent ahead of them fill a FEC set's
+     4 roots there; the honest shreds that follow are dropped. Done at the tree roots of a set (up to 64 nodes,
+     computable from the schedule), about 256 packets per set, it leaves the set with the leader alone: every node
+     then repairs it from the leader (or a node that has it). A forger can already suppress turbine delivery this
+     way upstream (two forged variants per shred id exhaust the retransmit deduper), at 32 times the cost.
+
+   This costs liveness, not safety. The fix is for the leader to sign a set before sending its shreds and to send
+   the signature to the tree roots first, so honest shreds arrive verified and never enter the hold; it adds the
+   signing time (0.5 ms) to the leader's broadcast path and is not done yet.
+5. **Verification flood.** Anyone can send well-formed signature packets with a garbage signature; each costs one
+   ML-DSA verification (30 µs, release). At most 32 run per sigverify loop iteration, and signatures for held sets
+   and the next expected set go first, then the rest, then sets past 4 failures. A flood that outruns the budget
+   in the first class delays honest signatures there; their sets then wait as if the signature were lost
+   (released past the slot's expected end, liveness only).
+6. **Original-column repair.** Shreds repaired into the original column are filtered, not held: a forged set
    repaired before its signature arrives is inserted.
-5. **Released slots.** A slot released by block-id repair (review 3 M2) or by the leader's own equivocation is not
+7. **Released slots.** A slot released by block-id repair (review 3 M2) or by the leader's own equivocation is not
    filtered. Block-id repair into the alternate column fetches the certified block by its id.
-6. **Unsigned leaders.** A leader that does not sign is never filtered: no `--mldsa-identity`, an unanchored key, no
+8. **Unsigned leaders.** A leader that does not sign is never filtered: no `--mldsa-identity`, an unanchored key, no
    published committee (no checkpoint service or identity cache, or the first seconds after a restart), or the gate
    inactive.
 
 In every case step 1 (suspect slot, block-id repair of the certified block) recovers the node as before.
 
-**Tests (phase 4, review 4).**
+**Tests (phase 4, reviews 4 and 5).** No test runs the signer thread into shred fetch and shred sigverify end to
+end: the sigverify test below builds the leader's packets with the signer's own `signature_packets`.
 * `x1-mldsa-pq`, `fec_signature::shred_path_packets`:
   * 3 / 5 packets per tree, every one ≤ 1,232 B with byte 64 = 0, for all four trees;
   * 2,933 / 5,430 B per tree;
@@ -350,14 +385,30 @@ In every case step 1 (suspect slot, block-id repair of the certified block) reco
     a second without counting as timeouts, holding goes on; a set past the leader's verified last set is dropped.
   * `forged_shred_for_a_later_slot_does_not_demote_the_leader` (M1).
   * `lost_signatures_and_unsigned_leaders_are_released` (M1 liveness): lost signatures of reached sets released
-    100 ms past the slot end, three end holding; a leader that stops signing is released a second past the slot
-    end and demoted.
-  * `hold_caps_drop_never_pass` (M1): a fifth root for one FEC set is dropped.
+    100 ms past the slot end, three end holding; a leader that stops signing, with nothing later signed, is
+    released after the stale timeout and demoted.
+  * `hold_caps_drop_never_pass` (M1): a fifth root for one FEC set is dropped, the honest one included (exposure
+    item 4); its signature then drops the forged ones.
   * `chain_verified_set_released_at_once` (S2).
   * `signature_flood_does_not_delay_an_honest_signature` (S4): 200 invalid signatures ahead of an honest one; the
-    honest one is verified within the first call's budget of 32 and its set released; at most 4 failures per set;
-    8,192 partial signatures for later slots do not keep the next slot's signature from completing; an impossible
-    FEC set index is refused unverified.
+    honest one is verified within the first call's budget of 32 and its set released; six failures for one set
+    are all tried, none refused;
+    8,192 partial signatures for later slots do not keep the next slot's signature from completing, and a
+    partial for a slot farther still is refused; an impossible FEC set index is refused unverified.
+  * `garbage_signatures_never_block_the_leaders` (review 5 M1): four garbage signatures for a held set, then the
+    leader's: verified and the set released in that call; the same after four garbage signatures for every FEC set
+    index of the next slot.
+  * `reassembly_flood_for_earlier_slots_does_not_refuse_the_current` (review 5 M1): 8,192 partials for earlier
+    slots, then the current slot's signature completes; the farthest slot and a slot at its own cap lose their
+    oldest.
+  * `future_signature_does_not_move_the_clock` (review 5 M2): a signature 1,000 slots ahead is refused unverified;
+    one 40 slots ahead is accepted, and a forged set 0 for slot + 6 is still held 2.3 s later, dropped when that
+    slot's signature arrives, the leader not demoted.
+  * `skipped_windows_do_not_release_a_forgery_early` (review 5 M2): ten skipped slots (2 s late), the forgery for
+    the next signed slot still held 4.2 s in and dropped by its signature; an unsigned slot with nothing later
+    signed is released after the stale timeout and its leader demoted.
+  * `unsigned_slot_released_once_a_later_slot_is_signed`: a lost slot released a second past its projected end
+    once a later slot is signed.
   * `certified_block_shreds_are_never_held` (review 3 M2):
     * alternate-column repair shreds pass;
     * original-column repair shreds are not held;

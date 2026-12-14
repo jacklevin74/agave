@@ -9,8 +9,11 @@
 //! shred sigverify, which ([`FecSignatureIngest`]):
 //!
 //! * reassembles them per (slot, FEC set, root, chunk hashes, tree) (at
-//!   most [`MAX_REASSEMBLIES_PER_SET`] per FEC set and [`MAX_REASSEMBLIES`]
-//!   in all, evicting from the latest slot), checks every chunk
+//!   most [`MAX_REASSEMBLIES_PER_SET`] per FEC set,
+//!   [`MAX_REASSEMBLIES_PER_SLOT`] per slot and [`MAX_REASSEMBLIES`] in all,
+//!   evicting from the slot farthest from the latest verified signature's),
+//!   refuses slots more than [`MAX_SIGNATURE_LEAD`] past the root clock,
+//!   checks every chunk
 //!   against its hash, and verifies each signature once against the
 //!   anchored key of the slot's leader (the committee the Votor checkpoint
 //!   service publishes in `MlDsaFecRoots`), at most
@@ -28,19 +31,25 @@
 //!   insertion) and every other shred of the set is dropped. A set past
 //!   the leader's verified last FEC set is dropped too.
 //!
-//! Review 4 M1, timing: a held set is never released unchecked before the
-//! slot's expected end, taken from the arrival of the leader's verified
-//! signatures (of this slot, else of the latest signed slot plus the slot
-//! duration), which an Ed25519 forger cannot move; so sending a forged set
-//! early gains nothing. Past that end a set the leader provably reached (at
-//! most one set past its highest signed set) goes on unchecked after
-//! [`HOLD_TIMEOUT`] (its signature was lost) and counts toward
-//! [`MAX_TIMEOUTS_PER_SLOT`], after which the slot is no longer held; any
-//! other set after [`UNREACHED_TIMEOUT`], counting toward nothing, and a
-//! slot that got no verified signature by then demotes its leader (no
-//! longer held to signing). The hold is capped per FEC set (four roots),
+//! Timing (reviews 4 M1 and 5 M2): a held set is never released unchecked
+//! before the slot's expected end: a slot duration after the slot's first
+//! verified signature, else the latest projection, at the nominal slot
+//! duration, from the signed slots below it and the root clock (a signature
+//! for a later slot says nothing about it, and one that arrives early only
+//! gives an earlier projection, which loses). Past that end a set the leader
+//! provably reached (at most one set past its highest signed set) goes on
+//! unchecked after [`HOLD_TIMEOUT`] (its signature was lost) and counts
+//! toward [`MAX_TIMEOUTS_PER_SLOT`], after which the slot is no longer held;
+//! any other set after [`UNREACHED_TIMEOUT`] if its slot or a later one is
+//! signed, else after [`STALE_TIMEOUT`] (the projection may be early after
+//! skipped leader windows), counting toward nothing; a slot that got no
+//! verified signature by then demotes its leader (no longer held to
+//! signing). The hold is capped per FEC set (four roots, 64 shreds each),
 //! per slot and in all; over a cap shreds are dropped (latest slots first),
 //! never passed unchecked; honest ones come back through repair.
+//! Verification is never refused for a FEC set because others failed: past
+//! [`MAX_INVALID_PER_SET`] failures its signatures are verified last
+//! (review 5 M1).
 //!
 //! Shreds that block-id repair fetches into the alternate column are never
 //! held nor filtered, and a slot released by block-id repair
@@ -69,9 +78,19 @@ use {
 /// past its highest ML-DSA-signed set in the slot) waits for its signature
 /// past the later of its first shred and the slot's expected end.
 pub const HOLD_TIMEOUT: Duration = Duration::from_millis(100);
-/// The same for any other held FEC set (a slot with no verified signature
-/// yet, or a set further ahead).
+/// The same for any other held FEC set of a slot with a verified signature,
+/// or of a slot without one once a later slot has one (the cluster is past
+/// it).
 pub const UNREACHED_TIMEOUT: Duration = Duration::from_secs(1);
+/// The same for a held FEC set of a slot without a verified signature while
+/// no later slot has one either: the slot estimate may be behind (skipped
+/// leader windows), so wait for a later signature to re-anchor it (review 5
+/// M2); this long only if the whole cluster stopped signing.
+pub const STALE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A signature for a slot more than this many slots past the root clock (the
+/// root, plus the slots its arrival time allows at the nominal slot
+/// duration) is refused unverified (review 5 M2).
+pub const MAX_SIGNATURE_LEAD: Slot = 64;
 /// Timeouts of reached sets after which a slot is no longer held.
 pub const MAX_TIMEOUTS_PER_SLOT: u32 = 3;
 /// Shreds held at most. Past it the held set of the latest slot is dropped
@@ -84,17 +103,22 @@ pub const MAX_HELD_SHREDS_PER_SLOT: usize = 8_192;
 pub const MAX_HELD_ROOTS_PER_SET: usize = 4;
 /// A FEC set's data and coding shreds.
 const SHREDS_PER_SET: usize = 2 * DATA_SHREDS_PER_FEC_BLOCK;
-/// Signatures being reassembled at most (the oldest is evicted).
+/// Signatures being reassembled at most. Past it the slot farthest from
+/// the latest verified signature's loses its oldest (review 5 M1).
 pub const MAX_REASSEMBLIES: usize = 8_192;
+/// Signatures being reassembled per slot at most (the slot's oldest is
+/// evicted).
+pub const MAX_REASSEMBLIES_PER_SLOT: usize = 1_024;
 /// Signatures being reassembled per FEC set at most (the set's oldest is
-/// evicted): two trees, two roots.
-pub const MAX_REASSEMBLIES_PER_SET: usize = 4;
+/// evicted): four trees for a slot's last set, two roots.
+pub const MAX_REASSEMBLIES_PER_SET: usize = 8;
 /// Reassembled signatures waiting for verification at most.
 pub const MAX_PENDING_VERIFICATIONS: usize = 2_048;
 /// ML-DSA verifications per call of [`FecSignatureIngest::on_packets`]
 /// (the rest wait for the next call).
 pub const MAX_VERIFICATIONS_PER_CALL: usize = 32;
-/// Failed verifications per FEC set after which no more are tried for it.
+/// Failed verifications per FEC set after which its further signatures are
+/// verified last (never refused: review 5 M1). Reset when one verifies.
 pub const MAX_INVALID_PER_SET: u32 = 4;
 /// A leader that signed one of its slots is held to signing its slots up to
 /// this many slots later.
@@ -129,8 +153,7 @@ struct SlotHold {
     /// Timeouts of reached sets.
     timeouts: u32,
     hold_off: bool,
-    /// When the slot's first ML-DSA-verified signature arrived: the slot's
-    /// clock (attackers cannot move it).
+    /// When the slot's first ML-DSA-verified signature arrived.
     first_signed_at: Option<Instant>,
     /// The highest FEC set index with an ML-DSA-verified signature.
     highest_signed: Option<u32>,
@@ -154,7 +177,9 @@ pub struct FecIngestStats {
     pub num_bad_packets: usize,
     pub num_signatures_verified: usize,
     pub num_signatures_invalid: usize,
-    /// Signatures not verified: the FEC set's failure cap, or a full queue.
+    /// Signatures not verified: a full queue (refused or evicted), a full
+    /// reassembly table, a slot too far ahead, or no committee or leader
+    /// known for the slot.
     pub num_signatures_refused: usize,
     pub num_relayed_packets: usize,
     pub num_held: usize,
@@ -164,6 +189,9 @@ pub struct FecIngestStats {
     pub num_hold_timeouts: usize,
     /// Other sets released unchecked, a second past the slot's expected end.
     pub num_hold_expired: usize,
+    /// Sets of an unsigned slot released unchecked after [`STALE_TIMEOUT`]
+    /// (no later slot signed either).
+    pub num_hold_stale: usize,
     /// Shreds dropped over a hold cap.
     pub num_hold_full: usize,
 }
@@ -181,16 +209,40 @@ impl FecIngestStats {
         self.num_dropped += other.num_dropped;
         self.num_hold_timeouts += other.num_hold_timeouts;
         self.num_hold_expired += other.num_hold_expired;
+        self.num_hold_stale += other.num_hold_stale;
         self.num_hold_full += other.num_hold_full;
     }
 }
 
 type VerifiedKey = (Slot, u32, [u8; 32], [u8; 32]);
 
+enum Outcome {
+    /// Verified, root recorded: relay it.
+    Relay,
+    /// Verified, but the record was ignored (the slot is not filtered).
+    Ignored,
+    /// No committee or leader known for the slot (this node is behind).
+    Unverifiable,
+    Invalid,
+}
+
+fn remember(set: &mut HashSet<VerifiedKey>, order: &mut VecDeque<VerifiedKey>, id: VerifiedKey) {
+    if set.insert(id) {
+        order.push_back(id);
+        while set.len() > MAX_VERIFIED {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            set.remove(&oldest);
+        }
+    }
+}
+
 /// See the module documentation.
 pub struct FecSignatureIngest {
     reassemblies: HashMap<ReassemblyKey, Reassembly>,
-    set_reassemblies: BTreeMap<(Slot, u32), Vec<ReassemblyKey>>,
+    /// Reassemblies per slot, oldest first.
+    slot_reassemblies: BTreeMap<Slot, VecDeque<ReassemblyKey>>,
     /// Reassembled signatures to verify, by (priority, arrival).
     pending: BTreeMap<(u8, u64), Candidate>,
     pending_seq: u64,
@@ -207,9 +259,16 @@ pub struct FecSignatureIngest {
     /// Slots whose held sets may have become decidable.
     dirty: BTreeSet<Slot>,
     signing_leaders: HashMap<Pubkey, Slot>,
-    /// The highest slot with a verified signature and when its first one
-    /// arrived: the clock for later slots.
-    clock: Option<(Slot, Instant)>,
+    /// When each slot's first verified signature arrived (above the root).
+    /// A slot's expected end is taken from these, for slots at or below it
+    /// only (review 5 M2).
+    anchors: BTreeMap<Slot, Instant>,
+    /// The root and when this node first saw it (no earlier than the slot
+    /// itself, so it only ever makes estimates later).
+    root_anchor: Option<(Slot, Instant)>,
+    /// The slot of the latest verified signature: the reassembly table
+    /// keeps the slots nearest it.
+    last_verified_slot: Option<Slot>,
     slot_duration: Duration,
     pub stats: FecIngestStats,
 }
@@ -218,7 +277,7 @@ impl Default for FecSignatureIngest {
     fn default() -> Self {
         Self {
             reassemblies: HashMap::new(),
-            set_reassemblies: BTreeMap::new(),
+            slot_reassemblies: BTreeMap::new(),
             pending: BTreeMap::new(),
             pending_seq: 0,
             verified: HashSet::new(),
@@ -229,7 +288,9 @@ impl Default for FecSignatureIngest {
             slots: BTreeMap::new(),
             dirty: BTreeSet::new(),
             signing_leaders: HashMap::new(),
-            clock: None,
+            anchors: BTreeMap::new(),
+            root_anchor: None,
+            last_verified_slot: None,
             slot_duration: Duration::from_millis(400),
             stats: FecIngestStats::default(),
         }
@@ -249,6 +310,7 @@ impl FecSignatureIngest {
         fec_roots: &MlDsaFecRoots,
     ) -> Vec<Bytes> {
         self.slot_duration = context.slot_duration();
+        let lead_limit = self.lead_limit(Instant::now());
         let mut relay = Vec::new();
         for bytes in packets {
             self.stats.num_packets += 1;
@@ -266,6 +328,11 @@ impl FecSignatureIngest {
             // Not for a slot this node no longer filters (released, or the
             // leader equivocated), nor for a gate that is off.
             if !fec_roots.filters(packet.slot) {
+                continue;
+            }
+            // Not for a slot far past the present (review 5 M2).
+            if lead_limit.is_some_and(|limit| packet.slot > limit) {
+                self.stats.num_signatures_refused += 1;
                 continue;
             }
             let (slot, fec_set_index, root) =
@@ -304,35 +371,59 @@ impl FecSignatureIngest {
     }
 
     /// Starts reassembling `key`: at most [`MAX_REASSEMBLIES_PER_SET`] per FEC
-    /// set (the oldest of the set evicted) and [`MAX_REASSEMBLIES`] in all,
-    /// evicting from the latest slot (review 4 S4: a flood for far slots
-    /// evicts itself, not the partial signatures of the slot being
-    /// received). Returns false if `key` is for that latest slot itself and
-    /// all is full.
+    /// set and [`MAX_REASSEMBLIES_PER_SLOT`] per slot (the oldest evicted),
+    /// and [`MAX_REASSEMBLIES`] in all: then the slot farthest (either way)
+    /// from the latest verified signature's loses its oldest (review 5 M1:
+    /// a flood for other slots, earlier or later, never crowds out the slot
+    /// being received). Returns false if `key`'s slot is itself the
+    /// farthest.
     fn start_reassembly(&mut self, key: ReassemblyKey, count: usize) -> bool {
-        let set = (key.0, key.1);
-        let set_keys = self.set_reassemblies.entry(set).or_default();
-        if set_keys.len() >= MAX_REASSEMBLIES_PER_SET {
-            let oldest = set_keys.remove(0);
-            self.reassemblies.remove(&oldest);
-        }
-        if set_keys.is_empty() {
-            self.set_reassemblies.remove(&set);
+        let slot = key.0;
+        if let Some(keys) = self.slot_reassemblies.get_mut(&slot) {
+            let in_set = keys.iter().filter(|k| k.1 == key.1).count();
+            let evict = if in_set >= MAX_REASSEMBLIES_PER_SET {
+                keys.iter().position(|k| k.1 == key.1)
+            } else if keys.len() >= MAX_REASSEMBLIES_PER_SLOT {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(oldest) = evict.and_then(|position| keys.remove(position)) {
+                self.reassemblies.remove(&oldest);
+            }
         }
         while self.reassemblies.len() >= MAX_REASSEMBLIES {
-            let Some(mut latest) = self.set_reassemblies.last_entry() else {
+            let reference = self
+                .last_verified_slot
+                .or(self.root_anchor.map(|(root, _)| root))
+                .unwrap_or(slot);
+            let distance = |other: Slot| other.abs_diff(reference);
+            let first = self.slot_reassemblies.keys().next().copied();
+            let last = self.slot_reassemblies.keys().next_back().copied();
+            let Some(farthest) = [first, last]
+                .into_iter()
+                .flatten()
+                .max_by_key(|s| distance(*s))
+            else {
                 break;
             };
-            if latest.key().0 <= key.0 {
+            if farthest != slot && distance(slot) > distance(farthest) {
                 return false;
             }
-            let evicted = latest.get_mut().remove(0);
-            if latest.get().is_empty() {
-                latest.remove();
+            let Some(keys) = self.slot_reassemblies.get_mut(&farthest) else {
+                break;
+            };
+            if let Some(evicted) = keys.pop_front() {
+                self.reassemblies.remove(&evicted);
             }
-            self.reassemblies.remove(&evicted);
+            if keys.is_empty() {
+                self.slot_reassemblies.remove(&farthest);
+            }
         }
-        self.set_reassemblies.entry(set).or_default().push(key);
+        self.slot_reassemblies
+            .entry(slot)
+            .or_default()
+            .push_back(key);
         self.reassemblies.insert(
             key,
             Reassembly {
@@ -344,14 +435,27 @@ impl FecSignatureIngest {
     }
 
     fn end_reassembly(&mut self, key: &ReassemblyKey) -> Option<Reassembly> {
-        let set = (key.0, key.1);
-        if let Some(keys) = self.set_reassemblies.get_mut(&set) {
-            keys.retain(|k| k != key);
+        if let Some(keys) = self.slot_reassemblies.get_mut(&key.0) {
+            if let Some(position) = keys.iter().position(|k| k == key) {
+                keys.remove(position);
+            }
             if keys.is_empty() {
-                self.set_reassemblies.remove(&set);
+                self.slot_reassemblies.remove(&key.0);
             }
         }
         self.reassemblies.remove(key)
+    }
+
+    /// The highest slot a signature may be for now: [`MAX_SIGNATURE_LEAD`]
+    /// past the root clock. None before the first root.
+    fn lead_limit(&self, now: Instant) -> Option<Slot> {
+        let (root, seen) = self.root_anchor?;
+        let elapsed = now.saturating_duration_since(seen).as_nanos();
+        let slots = elapsed / self.slot_duration.as_nanos().max(1);
+        Some(
+            root.saturating_add(Slot::try_from(slots).unwrap_or(Slot::MAX))
+                .saturating_add(MAX_SIGNATURE_LEAD),
+        )
     }
 
     fn queue_candidate(&mut self, candidate: Candidate) {
@@ -365,7 +469,17 @@ impl FecSignatureIngest {
         let next_expected = state
             .and_then(|state| state.highest_signed)
             .map_or(0, |highest| highest.saturating_add(SET));
-        let priority = u8::from(!(held_root || fec_set_index == next_expected));
+        let invalid = state
+            .and_then(|state| state.invalid.get(&fec_set_index))
+            .copied()
+            .unwrap_or_default();
+        // A set past its failure cap is verified last, never refused (review
+        // 5 M1): the verification budget and the queue bound the work.
+        let priority = if invalid >= MAX_INVALID_PER_SET {
+            2
+        } else {
+            u8::from(!(held_root || fec_set_index == next_expected))
+        };
         let entry = (priority, self.pending_seq);
         self.pending_seq = self.pending_seq.wrapping_add(1);
         if self.pending.len() >= MAX_PENDING_VERIFICATIONS {
@@ -400,22 +514,21 @@ impl FecSignatureIngest {
             {
                 continue;
             }
-            if !self.verified.contains(&(slot, fec_set_index, root, digest)) {
-                let invalid = self
-                    .slots
-                    .get(&slot)
-                    .and_then(|state| state.invalid.get(&fec_set_index))
-                    .copied()
-                    .unwrap_or_default();
-                if invalid >= MAX_INVALID_PER_SET {
-                    self.stats.num_signatures_refused += 1;
-                    continue;
-                }
+            let id = (slot, fec_set_index, root, digest);
+            // A failure is not remembered: whether bytes verify depends on
+            // the committee this node has, which changes.
+            if !self.verified.contains(&id) {
                 verifications += 1;
                 match self.verify(&packets, context, fec_roots) {
-                    Some(true) => {}
-                    Some(false) => continue,
-                    None => {
+                    Outcome::Relay => {}
+                    Outcome::Ignored => continue,
+                    // The node is behind (no committee or leader for the
+                    // slot): not the signature's fault, not counted.
+                    Outcome::Unverifiable => {
+                        self.stats.num_signatures_refused += 1;
+                        continue;
+                    }
+                    Outcome::Invalid => {
                         *self
                             .slots
                             .entry(slot)
@@ -434,19 +547,21 @@ impl FecSignatureIngest {
         relay
     }
 
-    /// Verify a reassembled signature: `None` if invalid, else whether to
-    /// relay it (its root was recorded or known).
+    /// Verify a reassembled signature and record its root.
     fn verify(
         &mut self,
         packets: &[Bytes],
         context: &impl FecIngestContext,
         fec_roots: &MlDsaFecRoots,
-    ) -> Option<bool> {
+    ) -> Outcome {
         let parsed: Vec<_> = packets
             .iter()
             .filter_map(|p| shred_path::parse(p))
             .collect();
-        let first = parsed.first()?;
+        let Some(first) = parsed.first() else {
+            self.stats.num_signatures_invalid += 1;
+            return Outcome::Invalid;
+        };
         let id = (
             first.slot,
             first.fec_set_index,
@@ -454,70 +569,103 @@ impl FecSignatureIngest {
             first.digest,
         );
         let chunks: Vec<&[u8]> = parsed.iter().map(|p| p.chunk).collect();
-        let valid = shred_path::assemble(first, &chunks).is_some_and(|signature| {
-            context.leader(signature.slot) == Some(signature.leader)
-                && context.committee(signature.slot).is_some_and(|committee| {
-                    signature
-                        .verify(&context.genesis_hash(), &committee)
-                        .is_ok()
-                })
-        });
-        if !valid {
+        let Some(signature) = shred_path::assemble(first, &chunks) else {
             self.stats.num_signatures_invalid += 1;
-            return None;
+            return Outcome::Invalid;
+        };
+        let (Some(leader), Some(committee)) = (
+            context.leader(signature.slot),
+            context.committee(signature.slot),
+        ) else {
+            return Outcome::Unverifiable;
+        };
+        if leader != signature.leader
+            || signature
+                .verify(&context.genesis_hash(), &committee)
+                .is_err()
+        {
+            self.stats.num_signatures_invalid += 1;
+            return Outcome::Invalid;
         }
         self.stats.num_signatures_verified += 1;
-        if self.verified.insert(id) {
-            self.verified_order.push_back(id);
-            while self.verified.len() > MAX_VERIFIED {
-                let Some(oldest) = self.verified_order.pop_front() else {
-                    break;
-                };
-                self.verified.remove(&oldest);
-            }
-        }
+        remember(&mut self.verified, &mut self.verified_order, id);
         let (slot, fec_set_index, root, _) = id;
         let recorded = fec_roots.record_verified(slot, fec_set_index, Hash::new_from_array(root));
         if recorded == Recorded::Ignored {
-            return Some(false);
+            return Outcome::Ignored;
         }
         let now = Instant::now();
         let state = self.slots.entry(slot).or_default();
-        let first_signed_at = *state.first_signed_at.get_or_insert(now);
+        state.first_signed_at.get_or_insert(now);
+        state.invalid.remove(&fec_set_index);
         state.highest_signed = Some(
             state
                 .highest_signed
                 .map_or(fec_set_index, |highest| highest.max(fec_set_index)),
         );
-        if self.clock.is_none_or(|(clock_slot, _)| slot > clock_slot) {
-            self.clock = Some((slot, first_signed_at));
-        }
-        if let Some(leader) = context.leader(slot) {
-            let last = self.signing_leaders.entry(leader).or_default();
-            *last = (*last).max(slot);
-        }
+        self.anchors.entry(slot).or_insert(now);
+        self.last_verified_slot = Some(slot);
+        let last = self.signing_leaders.entry(leader).or_default();
+        *last = (*last).max(slot);
         self.dirty.insert(slot);
-        Some(true)
+        Outcome::Relay
     }
 
-    /// The slot's expected end, from its first verified signature, else
-    /// from the clock (the latest slot with one): never from anything an
-    /// Ed25519 forger controls.
-    fn expected_end(&self, slot: Slot) -> Option<Instant> {
+    /// The expected end of each of `slots` (ascending). A slot with a
+    /// verified signature ends a slot duration after its first one; any
+    /// other slot is projected, at the nominal slot duration, from each
+    /// signed slot **below** it and from the root clock, and the latest
+    /// projection is taken (review 5 M2). A signature for a later slot says
+    /// nothing about earlier ones, and one that arrives early (a leader
+    /// signing ahead) only gives an earlier projection, which loses to the
+    /// honest ones. None if nothing anchors it.
+    fn expected_ends(
+        &self,
+        slots: impl IntoIterator<Item = Slot>,
+    ) -> HashMap<Slot, Option<Instant>> {
         let duration = self.slot_duration;
-        if let Some(at) = self
-            .slots
-            .get(&slot)
-            .and_then(|state| state.first_signed_at)
-        {
-            return at.checked_add(duration);
+        let project = |(from, at): (Slot, Instant), slot: Slot| -> Option<Instant> {
+            let slots = u32::try_from(slot.saturating_sub(from).saturating_add(1)).ok()?;
+            at.checked_add(duration.checked_mul(slots)?)
+        };
+        let mut anchors = self
+            .anchors
+            .iter()
+            .map(|(slot, at)| (*slot, *at))
+            .peekable();
+        let mut best = self.root_anchor;
+        let mut ends = HashMap::new();
+        for slot in slots {
+            while let Some(&(anchor, at)) = anchors.peek() {
+                if anchor >= slot {
+                    break;
+                }
+                anchors.next();
+                best = match best {
+                    Some(current)
+                        if project(current, anchor).is_none_or(|end| end > at + duration) =>
+                    {
+                        Some(current)
+                    }
+                    _ => Some((anchor, at)),
+                };
+            }
+            let end = match self.anchors.get(&slot) {
+                Some(at) => at.checked_add(duration),
+                None => best.and_then(|best| project(best, slot)),
+            };
+            ends.insert(slot, end);
         }
-        let (clock_slot, at) = self.clock?;
-        if slot <= clock_slot {
-            return Some(at);
-        }
-        let slots = u32::try_from(slot - clock_slot + 1).unwrap_or(u32::MAX);
-        at.checked_add(duration.checked_mul(slots)?)
+        ends
+    }
+
+    /// Whether a slot after `slot` has a verified signature: the cluster is
+    /// past `slot`.
+    fn later_signed(&self, slot: Slot) -> bool {
+        self.anchors
+            .range(slot.saturating_add(1)..)
+            .next()
+            .is_some()
     }
 
     /// Whether the leader has provably reached FEC set `fec_set_index` of
@@ -529,19 +677,30 @@ impl FecSignatureIngest {
             .is_some_and(|highest| fec_set_index <= highest.saturating_add(SET))
     }
 
-    fn deadline(&self, (slot, fec_set_index): (Slot, u32), held: &HeldSet) -> Instant {
-        let start = match self.expected_end(slot) {
+    fn deadline(
+        &self,
+        (slot, fec_set_index): (Slot, u32),
+        held: &HeldSet,
+        ends: &HashMap<Slot, Option<Instant>>,
+    ) -> Instant {
+        let start = match ends.get(&slot).copied().flatten() {
             Some(end) => end.max(held.first_arrival),
-            // The clock overflowed: as far as it goes.
-            None if self.clock.is_some() => return held.first_arrival + UNREACHED_TIMEOUT * 60,
             None => held.first_arrival,
         };
         let wait = if self.reached(slot, fec_set_index) {
             HOLD_TIMEOUT
-        } else {
+        } else if self.anchors.contains_key(&slot) || self.later_signed(slot) {
             UNREACHED_TIMEOUT
+        } else {
+            STALE_TIMEOUT
         };
         start + wait
+    }
+
+    fn held_ends(&self) -> HashMap<Slot, Option<Instant>> {
+        let mut slots: Vec<Slot> = self.held.keys().map(|(slot, _)| *slot).collect();
+        slots.dedup();
+        self.expected_ends(slots)
     }
 
     fn should_hold(
@@ -690,10 +849,11 @@ impl FecSignatureIngest {
                     .map(|(key, _)| *key),
             );
         }
+        let ends = self.held_ends();
         candidates.extend(
             self.held
                 .iter()
-                .filter(|(key, held)| self.deadline(**key, held) <= now)
+                .filter(|(key, held)| self.deadline(**key, held, &ends) <= now)
                 .map(|(key, _)| *key),
         );
         candidates.extend(
@@ -731,11 +891,12 @@ impl FecSignatureIngest {
                 }
                 continue;
             }
-            if self.deadline(key, held) > now {
+            if self.deadline(key, held, &ends) > now {
                 continue;
             }
             // Past the deadline: let the set go unchecked.
             let reached = self.reached(slot, fec_set_index);
+            let anchored = self.anchors.contains_key(&slot) || self.later_signed(slot);
             ready.extend(self.take_held(key));
             let state = self.slots.entry(slot).or_default();
             if reached {
@@ -756,11 +917,14 @@ impl FecSignatureIngest {
                 }
                 continue;
             }
-            self.stats.num_hold_expired += 1;
-            // No verified signature in this slot a second past its expected
-            // end: the leader is no longer held to signing (a leader that
-            // signs this slot is not demoted, however early forged shreds
-            // came).
+            if anchored {
+                self.stats.num_hold_expired += 1;
+            } else {
+                self.stats.num_hold_stale += 1;
+            }
+            // No verified signature in this slot well past its expected end:
+            // the leader is no longer held to signing (a leader that signs
+            // this slot is not demoted, however early forged shreds came).
             if state.first_signed_at.is_none()
                 && let Some(leader) = context.leader(slot)
                 && self
@@ -785,8 +949,11 @@ impl FecSignatureIngest {
         held.shreds
     }
 
-    /// Everything held (the gate went off).
+    /// Everything held (the gate went off); signatures waiting are dropped.
     pub fn drain(&mut self) -> Vec<shred::Payload> {
+        self.pending.clear();
+        self.reassemblies.clear();
+        self.slot_reassemblies.clear();
         self.num_held = 0;
         for state in self.slots.values_mut() {
             state.held_shreds = 0;
@@ -803,9 +970,10 @@ impl FecSignatureIngest {
         if !self.pending.is_empty() {
             return Some(Instant::now());
         }
+        let ends = self.held_ends();
         self.held
             .iter()
-            .map(|(key, held)| self.deadline(*key, held))
+            .map(|(key, held)| self.deadline(*key, held, &ends))
             .min()
     }
 
@@ -816,6 +984,15 @@ impl FecSignatureIngest {
 
     pub fn num_held(&self) -> usize {
         self.num_held
+    }
+
+    /// A new root: forget everything at or below it, and take it (with
+    /// `now`) as the root clock.
+    pub fn set_root(&mut self, root: Slot, now: Instant) {
+        if self.root_anchor.is_none_or(|(current, _)| root > current) {
+            self.root_anchor = Some((root, now));
+        }
+        self.prune(root);
     }
 
     /// Forget everything at or below the root.
@@ -829,7 +1006,8 @@ impl FecSignatureIngest {
         self.dirty = self.dirty.split_off(&root.saturating_add(1));
         self.relayed.retain(|(slot, ..)| *slot > root);
         self.reassemblies.retain(|(slot, ..), _| *slot > root);
-        self.set_reassemblies.retain(|(slot, _), _| *slot > root);
+        self.slot_reassemblies = self.slot_reassemblies.split_off(&root.saturating_add(1));
+        self.anchors = self.anchors.split_off(&root.saturating_add(1));
         self.pending.retain(|_, candidate| candidate.key.0 > root);
     }
 
@@ -1381,13 +1559,21 @@ mod tests {
                 .poll(&context, &roots, t0 + Duration::from_millis(1_300))
                 .is_empty()
         );
-        assert_eq!(
+        // Nothing later signed: held for the stale timeout past the
+        // slot's projected end (0.4 s), then released and the leader demoted
+        // (review 5 M2).
+        assert!(
             ingest
                 .poll(&context, &roots, t0 + Duration::from_millis(1_450))
+                .is_empty()
+        );
+        assert_eq!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(10_500))
                 .len(),
             next[0].len()
         );
-        assert_eq!(ingest.take_stats().num_hold_expired, 1);
+        assert_eq!(ingest.take_stats().num_hold_stale, 1);
         assert!(
             !ingest
                 .signing_leaders
@@ -1429,6 +1615,21 @@ mod tests {
             }
             assert_eq!(ingest.num_held(), held);
         }
+        // Review 5 S1, as intended until the leader signs before it sends:
+        // the honest set arriving after four forged roots is dropped too
+        // (this node then gets it from repair); its signature drops the
+        // forged ones.
+        let (honest, _) = make_slot(&leader.identity, 2, 0);
+        assert!(
+            ingest
+                .admit(payloads(&honest[1]), &context, &roots, t0)
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_hold_full, honest[1].len());
+        deliver(&mut ingest, leader.signature(&honest[1]), &context, &roots);
+        assert!(ingest.poll(&context, &roots, t0).is_empty());
+        assert_eq!(ingest.num_held(), 0);
+        assert_eq!(ingest.take_stats().num_dropped, held);
     }
 
     /// Review 4 S2: a set whose signature was lost is decided as soon as the
@@ -1525,18 +1726,19 @@ mod tests {
             stats.num_signatures_invalid + ingest.take_stats().num_signatures_invalid,
             200
         );
-        // Six invalid signatures for one set: four are tried.
+        // Six invalid signatures for one set: all six are tried (at the
+        // lowest priority past the fourth), none refused (review 5 M1).
         let flood: Vec<Bytes> = (0..6u8).flat_map(|r| invalid(9_600, r + 10)).collect();
         deliver(&mut ingest, flood, &context, &roots);
         let stats = ingest.take_stats();
         assert_eq!(
             (stats.num_signatures_invalid, stats.num_signatures_refused),
-            (4, 2)
+            (6, 0)
         );
-        // Review 4 S4: partial signatures for later slots fill the
-        // reassembly table; they are evicted, latest slot first, for this
-        // slot's honest signature, and a new partial for the latest slot is
-        // refused while it is full.
+        // Partial signatures for later slots fill the reassembly table; the
+        // slot farthest from the latest verified one (`SLOT`) loses its
+        // oldest for a nearer slot's signature; a partial for a slot farther
+        // still is refused.
         let first = invalid(0, 1).swap_remove(0);
         let partial = |slot: Slot, fec_set_index: u32| -> Bytes {
             let mut packet = first.to_vec();
@@ -1544,16 +1746,14 @@ mod tests {
             packet[16..20].copy_from_slice(&fec_set_index.to_le_bytes());
             Bytes::from(packet)
         };
-        let flood: Vec<Bytes> = (1..=8)
+        let flood: Vec<Bytes> = (2..=9)
             .flat_map(|ahead| (0..1_024u32).map(move |k| partial(SLOT + ahead, 32 * k)))
             .collect();
         assert!(ingest.on_packets(flood, &context, &roots).is_empty());
         assert_eq!(ingest.reassemblies.len(), MAX_REASSEMBLIES);
-        let mut new_root = partial(SLOT + 8, 0).to_vec();
-        new_root[20] ^= 1;
         assert!(
             ingest
-                .on_packets([Bytes::from(new_root)], &context, &roots)
+                .on_packets([partial(SLOT + 10, 0)], &context, &roots)
                 .is_empty()
         );
         assert_eq!(ingest.take_stats().num_signatures_refused, 1);
@@ -1566,13 +1766,13 @@ mod tests {
             roots.verified_root(SLOT + 1, 0),
             next[0][0].merkle_root().ok()
         );
-        assert!(ingest.reassemblies.keys().all(|key| key.0 > SLOT));
         assert!(
             !ingest
-                .set_reassemblies
-                .contains_key(&(SLOT + 8, 32 * 1_023))
+                .reassemblies
+                .keys()
+                .any(|key| (key.0, key.1) == (SLOT + 9, 0))
         );
-        assert!(ingest.set_reassemblies.contains_key(&(SLOT + 8, 0)));
+        assert_eq!(ingest.slot_reassemblies[&(SLOT + 9)].len(), 1_023);
         // A FEC set index no slot has: refused before reassembly.
         assert!(
             ingest
@@ -1580,6 +1780,295 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ingest.take_stats().num_bad_packets, 3);
+    }
+
+    /// Garbage signature packets: well-formed, for any slot, FEC set and root,
+    /// a signature by another key. What anyone can send.
+    fn garbage(slot: Slot, fec_set_index: u32, variant: u8) -> Vec<Bytes> {
+        static BASE: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+        let base = BASE.get_or_init(|| {
+            let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+            let signature =
+                FecSetSignature::sign(&impostor, &GENESIS, SLOT, 0, [0; 32], Pubkey::new_unique());
+            shred_path::packets(&signature, TREE_DATA)
+        });
+        base.iter()
+            .map(|packet| {
+                let mut packet = packet.clone();
+                packet[8..16].copy_from_slice(&slot.to_le_bytes());
+                packet[16..20].copy_from_slice(&fec_set_index.to_le_bytes());
+                packet[20] = variant;
+                Bytes::from(packet)
+            })
+            .collect()
+    }
+
+    /// Review 5 M1: four (or any number of) garbage signatures for a FEC
+    /// set never keep the leader's signature for it from being verified:
+    /// past the failure cap the set's signatures are verified last, not
+    /// refused, and the held set is released in the call that verifies its
+    /// signature. The same with garbage for every FEC set index of the slot
+    /// sent before any signature of it.
+    #[test]
+    fn garbage_signatures_never_block_the_leaders() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let (sets, _) = make_slot(&leader.identity, 3, 0);
+        let t0 = Instant::now();
+        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        ingest.admit(payloads(&sets[0]), &context, &roots, t0);
+        assert!(
+            ingest
+                .admit(payloads(&sets[1]), &context, &roots, t0)
+                .is_empty()
+        );
+        let garbage_for_set_1: Vec<Bytes> = (0..4u8).flat_map(|v| garbage(SLOT, 32, v)).collect();
+        assert!(deliver(&mut ingest, garbage_for_set_1, &context, &roots) == 0);
+        assert_eq!(ingest.take_stats().num_signatures_invalid, 4);
+        assert_eq!(
+            deliver(&mut ingest, leader.signature(&sets[1]), &context, &roots),
+            6
+        );
+        assert_eq!(ingest.poll(&context, &roots, t0).len(), sets[1].len());
+        assert_eq!(ingest.num_held(), 0);
+
+        // Garbage for every FEC set index of the next slot, four each,
+        // before any signature of it.
+        let (next, _) = make_slot_at(SLOT + 1, &leader.identity, 3, 0, 9_999);
+        for index in (0..MAX_DATA_SHREDS_PER_SLOT as u32).step_by(SET as usize) {
+            let packets: Vec<Bytes> = (0..4u8).flat_map(|v| garbage(SLOT + 1, index, v)).collect();
+            deliver(&mut ingest, packets, &context, &roots);
+        }
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_signatures_invalid, 4 * 1_024);
+        assert_eq!(stats.num_signatures_refused, 0);
+        for set in &next {
+            assert!(ingest.admit(payloads(set), &context, &roots, t0).is_empty());
+            assert_eq!(
+                deliver(&mut ingest, leader.signature(set), &context, &roots),
+                6
+            );
+            assert_eq!(
+                roots.verified_root(SLOT + 1, set[0].fec_set_index()),
+                set[0].merkle_root().ok()
+            );
+            assert_eq!(ingest.poll(&context, &roots, t0).len(), set.len());
+        }
+        assert_eq!(ingest.num_held(), 0);
+        assert_eq!(ingest.take_stats().num_dropped, 0);
+    }
+
+    /// Review 5 M1: partial signatures for earlier slots filling the
+    /// reassembly table do not refuse the slot being received (that of the
+    /// latest verified signature): the farthest slot loses its oldest.
+    #[test]
+    fn reassembly_flood_for_earlier_slots_does_not_refuse_the_current() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let current = SLOT + 9;
+        let (sets, _) = make_slot_at(current, &leader.identity, 2, 0, 9_999);
+        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        let first = garbage(SLOT, 0, 0).swap_remove(0);
+        let partial = |slot: Slot, fec_set_index: u32| -> Bytes {
+            let mut packet = first.to_vec();
+            packet[8..16].copy_from_slice(&slot.to_le_bytes());
+            packet[16..20].copy_from_slice(&fec_set_index.to_le_bytes());
+            Bytes::from(packet)
+        };
+        let flood: Vec<Bytes> = (0..8)
+            .flat_map(|slot| (0..1_024u32).map(move |k| partial(SLOT + slot, 32 * k)))
+            .collect();
+        ingest.on_packets(flood, &context, &roots);
+        assert_eq!(ingest.reassemblies.len(), MAX_REASSEMBLIES);
+        assert_eq!(
+            deliver(&mut ingest, leader.signature(&sets[1]), &context, &roots),
+            6
+        );
+        assert_eq!(
+            roots.verified_root(current, 32),
+            sets[1][0].merkle_root().ok()
+        );
+        assert_eq!(ingest.take_stats().num_signatures_refused, 0);
+        assert_eq!(ingest.slot_reassemblies[&SLOT].len(), 1_023);
+        // A slot at its own cap loses its oldest.
+        let oldest = ingest.slot_reassemblies[&(SLOT + 3)][0];
+        ingest.on_packets([garbage(SLOT + 3, 0, 7).swap_remove(0)], &context, &roots);
+        assert_eq!(
+            ingest.slot_reassemblies[&(SLOT + 3)].len(),
+            MAX_REASSEMBLIES_PER_SLOT
+        );
+        assert!(!ingest.reassemblies.contains_key(&oldest));
+    }
+
+    /// Review 5 M2: a signature for a slot far ahead (past the root clock's
+    /// lead) is refused unverified; one a few dozen slots ahead is accepted
+    /// but moves no estimate for the slots before it. A forged FEC set 0 for
+    /// slot + 6 is held past its slot's projected end plus a second, dropped
+    /// when that slot's signature arrives, and its leader is not demoted.
+    #[test]
+    fn future_signature_does_not_move_the_clock() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        ingest.set_root(SLOT - 1, t0);
+        let (sets, _) = make_slot(&leader.identity, 1, 0);
+        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        ingest.take_stats();
+        // Slot + 1,000, signed now: refused.
+        let (far, _) = make_slot_at(SLOT + 1_000, &leader.identity, 1, 0, 9_999);
+        assert_eq!(
+            deliver(&mut ingest, leader.signature(&far[0]), &context, &roots),
+            0
+        );
+        assert_eq!(roots.verified_root(SLOT + 1_000, 0), None);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (stats.num_signatures_verified, stats.num_signatures_refused),
+            (0, 6)
+        );
+        // Slot + 40, signed now: accepted.
+        let (ahead, _) = make_slot_at(SLOT + 40, &leader.identity, 1, 0, 9_999);
+        assert_eq!(
+            deliver(&mut ingest, leader.signature(&ahead[0]), &context, &roots),
+            6
+        );
+        let (real, forged) = make_slot_at(SLOT + 6, &leader.identity, 1, 0, 77);
+        assert!(
+            ingest
+                .admit(payloads(&forged), &context, &roots, t0)
+                .is_empty()
+        );
+        // Projected from `SLOT`: ends 1.4 s from now; released no earlier
+        // than 2.4 s.
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(2_300))
+                .is_empty()
+        );
+        deliver(&mut ingest, leader.signature(&real[0]), &context, &roots);
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(2_301))
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_dropped, forged.len());
+        assert!(
+            ingest
+                .signing_leaders
+                .contains_key(&leader.identity.pubkey())
+        );
+    }
+
+    /// Review 5 M2: after skipped leader windows the nominal projection is
+    /// early; with no later slot signed, a forgery for the next signing
+    /// leader's slot is held up to `STALE_TIMEOUT` past the projected end,
+    /// so the slot's real signature (2 s late here) still decides it. A
+    /// slot that stays unsigned (the cluster stopped signing) is released
+    /// then, counted, and its leader demoted.
+    #[test]
+    fn skipped_windows_do_not_release_a_forgery_early() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        let (sets, _) = make_slot(&leader.identity, 1, 0);
+        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        // Slots + 1 to + 10 skipped; slot + 11 projected to end at 2.4 s,
+        // really starts at 4.2 s.
+        let (real, forged) = make_slot_at(SLOT + 11, &leader.identity, 1, 0, 77);
+        assert!(
+            ingest
+                .admit(payloads(&forged), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(4_200))
+                .is_empty()
+        );
+        deliver(&mut ingest, leader.signature(&real[0]), &context, &roots);
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(4_201))
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_dropped, forged.len());
+        assert!(
+            ingest
+                .signing_leaders
+                .contains_key(&leader.identity.pubkey())
+        );
+        // An unsigned slot after it, with nothing later signed: released
+        // after the stale timeout, the leader demoted.
+        let (unsigned, _) = make_slot_at(SLOT + 12, &leader.identity, 1, 0, 9_999);
+        assert!(
+            ingest
+                .admit(payloads(&unsigned[0]), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(9_000))
+                .is_empty()
+        );
+        assert_eq!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_secs(13))
+                .len(),
+            unsigned[0].len()
+        );
+        assert_eq!(ingest.take_stats().num_hold_stale, 1);
+        assert!(
+            !ingest
+                .signing_leaders
+                .contains_key(&leader.identity.pubkey())
+        );
+    }
+
+    /// An unsigned slot (its signatures lost) is released a second past its
+    /// projected end once a later slot is signed; its leader, which signed
+    /// that later slot, is not demoted.
+    #[test]
+    fn unsigned_slot_released_once_a_later_slot_is_signed() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        let (sets, _) = make_slot(&leader.identity, 1, 0);
+        deliver(&mut ingest, leader.signature(&sets[0]), &context, &roots);
+        let (lost, _) = make_slot_at(SLOT + 1, &leader.identity, 1, 0, 9_999);
+        assert!(
+            ingest
+                .admit(payloads(&lost[0]), &context, &roots, t0)
+                .is_empty()
+        );
+        let (later, _) = make_slot_at(SLOT + 2, &leader.identity, 1, 0, 9_999);
+        deliver(&mut ingest, leader.signature(&later[0]), &context, &roots);
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(1_300))
+                .is_empty()
+        );
+        assert_eq!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_millis(1_450))
+                .len(),
+            lost[0].len()
+        );
+        assert_eq!(ingest.take_stats().num_hold_expired, 1);
+        assert!(
+            ingest
+                .signing_leaders
+                .contains_key(&leader.identity.pubkey())
+        );
     }
 
     /// Review 3 M2 under the hold: shreds that block-id repair fetches into
