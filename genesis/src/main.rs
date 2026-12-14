@@ -908,6 +908,11 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         }
     }
     if matches.is_present("activate_x1_pq_features") {
+        solana_genesis::mldsa_anchors::check_x1_pq_genesis_features(
+            &genesis_config,
+            &features_to_deactivate,
+        )
+        .map_err(io::Error::other)?;
         solana_genesis::mldsa_anchors::check_genesis_vote_accounts_anchored(&genesis_config)
             .map_err(io::Error::other)?;
         solana_genesis::mldsa_anchors::activate_x1_pq_genesis_features(&mut genesis_config);

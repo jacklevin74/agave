@@ -73,6 +73,53 @@ pub fn x1_pq_genesis_features() -> impl Iterator<Item = Pubkey> {
         .filter(|id| *id != agave_feature_set::require_mldsa_rekey_signature::id())
 }
 
+/// External audit R2-LM1: `--activate-x1-pq-features` fails instead of
+/// activating a gate that `features_to_deactivate` (the cluster type's
+/// list or `--deactivate-feature`) turns off, or a gate whose prerequisite
+/// (`agave_feature_set::X1_GATE_PREREQUISITES`) is not active at genesis.
+pub fn check_x1_pq_genesis_features(
+    genesis_config: &GenesisConfig,
+    features_to_deactivate: &[Pubkey],
+) -> Result<(), String> {
+    let activated: Vec<Pubkey> = x1_pq_genesis_features().collect();
+    let conflicts: Vec<&Pubkey> = activated
+        .iter()
+        .filter(|id| features_to_deactivate.contains(id))
+        .collect();
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "--activate-x1-pq-features: these gates are also deactivated (cluster type or \
+             --deactivate-feature): {conflicts:?}"
+        ));
+    }
+    let active_at_genesis = |id: &Pubkey| {
+        activated.contains(id)
+            || genesis_config.accounts.get(id).is_some_and(|account| {
+                solana_feature_gate_interface::from_account(
+                    &solana_account::AccountSharedData::from(account.clone()),
+                )
+                .is_some_and(|feature| feature.activated_at.is_some())
+            })
+    };
+    let missing: Vec<(Pubkey, Pubkey)> = agave_feature_set::X1_GATE_PREREQUISITES
+        .iter()
+        .filter(|(gate, _)| activated.contains(gate))
+        .flat_map(|(gate, needs)| {
+            needs
+                .iter()
+                .filter(|need| !active_at_genesis(need))
+                .map(|need| (*gate, *need))
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "--activate-x1-pq-features: prerequisites not active at genesis (gate, needs): \
+             {missing:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Activate [`x1_pq_genesis_features`] in `genesis_config`.
 pub fn activate_x1_pq_genesis_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
     x1_pq_genesis_features()
@@ -161,6 +208,38 @@ mod tests {
         std::io::Write,
         x1_mldsa_identity::{Level, MlDsaIdentityKeypair, public_key_file_json},
     };
+
+    /// External audit R2-LM1: conflicts with the deactivation list and
+    /// missing prerequisites fail.
+    #[test]
+    fn x1_pq_genesis_features_conflicts_and_prerequisites() {
+        let mut genesis = GenesisConfig::default();
+        solana_runtime::genesis_utils::activate_all_features(&mut genesis);
+        assert_eq!(check_x1_pq_genesis_features(&genesis, &[]), Ok(()));
+        // A gate on the deactivation list (as the mainnet-beta cluster type
+        // would put it) conflicts.
+        let gate = agave_feature_set::require_mldsa_stake_authority::id();
+        assert!(
+            check_x1_pq_genesis_features(&genesis, &[gate])
+                .unwrap_err()
+                .contains(&gate.to_string())
+        );
+        // A deactivated prerequisite (not itself an opt-in gate) is missing.
+        let need = agave_feature_set::enable_mldsa_identity_anchor::id();
+        solana_runtime::genesis_utils::deactivate_features(&mut genesis, &vec![need]);
+        let err = check_x1_pq_genesis_features(&genesis, &[]).unwrap_err();
+        assert!(err.contains("prerequisites") && err.contains(&need.to_string()));
+        // Every prerequisite of a genesis gate is a gate of dev genesis or
+        // of the genesis set itself.
+        let mut genesis = GenesisConfig::default();
+        solana_runtime::genesis_utils::activate_all_features(&mut genesis);
+        for (gate, needs) in agave_feature_set::X1_GATE_PREREQUISITES {
+            assert!(agave_feature_set::FEATURE_NAMES.contains_key(gate));
+            for need in *needs {
+                assert!(agave_feature_set::FEATURE_NAMES.contains_key(need));
+            }
+        }
+    }
 
     /// Review 2 S5: the genesis gate set leaves out the re-key sunset, and
     /// genesis stake accounts with an Ed25519 staker or withdrawer are

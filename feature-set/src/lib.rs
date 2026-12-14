@@ -293,21 +293,160 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
 /// (the runtime activates the original id with the reissued one). Pairs of
 /// (original id, reissued id).
 pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
-    (require_mldsa_identity_anchor::ID, x1_reissued::require_mldsa_identity_anchor::ID),
-    (disable_classical_signature_verifiers::ID, x1_reissued::disable_classical_signature_verifiers::ID),
-    (enforce_mldsa_identity_binding::ID, x1_reissued::enforce_mldsa_identity_binding::ID),
-    (require_mldsa_stake_authority::ID, x1_reissued::require_mldsa_stake_authority::ID),
-    (enable_mldsa_finality_checkpoints::ID, x1_reissued::enable_mldsa_finality_checkpoints::ID),
-    (enable_mldsa_account_rekey::ID, x1_reissued::enable_mldsa_account_rekey::ID),
-    (require_mldsa_rekey_signature::ID, x1_reissued::require_mldsa_rekey_signature::ID),
-    (enable_mldsa_shred_equivocation_proofs::ID, x1_reissued::enable_mldsa_shred_equivocation_proofs::ID),
-    (enable_mldsa_crds_attestation::ID, x1_reissued::enable_mldsa_crds_attestation::ID),
-    (enable_mldsa_peer_attestation::ID, x1_reissued::enable_mldsa_peer_attestation::ID),
-    (enable_mldsa_repair_sessions::ID, x1_reissued::enable_mldsa_repair_sessions::ID),
-    (enable_mldsa_fec_signatures::ID, x1_reissued::enable_mldsa_fec_signatures::ID),
-    (enable_mlkem_hybrid_kex::ID, x1_reissued::enable_mlkem_hybrid_kex::ID),
-    (enable_mldsa_server_attestation::ID, x1_reissued::enable_mldsa_server_attestation::ID),
-    (enable_mldsa_repair_ping::ID, x1_reissued::enable_mldsa_repair_ping::ID),
+    (
+        require_mldsa_identity_anchor::ID,
+        x1_reissued::require_mldsa_identity_anchor::ID,
+    ),
+    (
+        disable_classical_signature_verifiers::ID,
+        x1_reissued::disable_classical_signature_verifiers::ID,
+    ),
+    (
+        enforce_mldsa_identity_binding::ID,
+        x1_reissued::enforce_mldsa_identity_binding::ID,
+    ),
+    (
+        require_mldsa_stake_authority::ID,
+        x1_reissued::require_mldsa_stake_authority::ID,
+    ),
+    (
+        enable_mldsa_finality_checkpoints::ID,
+        x1_reissued::enable_mldsa_finality_checkpoints::ID,
+    ),
+    (
+        enable_mldsa_account_rekey::ID,
+        x1_reissued::enable_mldsa_account_rekey::ID,
+    ),
+    (
+        require_mldsa_rekey_signature::ID,
+        x1_reissued::require_mldsa_rekey_signature::ID,
+    ),
+    (
+        enable_mldsa_shred_equivocation_proofs::ID,
+        x1_reissued::enable_mldsa_shred_equivocation_proofs::ID,
+    ),
+    (
+        enable_mldsa_crds_attestation::ID,
+        x1_reissued::enable_mldsa_crds_attestation::ID,
+    ),
+    (
+        enable_mldsa_peer_attestation::ID,
+        x1_reissued::enable_mldsa_peer_attestation::ID,
+    ),
+    (
+        enable_mldsa_repair_sessions::ID,
+        x1_reissued::enable_mldsa_repair_sessions::ID,
+    ),
+    (
+        enable_mldsa_fec_signatures::ID,
+        x1_reissued::enable_mldsa_fec_signatures::ID,
+    ),
+    (
+        enable_mlkem_hybrid_kex::ID,
+        x1_reissued::enable_mlkem_hybrid_kex::ID,
+    ),
+    (
+        enable_mldsa_server_attestation::ID,
+        x1_reissued::enable_mldsa_server_attestation::ID,
+    ),
+    (
+        enable_mldsa_repair_ping::ID,
+        x1_reissued::enable_mldsa_repair_ping::ID,
+    ),
+];
+
+/// X1 (external audit R2-LM1, L3): the gates an X1 gate needs active to work
+/// as documented. `solana-genesis --activate-x1-pq-features` refuses a
+/// genesis that breaks one.
+pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
+    (enable_x1_tx_v1_fees::ID, &[enable_tx_v1::ID]),
+    (
+        enable_mldsa_accounts::ID,
+        &[
+            enable_mldsa_precompile::ID,
+            enable_tx_v1::ID,
+            enable_x1_tx_v1_fees::ID,
+        ],
+    ),
+    (
+        enable_mldsa_anchor_authority::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (
+        require_mldsa_identity_anchor::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (enable_mldsa_account_rekey::ID, &[enable_mldsa_accounts::ID]),
+    (
+        require_mldsa_rekey_signature::ID,
+        &[enable_mldsa_account_rekey::ID],
+    ),
+    (
+        require_mldsa_transaction_signers::ID,
+        &[require_mldsa_rekey_signature::ID],
+    ),
+    (
+        require_mldsa_stake_authority::ID,
+        &[enable_mldsa_accounts::ID],
+    ),
+    (
+        enable_mldsa_shred_equivocation_proofs::ID,
+        &[
+            enable_mldsa_slot_signatures::ID,
+            require_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enforce_mldsa_identity_binding::ID,
+        &[
+            enable_mldsa_slot_signatures::ID,
+            enable_mldsa_identity_binding::ID,
+        ],
+    ),
+    (
+        enable_mldsa_finality_checkpoints::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (
+        enable_mldsa_checkpoint_consensus::ID,
+        &[enable_mldsa_finality_checkpoints::ID],
+    ),
+    (
+        enable_mldsa_crds_attestation::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_peer_attestation::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_repair_sessions::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_server_attestation::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_repair_ping::ID,
+        &[enable_mldsa_repair_sessions::ID],
+    ),
+    (
+        enable_mldsa_fec_signatures::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
 ];
 
 /// X1 (external audit R2-M1): gates of X1 v4.1 (608203cef9) that this
