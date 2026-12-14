@@ -6814,6 +6814,63 @@ fn test_x1_unimplemented_v41_features() {
     );
 }
 
+/// X1 SIGAUDIT NC1: with `require_mldsa_feature_governance` active a
+/// pending feature account at an on-curve id activates only with the
+/// governance approval account; without the gate as before. A reissued
+/// (governance-derived, off-curve) id activates its original X1 gate, with
+/// or without the governance gate.
+#[test_case(true ; "governance active")]
+#[test_case(false ; "governance inactive")]
+fn test_x1_feature_governance(governance: bool) {
+    use crate::x1_feature_governance::approval_address;
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    if governance {
+        crate::genesis_utils::activate_feature(
+            &mut genesis_config,
+            feature_set::require_mldsa_feature_governance::id(),
+        );
+    }
+    let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_feature_governance::id()),
+        governance
+    );
+
+    // An on-curve (Ed25519) feature id: an opt-in X1 gate, inactive here.
+    let target = feature_set::disable_classical_signature_verifiers::id();
+    assert!(target.is_on_curve());
+    assert!(!bank.feature_set.is_active(&target));
+    bank.store_account(&target, &feature::create_account(&Feature::default(), 42));
+    let (active, pending) = bank.compute_active_feature_set(true);
+    assert_eq!(active.is_active(&target), !governance);
+    assert_eq!(pending.contains(&target), !governance);
+    if governance {
+        // An approval with the wrong owner does not count; the right one
+        // (created by the governance key's seed transaction) does.
+        let approval = approval_address(&target).unwrap();
+        bank.store_account(&approval, &AccountSharedData::new(1, 0, &Pubkey::new_unique()));
+        assert!(!bank.compute_active_feature_set(true).0.is_active(&target));
+        bank.store_account(&approval, &AccountSharedData::new(1, 0, &target));
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert!(active.is_active(&target));
+        assert!(pending.contains(&target));
+    }
+
+    // A reissued id activates its original gate (and its activation hooks).
+    let original = feature_set::enable_mldsa_repair_ping::id();
+    let reissued = feature_set::x1_reissued::enable_mldsa_repair_ping::id();
+    assert!(!reissued.is_on_curve());
+    assert!(!bank.feature_set.is_active(&original));
+    assert!(!bank.compute_active_feature_set(true).0.is_active(&original));
+    bank.store_account(&reissued, &feature::create_account(&Feature::default(), 42));
+    let (active, pending) = bank.compute_active_feature_set(true);
+    assert!(active.is_active(&reissued));
+    assert!(active.is_active(&original));
+    assert!(pending.contains(&original));
+}
+
 #[test]
 fn test_compute_active_feature_set() {
     let test_feature = "TestFeature11111111111111111111111111111111"
@@ -17145,4 +17202,72 @@ mod genesis_certificate_layouts {
         bank.set_alpenglow_genesis_certificate(&cert);
         assert_eq!(bank.get_alpenglow_genesis_certificate(), Some(cert));
     }
+}
+
+/// X1 SIGAUDIT NC1: a governance key (a test key here; the real one is the
+/// owner's) creates a governance-derived feature account and an approval
+/// with v1 transactions it signs; the result activates through
+/// `compute_active_feature_set`. Nobody else can create those addresses:
+/// they are off-curve and the system program needs the base's signature.
+#[test]
+fn test_x1_feature_governance_transactions() {
+    use {
+        crate::x1_feature_governance::{
+            activation_instruction, approval_instruction, derive_feature_id,
+        },
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_transaction},
+    };
+    let governance_key = MlDsaAccountKeypair::from_seed_44(&[61; 32]);
+    let governance = governance_key.address();
+    assert!(!governance.is_on_curve());
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000_000_000);
+    genesis_config.add_account(
+        governance,
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    for id in [
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ] {
+        bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(60_000),
+        loaded_accounts_data_size_limit: Some(256 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+    let rent = bank.get_minimum_balance_for_rent_exemption(Feature::size_of());
+
+    // Activation of a governance-derived (here: test-key-derived) id.
+    let (_, id) = derive_feature_id(&governance, "enable_mldsa_repair_ping").unwrap();
+    assert!(!id.is_on_curve());
+    let ix = activation_instruction(&governance, "enable_mldsa_repair_ping", rent).unwrap();
+    let tx = build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config)
+        .unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    let account = bank.get_account(&id).unwrap();
+    assert_eq!(account.owner(), &solana_sdk_ids::feature::id());
+    assert_eq!(
+        feature::from_account(&account).unwrap().activated_at,
+        None
+    );
+
+    // Approval of an on-curve feature id.
+    let target = feature_set::disable_classical_signature_verifiers::id();
+    let ix = approval_instruction(&governance, &target, rent).unwrap();
+    let address = ix.accounts[1].pubkey;
+    assert!(!address.is_on_curve());
+    let tx = build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config)
+        .unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
 }

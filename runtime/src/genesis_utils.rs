@@ -427,11 +427,27 @@ fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut Genes
 /// (`agave_feature_set::X1_OPT_IN_FEATURES`) at genesis, for a cluster whose
 /// genesis validators are all set up for them (ML-DSA identity anchors in
 /// their genesis vote accounts, ML-DSA withdrawers, ...). Plain dev genesis
-/// leaves them off. Returns the gates activated.
+/// leaves them off. Returns the gates activated. Not the reissued ids
+/// (`X1_REISSUED_FEATURES`, aliases of gates activated here) and not
+/// `require_mldsa_transaction_signers` (the final sunset, activated on a
+/// live cluster once users have re-keyed; SIGAUDIT GD2 step 2).
 pub fn activate_x1_pq_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
+    x1_pq_genesis_features()
+        .into_iter()
+        .inspect(|feature_id| activate_feature(genesis_config, *feature_id))
+        .collect()
+}
+
+/// The gates [`activate_x1_pq_features`] activates.
+pub fn x1_pq_genesis_features() -> Vec<Pubkey> {
     agave_feature_set::X1_OPT_IN_FEATURES
         .iter()
-        .inspect(|feature_id| activate_feature(genesis_config, **feature_id))
+        .filter(|feature_id| {
+            **feature_id != agave_feature_set::require_mldsa_transaction_signers::id()
+                && !agave_feature_set::X1_REISSUED_FEATURES
+                    .iter()
+                    .any(|(_, reissued)| reissued == *feature_id)
+        })
         .copied()
         .collect()
 }
@@ -923,10 +939,24 @@ mod tests {
             enable_mldsa_peer_attestation, enable_mldsa_repair_ping, enable_mldsa_repair_sessions,
             enable_mldsa_server_attestation, enable_mldsa_shred_equivocation_proofs,
             enable_mlkem_hybrid_kex, enforce_mldsa_identity_binding, require_mldsa_identity_anchor,
+            enable_mldsa_checkpoint_consensus, require_mldsa_feature_governance,
             require_mldsa_rekey_signature, require_mldsa_stake_authority,
+            require_mldsa_transaction_signers, X1_REISSUED_FEATURES,
         };
+        // The opt-in list: the genesis gates, the final sunset, the
+        // reissued ids (SIGAUDIT NC1, GD2 step 2).
         assert_eq!(
-            X1_OPT_IN_FEATURES,
+            X1_OPT_IN_FEATURES.len(),
+            17 + 1 + X1_REISSUED_FEATURES.len()
+        );
+        assert!(X1_OPT_IN_FEATURES.contains(&require_mldsa_transaction_signers::id()));
+        for (original, reissued) in X1_REISSUED_FEATURES {
+            assert!(X1_OPT_IN_FEATURES.contains(original));
+            assert!(X1_OPT_IN_FEATURES.contains(reissued));
+        }
+        let genesis_features = x1_pq_genesis_features();
+        assert_eq!(
+            genesis_features,
             &[
                 require_mldsa_identity_anchor::id(),
                 disable_classical_signature_verifiers::id(),
@@ -943,6 +973,8 @@ mod tests {
                 enable_mlkem_hybrid_kex::id(),
                 enable_mldsa_server_attestation::id(),
                 enable_mldsa_repair_ping::id(),
+                require_mldsa_feature_governance::id(),
+                enable_mldsa_checkpoint_consensus::id(),
             ]
         );
         let all = FeatureSet::all_enabled();
@@ -970,9 +1002,9 @@ mod tests {
                     .contains_key(&enable_mldsa_anchor_authority::id())
             );
             let before = genesis.accounts.len();
-            assert_eq!(activate_x1_pq_features(&mut genesis), X1_OPT_IN_FEATURES);
-            assert_eq!(genesis.accounts.len(), before + X1_OPT_IN_FEATURES.len());
-            for id in X1_OPT_IN_FEATURES {
+            assert_eq!(activate_x1_pq_features(&mut genesis), genesis_features);
+            assert_eq!(genesis.accounts.len(), before + genesis_features.len());
+            for id in &genesis_features {
                 let account = genesis.accounts.get(id).unwrap();
                 assert_eq!(
                     feature::from_account(account).unwrap().activated_at,

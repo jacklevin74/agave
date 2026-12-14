@@ -64,11 +64,12 @@ pub fn anchor_from_public_key_file(
 }
 
 /// The gates `--activate-x1-pq-features` activates: every opt-in X1 gate
-/// but the re-key sunset `require_mldsa_rekey_signature`.
+/// of `solana_runtime::genesis_utils::x1_pq_genesis_features` (not the
+/// reissued aliases, not the final `require_mldsa_transaction_signers`) but
+/// the re-key sunset `require_mldsa_rekey_signature`.
 pub fn x1_pq_genesis_features() -> impl Iterator<Item = Pubkey> {
-    agave_feature_set::X1_OPT_IN_FEATURES
-        .iter()
-        .copied()
+    solana_runtime::genesis_utils::x1_pq_genesis_features()
+        .into_iter()
         .filter(|id| *id != agave_feature_set::require_mldsa_rekey_signature::id())
 }
 
@@ -169,9 +170,13 @@ mod tests {
         let features: Vec<Pubkey> = x1_pq_genesis_features().collect();
         assert_eq!(
             features.len(),
-            agave_feature_set::X1_OPT_IN_FEATURES.len() - 1
+            solana_runtime::genesis_utils::x1_pq_genesis_features().len() - 1
         );
         assert!(!features.contains(&agave_feature_set::require_mldsa_rekey_signature::id()));
+        assert!(!features.contains(&agave_feature_set::require_mldsa_transaction_signers::id()));
+        for (_, reissued) in agave_feature_set::X1_REISSUED_FEATURES {
+            assert!(!features.contains(reissued));
+        }
         assert!(features.contains(&agave_feature_set::require_mldsa_stake_authority::id()));
         assert!(features.contains(&agave_feature_set::require_mldsa_identity_anchor::id()));
 

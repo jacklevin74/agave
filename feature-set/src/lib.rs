@@ -96,6 +96,7 @@ pub struct FeatureSnapshot {
     pub disable_classical_signature_verifiers: bool,
     pub require_mldsa_stake_authority: bool,
     pub require_mldsa_rekey_signature: bool,
+    pub require_mldsa_transaction_signers: bool,
 }
 
 impl FeatureSnapshot {
@@ -230,6 +231,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             ),
             require_mldsa_stake_authority: is_active(&require_mldsa_stake_authority::ID),
             require_mldsa_rekey_signature: is_active(&require_mldsa_rekey_signature::ID),
+            require_mldsa_transaction_signers: is_active(&require_mldsa_transaction_signers::ID),
         }
     }
 }
@@ -263,6 +265,49 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     enable_mlkem_hybrid_kex::ID,
     enable_mldsa_server_attestation::ID,
     enable_mldsa_repair_ping::ID,
+    // SIGAUDIT NC1, GD1, GD2 step 2: new gates, ids derived from the
+    // ML-DSA governance address (`x1_feature_governance`).
+    require_mldsa_feature_governance::ID,
+    enable_mldsa_checkpoint_consensus::ID,
+    require_mldsa_transaction_signers::ID,
+    x1_reissued::require_mldsa_identity_anchor::ID,
+    x1_reissued::disable_classical_signature_verifiers::ID,
+    x1_reissued::enforce_mldsa_identity_binding::ID,
+    x1_reissued::require_mldsa_stake_authority::ID,
+    x1_reissued::enable_mldsa_finality_checkpoints::ID,
+    x1_reissued::enable_mldsa_account_rekey::ID,
+    x1_reissued::require_mldsa_rekey_signature::ID,
+    x1_reissued::enable_mldsa_shred_equivocation_proofs::ID,
+    x1_reissued::enable_mldsa_crds_attestation::ID,
+    x1_reissued::enable_mldsa_peer_attestation::ID,
+    x1_reissued::enable_mldsa_repair_sessions::ID,
+    x1_reissued::enable_mldsa_fec_signatures::ID,
+    x1_reissued::enable_mlkem_hybrid_kex::ID,
+    x1_reissued::enable_mldsa_server_attestation::ID,
+    x1_reissued::enable_mldsa_repair_ping::ID,
+];
+
+/// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
+/// ([`x1_reissued`]) that only the ML-DSA governance key can create
+/// (`x1_feature_governance`); a gate is active once either id is active
+/// (the runtime activates the original id with the reissued one). Pairs of
+/// (original id, reissued id).
+pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
+    (require_mldsa_identity_anchor::ID, x1_reissued::require_mldsa_identity_anchor::ID),
+    (disable_classical_signature_verifiers::ID, x1_reissued::disable_classical_signature_verifiers::ID),
+    (enforce_mldsa_identity_binding::ID, x1_reissued::enforce_mldsa_identity_binding::ID),
+    (require_mldsa_stake_authority::ID, x1_reissued::require_mldsa_stake_authority::ID),
+    (enable_mldsa_finality_checkpoints::ID, x1_reissued::enable_mldsa_finality_checkpoints::ID),
+    (enable_mldsa_account_rekey::ID, x1_reissued::enable_mldsa_account_rekey::ID),
+    (require_mldsa_rekey_signature::ID, x1_reissued::require_mldsa_rekey_signature::ID),
+    (enable_mldsa_shred_equivocation_proofs::ID, x1_reissued::enable_mldsa_shred_equivocation_proofs::ID),
+    (enable_mldsa_crds_attestation::ID, x1_reissued::enable_mldsa_crds_attestation::ID),
+    (enable_mldsa_peer_attestation::ID, x1_reissued::enable_mldsa_peer_attestation::ID),
+    (enable_mldsa_repair_sessions::ID, x1_reissued::enable_mldsa_repair_sessions::ID),
+    (enable_mldsa_fec_signatures::ID, x1_reissued::enable_mldsa_fec_signatures::ID),
+    (enable_mlkem_hybrid_kex::ID, x1_reissued::enable_mlkem_hybrid_kex::ID),
+    (enable_mldsa_server_attestation::ID, x1_reissued::enable_mldsa_server_attestation::ID),
+    (enable_mldsa_repair_ping::ID, x1_reissued::enable_mldsa_repair_ping::ID),
 ];
 
 /// X1 (external audit R2-M1): gates of X1 v4.1 (608203cef9) that this
@@ -2157,6 +2202,150 @@ pub mod enable_mldsa_server_attestation {
     solana_pubkey::declare_id!("8PndGL8YZFtv5m3gpfvqDLQkjeWnSvh49H9obXrDV5tR");
 }
 
+pub mod x1_feature_governance {
+    //! X1 SIGAUDIT NC1: feature activation without Ed25519. A feature gate
+    //! activates when an account owned by the feature program exists at its
+    //! id; creating one at an on-curve id needs the id's Ed25519 signature,
+    //! which a quantum attacker can forge. The X1 governance key is an
+    //! ML-DSA-44 key whose native ML-DSA address ([`GOVERNANCE`], off-curve)
+    //! only an ML-DSA signature can act for. The gates added for the
+    //! signature audit, and a reissued id of every X1 opt-in gate
+    //! ([`super::x1_reissued`]), are `create_with_seed(GOVERNANCE, seed,
+    //! feature program)` addresses chosen off-curve, so only the governance
+    //! key can create them (`system_instruction::create_account_with_seed`,
+    //! base = [`GOVERNANCE`], in a v1 transaction it signs). See
+    //! `docs/x1-pq/README.md` (feature activation) and
+    //! `solana_runtime::x1_feature_governance`.
+    //!
+    //! **Placeholder.** No key is known for this address: until the owner
+    //! replaces it with the native ML-DSA address of the X1 governance key
+    //! (generated offline; only the address goes in the repository) and
+    //! re-derives the ids (`cargo test -p solana-runtime --lib
+    //! print_governance_feature_ids -- --ignored` with
+    //! `X1_GOVERNANCE_ADDRESS` set), the governance-derived gates cannot be
+    //! activated on a live cluster (genesis can still activate them), and
+    //! no approval can be created.
+    solana_pubkey::declare_id!("4Z32PosMxGbvdXpR8eBXREk3UKAWphAAwidyRF3KB5na");
+
+    /// The governance key's native ML-DSA address.
+    pub const GOVERNANCE: solana_pubkey::Pubkey = ID;
+}
+
+pub mod require_mldsa_feature_governance {
+    //! X1 SIGAUDIT NC1 (opt-in): once active, a **pending** feature account
+    //! at an on-curve id (every upstream feature and the original X1 ids)
+    //! activates only if the governance key approved it: an account exists
+    //! at the first off-curve `create_with_seed(GOVERNANCE,
+    //! "x1-feature-approval/<n>", feature id)` (n = 0..=255), which only the
+    //! governance key can create. Without approval it stays pending. Off-curve
+    //! ids (the governance-derived ones) need nothing more. Seed
+    //! `require_mldsa_feature_govern/0`.
+    solana_pubkey::declare_id!("2Z7xEBnymvJiT7tBSeJaWbWuuPR6qVLVK6shkQAsKjHb");
+}
+
+pub mod enable_mldsa_checkpoint_consensus {
+    //! X1 SIGAUDIT GD1 (opt-in, with `enable_mldsa_finality_checkpoints`):
+    //! the ML-DSA finality checkpoint binds consensus. On a contradiction
+    //! the node stops voting and rooting; it roots no more than
+    //! `MAX_ROOT_INTERVALS_PAST_PQ_FINAL` checkpoint intervals past the last
+    //! PQ-final checkpoint; fork choice skips blocks that do not descend from
+    //! it. See `docs/x1-pq/01-votor-certificates.md`. Seed
+    //! `enable_mldsa_checkpoint_cons/2`.
+    solana_pubkey::declare_id!("6j2NZmBtwMDLHCwEcwxEzw1YsBWQ1eVDJmTpqrHYtQZ2");
+}
+
+pub mod require_mldsa_transaction_signers {
+    //! X1 SIGAUDIT GD2 step 2 (opt-in, final; needs
+    //! `require_mldsa_rekey_signature`): every on-curve (Ed25519) transaction
+    //! signer, fee payer included, must have a re-key record (and so, under
+    //! the sunset, its committed ML-DSA auth entry). A plain Ed25519
+    //! transaction fails `check_transactions` with `SignatureFailure` (not
+    //! processed, no fee). See `docs/x1-pq/05-user-transactions.md`. Seed
+    //! `require_mldsa_transaction_si/0`.
+    solana_pubkey::declare_id!("EtubHf7beb3YFAATJbJReqDp52vhd7P9JLotnCRY33F7");
+}
+
+pub mod x1_reissued {
+    //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
+    //! governance address (`super::x1_feature_governance`, seed in each
+    //! module); see [`super::X1_REISSUED_FEATURES`].
+
+    pub mod require_mldsa_identity_anchor {
+        //! Reissued `require_mldsa_identity_anchor`; seed `require_mldsa_identity_ancho/0`.
+        solana_pubkey::declare_id!("KNzeVjmPGLxaowrLsPdtuAP9X3169hsnMcQp23BjZCC");
+    }
+
+    pub mod disable_classical_signature_verifiers {
+        //! Reissued `disable_classical_signature_verifiers`; seed `disable_classical_signature_/0`.
+        solana_pubkey::declare_id!("FZBwPptrFNzb8vX3WWDXMdNPU7q5mCbDhkFV2KLLoHmK");
+    }
+
+    pub mod enforce_mldsa_identity_binding {
+        //! Reissued `enforce_mldsa_identity_binding`; seed `enforce_mldsa_identity_bindi/0`.
+        solana_pubkey::declare_id!("2brvP4xren3yD3tAdfHnMd9JN7gaXahiJPpXkutMufge");
+    }
+
+    pub mod require_mldsa_stake_authority {
+        //! Reissued `require_mldsa_stake_authority`; seed `require_mldsa_stake_authorit/1`.
+        solana_pubkey::declare_id!("2ZJu5crPfiruaE39if6frw2A25Cd5esN15MVhqFuYhMp");
+    }
+
+    pub mod enable_mldsa_finality_checkpoints {
+        //! Reissued `enable_mldsa_finality_checkpoints`; seed `enable_mldsa_finality_checkp/0`.
+        solana_pubkey::declare_id!("Gb76da2vLsgQAmKVaCvexHW9aZrzYryyYMGdhypcYCdq");
+    }
+
+    pub mod enable_mldsa_account_rekey {
+        //! Reissued `enable_mldsa_account_rekey`; seed `enable_mldsa_account_rekey/1`.
+        solana_pubkey::declare_id!("xeMfiMTocq1sFkQB3ZsMAvchSchgcabCoWwqkhg8SJC");
+    }
+
+    pub mod require_mldsa_rekey_signature {
+        //! Reissued `require_mldsa_rekey_signature`; seed `require_mldsa_rekey_signatur/2`.
+        solana_pubkey::declare_id!("9RpcsgVtwBx2Rdbn2mC57VmpeytFVtue42Xy1bEb6UxT");
+    }
+
+    pub mod enable_mldsa_shred_equivocation_proofs {
+        //! Reissued `enable_mldsa_shred_equivocation_proofs`; seed `enable_mldsa_shred_equivocat/5`.
+        solana_pubkey::declare_id!("HAr76gkPUhh1cw6FKGZ4TpkwfHDEsi1HBCnV12C9zBqE");
+    }
+
+    pub mod enable_mldsa_crds_attestation {
+        //! Reissued `enable_mldsa_crds_attestation`; seed `enable_mldsa_crds_attestatio/2`.
+        solana_pubkey::declare_id!("9UPCgcnJHbviU5LV5gSmHjNsi622avE43ddnoqkoQh94");
+    }
+
+    pub mod enable_mldsa_peer_attestation {
+        //! Reissued `enable_mldsa_peer_attestation`; seed `enable_mldsa_peer_attestatio/1`.
+        solana_pubkey::declare_id!("6rtpW39suZVqXJ7Qz3n6NEtJFGnYosMwaUJBLaWX5npv");
+    }
+
+    pub mod enable_mldsa_repair_sessions {
+        //! Reissued `enable_mldsa_repair_sessions`; seed `enable_mldsa_repair_sessions/0`.
+        solana_pubkey::declare_id!("48UUwNAYRB3cXFrxtRzTnVbc66yMKwJ5MtPtNg86NFAM");
+    }
+
+    pub mod enable_mldsa_fec_signatures {
+        //! Reissued `enable_mldsa_fec_signatures`; seed `enable_mldsa_fec_signatures/0`.
+        solana_pubkey::declare_id!("5MSJi8oKK827wnJqj9rm5DhDZ3za1Bwz8yhssJeT7jXg");
+    }
+
+    pub mod enable_mlkem_hybrid_kex {
+        //! Reissued `enable_mlkem_hybrid_kex`; seed `enable_mlkem_hybrid_kex/0`.
+        solana_pubkey::declare_id!("Bf6iYAdWEFQJuUSSbUKz4HJgHwHTTtRsF1HvfUwubYEh");
+    }
+
+    pub mod enable_mldsa_server_attestation {
+        //! Reissued `enable_mldsa_server_attestation`; seed `enable_mldsa_server_attestat/1`.
+        solana_pubkey::declare_id!("7EFS6NQY7sjSQWk5XS2z7rr1rbxk2HPZvpHesrddWxkM");
+    }
+
+    pub mod enable_mldsa_repair_ping {
+        //! Reissued `enable_mldsa_repair_ping`; seed `enable_mldsa_repair_ping/1`.
+        solana_pubkey::declare_id!("5ZYN7WADJ9gLj2BY5YBgrHXrXYXR2obX5y8ZHJfAJujP");
+    }
+}
+
 pub mod enable_mldsa_repair_ping {
     //! X1 (gap 9 of `docs/x1-pq`, phase 3, opt-in; with
     //! `enable_mldsa_repair_sessions`): ping gating of repair session grants
@@ -3469,6 +3658,78 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_repair_ping::id(),
             "X1: ML-DSA repair ping/pong and ping-gated session grants (opt-in)",
+        ),
+        (
+            require_mldsa_feature_governance::id(),
+            "X1: pending on-curve feature activations need the ML-DSA governance approval (opt-in)",
+        ),
+        (
+            enable_mldsa_checkpoint_consensus::id(),
+            "X1: ML-DSA finality checkpoints bind voting, rooting and fork choice (opt-in)",
+        ),
+        (
+            require_mldsa_transaction_signers::id(),
+            "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            x1_reissued::require_mldsa_identity_anchor::id(),
+            "X1: reissued id of require_mldsa_identity_anchor (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::disable_classical_signature_verifiers::id(),
+            "X1: reissued id of disable_classical_signature_verifiers (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enforce_mldsa_identity_binding::id(),
+            "X1: reissued id of enforce_mldsa_identity_binding (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::require_mldsa_stake_authority::id(),
+            "X1: reissued id of require_mldsa_stake_authority (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_finality_checkpoints::id(),
+            "X1: reissued id of enable_mldsa_finality_checkpoints (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_account_rekey::id(),
+            "X1: reissued id of enable_mldsa_account_rekey (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::require_mldsa_rekey_signature::id(),
+            "X1: reissued id of require_mldsa_rekey_signature (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_shred_equivocation_proofs::id(),
+            "X1: reissued id of enable_mldsa_shred_equivocation_proofs (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_crds_attestation::id(),
+            "X1: reissued id of enable_mldsa_crds_attestation (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_peer_attestation::id(),
+            "X1: reissued id of enable_mldsa_peer_attestation (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_repair_sessions::id(),
+            "X1: reissued id of enable_mldsa_repair_sessions (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_fec_signatures::id(),
+            "X1: reissued id of enable_mldsa_fec_signatures (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mlkem_hybrid_kex::id(),
+            "X1: reissued id of enable_mlkem_hybrid_kex (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_server_attestation::id(),
+            "X1: reissued id of enable_mldsa_server_attestation (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_repair_ping::id(),
+            "X1: reissued id of enable_mldsa_repair_ping (ML-DSA governance)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

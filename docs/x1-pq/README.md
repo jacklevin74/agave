@@ -52,7 +52,47 @@ The new gates. Keypairs are held off-repo by the X1 dev team.
 `solana-test-validator`, local clusters and existing dev setups keep today's behaviour. A cluster activates them
 deliberately: with the feature CLI on a live cluster, or at genesis with `genesis_utils::activate_x1_pq_features`.
 
-## Activation plan (correction B)
+## Feature activation without Ed25519 (SIGAUDIT NC1)
+
+A gate activates when an account owned by the feature program exists at its id. Creating one at an on-curve id needs
+the id's Ed25519 signature, which a quantum attacker can forge: anyone who can do that can activate any dormant gate
+(upstream or X1). Fix, `agave_feature_set::x1_feature_governance`, `solana_runtime::x1_feature_governance`:
+
+* **Governance key.** An ML-DSA-44 key whose native ML-DSA address (`x1_feature_governance::GOVERNANCE`, off-curve)
+  only an ML-DSA signature can act for. **The address in the tree is a placeholder with no known key**: the owner
+  generates the key offline, puts only its address in `GOVERNANCE` and re-derives the ids below (`cargo test -p
+  solana-runtime --lib print_governance_feature_ids -- --ignored`, `X1_GOVERNANCE_ADDRESS=<address>`; it needs the
+  address only). Until then nobody can activate the governance-derived ids on a live cluster.
+* **New and reissued ids.** The gates added for the signature audit (`require_mldsa_feature_governance`,
+  `enable_mldsa_checkpoint_consensus`, `require_mldsa_transaction_signers`) and a reissued id of every earlier X1
+  opt-in gate (`agave_feature_set::x1_reissued`, pairs in `X1_REISSUED_FEATURES`) are `create_with_seed(GOVERNANCE,
+  seed, feature program)` addresses chosen off-curve. Only a v1 transaction signed by the governance key creates them
+  (`activation_instruction`: `create_account_with_seed`, base and fee payer `GOVERNANCE`). A gate is active once its
+  original or its reissued id is; the runtime activates the original with the reissued one (same slot, same hooks).
+  The original ids stay valid, so clusters that activated them keep them.
+* **Approval** (`require_mldsa_feature_governance`, opt-in). Once active, a pending feature account at an on-curve id
+  (every upstream gate, the original X1 ids) activates only if the governance key approved it: an account owned by the
+  feature id at its approval address, the first off-curve `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>",
+  feature id)` (`approval_instruction`). Otherwise it stays pending. A squatter who funds the approval address first
+  makes a system account, which does not count; the governance key can still `assign_with_seed` it.
+* **Pinned bank hashes** do not change: with the governance gate inactive and no reissued id created, activation is
+  as before (tests `test_bank_hash_consistency`, `test_x1_feature_governance` gate-off case).
+* Genesis (`activate_x1_pq_features`, `--activate-x1-pq-features`) activates the original ids, not the reissued
+  aliases.
+* **Order.** Activate `require_mldsa_feature_governance` itself through its governance-derived id, as the first X1
+  gate after the governance address is set. After that, every upstream or X1 activation at an on-curve id needs an
+  approval transaction too.
+* Tests: `x1_feature_governance::tests` (derived ids off-curve and in `X1_OPT_IN_FEATURES`, approval address and
+  owner checks), `bank::tests::test_x1_feature_governance` (approval needed only under the gate, wrong owner refused,
+  reissued id activates the original), `test_x1_feature_governance_transactions` (a test governance key creates a
+  feature account and an approval with v1 transactions).
+
+**X1 v4.1 ids** (external audit R2-M1). Every gate shared with X1 v4.1 uses v4.1's id (`alpenglow` `Akbg7s…`,
+`enable_tx_v1` `4uvXM3…`, 111 gates in all). The 12 v4.1 gates this version does not implement
+(`agave_feature_set::X1_V41_ONLY_FEATURES`: `vote_min_stake_*_xnt`, `enable_native_mint_wrap_account`,
+`committed_update`, ...) are not ported; a validator refuses to start on a chain with a feature account for any of
+them (`Bank::x1_unimplemented_v41_features`).
+
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
 epoch boundary, after checking its precondition.

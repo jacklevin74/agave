@@ -6704,6 +6704,11 @@ impl Bank {
         let mut inactive = AHashSet::new();
         let mut pending = AHashSet::new();
         let slot = self.slot();
+        // X1 SIGAUDIT NC1: pending activations at on-curve ids need the
+        // ML-DSA governance approval once this gate is active.
+        let governance = self
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_feature_governance::id());
 
         for feature_id in self.feature_set.inactive() {
             let mut activated = None;
@@ -6711,6 +6716,15 @@ impl Bank {
                 && let Some(feature) = feature::state::from_account(&account)
             {
                 match feature.activated_at {
+                    None if include_pending
+                        && governance
+                        && !crate::x1_feature_governance::approved(feature_id, |address| {
+                            self.get_account(address)
+                                .map(|account| (account.lamports(), *account.owner()))
+                        }) =>
+                    {
+                        // Stays pending until the governance key approves it.
+                    }
                     None if include_pending => {
                         // Feature activation is pending
                         pending.insert(*feature_id);
@@ -6727,6 +6741,19 @@ impl Bank {
                 active.insert(*feature_id, slot);
             } else {
                 inactive.insert(*feature_id);
+            }
+        }
+        // X1 SIGAUDIT NC1: an X1 gate is active once its reissued
+        // (governance-derived) id is.
+        for (original, reissued) in agave_feature_set::X1_REISSUED_FEATURES {
+            if let Some(activation_slot) = active.get(reissued).copied()
+                && !active.contains_key(original)
+            {
+                active.insert(*original, activation_slot);
+                inactive.remove(original);
+                if pending.contains(reissued) {
+                    pending.insert(*original);
+                }
             }
         }
 

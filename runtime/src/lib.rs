@@ -59,6 +59,7 @@ pub mod validated_block_finalization;
 pub mod validated_reward_certificate;
 pub mod vote_sender_types;
 pub mod x1_pq_finality;
+pub mod x1_feature_governance;
 
 #[macro_use]
 extern crate solana_metrics;
