@@ -224,6 +224,16 @@ fn report_counters(
             i64
         ),
         (
+            "repair_ed25519_pongs_refused",
+            load(&repair_sessions.num_ed25519_pongs_refused),
+            i64
+        ),
+        (
+            "repair_ed25519_round_trips",
+            load(&repair_sessions.num_ed25519_round_trips),
+            i64
+        ),
+        (
             "repair_tokens_accepted",
             load(&repair_sessions.num_tokens_accepted),
             i64

@@ -197,8 +197,16 @@ address, no verification is spent; the triggered pings are bounded by the budget
 (external audit M6): the 128 grant verifications per second are one budget shared by every requester and spent
 before the signature check, and pong gating is keyed by IP address without port, so a flood from addresses that did
 pong (or share an honest requester's IP) still uses up the budget and delays honest grants by seconds. Honest
-requesters are served as unstaked meanwhile (priority, not service). A per-requester budget under the global cap
-and a cookie in the ML-DSA ping are left for a later decision. An attacker at its own address
+requesters are served as unstaked meanwhile (priority, not service; under §7 an anchored requester is not served at
+all meanwhile). Review 17 M1 narrows this further with ping gating:
+* A pair that answered an ML-DSA ping is bound to that socket (address **and port**). Only grants from that socket
+  reach the verification budget, so a spoofed source must also guess the requester's ephemeral grant port. A grant
+  from another port of the address goes to the ping path.
+* Each requester gets at most `MAX_GRANT_VERIFICATIONS_PER_REQUESTER_PER_SECOND` (4) of the 128 verifications a
+  second.
+
+A pong learned from an Ed25519 pong (no §7) has no port and still opens the whole address. The stateless cookie in
+the ML-DSA ping is still left for a later decision. An attacker at its own address
 must hold the requester's ML-DSA key (ML-DSA pong) or forge its Ed25519 pong to get a grant verified, and the grant
 itself still needs the requester's ML-DSA signature.
 
@@ -233,16 +241,38 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
   it, `num_ed25519_pongs_refused`). Pongs in the session table from before the switch are forgotten at the switch.
   Pongs already in the upstream `PingCache` stay there until their TTL, but they no longer matter for an anchored
   requester (its requests are checked against the ML-DSA pong, below).
-* **Round trip (Review 16 M2).** The refused pong is still checked (a matching outstanding ping, the pong budget,
-  the signature) and, if valid, recorded as a *round trip* of its IP (`record_round_trip`,
-  `x1_ed25519_pong_round_trips`): proof that the address is real, nothing more. It lets no grant in and serves
-  nothing. ML-DSA pings have two budgets: the general one (`MAX_PINGS_PER_SECOND`, 64) and a validated one
-  (`MAX_VALIDATED_PINGS_PER_SECOND`, 64, at most `MAX_VALIDATED_PINGS_PER_IP_PER_SECOND`, 4, per address) for
-  addresses with a live round trip or an ML-DSA pong that expired at most one pong lifetime ago. A grant flood from
-  spoofed sources (no round trip possible) exhausts only the general budget, so an honest anchored requester still
-  gets its ML-DSA ping, answers it and is served. Pong verifications have a budget of their own
-  (`MAX_PONG_VERIFICATIONS_PER_SECOND`, 128). Residual: an attacker with 16 or more real addresses that answer
-  pings can fill the validated budget too; closing that needs the stateless ping cookie §6 defers.
+* **Round trip (Review 16 M2, Review 17 M1, S1, S2).** The refused pong is still checked: a matching outstanding
+  ping, the pong budget, and the signature. The challenge is consumed before the verification
+  (`PingCache::take_matching_ping`), so a copy of the pong is unmatched and cannot be replayed against the pong
+  budget (S1). If valid, it is recorded as a *round trip* of **that requester at that IP** (`record_round_trip`,
+  `x1_ed25519_pong_round_trips`, `repair_ed25519_round_trips`): proof that the requester is reachable there, nothing
+  more. It lets no grant in and serves nothing.
+* **Ping budgets.** ML-DSA pings have two budgets:
+  * the general one (`MAX_PINGS_PER_SECOND`, 64);
+  * a validated one (`MAX_VALIDATED_PINGS_PER_SECOND`, 64), only for a grant whose requester is validated at the
+    grant's address: its own live round trip there, or its own ML-DSA pong there, live or lapsed at most one pong
+    lifetime ago. Another requester's round trip from the same address does not count (Review 17 M1: Review 16 keyed
+    it by address, so spoofed grants from an honest validator's address naming other members took its share).
+  * Within the validated budget, a requester gets at most `MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND` (4) a second,
+    except for grants from the exact socket it last answered an ML-DSA ping from.
+  * Pings are rate-limited per requester and exact socket (one per 2 s), so a spoofed grant from another port does not
+    hold back the ping to the real one.
+* **What the flood can do now.** A grant flood from spoofed sources exhausts the general budget. A spoofed grant
+  that names a validated pair at its real socket only pings the honest requester, which is what it wants. An honest
+  anchored requester therefore still gets its ML-DSA ping, answers it and is served (tested end to end). A grant
+  that met an empty budget is remembered (`MAX_PENDING_GRANTS`) and pinged as soon as its requester's round trip
+  comes in (S2), so the requester does not wait for its next grant. Pong verifications have a budget of their own
+  (`MAX_PONG_VERIFICATIONS_PER_SECOND`, 128).
+* **Residuals.**
+  * Before a requester has answered any ML-DSA ping from a server, its grant port is unknown. An off-path attacker
+    that spoofs the requester's own address *and names that requester*, at four grants a second from other ports,
+    can take its per-requester share and keep its first ping in the general budget. The same spoofed grants can also
+    overwrite the remembered pending grant. This attack targets one requester-server pair and needs a continuous
+    flood; the requester still repairs from other servers.
+  * To empty the validated budget for everyone, an attacker needs 16 anchored identities with real round trips.
+  * Closing these needs the stateless ping cookie §6 defers.
+  * `round_trips` holds at most 16,384 pairs, at most 4 addresses per requester (the oldest goes), and refuses new
+    pairs while full of live ones (Review 17 nit 3); only anchored requesters' verified pongs are recorded.
 * **Pong refresh (Review 16 S12).** A verified grant from an address where its requester holds an ML-DSA pong
   extends that pong. Sessions are renewed every ten minutes or less and a pong lives twenty, so a live requester's
   pong does not lapse. After a server restart the first grant from each requester is pinged again (validated
@@ -262,10 +292,24 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
 Tests: `x1-mldsa-pq` `repair_session::tests::ed25519_pongs_of_anchored_requesters_are_refused` (gate off, no
 anchored server key or no ping gating: unchanged; on: an anchored requester's Ed25519 pong is ignored and earlier
 ones forgotten, an unanchored one's counts, the ML-DSA ping/pong opens the address and the session);
-`grant_flood_under_required_pong_spares_round_trip_addresses` (Review 16 M2/S12: a spoofed-source flood uses up
-the general ping budget; without a round trip the honest requester is not pinged, with one it is pinged, ponged,
-its grant accepted and its tokens authenticate; a later grant extends the pong; one validated address gets at most
-four pings a second).
-`solana-core` `serve_repair::tests::test_x1_mldsa_repair_ping_gating` now runs the server with the gate: the token
-request is `x1_ping_verified`; the requester's Ed25519 pong does not enter the ping cache and counts as a round
-trip; a server without an anchored key still takes it.
+`grant_flood_under_required_pong_spares_round_trip_addresses`. It covers:
+* Review 16 M2/S12: a spoofed-source flood uses up the general ping budget; without a round trip the honest requester
+  is not pinged. With one, the remembered grant is pinged at once (Review 17 S2); later in the flood its grant is
+  pinged, ponged, accepted, and its tokens authenticate. A later grant extends the pong.
+* Review 17 M1:
+  * grants naming other members from the requester's validated addresses get no ping;
+  * grants naming the requester from other ports get at most its share;
+  * 178 forged grants from the ponged address on other ports do not keep the honest renewal from being verified in
+    the same second;
+  * forged grants from the exact socket use only the requester's share.
+
+`solana-core` `serve_repair::tests::test_x1_mldsa_repair_ping_gating` runs the server with the gate, end to end over
+real sockets (Review 17 S4):
+1. forged grants from 80 spoofed sources use up the general ping budget;
+2. the requester's first grant in the same second gets no ping;
+3. its Ed25519 pong does not enter the ping cache, counts as a round trip, and makes the server ping the remembered
+   grant at the requester's grant socket;
+4. a copy of the pong is unmatched (S1);
+5. the requester answers; pong and grant are accepted; its next request is `x1_ping_verified` with its stake.
+
+A server without an anchored key still takes the Ed25519 pong.

@@ -639,9 +639,20 @@ pub const MAX_PINGS_PER_SECOND: u32 = 64;
 /// the last two pong lifetimes): a budget of their own, so a grant flood
 /// from spoofed sources (no round trip) cannot starve them.
 pub const MAX_VALIDATED_PINGS_PER_SECOND: u32 = 64;
-/// Review 16 M2: of those, at most this many per address and second, so a
-/// few real addresses naming many requesters cannot take them all.
-pub const MAX_VALIDATED_PINGS_PER_IP_PER_SECOND: u32 = 4;
+/// Review 17 M1: of those, at most this many per requester and second
+/// (across its addresses), so a few requesters cannot take them all. A
+/// grant from the exact socket a requester answered an ML-DSA ping from is
+/// not counted here.
+pub const MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND: u32 = 4;
+/// Review 17 M1: addresses with a round trip kept per requester (the
+/// oldest goes), so one anchored member cannot fill the table.
+pub const MAX_ROUND_TRIP_ADDRESSES_PER_REQUESTER: usize = 4;
+/// Review 17 M1: with ping gating, grant verifications per requester and
+/// second, out of [`MAX_GRANT_VERIFICATIONS_PER_SECOND`].
+pub const MAX_GRANT_VERIFICATIONS_PER_REQUESTER_PER_SECOND: u32 = 4;
+/// Review 17 S2: grants left without a ping (over budget) remembered, to
+/// be pinged once their requester's round trip comes in.
+const MAX_PENDING_GRANTS: usize = 1_024;
 /// Review 16 M2: ML-DSA pong verifications per second, apart from the
 /// pings (a pong needs an outstanding ping, so it is bounded by them).
 pub const MAX_PONG_VERIFICATIONS_PER_SECOND: u32 = 128;
@@ -703,6 +714,38 @@ impl<const LIMIT: u32> Default for LimitBudget<LIMIT> {
     }
 }
 
+/// Per-key shares of a budget in the current second (Review 17 M1). Keys
+/// are committee members (checked before), so the map stays small.
+#[derive(Debug, Default)]
+struct Shares {
+    second: u64,
+    counts: HashMap<Pubkey, u32>,
+}
+
+impl Shares {
+    fn take(&mut self, key: Pubkey, limit: u32, now_ms: u64) -> bool {
+        let second = now_ms / 1_000;
+        if second != self.second {
+            self.second = second;
+            self.counts.clear();
+        }
+        let count = self.counts.entry(key).or_default();
+        if *count >= limit {
+            return false;
+        }
+        *count = count.saturating_add(1);
+        true
+    }
+}
+
+/// A `(requester, address)` with a pong: its expiry and (Review 17 M1) the
+/// port of the socket it answered an ML-DSA ping from, if it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ponged {
+    expiry: u64,
+    port: Option<u16>,
+}
+
 /// Phase 3: how long a pong (Ed25519 or ML-DSA) lets a requester's grants
 /// in from that address.
 pub const PONG_LIFETIME_MS: u64 = 2 * MAX_SESSION_LIFETIME_MS;
@@ -740,25 +783,34 @@ pub struct ServerSessions {
     budget: GrantBudget,
     /// Review 3 S3: pings signed, apart from `budget`.
     ping_budget: PingBudget,
-    /// Review 16 M2: pings to addresses with a round trip, and their
-    /// per-address counts in the current second.
+    /// Review 16 M2: pings to validated `(requester, address)` pairs, and
+    /// (Review 17 M1) their per-requester shares.
     validated_budget: LimitBudget<MAX_VALIDATED_PINGS_PER_SECOND>,
-    validated_ip_second: u64,
-    validated_ip_counts: HashMap<IpAddr, u32>,
+    validated_shares: Shares,
+    /// Review 17 M1: per-requester shares of the grant verifications.
+    verification_shares: Shares,
     /// Review 16 M2: pong verifications.
     pong_budget: LimitBudget<MAX_PONG_VERIFICATIONS_PER_SECOND>,
-    /// Review 16 M2: addresses an anchored requester's Ed25519 pong came
-    /// from (a round trip; never a pong), and its expiry.
-    round_trips: HashMap<IpAddr, u64>,
-    /// Phase 3: `(requester, address)` with a pong, and its expiry.
-    ponged: HashMap<(Pubkey, IpAddr), u64>,
+    /// Review 16 M2, Review 17 M1: `(requester, address)` pairs whose
+    /// anchored requester's Ed25519 pong came from that address (a round
+    /// trip; never a pong), and its expiry.
+    round_trips: HashMap<(Pubkey, IpAddr), u64>,
+    /// Review 17 M1: each requester's round-trip addresses, oldest first.
+    round_trip_ips: HashMap<Pubkey, VecDeque<IpAddr>>,
+    /// Review 17 S2: the socket of the latest grant of a pair left without
+    /// a ping, pinged when the pair's round trip comes in.
+    pending_grants: HashMap<(Pubkey, IpAddr), SocketAddr>,
+    pending_grants_order: VecDeque<(Pubkey, IpAddr)>,
+    /// Phase 3: `(requester, address)` with a pong.
+    ponged: HashMap<(Pubkey, IpAddr), Ponged>,
     ponged_order: VecDeque<((Pubkey, IpAddr), u64)>,
     /// The latest pong expiry per address (any requester): reassemblers of
     /// addresses with a live pong are evicted last (review 3 nit).
     ponged_ips: HashMap<IpAddr, u64>,
-    /// Phase 3: outstanding ML-DSA pings: token and send time.
-    pings: HashMap<(Pubkey, IpAddr), ([u8; 32], u64)>,
-    pings_order: VecDeque<(Pubkey, IpAddr)>,
+    /// Phase 3: outstanding ML-DSA pings: token and send time, by
+    /// requester and (Review 17 M1) the exact socket pinged.
+    pings: HashMap<(Pubkey, SocketAddr), ([u8; 32], u64)>,
+    pings_order: VecDeque<(Pubkey, SocketAddr)>,
     /// Phase 3: ML-DSA ping packets to send.
     outbox: Vec<(SocketAddr, Vec<u8>)>,
 }
@@ -793,22 +845,40 @@ impl ServerSessions {
         }
     }
 
-    /// Phase 3: record that `requester` answered a repair ping from `ip`.
+    /// Phase 3: record that `requester` answered a repair ping from `ip`
+    /// (a known grant port is kept).
     pub fn record_pong(&mut self, requester: Pubkey, ip: IpAddr, now_ms: u64) {
+        self.record_pong_with_port(requester, ip, None, now_ms);
+    }
+
+    /// Review 17 M1: an ML-DSA pong from `source`: its port becomes the
+    /// pair's grant port.
+    fn record_mldsa_pong(&mut self, requester: Pubkey, source: SocketAddr, now_ms: u64) {
+        self.record_pong_with_port(requester, source.ip(), Some(source.port()), now_ms);
+    }
+
+    fn record_pong_with_port(
+        &mut self,
+        requester: Pubkey,
+        ip: IpAddr,
+        port: Option<u16>,
+        now_ms: u64,
+    ) {
         let expiry = now_ms.saturating_add(PONG_LIFETIME_MS);
         let ip_expiry = self.ponged_ips.entry(ip).or_default();
         *ip_expiry = (*ip_expiry).max(expiry);
         if self.ponged_ips.len() > MAX_PONGED {
             self.ponged_ips.retain(|_, expiry| now_ms < *expiry);
         }
-        self.ponged.insert((requester, ip), expiry);
+        let port = port.or_else(|| self.ponged.get(&(requester, ip)).and_then(|p| p.port));
+        self.ponged.insert((requester, ip), Ponged { expiry, port });
         self.ponged_order.push_back(((requester, ip), expiry));
         while self.ponged.len() > MAX_PONGED || self.ponged_order.len() > 2 * MAX_PONGED {
             let Some((key, expiry)) = self.ponged_order.pop_front() else {
                 break;
             };
             // Only the latest record of a key removes it.
-            if self.ponged.get(&key) == Some(&expiry) {
+            if self.ponged.get(&key).map(|p| p.expiry) == Some(expiry) {
                 self.ponged.remove(&key);
             }
         }
@@ -818,7 +888,27 @@ impl ServerSessions {
     pub fn is_ponged(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
         self.ponged
             .get(&(*requester, ip))
-            .is_some_and(|expiry| now_ms < *expiry)
+            .is_some_and(|ponged| now_ms < ponged.expiry)
+    }
+
+    /// Review 17 M1: whether a grant of `requester` from `source` comes from
+    /// a ponged pair and, if the pair answered an ML-DSA ping, from that
+    /// very socket (a spoofed source must also guess the port).
+    fn is_ponged_socket(&self, requester: &Pubkey, source: SocketAddr, now_ms: u64) -> bool {
+        self.ponged
+            .get(&(*requester, source.ip()))
+            .is_some_and(|ponged| {
+                now_ms < ponged.expiry && ponged.port.is_none_or(|port| port == source.port())
+            })
+    }
+
+    /// Review 17 M1: the grant port of a pair whose pong is live or lapsed
+    /// at most one pong lifetime ago.
+    fn known_port(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> Option<u16> {
+        self.ponged
+            .get(&(*requester, ip))
+            .filter(|ponged| now_ms < ponged.expiry.saturating_add(PONG_LIFETIME_MS))
+            .and_then(|ponged| ponged.port)
     }
 
     /// Phase 3: the ML-DSA ping packets queued since the last call.
@@ -840,7 +930,7 @@ impl ServerSessions {
         let Some(key) = config.key.as_ref() else {
             return false;
         };
-        let pair = (requester, source.ip());
+        let pair = (requester, source);
         if self
             .pings
             .get(&pair)
@@ -850,7 +940,8 @@ impl ServerSessions {
         }
         // Room for a whole ping (4 packets at ML-DSA-87) first.
         if self.outbox.len().saturating_add(4) > MAX_OUTBOX_PACKETS
-            || !(self.take_validated_ping(source.ip(), now_ms) || self.ping_budget.0.take(now_ms))
+            || !(self.take_validated_ping(requester, source, now_ms)
+                || self.ping_budget.0.take(now_ms))
         {
             return false;
         }
@@ -880,51 +971,97 @@ impl ServerSessions {
         true
     }
 
-    /// Review 16 M2: whether `ip` proved a round trip: an Ed25519 pong of an
-    /// anchored requester from it ([`Self::record_round_trip`]), or an
-    /// ML-DSA pong there that expired at most one pong lifetime ago.
-    fn is_validated(&self, ip: IpAddr, now_ms: u64) -> bool {
+    /// Review 16 M2, Review 17 M1: whether `requester` proved a round trip
+    /// from `ip`: its own Ed25519 pong from there
+    /// ([`Self::record_round_trip`]), or its ML-DSA pong there, live or
+    /// lapsed at most one pong lifetime ago. Keyed by the pair: another
+    /// requester's round trip from the same address does not count.
+    fn is_validated(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
         self.round_trips
-            .get(&ip)
+            .get(&(*requester, ip))
             .is_some_and(|expiry| now_ms < *expiry)
             || self
-                .ponged_ips
-                .get(&ip)
-                .is_some_and(|expiry| now_ms < expiry.saturating_add(PONG_LIFETIME_MS))
+                .ponged
+                .get(&(*requester, ip))
+                .is_some_and(|ponged| now_ms < ponged.expiry.saturating_add(PONG_LIFETIME_MS))
     }
 
-    /// Review 16 M2: a ping to `ip` from the validated budget, if `ip` is
-    /// validated and under its per-address share.
-    fn take_validated_ping(&mut self, ip: IpAddr, now_ms: u64) -> bool {
-        if !self.is_validated(ip, now_ms) {
-            return false;
+    /// Review 16 M2, Review 17 M1: a ping to `requester` at `source` from
+    /// the validated budget: from the socket the pair last answered an
+    /// ML-DSA ping from, or, within the requester's share, from a
+    /// validated pair's address.
+    fn take_validated_ping(&mut self, requester: Pubkey, source: SocketAddr, now_ms: u64) -> bool {
+        if self.known_port(&requester, source.ip(), now_ms) == Some(source.port()) {
+            return self.validated_budget.0.take(now_ms);
         }
-        let second = now_ms / 1_000;
-        if second != self.validated_ip_second {
-            self.validated_ip_second = second;
-            self.validated_ip_counts.clear();
-        }
-        let count = self.validated_ip_counts.get(&ip).copied().unwrap_or(0);
-        if count >= MAX_VALIDATED_PINGS_PER_IP_PER_SECOND || !self.validated_budget.0.take(now_ms) {
-            return false;
-        }
-        self.validated_ip_counts.insert(ip, count.saturating_add(1));
-        true
+        self.is_validated(&requester, source.ip(), now_ms)
+            && self.validated_shares.take(
+                requester,
+                MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND,
+                now_ms,
+            )
+            && self.validated_budget.0.take(now_ms)
     }
 
-    /// Review 16 M2: an anchored requester answered the upstream Ed25519
-    /// ping from `ip`. Not a pong (it lets no grant in and serves nothing):
-    /// only evidence that `ip` is a real address, which gives its ML-DSA
-    /// pings the validated budget.
-    pub fn record_round_trip(&mut self, ip: IpAddr, now_ms: u64) {
-        if self.round_trips.len() >= MAX_PONGED && !self.round_trips.contains_key(&ip) {
-            self.round_trips.retain(|_, expiry| now_ms < *expiry);
-            if self.round_trips.len() >= MAX_PONGED {
-                return;
+    /// Review 16 M2, Review 17 M1: an anchored `requester` answered the
+    /// upstream Ed25519 ping from `ip`. Not a pong (it lets no grant in and
+    /// serves nothing): only evidence that `requester` is reachable at `ip`,
+    /// which gives its ML-DSA pings there the validated budget. Review 17
+    /// S2: a grant of the pair left without a ping is pinged now. Whether
+    /// a ping was queued.
+    pub fn record_round_trip(
+        &mut self,
+        config: &PeerAttestationConfig,
+        requester: Pubkey,
+        ip: IpAddr,
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) -> bool {
+        let pair = (requester, ip);
+        if !self.round_trips.contains_key(&pair) {
+            let ips = self.round_trip_ips.entry(requester).or_default();
+            ips.retain(|ip| self.round_trips.contains_key(&(requester, *ip)));
+            while ips.len() >= MAX_ROUND_TRIP_ADDRESSES_PER_REQUESTER {
+                if let Some(oldest) = ips.pop_front() {
+                    self.round_trips.remove(&(requester, oldest));
+                }
             }
+            if self.round_trips.len() >= MAX_PONGED {
+                self.round_trips.retain(|_, expiry| now_ms < *expiry);
+                if self.round_trips.len() >= MAX_PONGED {
+                    return false;
+                }
+            }
+            self.round_trip_ips
+                .entry(requester)
+                .or_default()
+                .push_back(ip);
         }
         self.round_trips
-            .insert(ip, now_ms.saturating_add(PONG_LIFETIME_MS));
+            .insert(pair, now_ms.saturating_add(PONG_LIFETIME_MS));
+        match self.pending_grants.remove(&pair) {
+            Some(source) => self.ping(config, requester, source, now_ms, token),
+            None => false,
+        }
+    }
+
+    /// Review 17 S2: remember the latest grant of a pair that got no ping.
+    fn remember_pending_grant(&mut self, requester: Pubkey, source: SocketAddr) {
+        let pair = (requester, source.ip());
+        if self.pending_grants.insert(pair, source).is_none() {
+            self.pending_grants_order.push_back(pair);
+        }
+        while self.pending_grants.len() > MAX_PENDING_GRANTS {
+            let Some(oldest) = self.pending_grants_order.pop_front() else {
+                break;
+            };
+            self.pending_grants.remove(&oldest);
+        }
+        if self.pending_grants_order.len() > 2 * MAX_PENDING_GRANTS {
+            let pending = &self.pending_grants;
+            self.pending_grants_order
+                .retain(|pair| pending.contains_key(pair));
+        }
     }
 
     /// Phase 3: check an ML-DSA pong from `source`.
@@ -932,7 +1069,7 @@ impl ServerSessions {
         &mut self,
         config: &PeerAttestationConfig,
         pong: &RepairPong,
-        source: IpAddr,
+        source: SocketAddr,
         now_ms: u64,
     ) -> Result<Pubkey, SessionError> {
         if pong.server != config.identity {
@@ -958,7 +1095,7 @@ impl ServerSessions {
         if !pong.verify(&config.genesis_hash, member.level, &member.public_key) {
             return Err(SessionError::InvalidPong);
         }
-        self.record_pong(pong.requester, source, now_ms);
+        self.record_mldsa_pong(pong.requester, source, now_ms);
         Ok(pong.requester)
     }
 
@@ -984,23 +1121,28 @@ impl ServerSessions {
             let Some(pong) = RepairPong::decode(&assembled) else {
                 return Some(Intake::Pong(Err(SessionError::InvalidPong)));
             };
-            return Some(Intake::Pong(self.on_pong(config, &pong, ip, now_ms)));
+            return Some(Intake::Pong(self.on_pong(config, &pong, source, now_ms)));
         }
         let Some(grant) = SessionGrant::decode(&assembled) else {
             return Some(Intake::Grant(Err(SessionError::InvalidGrant)));
         };
         let requester = grant.requester;
-        if gating && !self.is_ponged(&requester, ip, now_ms) {
+        if gating && !self.is_ponged_socket(&requester, source, now_ms) {
             // The checks that need no signature, before spending a ping.
             if let Err(err) =
                 ServerSession::precheck(&grant, &config.identity, now_ms, &config.committee)
             {
                 return Some(Intake::Grant(Err(err)));
             }
-            self.ping(config, requester, source, now_ms, token);
+            if !self.ping(config, requester, source, now_ms, token) {
+                self.remember_pending_grant(requester, source);
+            }
             return Some(Intake::Grant(Err(SessionError::NotPonged)));
         }
+        // Review 17 M1: with gating, each requester gets a share of the
+        // verifications (only grants from its ponged socket get here).
         let mut budget = std::mem::take(&mut self.budget);
+        let mut shares = std::mem::take(&mut self.verification_shares);
         let result = self
             .table(config)
             .accept_within_budget(
@@ -1008,10 +1150,19 @@ impl ServerSessions {
                 &config.genesis_hash,
                 now_ms,
                 &config.committee,
-                &mut || budget.take(now_ms),
+                &mut || {
+                    (!gating
+                        || shares.take(
+                            requester,
+                            MAX_GRANT_VERIFICATIONS_PER_REQUESTER_PER_SECOND,
+                            now_ms,
+                        ))
+                        && budget.take(now_ms)
+                },
             )
             .map(|()| requester);
         self.budget = budget;
+        self.verification_shares = shares;
         // Review 16 S12: a verified grant from a ponged address extends the
         // pong (sessions are renewed well within its lifetime), so a live
         // requester is not cut off when its pong would expire.
@@ -1120,6 +1271,9 @@ pub struct MlDsaRepairSessions {
     refuse_ed25519_pong: std::sync::atomic::AtomicBool,
     /// SIGAUDIT GD10: Ed25519 pongs refused.
     pub num_ed25519_pongs_refused: AtomicU64,
+    /// Review 16 M2 (Review 17 nit 4: a counter of its own): verified
+    /// Ed25519 pongs of anchored requesters recorded as round trips.
+    pub num_ed25519_round_trips: AtomicU64,
     requester_pings: Mutex<RequesterPings>,
     /// Grants refused unverified: no pong from their address.
     pub num_grants_not_ponged: AtomicU64,
@@ -1216,11 +1370,26 @@ impl MlDsaRepairSessions {
     /// Review 16 M2, server side: `requester`, whose Ed25519 pong
     /// [`Self::refuses_ed25519_pong`], answered the upstream ping from `ip`
     /// (the caller verified it). It counts as a round trip only.
-    pub fn record_round_trip(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) {
+    pub fn record_round_trip(
+        &self,
+        requester: &Pubkey,
+        ip: IpAddr,
+        now_ms: u64,
+        token: &mut dyn FnMut() -> [u8; 32],
+    ) {
+        let Some(config) = self.config() else {
+            return;
+        };
         if self.refuses_ed25519_pong(requester) {
-            self.num_ed25519_pongs_refused
-                .fetch_add(1, Ordering::Relaxed);
-            self.server.lock().unwrap().record_round_trip(ip, now_ms);
+            self.num_ed25519_round_trips.fetch_add(1, Ordering::Relaxed);
+            if self
+                .server
+                .lock()
+                .unwrap()
+                .record_round_trip(&config, *requester, ip, now_ms, token)
+            {
+                self.num_pings_sent.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1889,7 +2058,11 @@ mod tests {
         let client = MlDsaRepairSessions::default();
         client.set(Some(config(requester, requester_key.clone())));
         client.set_ping_gating(true);
-        let mut tokens = (0u8..).map(|i| [i; 32]);
+        let mut tokens = (0u32..).map(|i| {
+            let mut token = [0; 32];
+            token[..4].copy_from_slice(&i.to_le_bytes());
+            token
+        });
         let mut token = || tokens.next().unwrap();
         let flood = |serving: &MlDsaRepairSessions,
                      token: &mut dyn FnMut() -> [u8; 32],
@@ -1904,6 +2077,8 @@ mod tests {
                 for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
                     serving.on_packet_from(source, &f, now_ms, token);
                 }
+                // The budget, not the outbox, is what runs out.
+                serving.take_outbox();
             }
         };
         flood(&serving, &mut token, 0..1_000, 5_000);
@@ -1924,10 +2099,15 @@ mod tests {
         assert!(serving.take_outbox().is_empty());
 
         // Its Ed25519 pong (verified by the caller): a round trip, not a
-        // pong. The flood goes on; its next grant is pinged anyway.
-        serving.record_round_trip(&requester, honest.ip(), 5_200);
+        // pong. Review 17 S2: the grant left without a ping is pinged now.
+        serving.record_round_trip(&requester, honest.ip(), 5_200, &mut token);
         assert!(!serving.is_ponged(&requester, honest.ip(), 5_200));
-        flood(&serving, &mut token, 1_000..1_200, 5_300);
+        let outbox = serving.take_outbox();
+        assert!(!outbox.is_empty() && outbox.iter().all(|(to, _)| *to == honest));
+        // The flood goes on in the next seconds; its next grant is pinged
+        // anyway, from the validated budget.
+        flood(&serving, &mut token, 1_000..1_200, 5_300 + PING_INTERVAL_MS);
+        serving.take_outbox();
         for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
             serving.on_packet_from(honest, &f, 5_400 + PING_INTERVAL_MS, &mut token);
         }
@@ -1971,24 +2151,96 @@ mod tests {
             ponged_at + PONG_LIFETIME_MS + 1_000
         ));
 
-        // Per-address share: grants naming six other members from one
-        // validated address in one second get at most four pings.
+        // Review 17 M1: the round trip is the requester's, not the
+        // address's. Grants naming six other members from the requester's
+        // validated addresses (the honest one included), with the general
+        // budget spent, get no ping at all.
         let shared: SocketAddr = "10.9.0.3:8000".parse().unwrap();
-        serving.record_round_trip(&requester, shared.ip(), 20_000);
+        serving.record_round_trip(&requester, shared.ip(), 20_000, &mut token);
         flood(&serving, &mut token, 2_000..3_000, 20_000);
         let sent = serving.num_pings_sent.load(Ordering::Relaxed);
         for (i, other) in others.iter().enumerate() {
             let chain = SessionChain::new([i as u8; 32], 10);
             let grant =
                 SessionGrant::sign(&forger, &GENESIS, *other, server, &chain, 60_000).encode();
-            for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
-                serving.on_packet_from(shared, &f, 20_100, &mut token);
+            for source in [shared, honest] {
+                for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                    serving.on_packet_from(source, &f, 20_100, &mut token);
+                }
             }
         }
         assert_eq!(others.len(), 6);
+        assert_eq!(serving.num_pings_sent.load(Ordering::Relaxed), sent);
+        // Grants naming the requester from its validated address but other
+        // ports: at most its per-requester share of pings a second.
+        flood(&serving, &mut token, 3_000..4_000, 21_000);
+        serving.take_outbox();
+        let sent = serving.num_pings_sent.load(Ordering::Relaxed);
+        for port in 1..=6u16 {
+            let source = SocketAddr::new(shared.ip(), port);
+            for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(source, &f, 21_100, &mut token);
+            }
+        }
         assert_eq!(
             serving.num_pings_sent.load(Ordering::Relaxed) - sent,
-            u64::from(MAX_VALIDATED_PINGS_PER_IP_PER_SECOND)
+            u64::from(MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND)
+        );
+        serving.take_outbox();
+
+        // Review 17 M1, second way in: forged grants naming the ponged
+        // requester from its address but not from the socket that answered
+        // the ML-DSA ping are not verified (they go to the ping path), so
+        // the honest renewal is verified in the same second.
+        let at = 30_000;
+        assert!(serving.is_ponged(&requester, honest.ip(), at));
+        let accepted = serving.num_grants_accepted.load(Ordering::Relaxed);
+        let over = serving.num_grants_over_budget.load(Ordering::Relaxed);
+        let forged_chain = SessionChain::new([77; 32], 10);
+        let forged_renewal = SessionGrant::sign(
+            &forger,
+            &GENESIS,
+            requester,
+            server,
+            &forged_chain,
+            at + 60_000,
+        )
+        .encode();
+        for port in 1..=(MAX_GRANT_VERIFICATIONS_PER_SECOND as u16 + 50) {
+            let source = SocketAddr::new(honest.ip(), port);
+            for f in fragment::fragment(&forged_renewal, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(source, &f, at, &mut token);
+            }
+        }
+        let chain = SessionChain::new([9; 32], 10);
+        let renewal = SessionGrant::sign(
+            &requester_key,
+            &GENESIS,
+            requester,
+            server,
+            &chain,
+            at + 60_000,
+        )
+        .encode();
+        for f in fragment::fragment(&renewal, fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(honest, &f, at, &mut token);
+        }
+        assert_eq!(
+            serving.num_grants_accepted.load(Ordering::Relaxed),
+            accepted + 1
+        );
+        assert_eq!(serving.num_grants_over_budget.load(Ordering::Relaxed), over);
+        // From the very socket (the port guessed), forged grants use only
+        // the requester's share of verifications.
+        let at = at + 1_000;
+        for _ in 0..(MAX_GRANT_VERIFICATIONS_PER_REQUESTER_PER_SECOND + 3) {
+            for f in fragment::fragment(&forged_renewal, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(honest, &f, at, &mut token);
+            }
+        }
+        assert_eq!(
+            serving.num_grants_over_budget.load(Ordering::Relaxed),
+            over + 3
         );
     }
 

@@ -203,6 +203,19 @@ impl<const N: usize> PingCache<N> {
         self.matching_ping_index(pong, socket).is_some()
     }
 
+    /// X1 (Review 17 S1): remove the outstanding challenge this pong
+    /// answers, without recording a pong; whether there was one. For a pong
+    /// the caller will not accept as a pong but still verifies: one
+    /// verification per challenge, so a copy of the pong cannot be
+    /// replayed against the caller's verification budget.
+    pub fn take_matching_ping(&mut self, pong: &Pong, socket: SocketAddr) -> bool {
+        let Some(index) = self.matching_ping_index(pong, socket) else {
+            return false;
+        };
+        self.pings.swap_remove_index(index);
+        true
+    }
+
     /// Checks if the pong hash matches a ping message sent out previously.
     /// If found, it marks remote node as verified at current timestamp and returns true.
     /// Does not verify the signature. Caller MUST have called `pong.verify()` to

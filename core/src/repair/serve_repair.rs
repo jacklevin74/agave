@@ -1475,10 +1475,17 @@ impl ServeRepair {
             {
                 stats.x1_refused_ed25519_pongs += 1;
                 let from_addr = remote_request.meta().socket_addr();
-                if ping_cache.has_matching_ping(pong, from_addr) && remaining_pong_budget > 0 {
+                // Review 17 S1: the challenge is consumed before the
+                // verification, so a copy of the pong is unmatched.
+                if remaining_pong_budget > 0 && ping_cache.take_matching_ping(pong, from_addr) {
                     remaining_pong_budget -= 1;
                     if pong.verify() {
-                        sessions.record_round_trip(pong.from(), from_addr.ip(), now_ms);
+                        sessions.record_round_trip(
+                            pong.from(),
+                            from_addr.ip(),
+                            now_ms,
+                            &mut rand::random,
+                        );
                         stats.x1_ed25519_pong_round_trips += 1;
                     }
                 }
@@ -4393,6 +4400,7 @@ mod tests {
             x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
             x1_mldsa_pq::{
                 committee::Committee, fragment, peer_attestation::PeerAttestationConfig,
+                repair_session::MAX_PINGS_PER_SECOND,
             },
         };
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
@@ -4471,60 +4479,20 @@ mod tests {
                 .unwrap()
         };
         let mut buf = [0u8; 2048];
-        // Server side: receive `count` packets and feed them in (as
+        // Server side: receive `count` packets and feed them in at `now` (as
         // `run_listen` does): all are fragments of the grant path.
-        let mut serve = |count| {
+        let mut serve = |count, now| {
             let mut from = None;
             for _ in 0..count {
                 let (size, source) = server_socket.recv_from(&mut buf).unwrap();
                 assert!(size <= PACKET_DATA_SIZE);
                 assert!(fragment::is_fragment(&buf[..size]));
                 let packet = BytesPacket::from_bytes(Some(&source), buf[..size].to_vec());
-                assert!(x1_intake(Some(&server_sessions), &packet, timestamp()).is_none());
+                assert!(x1_intake(Some(&server_sessions), &packet, now).is_none());
                 from = Some(source);
             }
             from.unwrap()
         };
-
-        // The first grant: refused unverified, and an ML-DSA ping is queued
-        // for the address it came from (the requester's grant socket).
-        let _first = request(1);
-        let grant_socket = serve(3);
-        assert_eq!(
-            server_sessions
-                .num_grants_not_ponged
-                .load(Ordering::Relaxed),
-            1
-        );
-        let pings = server_sessions.take_outbox();
-        assert_eq!(pings.len(), 3);
-        for (to, packet) in &pings {
-            assert_eq!(*to, grant_socket);
-            assert!(packet.len() <= PACKET_DATA_SIZE);
-            server_socket.send_to(packet, to).unwrap();
-        }
-        // The requester answers on its next request: pong and grant.
-        let mut answered = false;
-        for index in 2..50 {
-            request(index);
-            if client_sessions.num_pongs_sent.load(Ordering::Relaxed) == 1 {
-                answered = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(answered, "the requester never answered the ML-DSA ping");
-        serve(6);
-        assert_eq!(
-            server_sessions.num_pongs_accepted.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            server_sessions.num_grants_accepted.load(Ordering::Relaxed),
-            1
-        );
-
-        // The session is live: a token keeps the requester's stake.
         let stakes = Some(Arc::new(HashMap::from([(requester.pubkey(), 100)])));
         let whitelist = HashSet::default();
         let mut ping_cache = ping_cache_for_tests();
@@ -4549,27 +4517,64 @@ mod tests {
                 .map(|r| (r.stake, r.x1_ping_verified))
                 .collect::<Vec<_>>()
             };
-        let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
-        let next = BytesPacket::from_bytes(Some(&from_addr), request(60));
+
+        // Review 17 S4: forged grants naming the requester from spoofed
+        // sources use up the general ping budget of this second (`t0`).
+        let t0 = timestamp();
+        let forged = {
+            let forger = MlDsaRepairSessions::default();
+            forger.set(Some(config(requester.pubkey(), Some(key(99)))));
+            forger
+                .wrap_request(&server_pk, vec![], t0, || [9; 32])
+                .grant
+                .unwrap()
+        };
+        let num_forged = MAX_PINGS_PER_SECOND + 16;
+        for i in 0..num_forged {
+            let source = SocketAddr::new(Ipv4Addr::new(10, 7, (i >> 8) as u8, i as u8).into(), 9);
+            for packet in fragment::fragment(&forged, fragment::PACKET_MTU).unwrap() {
+                let packet = BytesPacket::from_bytes(Some(&source), packet);
+                assert!(x1_intake(Some(&server_sessions), &packet, t0).is_none());
+            }
+        }
         assert_eq!(
-            decode(next, &mut ping_cache, &server_sessions),
-            vec![(100, true)]
+            server_sessions.num_pings_sent.load(Ordering::Relaxed),
+            u64::from(MAX_PINGS_PER_SECOND)
         );
-        // GD10: the requester's Ed25519 pong is refused: it does not enter
-        // the ping cache. Review 16 M2: verified, it is a round trip of
-        // its address (the session counts it as a refused pong).
-        let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &from_addr);
-        assert!(
-            decode(
-                pong_packet(pong, &from_addr),
-                &mut ping_cache,
-                &server_sessions
-            )
-            .is_empty()
-        );
+        server_sessions.take_outbox();
+
+        // The first grant, in the same second: refused unverified, and no
+        // ping (the budget is spent, and its address has no round trip).
+        let _first = request(1);
+        let grant_socket = serve(3, t0);
         assert_eq!(
             server_sessions
-                .num_ed25519_pongs_refused
+                .num_grants_not_ponged
+                .load(Ordering::Relaxed),
+            u64::from(num_forged) + 1
+        );
+        assert!(server_sessions.take_outbox().is_empty());
+
+        // GD10: the requester's Ed25519 pong (from its repair socket, same
+        // address) is refused: it does not enter the ping cache. Review 16
+        // M2: verified, it is a round trip of the requester at that
+        // address. Review 17 S2: the grant left without a ping is pinged
+        // now, from the validated budget.
+        let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
+        let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &from_addr);
+        let pong = pong_packet(pong, &from_addr);
+        assert!(decode(pong.clone(), &mut ping_cache, &server_sessions).is_empty());
+        assert_eq!(
+            server_sessions
+                .num_ed25519_round_trips
+                .load(Ordering::Relaxed),
+            1
+        );
+        // Review 17 S1: a copy of the pong is unmatched, not verified again.
+        assert!(decode(pong, &mut ping_cache, &server_sessions).is_empty());
+        assert_eq!(
+            server_sessions
+                .num_ed25519_round_trips
                 .load(Ordering::Relaxed),
             1
         );
@@ -4580,6 +4585,41 @@ mod tests {
             (requester.pubkey(), from_addr),
         );
         assert!(!verified);
+        let pings = server_sessions.take_outbox();
+        assert_eq!(pings.len(), 3);
+        for (to, packet) in &pings {
+            assert_eq!(*to, grant_socket);
+            assert!(packet.len() <= PACKET_DATA_SIZE);
+            server_socket.send_to(packet, to).unwrap();
+        }
+        // The requester answers on its next request: pong and grant.
+        let mut answered = false;
+        for index in 2..50 {
+            request(index);
+            if client_sessions.num_pongs_sent.load(Ordering::Relaxed) == 1 {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(answered, "the requester never answered the ML-DSA ping");
+        serve(6, timestamp());
+        assert_eq!(
+            server_sessions.num_pongs_accepted.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            server_sessions.num_grants_accepted.load(Ordering::Relaxed),
+            1
+        );
+
+        // The session is live: a token keeps the requester's stake, and its
+        // address check is the ML-DSA pong: it is served.
+        let next = BytesPacket::from_bytes(Some(&from_addr), request(60));
+        assert_eq!(
+            decode(next, &mut ping_cache, &server_sessions),
+            vec![(100, true)]
+        );
 
         // The upstream (Ed25519) pong: a server that verifies one lets the
         // requester's grants in from that address without an ML-DSA ping.
@@ -4606,7 +4646,7 @@ mod tests {
         }
         assert_eq!(upstream.num_grants_accepted.load(Ordering::Relaxed), 1);
         assert_eq!(upstream.num_grants_not_ponged.load(Ordering::Relaxed), 0);
-        assert_eq!(stats.x1_refused_ed25519_pongs, 1);
+        assert_eq!(stats.x1_refused_ed25519_pongs, 2);
         assert_eq!(stats.x1_ed25519_pong_round_trips, 1);
     }
 }
