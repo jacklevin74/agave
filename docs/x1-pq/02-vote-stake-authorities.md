@@ -111,6 +111,11 @@ real, so no BLS or ML-DSA certificate check catches it. Forged withdrawer signat
    * An on-curve signer can only be an Ed25519 key: native ML-DSA addresses and PDAs are off-curve.
    * A CPI's signer privileges come from transaction signers or PDAs, so a wrapper program cannot launder an Ed25519
      signature either.
+   * **Seed authorities (SIGAUDIT GD3).** `AuthorizeWithSeed` and `AuthorizeCheckedWithSeed` are signed by the
+     **base** key of a derived authority; the derived address (the stored authority) never signs, so the check above
+     does not see the base. Both instructions are refused with `MissingRequiredSignature` when their base account
+     (account 1) signs and is on-curve, whatever the stored authority. A seed address of an off-curve base (a native
+     ML-DSA address or a PDA) keeps working.
 2. **After a successful stake instruction**, no writable stake account of the instruction may hold a staker,
    withdrawer or custodian that the instruction **changed** (or set, on `Initialize`) to an on-curve address.
    Otherwise the instruction fails with `InvalidAccountData`. No new Ed25519-controlled stake can appear, and no
@@ -142,8 +147,11 @@ scheduling. It would also miss CPI.
 * Activation check (operational): a scan of stake accounts with on-curve authorities, by stake weight.
 
 **Limits.**
-* A program that holds stake under a PDA authority is as secure as that program and its upgrade authority. That is
-  a property of the program, not of a signature.
+* **PDAs.** An off-curve authority is taken as ML-DSA controlled, but the rule cannot tell a PDA from a native ML-DSA
+  address (both are off-curve). A program that holds stake under a PDA authority is as secure as that program and
+  its upgrade authority: an Ed25519 upgrade authority (unless re-keyed, or a native ML-DSA address) can replace the
+  program and sign for the PDA. That is a property of the program, chosen by the account's owner, not of a
+  signature.
 * The gate does not reweigh existing stake. Stake moved by a forger *before* activation stays where it is. The
   rate-limited warmup and cooldown (9 % of effective stake per epoch) and the visibility of large redelegations
   still matter until then.
@@ -158,9 +166,14 @@ scheduling. It would also miss CPI.
     top-level and through a caller program's CPI. An Ed25519 authority signer is refused; ML-DSA/PDA authorities and
     unrelated Ed25519 signers pass. Setting an on-curve withdrawer is refused, an off-curve one is not, and nothing
     changes without the gate.
+  * `ed25519_seed_base_refused_top_level_and_through_cpi` (SIGAUDIT GD3): both seed-authorize instructions (tags
+    checked against `StakeInstruction`) with an on-curve base are refused, with an off-curve base pass, and nothing
+    changes without the gate; `Authorize` with an unrelated on-curve signer passes. Fails without the seed rule.
 * `solana-runtime`: `test_require_mldsa_stake_authority`, gate on and off, against the **real** core-BPF stake
   program loaded in the test genesis:
   * Ed25519 `Deactivate` and `Withdraw` are refused (`MissingRequiredSignature`);
   * ML-DSA `Deactivate` (v1 transaction, native ML-DSA fee payer and authority) works;
   * handing the withdrawer to an Ed25519 key is refused (`InvalidAccountData`);
+  * the Ed25519 base of a seed authority moving the withdrawer to an off-curve address with `AuthorizeWithSeed` is
+    refused (`MissingRequiredSignature`); without the gate the real program accepts it (the bypass the rule closes);
   * creating a stake account with Ed25519 authorities is refused, and one with ML-DSA authorities is created.

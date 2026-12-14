@@ -12,16 +12,31 @@
 //!    Ed25519 key (native ML-DSA addresses and PDAs are off-curve, and a
 //!    CPI's signer privileges come from transaction signers or PDAs), so a
 //!    quantum forger of that key gets `MissingRequiredSignature`;
+//!
+//!    The same rule covers seed authorities (SIGAUDIT GD3):
+//!    `AuthorizeWithSeed` and `AuthorizeCheckedWithSeed` are signed by the
+//!    **base** key of a derived authority, and the derived address (the
+//!    stored authority) never signs, so the check above does not see it.
+//!    Both instructions are refused when their base account (account 1)
+//!    signs and is on-curve: an Ed25519 base controls every authority
+//!    derived from it;
 //! 2. **after** it succeeds: no writable stake account of the instruction
 //!    holds a staker, withdrawer or custodian that the instruction
 //!    **changed** (or set, on initialization) to an on-curve address
 //!    (`InvalidAccountData`), so no new Ed25519-controlled stake appears.
 //!
 //! Stake authorities must therefore be native ML-DSA addresses (or PDAs of
-//! programs) before the gate is activated. An account still on Ed25519
-//! authorities is frozen for good (it keeps its delegation and rewards):
-//! neither rule reads gap 5's re-key records, so re-keying the address does
-//! not unfreeze it (review 2 S5).
+//! programs, or seed addresses of an off-curve base) before the gate is
+//! activated. An account still on Ed25519 authorities is frozen for good
+//! (it keeps its delegation and rewards): neither rule reads gap 5's re-key
+//! records, so re-keying the address does not unfreeze it (review 2 S5).
+//!
+//! **PDAs (SIGAUDIT GD3).** An off-curve authority is taken as ML-DSA
+//! controlled, but a PDA is only as strong as its program: whoever can
+//! upgrade that program (an Ed25519 upgrade authority unless it is re-keyed
+//! or a native ML-DSA address) or make it sign controls the stake. Choosing
+//! such a program is the account owner's decision; the rules cannot tell a
+//! PDA from a native ML-DSA address (both are off-curve).
 //!
 //! An uninitialized stake-owned account (no `Meta`) has no authorities: its
 //! own on-curve key signing a `Withdraw` passes both rules, as upstream.
@@ -36,6 +51,12 @@ use {
     solana_pubkey::Pubkey,
     solana_transaction_context::{IndexOfAccount, instruction::InstructionContext},
 };
+
+/// `StakeInstruction` tags (bincode, u32 LE) of the seed-authorize
+/// instructions; their account 1 is the base key that signs.
+const AUTHORIZE_WITH_SEED: u32 = 8;
+const AUTHORIZE_CHECKED_WITH_SEED: u32 = 11;
+const SEED_BASE: IndexOfAccount = 1;
 
 /// `StakeStateV2` tags (bincode, u32 LE) that carry a `Meta`.
 const INITIALIZED: u32 = 1;
@@ -99,7 +120,20 @@ pub fn check_before(
                 .any(|a| is_ed25519_authority(a) && ed25519_signers.contains(a))
         })
     });
-    if controlled_by_ed25519 {
+    // Seed authorities (SIGAUDIT GD3): the base key signs for the derived
+    // authority.
+    let tag = instruction_context
+        .get_instruction_data()
+        .get(0..4)
+        .and_then(|tag| tag.try_into().ok())
+        .map(u32::from_le_bytes);
+    let ed25519_seed_base = matches!(tag, Some(AUTHORIZE_WITH_SEED | AUTHORIZE_CHECKED_WITH_SEED))
+        && SEED_BASE < instruction_context.get_number_of_instruction_accounts()
+        && instruction_context.is_instruction_account_signer(SEED_BASE)?
+        && instruction_context
+            .get_key_of_instruction_account(SEED_BASE)?
+            .is_on_curve();
+    if controlled_by_ed25519 || ed25519_seed_base {
         Err(InstructionError::MissingRequiredSignature)
     } else {
         Ok(before)
@@ -363,6 +397,81 @@ mod tests {
             );
             assert_eq!(
                 run(true, cpi, mldsa_like, mldsa_like, to_pda),
+                Ok(()),
+                "cpi {cpi}"
+            );
+        }
+    }
+
+    /// SIGAUDIT GD3: `AuthorizeWithSeed` / `AuthorizeCheckedWithSeed` signed
+    /// by an on-curve base are refused under the gate, whatever the stored
+    /// (derived, off-curve) authority; an off-curve base passes, and other
+    /// instructions with an on-curve signer that is no authority still pass.
+    #[test]
+    fn ed25519_seed_base_refused_top_level_and_through_cpi() {
+        use {
+            solana_keypair::Keypair,
+            solana_signer::Signer,
+            solana_stake_interface::{
+                instruction::{
+                    AuthorizeCheckedWithSeedArgs, AuthorizeWithSeedArgs, StakeInstruction,
+                },
+                state::StakeAuthorize,
+            },
+        };
+        let base = Keypair::new().pubkey();
+        assert!(base.is_on_curve());
+        let (derived, _) = Pubkey::find_program_address(&[b"seed"], &Pubkey::new_unique());
+        let (off_curve_base, _) = Pubkey::find_program_address(&[b"base"], &Pubkey::new_unique());
+        let with_seed = bincode::serialize(&StakeInstruction::AuthorizeWithSeed(
+            AuthorizeWithSeedArgs {
+                new_authorized_pubkey: derived,
+                stake_authorize: StakeAuthorize::Withdrawer,
+                authority_seed: "x".to_string(),
+                authority_owner: Pubkey::new_unique(),
+            },
+        ))
+        .unwrap();
+        let checked_with_seed = bincode::serialize(&StakeInstruction::AuthorizeCheckedWithSeed(
+            AuthorizeCheckedWithSeedArgs {
+                stake_authorize: StakeAuthorize::Staker,
+                authority_seed: "x".to_string(),
+                authority_owner: Pubkey::new_unique(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(with_seed[0..4], AUTHORIZE_WITH_SEED.to_le_bytes());
+        assert_eq!(
+            checked_with_seed[0..4],
+            AUTHORIZE_CHECKED_WITH_SEED.to_le_bytes()
+        );
+        for cpi in [false, true] {
+            for data in [&with_seed, &checked_with_seed] {
+                assert_eq!(
+                    run(true, cpi, derived, base, data.clone()),
+                    Err(InstructionError::MissingRequiredSignature),
+                    "cpi {cpi}"
+                );
+                assert_eq!(
+                    run(false, cpi, derived, base, data.clone()),
+                    Ok(()),
+                    "cpi {cpi}"
+                );
+                assert_eq!(
+                    run(true, cpi, derived, off_curve_base, data.clone()),
+                    Ok(()),
+                    "cpi {cpi}"
+                );
+            }
+            // Authorize (tag 1) with an on-curve signer that is no
+            // authority: unaffected.
+            let authorize = bincode::serialize(&StakeInstruction::Authorize(
+                derived,
+                StakeAuthorize::Staker,
+            ))
+            .unwrap();
+            assert_eq!(
+                run(true, cpi, derived, base, authorize),
                 Ok(()),
                 "cpi {cpi}"
             );

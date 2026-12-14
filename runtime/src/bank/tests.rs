@@ -15892,7 +15892,12 @@ fn test_mldsa_anchor_authority_gate(gate: bool) {
     let ed25519_only = |ix: &Instruction| {
         process_one(
             &bank,
-            anchor_tx(&bank, &payer, &[&payer, &withdrawer], std::slice::from_ref(ix)),
+            anchor_tx(
+                &bank,
+                &payer,
+                &[&payer, &withdrawer],
+                std::slice::from_ref(ix),
+            ),
         )
     };
     let commission = vote_instruction::update_commission(&vote, &withdrawer.pubkey(), 5);
@@ -16020,7 +16025,10 @@ fn test_mldsa_anchor_authority_gate(gate: bool) {
     assert_eq!(state.authorized_withdrawer, new_withdrawer.pubkey());
     let record = anchor_record(&bank, &vote).unwrap();
     assert_eq!(record.sequence, 4);
-    assert_eq!(record.anchored_slot, anchor_record(&bank, &vote).unwrap().anchored_slot);
+    assert_eq!(
+        record.anchored_slot,
+        anchor_record(&bank, &vote).unwrap().anchored_slot
+    );
     let back = vote_instruction::authorize(
         &vote,
         &new_withdrawer.pubkey(),
@@ -16266,9 +16274,15 @@ fn test_require_mldsa_stake_authority(gate: bool) {
     // (native ML-DSA authorities), both delegated in genesis.
     let legacy = Pubkey::new_from_array([54; 32]);
     let migrated = Pubkey::new_from_array([55; 32]);
+    // A stake account whose authorities are a seed address of the Ed25519
+    // key (SIGAUDIT GD3): the derived address never signs, the base does.
+    let seeded = Pubkey::new_from_array([58; 32]);
+    let seed_owner = Pubkey::new_from_array([59; 32]);
+    let derived = Pubkey::create_with_seed(&ed25519_authority.pubkey(), "x1", &seed_owner).unwrap();
     for (address, authority) in [
         (legacy, ed25519_authority.pubkey()),
         (migrated, mldsa.address()),
+        (seeded, derived),
     ] {
         genesis_config.add_account(
             address,
@@ -16410,6 +16424,26 @@ fn test_require_mldsa_stake_authority(gate: bool) {
     assert_eq!(
         process_one(&bank, mldsa_tx(&[authorize])),
         refused(0, InstructionError::InvalidAccountData)
+    );
+
+    // 3b. SIGAUDIT GD3: the Ed25519 base of a seed authority moves the
+    //    withdrawer of `seeded` to its own off-curve address: refused under
+    //    the gate (rule 2 alone would accept an off-curve new authority).
+    let authorize = stake_instruction::authorize_with_seed(
+        &seeded,
+        &ed25519_authority.pubkey(),
+        "x1".to_string(),
+        &seed_owner,
+        &mldsa.address(),
+        StakeAuthorize::Withdrawer,
+        None,
+    );
+    assert_eq!(
+        process_one(
+            &bank,
+            legacy_tx(&[authorize], &[&payer, &ed25519_authority])
+        ),
+        refused(0, InstructionError::MissingRequiredSignature)
     );
 
     // 4. A new stake account with Ed25519 authorities is refused under the
