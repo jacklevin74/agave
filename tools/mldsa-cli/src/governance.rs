@@ -107,13 +107,13 @@ pub fn approval_instruction(
 /// `GOVERNANCE`) unless `expected` is `None`.
 pub fn governance_address(key: &MlDsaKeypair, expected: Option<&Pubkey>) -> Result<Pubkey> {
     let address = native::address(key)?;
-    if let Some(expected) = expected {
-        if address != *expected {
-            bail!(
-                "the key's native address {address} is not the governance address {expected} \
-                 (use --governance-address for a cluster built with another one)"
-            );
-        }
+    if let Some(expected) = expected
+        && address != *expected
+    {
+        bail!(
+            "the key's native address {address} is not the governance address {expected} (use \
+             --governance-address for a cluster built with another one)"
+        );
     }
     Ok(address)
 }
