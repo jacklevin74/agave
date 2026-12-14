@@ -123,7 +123,8 @@ epoch boundary, after checking its precondition.
      variant), so the nodes below it in a turbine tree get the signature only through the FEC set's other tree, or
      their shreds of a signing leader wait until the next set is verified, or until 100 ms past the slot's expected
      end before going on unchecked (and a slot with 3 such waits is no longer held). Safety does not depend on the
-     order: only shreds that contradict a verified leader signature, or come past its last FEC set, are dropped;
+     order: only shreds that contradict a verified leader signature, come past its last FEC set, exceed a hold cap,
+     or are a signing leader's turbine shreds for a slot past the lead limit (about 64 slots past the tip) are dropped;
      leaders that do not sign are not affected; and the filter stops for a slot once the cluster has certified a
      block of it that the node does not hold (review 3 M2; doc 06 §7). Activate also only once nearly all leaders
      sign: a forger can skip the slots of leaders that do not sign yet by equivocating them, and consecutive

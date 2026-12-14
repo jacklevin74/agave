@@ -33,7 +33,7 @@ use {
         num::NonZeroUsize,
         sync::{Arc, RwLock},
         thread::{Builder, JoinHandle},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     },
 };
 
@@ -417,16 +417,16 @@ fn run_shred_sigverify(
     // the block the cluster certified (review 3 M2).
     let mut x1_relay = Vec::new();
     if let Some(fec_roots) = mldsa_fec_roots.filter(|roots| roots.is_active()) {
-        let context = x1_ingest.context(fec_roots);
-        x1_relay =
-            x1_ingest
-                .ingest
-                .on_packets(x1_signature_packets, &context, fec_roots, Instant::now());
+        // One instant (the call's `now`) for the whole ingest (review 8 nit).
+        let context = x1_ingest.context(fec_roots, now);
+        x1_relay = x1_ingest
+            .ingest
+            .on_packets(x1_signature_packets, &context, fec_roots, now);
         extracted = x1_ingest.ingest.admit(extracted, &context, fec_roots, now);
         extracted.extend(
             x1_ingest
                 .ingest
-                .poll(&context, fec_roots, Instant::now())
+                .poll(&context, fec_roots, now)
                 .into_iter()
                 .map(|shred| (shred, None)),
         );
@@ -725,11 +725,23 @@ struct X1Ingest {
 }
 
 impl X1Ingest {
-    fn context<'a>(&mut self, fec_roots: &'a MlDsaFecRoots) -> X1IngestContext<'a> {
+    fn context<'a>(&mut self, fec_roots: &'a MlDsaFecRoots, now: Instant) -> X1IngestContext<'a> {
         let root_bank = self.bank_forks.read().unwrap().root_bank();
         if self.last_root != Some(root_bank.slot()) {
             self.last_root = Some(root_bank.slot());
-            self.ingest.set_root(root_bank.slot(), Instant::now());
+            // Review 8 M1: the root's age (wall time now minus the root
+            // bank's timestamp) puts a restarted node's lead clock at the
+            // tip, not at its old root.
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
+            let root_unix = u64::try_from(root_bank.clock().unix_timestamp).unwrap_or_default();
+            let root_age = Duration::from_secs(now_unix.saturating_sub(root_unix));
+            let slot_duration =
+                Duration::from_nanos(u64::try_from(root_bank.ns_per_slot).unwrap_or(u64::MAX));
+            self.ingest
+                .set_root_aged(root_bank.slot(), now, root_age, slot_duration);
         }
         X1IngestContext {
             root_bank,
