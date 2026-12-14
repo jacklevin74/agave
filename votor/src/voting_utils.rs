@@ -324,51 +324,64 @@ pub fn generate_vote_tx(
             &keypair.public == expected_bls_pubkey && **key == configured_bls_keypair_key(keypair)
         })
         .map(|(_, keypair)| keypair.clone());
-    let mut derived_refused = false;
-    let Some(bls_keypair) = held.or_else(|| {
-        let derived = authorized_voter_keypairs.read().unwrap().iter().find_map(
-            |authorized_voter_keypair| {
+    // Derive from the current authorized voters: the key itself if nothing
+    // is configured, and (Review 16 S8) to tell whether a configured key is
+    // really standalone: a file holding the key derived from a current
+    // voter is no better than the derivation.
+    let derived =
+        authorized_voter_keypairs
+            .read()
+            .unwrap()
+            .iter()
+            .find_map(|authorized_voter_keypair| {
                 let bls_keypair =
                     get_or_insert_bls_keypair(derived_bls_keypairs, authorized_voter_keypair)
                         .unwrap_or_else(|e| panic!("Failed to derive my own BLS keypair: {e}"));
                 (&bls_keypair.public == expected_bls_pubkey).then_some(bls_keypair)
-            },
-        )?;
-        // X1 SIGAUDIT GD8: the on-chain BLS key is the one derived from an
-        // Ed25519 voter key: whoever forges that key has this one too.
-        let (pq, refuse) = derived_bls_policy(bank);
-        let slot = vote.slot();
-        let last = LAST_DERIVED_BLS_WARNING.load(std::sync::atomic::Ordering::Relaxed);
-        if (pq || refuse)
-            && (last == 0 || slot.saturating_sub(last) >= DERIVED_BLS_WARN_INTERVAL_SLOTS)
-        {
-            LAST_DERIVED_BLS_WARNING.store(slot.max(1), std::sync::atomic::Ordering::Relaxed);
-            if refuse {
-                error!(
-                    "vote account {vote_account_pubkey}: the on-chain BLS key is derived from an \
+            });
+    let mut derived_refused = false;
+    let Some(bls_keypair) = (match (held, derived) {
+        (Some(held), None) => Some(held),
+        (None, None) => None,
+        (held, Some(derived)) => {
+            let derived = held.unwrap_or(derived);
+            // X1 SIGAUDIT GD8: the on-chain BLS key is the one derived from an
+            // Ed25519 voter key: whoever forges that key has this one too.
+            let (pq, refuse) = derived_bls_policy(bank);
+            let slot = vote.slot();
+            let last = LAST_DERIVED_BLS_WARNING.load(std::sync::atomic::Ordering::Relaxed);
+            if (pq || refuse)
+                && (last == 0 || slot.saturating_sub(last) >= DERIVED_BLS_WARN_INTERVAL_SLOTS)
+            {
+                LAST_DERIVED_BLS_WARNING.store(slot.max(1), std::sync::atomic::Ordering::Relaxed);
+                if refuse {
+                    error!(
+                        "vote account {vote_account_pubkey}: the on-chain BLS key is derived from an \
                      Ed25519 voter key and require_standalone_bls_vote_key is active: not voting \
                      (register a standalone key: mldsa-cli bls keygen, vote authorize-bls, \
                      --authorized-voter-bls-keypair)"
-                );
-            } else {
-                warn!(
-                    "vote account {vote_account_pubkey}: voting with a BLS key derived from an \
+                    );
+                } else {
+                    warn!(
+                        "vote account {vote_account_pubkey}: voting with a BLS key derived from an \
                      Ed25519 voter key on a cluster with the ML-DSA gates on (SIGAUDIT GD8); \
                      register a standalone key (mldsa-cli bls keygen, vote authorize-bls, \
                      --authorized-voter-bls-keypair)"
+                    );
+                }
+                solana_metrics::datapoint_warn!(
+                    "x1-derived-bls-vote-key",
+                    ("vote_account", vote_account_pubkey.to_string(), String),
+                    ("refused", refuse, bool),
                 );
             }
-            solana_metrics::datapoint_warn!(
-                "x1-derived-bls-vote-key",
-                ("vote_account", vote_account_pubkey.to_string(), String),
-                ("refused", refuse, bool),
-            );
+            if refuse {
+                derived_refused = true;
+                None
+            } else {
+                Some(derived)
+            }
         }
-        if refuse {
-            derived_refused = true;
-            return None;
-        }
-        Some(derived)
     }) else {
         if derived_refused {
             return GenerateVoteTxResult::NonVoting;
@@ -846,8 +859,9 @@ mod tests {
 
     /// X1 SIGAUDIT GD8: under `require_standalone_bls_vote_key` a node whose
     /// on-chain BLS key is the one derived from its Ed25519 voter does not
-    /// vote; with that key configured from a file it does. Without the gate
-    /// the derived key still votes.
+    /// vote, also with that key loaded from a file (Review 16 S8: the node
+    /// derives from its current voters and compares). A configured key that
+    /// no current voter derives votes. Without the gate every case votes.
     #[test]
     fn test_x1_require_standalone_bls_vote_key() {
         let validator_keypairs = (0..10)
@@ -889,9 +903,9 @@ mod tests {
             } else {
                 assert!(matches!(derived, GenerateVoteTxResult::Vote(_)));
             }
-            // The same key, loaded from a file (admin RPC or the flag), is
-            // standalone: it votes.
-            let standalone = Arc::new(
+            // The same key, loaded from a file (admin RPC or the flag):
+            // still derived from the current voter.
+            let on_chain = Arc::new(
                 BLSKeypair::derive_from_signer(
                     &validator_keypairs[my_index].vote_keypair,
                     BLS_KEYPAIR_DERIVE_SEED,
@@ -903,7 +917,19 @@ mod tests {
                 .configured_bls_keypairs
                 .write()
                 .unwrap()
-                .push(standalone);
+                .push(on_chain);
+            let from_file = generate(&mut context);
+            if gate {
+                assert!(matches!(from_file, GenerateVoteTxResult::NonVoting));
+            } else {
+                assert!(matches!(from_file, GenerateVoteTxResult::Vote(_)));
+            }
+            // The voter moved to another Ed25519 key, which does not derive
+            // the on-chain BLS key: the configured key is standalone and
+            // votes.
+            context.authorized_voter_keypairs =
+                Arc::new(RwLock::new(vec![Arc::new(Keypair::new())]));
+            context.derived_bls_keypairs.clear();
             assert!(matches!(
                 generate(&mut context),
                 GenerateVoteTxResult::Vote(_)

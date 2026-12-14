@@ -64,13 +64,19 @@ set is replaced by W, and the node is `NonVoting` (V's cached derived key is not
 * **Gate `require_standalone_bls_vote_key`** (opt-in, governance-derived id, `X1_PHASE16_FEATURES`; prerequisite
   `bls_pubkey_management_in_vote_account`). With it active on the root bank, `generate_vote_tx` signs only with a
   configured keypair (file or admin RPC) whose public key is the vote account's on-chain BLS key. If only a derived
-  key matches, the node does not vote (`NonVoting`) and logs an error. A configured file holding the very key that
-  derivation would give still counts as standalone: the node cannot tell, and the operator who generated it with
-  `mldsa-cli bls keygen` knows it is random.
-* It is a node-side rule: nothing in a block changes, and a node built without it still votes. Activate it only when
-  every staked validator has registered a standalone key, or those that have not stop voting.
-* Test: `votor::voting_utils::tests::test_x1_require_standalone_bls_vote_key` (gate off: the derived key votes; gate
-  on: `NonVoting`; the same key configured: votes).
+  key matches, the node does not vote (`NonVoting`) and logs an error. **A configured key equal to the key derived from
+  one of the node's current authorized voters counts as derived** (Review 16 S8): the node derives from its voters and
+  compares, for the gate and for the warning. A key derived from a past voter the node no longer holds cannot be told
+  apart; rotate the BLS key with `mldsa-cli bls keygen` and `vote authorize-bls`, not by loading an old derived key.
+* It is a node-side rule: nothing in a block changes, and a node built without it still votes.
+* **When to activate** (Review 16 S8). Votes signed with a derived key stop at activation. If more than about 20 % of
+  the stake still votes with derived keys, the rest cannot reach the 60 % (or 80 %) certificates and finalization
+  stops. A key registered with `vote authorize-bls` reaches the rank map only once epoch stakes roll over, so register
+  standalone keys at least two epochs before activation. Readiness can only be measured per node (each node's own
+  `x1-derived-bls-vote-key` datapoint and warning): collect them from every staked operator, and activate only when
+  the stake with derived keys is well under 20 % (ideally zero).
+* Test: `votor::voting_utils::tests::test_x1_require_standalone_bls_vote_key` (gate off: every case votes; gate on: the
+  derived key, also loaded from a file, is `NonVoting`; a configured key no current voter derives votes).
 
 ## 5. Why no feature gate for the flag itself
 

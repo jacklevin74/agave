@@ -11952,9 +11952,11 @@ version = "4.5.0"
 dependencies = [
  "bytemuck",
  "criterion",
+ "solana-account",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-program-runtime",
+ "solana-pubkey 4.4.0",
  "solana-sdk-ids",
  "solana-svm-feature-set",
  "solana-svm-log-collector",

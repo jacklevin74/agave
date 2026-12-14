@@ -56,8 +56,9 @@ Two later opt-in gates (governance-derived ids, `X1_PHASE16_FEATURES`, prerequis
   make every such program fail verification at load, including programs that import the symbol but never reach it
   (common with shared crates), and it would force a recompilation of the program cache at activation. There is no
   separate BLS syscall: BLS12-381 goes through the curve syscalls.
-* **`disable_classical_zk_elgamal_proof`** (NC8): the `zk-elgamal-proof` builtin refuses every instruction
-  (`InvalidInstructionData`), whatever the upstream disable / re-enable gates say. Its proofs (ciphertext validity,
+* **`disable_classical_zk_elgamal_proof`** (NC8): the `zk-elgamal-proof` builtin refuses every proof instruction
+  (`InvalidInstructionData`), whatever the upstream disable / re-enable gates say. `CloseContextState` stays allowed
+  (Review 16 S3): it verifies nothing, and the rent of existing proof-context accounts would otherwise be locked. Its proofs (ciphertext validity,
   range proofs, equality) rest on the curve25519 discrete log. A separate gate rather than a new meaning for
   `disable_classical_signature_verifiers`, so a cluster that already activated that one does not change behaviour.
   This **breaks Token-2022 confidential transfers** (they need these proofs). Balances already in confidential form
@@ -80,7 +81,8 @@ branch; the scan is the operator's step 1 below.
 Tests: `solana-syscalls` `test_x1_disable_classical_curve_syscalls` (without the gate a valid Edwards point validates;
 with it all eight syscalls return `InvalidAttribute`, and they are still in the registry);
 `solana-zk-elgamal-proof-program` `test_x1_disable_classical_zk_elgamal_proof` (a valid pubkey-validity proof
-verifies without the gate and is refused with it).
+verifies without the gate and is refused with it) and `test_x1_close_context_state_under_the_gate` (a context
+account is closed by its authority under the gate).
 
 ## 3. Migration plan
 
