@@ -164,6 +164,9 @@ pub struct VotorConfig {
     /// checkpoint service (`pq_checkpoint`), sent while
     /// `enable_mldsa_finality_checkpoints` is active on the new root.
     pub x1_pq_rooted_sender: Option<Sender<crate::pq_checkpoint::PqRooted>>,
+    /// SIGAUDIT GD1: the ML-DSA finality status the checkpoint service
+    /// keeps; Votor consults it under `enable_mldsa_checkpoint_consensus`.
+    pub x1_pq_finality: Option<Arc<solana_runtime::x1_pq_finality::PqFinalityStatus>>,
 }
 
 /// Context shared with block creation, replay, gossip, banking stage etc
@@ -217,6 +220,7 @@ impl Votor {
             consensus_metrics_sender,
             consensus_metrics_receiver,
             x1_pq_rooted_sender,
+            x1_pq_finality,
             generated_cert_types,
             highest_finalized,
             bank_forks_controller,
@@ -261,6 +265,7 @@ impl Votor {
             wait_to_vote_slot,
             sharable_banks: sharable_banks.clone(),
             consensus_metrics_sender,
+            x1_pq_finality,
         };
 
         let root_context = RootContext {

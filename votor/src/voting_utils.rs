@@ -129,6 +129,36 @@ pub(crate) struct VotingContext {
     pub(crate) wait_to_vote_slot: Option<u64>,
     pub(crate) sharable_banks: SharableBanks,
     pub(crate) consensus_metrics_sender: ConsensusMetricsEventSender,
+    /// SIGAUDIT GD1: the ML-DSA finality status; under the consensus binding
+    /// (`enable_mldsa_checkpoint_consensus`) a halt stops every vote, and
+    /// fork choice and rooting follow the newest certified checkpoint.
+    pub(crate) x1_pq_finality: Option<Arc<solana_runtime::x1_pq_finality::PqFinalityStatus>>,
+}
+
+impl VotingContext {
+    /// SIGAUDIT GD1: PQ finality halted under the consensus binding: no vote
+    /// of any kind (none recorded in vote history either).
+    pub(crate) fn x1_voting_halted(&self) -> bool {
+        self.x1_pq_finality
+            .as_ref()
+            .is_some_and(|status| !status.voting_allowed())
+    }
+
+    /// SIGAUDIT GD1: whether `bank` may be voted on (descends from the
+    /// newest certified checkpoint under the binding).
+    pub(crate) fn x1_admits_block(&self, bank: &solana_runtime::bank::Bank) -> bool {
+        self.x1_pq_finality
+            .as_ref()
+            .is_none_or(|status| status.admits_block(bank))
+    }
+
+    /// SIGAUDIT GD1: whether `bank` may be rooted (not while halted, not past
+    /// the cap, only on the newest certified checkpoint's chain).
+    pub(crate) fn x1_root_allowed(&self, bank: &solana_runtime::bank::Bank) -> bool {
+        self.x1_pq_finality
+            .as_ref()
+            .is_none_or(|status| status.root_allowed(bank))
+    }
 }
 
 /// X1 (gap 3 of `docs/x1-pq`): the key under which a BLS keypair loaded
@@ -328,6 +358,13 @@ pub(crate) fn insert_vote_and_create_bls_message(
     vote: Vote,
     context: &mut VotingContext,
 ) -> Result<Option<BLSOp>, VoteError> {
+    if context.x1_voting_halted() {
+        warn!(
+            "{}: X1 PQ finality halted, not voting {vote:?}",
+            context.cluster_info.id()
+        );
+        return Ok(None);
+    }
     // Update and save the vote history
     context.vote_history.add_vote(vote);
 
@@ -354,6 +391,9 @@ pub(crate) fn create_and_send_own_vote_message(
     context: &mut VotingContext,
     respect_wait_to_vote: bool,
 ) -> Result<Option<VoteMessage>, VoteError> {
+    if context.x1_voting_halted() {
+        return Ok(None);
+    }
     let vote_msg = match create_vote_message(vote, context, respect_wait_to_vote) {
         Ok(vote_msg) => vote_msg,
         Err(e) => {
@@ -397,6 +437,9 @@ pub(crate) fn generate_refresh_vote_message(
     vote: Vote,
     vctx: &mut VotingContext,
 ) -> Result<Option<VoteMessage>, VoteError> {
+    if vctx.x1_voting_halted() {
+        return Ok(None);
+    }
     match create_vote_message(vote, vctx, /* respect_wait_to_vote */ true) {
         Ok(vote_msg) => Ok(Some(vote_msg)),
         Err(e) => {
@@ -499,6 +542,7 @@ mod tests {
             sharable_banks,
             consensus_metrics_sender,
             leader_schedule,
+            x1_pq_finality: None,
         };
         (voting_context, bank_forks, own_reward_aggregates_receiver)
     }

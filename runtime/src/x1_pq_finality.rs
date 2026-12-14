@@ -39,6 +39,22 @@
 //! latest roots), so RPC refuses scans through the kept bank. See
 //! `docs/x1-pq/01-votor-certificates.md` section 6.
 //!
+//! **Consensus binding** (SIGAUDIT GD1, `enable_mldsa_checkpoint_consensus`,
+//! opt-in, with `enable_mldsa_finality_checkpoints`). While the checkpoint
+//! service reports it active ([`PqFinalityStatus::start_consensus`]), Votor
+//! asks this status before it votes, roots or picks a block:
+//!
+//! * [`PqFinalityStatus::voting_allowed`]: no vote of any kind while halted;
+//! * [`PqFinalityStatus::root_allowed`]: no root while halted, none more than
+//!   [`MAX_ROOT_INTERVALS_PAST_PQ_FINAL`] intervals past the last PQ-final
+//!   checkpoint (or past the root the binding started at), and none that
+//!   does not descend from the newest certified checkpoint;
+//! * [`PqFinalityStatus::admits_block`]: a block at or after the newest
+//!   certified checkpoint's slot that does not descend from it is not voted
+//!   on (fork choice).
+//!
+//! Off, every one of them answers yes (upstream behaviour).
+//!
 //! A halt survives a restart (review 3 S1): the kept bank is lost on
 //! restart, and enforcement would start again at the new root, which no
 //! certificate covers. With a marker path ([`PqFinalityStatus::with_halt_marker`],
@@ -91,6 +107,13 @@ pub fn check_halt_marker(ledger_path: &Path) -> Result<(), String> {
     ))
 }
 
+/// SIGAUDIT GD1: under the consensus binding, a node roots at most this many
+/// checkpoint intervals past its last PQ-final checkpoint (or past the root
+/// the binding started at). At the consensus interval (64 slots) that is 512
+/// slots, about 3.4 minutes at 400 ms: certification of an interval takes
+/// one interval plus a few seconds, so honest rooting never meets the cap.
+pub const MAX_ROOT_INTERVALS_PAST_PQ_FINAL: u64 = 8;
+
 /// How far below the root the finalized bank's account state is kept
 /// readable: three checkpoint intervals (`pq_checkpoint::CHECKPOINT_INTERVAL`,
 /// 900 slots), so one missed certification does not lose it. Accounts
@@ -132,6 +155,16 @@ pub struct PqFinalityStatus {
     state_pin: Mutex<Option<Arc<CleanRootPin>>>,
     /// Where the first halt is recorded (review 3 S1), if anywhere.
     halt_marker: Option<PathBuf>,
+    /// SIGAUDIT GD1: the consensus binding is on.
+    consensus: AtomicBool,
+    /// SIGAUDIT GD1: the root the binding started at (rooting cap base
+    /// until the first PQ-final checkpoint after it).
+    consensus_base_slot: AtomicU64,
+    /// SIGAUDIT GD1: the checkpoint interval in force (slots).
+    consensus_interval: AtomicU64,
+    /// SIGAUDIT GD1: the newest certified checkpoint (slot, block id), from
+    /// any verified certificate, own rooted chain or not.
+    certified: RwLock<Option<(Slot, [u8; 32])>>,
 }
 
 impl PqFinalityStatus {
@@ -327,6 +360,116 @@ impl PqFinalityStatus {
     pub fn add_evidence(&self) {
         self.evidence.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// SIGAUDIT GD1: turn the consensus binding on at `root` with checkpoint
+    /// `interval` (the root the cap counts from until the next PQ-final
+    /// checkpoint). Returns whether it started now.
+    pub fn start_consensus(&self, root: Slot, interval: u64) -> bool {
+        self.consensus_interval.store(interval, Ordering::Release);
+        if self.consensus.load(Ordering::Acquire) {
+            return false;
+        }
+        self.consensus_base_slot.store(root, Ordering::Release);
+        self.consensus.store(true, Ordering::Release);
+        true
+    }
+
+    /// SIGAUDIT GD1: turn the consensus binding off (the gate is not active).
+    pub fn stop_consensus(&self) {
+        self.consensus.store(false, Ordering::Release);
+        *self.certified.write().unwrap() = None;
+    }
+
+    /// SIGAUDIT GD1: whether the consensus binding is on.
+    pub fn is_consensus_bound(&self) -> bool {
+        self.consensus.load(Ordering::Acquire)
+    }
+
+    /// SIGAUDIT GD1: a verified certificate certified the checkpoint at
+    /// (`slot`, `block_id`); the newest one constrains fork choice and
+    /// rooting.
+    pub fn record_certified(&self, slot: Slot, block_id: [u8; 32]) {
+        let mut certified = self.certified.write().unwrap();
+        if certified.is_none_or(|(held, _)| held < slot) {
+            *certified = Some((slot, block_id));
+        }
+    }
+
+    /// SIGAUDIT GD1: the newest certified checkpoint (slot, block id).
+    pub fn certified_checkpoint(&self) -> Option<(Slot, [u8; 32])> {
+        *self.certified.read().unwrap()
+    }
+
+    /// SIGAUDIT GD1: the highest slot this node may root under the binding
+    /// (`None`: no cap).
+    pub fn root_limit(&self) -> Option<Slot> {
+        if !self.is_consensus_bound() {
+            return None;
+        }
+        let base = self
+            .pq_finalized_slot()
+            .unwrap_or_default()
+            .max(self.consensus_base_slot.load(Ordering::Acquire));
+        let interval = self.consensus_interval.load(Ordering::Acquire);
+        Some(base.saturating_add(MAX_ROOT_INTERVALS_PAST_PQ_FINAL.saturating_mul(interval)))
+    }
+
+    /// SIGAUDIT GD1: whether Votor may cast votes (any kind): not while the
+    /// binding is on and PQ finality is halted.
+    pub fn voting_allowed(&self) -> bool {
+        !(self.is_consensus_bound() && self.is_halted())
+    }
+
+    /// SIGAUDIT GD1: whether `bank` (a block Votor would vote on) descends
+    /// from the newest certified checkpoint, or precedes it. Always yes
+    /// without the binding.
+    pub fn admits_block(&self, bank: &Bank) -> bool {
+        if !self.is_consensus_bound() {
+            return true;
+        }
+        let Some((slot, block_id)) = self.certified_checkpoint() else {
+            return true;
+        };
+        descends_from(bank, slot, &block_id)
+    }
+
+    /// SIGAUDIT GD1: whether Votor may root `bank`: always without the
+    /// binding; with it, not while halted, not past [`Self::root_limit`],
+    /// and only on the newest certified checkpoint's chain.
+    pub fn root_allowed(&self, bank: &Bank) -> bool {
+        if !self.is_consensus_bound() {
+            return true;
+        }
+        !self.is_halted()
+            && self.root_limit().is_none_or(|limit| bank.slot() <= limit)
+            && self.admits_block(bank)
+    }
+}
+
+/// Whether `bank`'s chain holds the block (`slot`, `block_id`), or `bank`
+/// precedes `slot`. A chain that ends (pruned below the root) above `slot`
+/// counts as descending: the rooted chain is checked against every
+/// certificate by the checkpoint service, which halts on a contradiction.
+fn descends_from(bank: &Bank, slot: Slot, block_id: &[u8; 32]) -> bool {
+    if bank.slot() < slot {
+        return true;
+    }
+    let mut current = Some(bank);
+    let mut parent_holder;
+    while let Some(b) = current {
+        if b.slot() == slot {
+            return b.block_id().is_some_and(|id| id.as_bytes() == block_id);
+        }
+        if b.slot() < slot {
+            return false;
+        }
+        parent_holder = b.parent();
+        match parent_holder.as_deref() {
+            Some(parent) => current = Some(parent),
+            None => return true,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -337,6 +480,77 @@ mod tests {
         solana_account::AccountSharedData,
         solana_pubkey::Pubkey,
     };
+
+    /// SIGAUDIT GD1: the consensus binding. Off, everything is allowed; on,
+    /// a halt stops voting and rooting, rooting is capped past the last
+    /// PQ-final checkpoint (or the start root), and blocks off the newest
+    /// certified checkpoint's chain are neither voted on nor rooted.
+    #[test]
+    fn consensus_binding() {
+        use agave_votor_messages::consensus_message::BlockId;
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let child = |parent: &Arc<Bank>, slot: Slot, id: u8| {
+            let bank = Arc::new(Bank::new_from_parent(
+                parent.clone(),
+                SlotLeader::default(),
+                slot,
+            ));
+            bank.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [id; 32],
+            ))));
+            bank
+        };
+        // Two forks from slot 1: A (2, 3) and B (2', 4).
+        let bank1 = child(&bank0, 1, 1);
+        let a2 = child(&bank1, 2, 0xa2);
+        let a3 = child(&a2, 3, 0xa3);
+        let b2 = child(&bank1, 2, 0xb2);
+        let b4 = child(&b2, 4, 0xb4);
+        let pq = PqFinalityStatus::default();
+
+        // Off: everything allowed, even halted.
+        pq.record_certified(2, [0xa2; 32]);
+        assert!(pq.admits_block(&b4));
+        assert!(pq.root_allowed(&b4));
+        assert_eq!(pq.root_limit(), None);
+        pq.halt();
+        assert!(pq.voting_allowed());
+
+        let pq = PqFinalityStatus::default();
+        assert!(pq.start_consensus(1, 4));
+        assert!(!pq.start_consensus(1, 4));
+        // No certificate yet: the cap counts from the start root.
+        assert_eq!(
+            pq.root_limit(),
+            Some(1 + MAX_ROOT_INTERVALS_PAST_PQ_FINAL * 4)
+        );
+        assert!(pq.admits_block(&b4) && pq.admits_block(&a3));
+        // A certificate for A's checkpoint at slot 2: B is refused.
+        pq.record_certified(2, [0xa2; 32]);
+        assert!(pq.admits_block(&a3) && pq.admits_block(&a2) && pq.admits_block(&bank1));
+        assert!(!pq.admits_block(&b4) && !pq.admits_block(&b2));
+        assert!(pq.root_allowed(&a3) && !pq.root_allowed(&b4));
+        // An older certificate does not replace it.
+        pq.record_certified(1, [1; 32]);
+        assert_eq!(pq.certified_checkpoint(), Some((2, [0xa2; 32])));
+        // The cap follows the PQ-final checkpoint.
+        assert!(pq.record_pq_final(30));
+        assert_eq!(
+            pq.root_limit(),
+            Some(30 + MAX_ROOT_INTERVALS_PAST_PQ_FINAL * 4)
+        );
+        let far = child(&a3, 30 + MAX_ROOT_INTERVALS_PAST_PQ_FINAL * 4 + 1, 9);
+        assert!(!pq.root_allowed(&far));
+        // Halted: no vote, no root.
+        assert!(pq.voting_allowed());
+        pq.halt();
+        assert!(!pq.voting_allowed());
+        assert!(!pq.root_allowed(&a3));
+        // Off again: as upstream.
+        pq.stop_consensus();
+        assert!(pq.voting_allowed() && pq.root_allowed(&far) && pq.admits_block(&b4));
+    }
 
     /// Review 3 M1: the finalized bank below the root reads the account
     /// state as of its slot after cleaning has run on later roots, while the

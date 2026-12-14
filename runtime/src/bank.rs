@@ -6836,6 +6836,28 @@ impl Bank {
             })
     }
 
+    /// External audit M5: the share (basis points) of `epoch`'s stake whose
+    /// vote account held an active ML-DSA identity anchor for its node
+    /// identity when the epoch's stakes were taken (the epoch boundary). Reads
+    /// the epoch stakes only (no account loads); `None` without them.
+    pub fn x1_epoch_anchored_stake_bps(&self, epoch: Epoch) -> Option<u64> {
+        let vote_accounts = self.epoch_stakes(epoch)?.stakes().vote_accounts();
+        let (mut total, mut anchored) = (0u128, 0u128);
+        for (vote_pubkey, stake) in vote_accounts.delegated_stakes() {
+            total = total.saturating_add(u128::from(stake));
+            if vote_accounts.get(vote_pubkey).is_some_and(|account| {
+                x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                    account.account().data(),
+                    account.node_pubkey(),
+                )
+                .is_some()
+            }) {
+                anchored = anchored.saturating_add(u128::from(stake));
+            }
+        }
+        (total > 0).then(|| (anchored.saturating_mul(10_000) / total) as u64)
+    }
+
     /// X1 (external audit R2-M1): gates of X1 v4.1 this version does not
     /// implement (`agave_feature_set::X1_V41_ONLY_FEATURES`) that have a
     /// feature account here: name, id and activation slot (`None`: pending).

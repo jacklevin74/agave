@@ -305,7 +305,16 @@ impl EventHandler {
                     "{}: Block {block:?} parent {parent_block:?}",
                     local_context.my_pubkey
                 );
-                if Self::try_notar(
+                if !vctx.x1_admits_block(&bank) {
+                    // SIGAUDIT GD1: off the newest certified checkpoint's
+                    // chain; never notarized here (the window times out to
+                    // skip as for any block not voted on).
+                    warn!(
+                        "{}: X1 PQ finality: block {block:?} does not descend from the newest \
+                         certified checkpoint, not voting on it",
+                        local_context.my_pubkey
+                    );
+                } else if Self::try_notar(
                     &local_context.my_pubkey,
                     block,
                     parent_block,
@@ -994,7 +1003,10 @@ impl EventHandler {
                 (block.slot > old_root
                     && vctx.vote_history.voted(block.slot)
                     && bank.is_frozen()
-                    && bank.block_id().is_some_and(|bid| bid == block.block_id))
+                    && bank.block_id().is_some_and(|bid| bid == block.block_id)
+                    // SIGAUDIT GD1: under the consensus binding not while
+                    // halted, not past the cap, only on the certified chain.
+                    && vctx.x1_root_allowed(&bank))
                 .then_some((block, bank.hash()))
             })
             .max_by_key(|(block, _)| block.slot)
@@ -1010,7 +1022,7 @@ impl EventHandler {
                 let (checkpoints, banks) = pq_checkpoint::rooted_checkpoint_banks(
                     old_root,
                     &bank,
-                    pq_checkpoint::CHECKPOINT_INTERVAL,
+                    pq_checkpoint::checkpoint_interval(&bank, pq_checkpoint::CHECKPOINT_INTERVAL),
                 )
                 .into_iter()
                 .unzip();
@@ -1187,6 +1199,16 @@ mod tests {
     }
 
     fn setup() -> EventHandlerTestContext {
+        setup_with(|_, _| {})
+    }
+
+    /// [`setup`], with `genesis_hook` run on the genesis config first.
+    fn setup_with(
+        genesis_hook: impl FnOnce(
+            &mut solana_runtime::genesis_utils::GenesisConfigInfo,
+            &[ValidatorVoteKeypairs],
+        ),
+    ) -> EventHandlerTestContext {
         let (bls_sender, bls_receiver) = bounded(1024);
         let (commitment_sender, commitment_receiver) = bounded(1024);
         let (own_vote_sender, own_vote_receiver) = EvictingSender::new_bounded(1024);
@@ -1207,8 +1229,9 @@ mod tests {
             .rev()
             .map(|i| 100_u64.saturating_add(i as u64))
             .collect::<Vec<_>>();
-        let genesis =
+        let mut genesis =
             create_genesis_config_with_vote_accounts(1_000_000_000, &validator_keypairs, stakes);
+        genesis_hook(&mut genesis, &validator_keypairs);
         let my_index = 0;
         let my_node_keypair = validator_keypairs[my_index].node_keypair.insecure_clone();
         let my_vote_keypair = validator_keypairs[my_index].vote_keypair.insecure_clone();
@@ -1289,6 +1312,7 @@ mod tests {
             own_reward_sender: reward_aggregates_sender,
             consensus_metrics_sender,
             leader_schedule: leader_schedule_cache,
+            x1_pq_finality: None,
         };
 
         let root_context = RootContext {
@@ -2121,7 +2145,18 @@ mod tests {
     #[test_case::test_case(true ; "gate active")]
     #[test_case::test_case(false ; "gate inactive")]
     fn test_x1_pq_checkpoint_root_hook(gate: bool) {
-        let mut test_context = setup();
+        // External audit M5: checkpoints need the stake anchored.
+        let mut test_context = setup_with(|genesis, validators| {
+            for (i, v) in validators.iter().enumerate() {
+                solana_runtime::genesis_utils::anchor_genesis_vote_account(
+                    &mut genesis.genesis_config,
+                    &v.vote_keypair.pubkey(),
+                    44,
+                    &[i as u8 + 1; x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
+                )
+                .unwrap();
+            }
+        });
         let (sender, receiver) = crossbeam_channel::unbounded();
         test_context.root_context.x1_pq_rooted_sender = Some(sender);
         let root_bank = test_context
@@ -2164,6 +2199,63 @@ mod tests {
         } else {
             assert!(receiver.try_recv().is_err());
         }
+    }
+
+    /// SIGAUDIT GD1: under the consensus binding, a block off the newest
+    /// certified checkpoint's chain is not voted on, a block on it is, and
+    /// while PQ finality is halted nothing is voted on or rooted.
+    #[test_case::test_case(false ; "certified on another fork")]
+    #[test_case::test_case(true ; "certified on this chain")]
+    fn test_x1_pq_consensus_binding(on_chain: bool) {
+        let mut test_context = setup();
+        let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        test_context.voting_context.x1_pq_finality = Some(status.clone());
+        assert!(status.start_consensus(0, 4));
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let bank = Bank::new_from_parent(root_bank, SlotLeader::new_unique(), 1);
+        bank.set_block_id(Some(BlockId::new_unique()));
+        bank.freeze();
+        let bank1 = {
+            let mut bank_forks_w = test_context.bank_forks.write().unwrap();
+            bank_forks_w.insert(bank);
+            bank_forks_w.get(1).unwrap()
+        };
+        let block_1 = Block {
+            slot: 1,
+            block_id: bank1.block_id().unwrap(),
+        };
+        let certified = if on_chain {
+            *block_1.block_id.as_bytes()
+        } else {
+            [0xee; 32]
+        };
+        status.record_certified(1, certified);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.check_parent_ready_slot((1, test_context.local_context.genesis_block));
+        test_context.send_block_event(1, bank1.clone());
+        assert_eq!(test_context.voting_context.vote_history.voted(1), on_chain);
+        if !on_chain {
+            return;
+        }
+        test_context.check_for_vote(&Vote::new_notarization_vote(block_1));
+        // Halted: no vote of any kind, and the finalized block is not rooted.
+        status.halt();
+        assert!(
+            insert_vote_and_create_bls_message(
+                Vote::new_skip_vote(2),
+                &mut test_context.voting_context
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!test_context.voting_context.vote_history.voted(2));
+        test_context.send_finalized_event(block_1, true);
+        assert_eq!(test_context.bank_forks.read().unwrap().root(), 0);
     }
 
     #[test]

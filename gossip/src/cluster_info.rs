@@ -1439,6 +1439,15 @@ impl ClusterInfo {
         Ok(())
     }
 
+    /// X1 (external audit M5): withdraw this node's SnapshotHashes from its
+    /// own CRDS, when the archive they name is gone. Pull responses stop
+    /// serving them; peers holding a copy drop it at their CRDS timeout.
+    pub fn withdraw_snapshot_hashes(&self) {
+        self.flush_push_queue();
+        let label = CrdsValueLabel::SnapshotHashes(self.id());
+        self.gossip.crds.write().remove(&label, timestamp());
+    }
+
     pub fn push_vote_at_index(&self, vote: Transaction, vote_index: u8, self_keypair: &Keypair) {
         assert!(vote_index < MAX_VOTES);
         let self_pubkey = self_keypair.pubkey();

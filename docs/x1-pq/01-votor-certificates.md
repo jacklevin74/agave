@@ -75,8 +75,12 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
 
 1. It signs `Checkpoint { interval_index: k, slot, block_id, bank_hash }` with its **anchored ML-DSA identity key**,
    using context `x1-mldsa-pq-finality-v1`. The message is
-   `1 || genesis_hash || k || slot || block_id || bank_hash` (113 B). It sends the `CheckpointVote` (2,534 B at
-   ML-DSA-44) to all staked peers in 3 fragments.
+   `2 || genesis_hash || shred_version || I || k || slot || block_id || bank_hash` (123 B; `CheckpointDomain`). It
+   sends the `CheckpointVote` (2,534 B at ML-DSA-44) to all staked peers in 3 fragments.
+   * **The domain (external audit M4, `CHECKPOINT_VERSION` 2).** The genesis hash binds a vote to one cluster, the
+     shred version to one restart of it (it changes with every hard fork, so votes and certificates signed before a
+     rollback restart do not verify after it), and `I` to one interval length (the consensus binding, §6 item 10,
+     uses a shorter one). Votes and certificates of version 1 never verify under version 2.
    * Which block is "first finalized at or after `k·I`" is each voter's check against its own finalized chain. Honest
      validators agree on it because they agree on finality.
 2. Every node aggregates the votes (`CheckpointAggregator`, keyed by interval).
@@ -122,7 +126,7 @@ Shortening `I` trades bandwidth for exposure. At `I = 150` (1 minute) the cost i
 lives on the validator, and its public key is distributed by the gossip binding. A separate "PQ voter key" would need a
 new anchor record. That is possible later, since the message format does not depend on which key signs.
 
-**Aggregation later.** Every voter signs the *same* 113 bytes. A future STARK or lattice aggregate can replace the
+**Aggregation later.** Every voter signs the *same* 123 bytes. A future STARK or lattice aggregate can replace the
 signature list in `CheckpointCertificate` without changing votes or keys.
 
 ## 5. Prototype in this branch
@@ -206,6 +210,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      rooting; only a restart needs the operator.
    * A single voter's two votes for one interval are counted as evidence (`evidence_count`, error log and datapoint).
    * Rooting itself keeps following BLS: liveness is unchanged, and PQ finality is the later, stronger level.
+     Under `enable_mldsa_checkpoint_consensus` it does not (item 10).
 
 **Tests.**
 * `agave-votor`, `pq_checkpoint`:
@@ -286,8 +291,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
    * SnapshotHashes advertise an archive only while it is on disk. If the incremental archive at or below the finalized
      slot has been purged (`--maximum-incremental-snapshots-to-retain`), the full snapshot is advertised alone; keep
      enough incremental archives to cover one checkpoint interval. When no full archive at or below the finalized slot
-     is on disk at all, the advertised SnapshotHashes stay where they are and a warning is logged once per finalized
-     slot (review 3 nit).
+     is on disk at all: if the advertised full snapshot's own archive is gone too, its SnapshotHashes are withdrawn
+     from the node's CRDS (`ClusterInfo::withdraw_snapshot_hashes`; pull responses stop serving them, peers drop
+     their copy at the CRDS timeout), with an error and an `x1-pq-snapshot-hashes-withdrawn` datapoint (external
+     audit M5); otherwise they stay where they are and a warning is logged once per finalized slot (review 3 nit).
+     An incremental whose base full snapshot is not advertised is never advertised.
 9. **Catch-up.** A node that restarted, or missed an interval's votes (own votes are re-sent only 3 times, and
    certificates above 7 ML-DSA-44 signers are not transported), would never certify that interval, and its
    `finalized` would stall. Now:
@@ -304,6 +312,40 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
    * Restart equivocation: votes are kept in memory only, so after a cluster restart that rolls back past a checkpoint
      no node can serve a vote it signed before the restart. Nodes that did not restart could; the aggregator then logs
      the two votes as evidence, which is not evidence (below).
+
+10. **Consensus binding (SIGAUDIT GD1, `enable_mldsa_checkpoint_consensus`, opt-in, off by default).** Without it a
+    quantum attacker who forges BLS certificates makes nodes root a forged fork; PQ finality only halts `finalized`
+    and alerts. With it, Votor consults `PqFinalityStatus` (`VotingContext::x1_pq_finality`) while the checkpoint
+    service reports the binding on (`PqFinalityStatus::start_consensus`: the gate and checkpoints active on the root
+    bank, PQ finality enforced):
+    * **Interval.** Checkpoints are cut every `CONSENSUS_CHECKPOINT_INTERVAL` = 64 slots (25.6 s) instead of 900. One
+      ML-DSA vote per validator per 64 slots is about 0.05 to 0.1 datagram per validator per second, 3 or 5 Votor
+      datagrams of ≤ 1,200 B each: the BLS vote budget, packet and QUIC MTUs are unchanged. The interval is part of
+      the signed domain, so the switch at gate activation starts a fresh aggregator (votes cut with 900 never count
+      with 64). The event handler and the service read it from the same root bank (`checkpoint_interval`).
+    * **No vote while halted.** `insert_vote_and_create_bls_message`, own-vote resends and vote refreshes do nothing
+      while PQ finality is halted (nothing is recorded in vote history either). A halted node stops contributing to
+      BLS certificates; with the marker file (item 6) it also refuses to restart until the operator investigates.
+    * **No root while halted, nor past the cap.** `check_rootable_blocks_and_bank_hash_mismatches` roots only a block
+      `PqFinalityStatus::root_allowed` admits: not while halted, not above `max(PQ-finalized slot, root at the start
+      of the binding) + MAX_ROOT_INTERVALS_PAST_PQ_FINAL · I` (8 · 64 = 512 slots, about 3.4 minutes), and only on the
+      newest certified checkpoint's chain. Honest certification takes one interval plus a few seconds, so the cap is
+      never reached while checkpoints arrive normally; a stalled certification stops rooting there (no fallback).
+    * **Fork choice.** A block at or after the newest certified checkpoint's slot that does not descend from it
+      (`PqFinalityStatus::admits_block`, recorded from every verified certificate) is not notarized; its window
+      times out to Skip as for any block not voted on. Rooting re-checks descent, so a pending block admitted before
+      the certificate arrived is never rooted off the certified chain.
+    * Gate off, or checkpoints inactive: every check answers yes and Votor behaves as upstream.
+    * Notarize and Skip certificates stay BLS: a forger can still stall the chain (§7), but no longer root a forged
+      fork past the cap or vote on one past a certificate.
+11. **Activation margin and stall alert (external audit M5).** The certificate threshold is 60 % of *all* stake, so
+    with little stake keyed a few offline anchored validators would stall PQ finality (and, with item 10, rooting).
+    `pq_checkpoint::is_active` therefore needs, besides `enable_mldsa_finality_checkpoints`, the prerequisite
+    `enable_mldsa_identity_anchor` and at least `MIN_KEYED_STAKE_BPS` = 80 % of the epoch's stake anchored at the
+    epoch boundary (`Bank::x1_epoch_anchored_stake_bps`, read from the epoch stakes). Below the margin checkpoints are
+    off for that epoch: `finalized` follows the root, as with the gate off; there is no silent fallback while they
+    are on. While PQ finality trails the root by more than `STALL_ALERT_INTERVALS` = 4 intervals the service logs an
+    error and emits `x1-pq-finality-stalled` (once per interval).
 
 **Tests (phase 3).**
 * `agave-votor`, `pq_checkpoint`:
@@ -336,6 +378,22 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 * `solana-runtime` `x1_pq_finality::tests::halt_is_persisted_and_refuses_restart` (review 3 S1): the first halt writes
   the marker with its reason and slots, a second does not; the start check refuses while the marker exists and passes
   once it is deleted.
+* `x1-mldsa-pq` `finality::tests` (external audit M4): a vote does not verify under another genesis hash, shred
+  version or interval; `agave-votor` `received_certificates_are_verified`: a certificate from before a restart (other
+  shred version) is refused.
+* `solana-runtime` `x1_pq_finality::tests::consensus_binding` (GD1): binding off, everything allowed even halted; on,
+  the cap counts from the start root and then from the PQ-final checkpoint, blocks off the certified checkpoint's
+  chain are refused for votes and roots, an older certificate does not replace a newer one, halted stops votes and
+  roots.
+* `agave-votor` `event_handler::tests::test_x1_pq_consensus_binding` (GD1, through the event handler): a block off
+  the certified checkpoint's chain is not notarized, one on it is; halted, a skip vote is neither sent nor recorded
+  and the finalized block is not rooted.
+* `agave-votor` `pq_checkpoint::tests::activation_needs_anchor_gate_and_keyed_stake` (M5 and GD1): checkpoints off
+  without the anchor gate or with 60 % anchored, on at 80 %; the binding needs checkpoints on and selects the 64-slot
+  interval.
+* `solana-core` `x1_withdraws_snapshot_hashes_whose_archive_is_gone` (M5): the advertised full snapshot's archive
+  purged with none at or below the finalized slot on disk: withdrawn from CRDS; advertised again once PQ finality
+  covers a retained one.
 
 **Not done (later work).**
 * Certificates are not stored in blockstore or snapshots. A restarted node starts enforcing at its restart root and
@@ -343,15 +401,18 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   3 S1); the PQ-finalized slot itself is not.
 * There is no separate "PQ-finalized" RPC commitment level: `finalized` itself is capped while the gate is active.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
-* **Evidence across a restart is not evidence.** After a cluster restart that rolls back past a checkpoint, honest
-  validators sign a second checkpoint for the same interval, and the aggregator logs that as equivocation. Any future
-  slashing must ignore checkpoint pairs that straddle a restart (a hard fork in the genesis or shred version).
+* **Evidence across a restart.** After a cluster restart that rolls back past a checkpoint, honest validators sign a
+  second checkpoint for the same interval. Since `CHECKPOINT_VERSION` 2 (external audit M4) the two votes carry
+  different shred versions in their domain, so the pre-restart vote does not verify after the restart and is never
+  counted or logged as equivocation; a slashing program must likewise compare votes of one domain only.
 
-**Activation.** Gates 2, 4 and A come first, so that ≥ 60 % of stake has protected anchors and gossip bindings. Then
-`enable_mldsa_finality_checkpoints`. The rollout order is in `README.md` §Activation.
+**Activation.** Gates 2, 4 and A come first, so that ≥ 80 % of stake has protected anchors and gossip bindings (item
+11). Then `enable_mldsa_finality_checkpoints`, and only once PQ finality has run without stalls,
+`enable_mldsa_checkpoint_consensus` (item 10; `genesis` refuses it without the checkpoints gate). The rollout order is in `README.md` §Activation.
 
 ## 7. Not covered here
 
-* Notarize and Skip stay BLS-only, so liveness can still be attacked.
+* Notarize and Skip stay BLS-only, so liveness can still be attacked. With `enable_mldsa_checkpoint_consensus` (§6
+  item 10) safety no longer rests on BLS alone past a certified checkpoint and the rooting cap.
 * Reward certificates stay BLS. Rewards are bounded per epoch and can be re-checked against checkpoints later.
 * The BLS key is still on chain. Gap 3 only removes the Ed25519 derivation.

@@ -40,8 +40,10 @@ use {
     },
 };
 
-/// Version of the checkpoint message and encodings.
-pub const CHECKPOINT_VERSION: u8 = 1;
+/// Version of the checkpoint message and encodings. Version 2 (external
+/// audit M4) binds the message to a [`CheckpointDomain`]: genesis hash,
+/// shred version and interval length.
+pub const CHECKPOINT_VERSION: u8 = 2;
 /// Slots between two checkpoints (900 slots: 6 minutes at 400 ms).
 pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 900;
 /// Stake a certificate needs, in basis points of all the epoch stake: the
@@ -50,7 +52,31 @@ pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 900;
 /// BLS finalizations.
 pub const CHECKPOINT_THRESHOLD_BPS: u16 = 6_000;
 /// Size of the signed message.
-pub const MESSAGE_SIZE: usize = 1 + 32 + CHECKPOINT_SIZE;
+pub const MESSAGE_SIZE: usize = 1 + DOMAIN_SIZE + CHECKPOINT_SIZE;
+/// Encoded [`CheckpointDomain`]: genesis hash, shred version, interval.
+const DOMAIN_SIZE: usize = 32 + 2 + 8;
+
+/// What a checkpoint vote is valid for (external audit M4): one cluster
+/// (genesis hash), one restart of it (shred version, which changes with every
+/// hard fork, so votes and certificates from before a rollback restart do
+/// not verify after it), and one interval length (votes cut with another
+/// interval never count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CheckpointDomain {
+    pub genesis_hash: [u8; 32],
+    pub shred_version: u16,
+    pub interval: u64,
+}
+
+impl CheckpointDomain {
+    fn encode(&self) -> [u8; DOMAIN_SIZE] {
+        let mut out = [0u8; DOMAIN_SIZE];
+        out[0..32].copy_from_slice(&self.genesis_hash);
+        out[32..34].copy_from_slice(&self.shred_version.to_le_bytes());
+        out[34..42].copy_from_slice(&self.interval.to_le_bytes());
+        out
+    }
+}
 /// Encoded checkpoint: interval index, slot, block id, bank hash.
 const CHECKPOINT_SIZE: usize = 8 + 8 + 32 + 32;
 /// Upper bound on the signers of one certificate (Votor's rank space).
@@ -86,13 +112,14 @@ impl Checkpoint {
                 .is_some_and(|start| interval != 0 && self.slot >= start)
     }
 
-    /// The signed message: `version || genesis hash || interval index ||
-    /// slot || block id || bank hash`. The genesis hash binds it to one cluster.
-    pub fn message(&self, genesis_hash: &[u8; 32]) -> [u8; MESSAGE_SIZE] {
+    /// The signed message: `version || genesis hash || shred version ||
+    /// interval || interval index || slot || block id || bank hash`. The
+    /// domain binds it to one cluster, one restart and one interval length.
+    pub fn message(&self, domain: &CheckpointDomain) -> [u8; MESSAGE_SIZE] {
         let mut out = [0u8; MESSAGE_SIZE];
         out[0] = CHECKPOINT_VERSION;
-        out[1..33].copy_from_slice(genesis_hash);
-        out[33..].copy_from_slice(&self.encode());
+        out[1..1 + DOMAIN_SIZE].copy_from_slice(&domain.encode());
+        out[1 + DOMAIN_SIZE..].copy_from_slice(&self.encode());
         out
     }
 
@@ -160,12 +187,12 @@ pub struct CheckpointVote {
 impl CheckpointVote {
     pub fn sign(
         key: &MlDsaIdentityKeypair,
-        genesis_hash: &[u8; 32],
+        domain: &CheckpointDomain,
         checkpoint: Checkpoint,
         voter: Pubkey,
     ) -> Self {
         let signature = key
-            .sign_protocol_message(&checkpoint.message(genesis_hash), PQ_FINALITY_CONTEXT)
+            .sign_protocol_message(&checkpoint.message(domain), PQ_FINALITY_CONTEXT)
             .expect("the finality context is a protocol context");
         Self {
             checkpoint,
@@ -214,11 +241,11 @@ impl CheckpointVote {
     /// stake.
     pub fn verify(
         &self,
-        genesis_hash: &[u8; 32],
+        domain: &CheckpointDomain,
         committee: &Committee,
     ) -> Result<u64, FinalityError> {
         verify_signature(
-            &self.checkpoint.message(genesis_hash),
+            &self.checkpoint.message(domain),
             &self.voter,
             self.level,
             &self.signature,
@@ -360,7 +387,7 @@ impl CheckpointCertificate {
     /// verification, so an under-threshold certificate costs no verify.
     pub fn verify(
         &self,
-        genesis_hash: &[u8; 32],
+        domain: &CheckpointDomain,
         committee: &Committee,
         threshold_bps: u16,
     ) -> Result<u64, FinalityError> {
@@ -380,7 +407,7 @@ impl CheckpointCertificate {
                 total: committee.total_stake(),
             });
         }
-        let message = self.checkpoint.message(genesis_hash);
+        let message = self.checkpoint.message(domain);
         for (voter, level, signature) in &self.signatures {
             verify_signature(&message, voter, *level, signature, committee)?;
         }
@@ -432,7 +459,7 @@ impl CheckpointAggregator {
     pub fn add_vote(
         &mut self,
         vote: CheckpointVote,
-        genesis_hash: &[u8; 32],
+        domain: &CheckpointDomain,
         committee: &Committee,
         threshold_bps: u16,
     ) -> Result<AggregatorEvent, FinalityError> {
@@ -453,7 +480,7 @@ impl CheckpointAggregator {
             }
             // A second checkpoint for the interval: evidence only if it
             // verifies (the held one did).
-            vote.verify(genesis_hash, committee)?;
+            vote.verify(domain, committee)?;
             return Ok(AggregatorEvent::Equivocation(Box::new(
                 CheckpointEquivocation {
                     first: previous.clone(),
@@ -461,7 +488,7 @@ impl CheckpointAggregator {
                 },
             )));
         }
-        let stake = vote.verify(genesis_hash, committee)?;
+        let stake = vote.verify(domain, committee)?;
         self.voted.insert(key, vote.clone());
         let entry = self.votes.entry(vote.checkpoint).or_default();
         let was_complete = committee.reaches(entry.0, threshold_bps);
@@ -495,7 +522,7 @@ pub struct CheckpointEquivocation {
 impl CheckpointEquivocation {
     pub fn verify(
         &self,
-        genesis_hash: &[u8; 32],
+        domain: &CheckpointDomain,
         committee: &Committee,
     ) -> Result<Pubkey, FinalityError> {
         if self.first.voter != self.second.voter
@@ -504,8 +531,8 @@ impl CheckpointEquivocation {
         {
             return Err(FinalityError::NotEquivocation);
         }
-        self.first.verify(genesis_hash, committee)?;
-        self.second.verify(genesis_hash, committee)?;
+        self.first.verify(domain, committee)?;
+        self.second.verify(domain, committee)?;
         Ok(self.first.voter)
     }
 }
@@ -561,7 +588,11 @@ mod tests {
         crate::{committee::tests::make_committee, fragment},
     };
 
-    const GENESIS: [u8; 32] = [0x6e; 32];
+    const GENESIS: CheckpointDomain = CheckpointDomain {
+        genesis_hash: [0x6e; 32],
+        shred_version: 7,
+        interval: DEFAULT_CHECKPOINT_INTERVAL,
+    };
 
     fn checkpoint(slot: u64, tag: u8) -> Checkpoint {
         Checkpoint {
@@ -606,11 +637,27 @@ mod tests {
             assert!(size > 1_280);
             assert_eq!(CheckpointVote::decode(&bytes).unwrap(), vote);
             assert_eq!(vote.verify(&GENESIS, &committee), Ok(10));
-            // Another cluster.
-            assert_eq!(
-                vote.verify(&[0; 32], &committee),
-                Err(FinalityError::InvalidSignature(*voter))
-            );
+            // Another cluster, another restart of this one (external audit
+            // M4: shred version), another interval length.
+            for other in [
+                CheckpointDomain {
+                    genesis_hash: [0; 32],
+                    ..GENESIS
+                },
+                CheckpointDomain {
+                    shred_version: GENESIS.shred_version + 1,
+                    ..GENESIS
+                },
+                CheckpointDomain {
+                    interval: 64,
+                    ..GENESIS
+                },
+            ] {
+                assert_eq!(
+                    vote.verify(&other, &committee),
+                    Err(FinalityError::InvalidSignature(*voter))
+                );
+            }
             // Truncated / bad level.
             assert!(CheckpointVote::decode(&bytes[..bytes.len() - 1]).is_err());
             let mut bad = bytes.clone();

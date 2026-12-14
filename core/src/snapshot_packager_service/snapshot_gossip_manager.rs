@@ -180,6 +180,27 @@ impl SnapshotGossipManager {
             .filter(|f| f.0.0 <= cap && retained.full.contains(&f.0.0))
             .max_by_key(|f| f.0.0)
         else {
+            // External audit M5: never keep advertising a snapshot whose
+            // archive is gone (a node fetching it would fail); withdraw it
+            // and alert.
+            if let Some(gone) = current
+                .map(|c| c.full.0.0)
+                .filter(|slot| !retained.full.contains(slot))
+            {
+                self.latest_snapshot_hashes = None;
+                self.cluster_info.withdraw_snapshot_hashes();
+                error!(
+                    "X1 PQ finality: the advertised full snapshot {gone}'s archive is gone and none \
+                     at or below the PQ-finalized slot {cap} is on disk: SnapshotHashes withdrawn. \
+                     Keep more full snapshot archives (doc 01 section 6, item 8)"
+                );
+                solana_metrics::datapoint_error!(
+                    "x1-pq-snapshot-hashes-withdrawn",
+                    ("full_slot", gone, i64),
+                    ("pq_finalized_slot", cap, i64),
+                );
+                return;
+            }
             if hold.reported_no_archive != Some(cap) {
                 hold.reported_no_archive = Some(cap);
                 warn!(
@@ -229,6 +250,20 @@ impl SnapshotGossipManager {
             hold.incremental
                 .push_back((base_slot, incremental_snapshot_hash));
             self.x1_refresh();
+            return;
+        }
+        // External audit M5: after a withdrawal the base full snapshot may no
+        // longer be advertised; never advertise an incremental without it.
+        if self.x1_hold.is_some()
+            && self
+                .latest_snapshot_hashes
+                .is_none_or(|latest| latest.full.0.0 != base_slot)
+        {
+            warn!(
+                "X1 PQ finality: incremental snapshot {} not advertised: its base {base_slot} is \
+                 not the advertised full snapshot",
+                incremental_snapshot_hash.0.0
+            );
             return;
         }
         self.update_latest_incremental_snapshot_hash(incremental_snapshot_hash, base_slot);
@@ -429,5 +464,67 @@ mod tests {
                 .0,
             300
         );
+    }
+
+    /// External audit M5: while enforced, an advertised snapshot whose
+    /// archive is purged, with none at or below the PQ-finalized slot on
+    /// disk, is withdrawn (not left advertised); the next one PQ finality
+    /// covers is advertised again.
+    #[test]
+    fn x1_withdraws_snapshot_hashes_whose_archive_is_gone() {
+        let keypair = Arc::new(Keypair::new());
+        let me = keypair.pubkey();
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&me, timestamp()),
+            keypair,
+            SocketAddrSpace::Unspecified,
+        ));
+        let pq = Arc::new(PqFinalityStatus::default());
+        let retained = Arc::new(Mutex::new(RetainedArchives::default()));
+        let on_disk = retained.clone();
+        let mut manager = SnapshotGossipManager::new_with_pq_finality(
+            cluster_info.clone(),
+            None,
+            Some((
+                pq.clone(),
+                Box::new(move || on_disk.lock().unwrap().clone()),
+            )),
+        );
+        let full_kind = SnapshotKind::Archive(SnapshotArchiveKind::Full);
+        let keep = |full: &[Slot]| {
+            *retained.lock().unwrap() = RetainedArchives {
+                full: full.iter().copied().collect(),
+                incremental: Default::default(),
+            };
+        };
+        let in_crds = || {
+            cluster_info.flush_push_queue();
+            cluster_info
+                .get_snapshot_hashes_for_node(&me)
+                .map(|hashes| hashes.full.0)
+        };
+        keep(&[100]);
+        manager.push_snapshot_hash(full_kind, full(100));
+        assert_eq!(in_crds(), Some(100));
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let bank = |slot| {
+            Arc::new(Bank::new_from_parent(
+                bank0.clone(),
+                solana_runtime::bank::SlotLeader::default(),
+                slot,
+            ))
+        };
+        assert!(pq.start_enforcing(&bank(120)));
+        // A newer full snapshot is held; 100's archive is purged meanwhile.
+        keep(&[300]);
+        manager.push_snapshot_hash(full_kind, full(300));
+        assert!(manager.latest_snapshot_hashes.is_none());
+        assert_eq!(in_crds(), None);
+        // PQ finality reaches 300: advertised again.
+        assert!(pq.record_pq_final(300));
+        assert!(pq.advance(bank(300)));
+        manager.x1_refresh();
+        assert_eq!(in_crds(), Some(300));
     }
 }

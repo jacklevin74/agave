@@ -587,6 +587,7 @@ impl Tvu {
             footer_certs_receiver,
             consensus_metrics_receiver,
             x1_pq_rooted_sender: Some(x1_pq_rooted_sender),
+            x1_pq_finality: Some(tvu_config.x1_pq_finality.clone()),
         };
         let votor = Votor::new(votor_config);
 
