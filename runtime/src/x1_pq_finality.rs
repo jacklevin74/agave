@@ -65,13 +65,13 @@
 
 pub use solana_accounts_db::accounts_db::CleanRootPin;
 use {
-    crate::bank::Bank,
+    crate::{bank::Bank, bank_forks::BankForks},
     log::{error, warn},
     solana_clock::Slot,
     std::{
         path::{Path, PathBuf},
         sync::{
-            Arc, Mutex, RwLock,
+            Arc, Mutex, RwLock, Weak,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
     },
@@ -177,6 +177,14 @@ pub struct PqFinalityStatus {
     /// SIGAUDIT GD1: the newest certified checkpoint (slot, block id), from
     /// any verified certificate, own rooted chain or not.
     certified: RwLock<Option<(Slot, [u8; 32])>>,
+    /// Review 15 M5: this node is a member of the root epoch's checkpoint
+    /// committee (set by the checkpoint service). Only a member's roots are
+    /// capped: a node that is not in the committee (RPC, unstaked) receives
+    /// no checkpoint votes and could never move the cap.
+    consensus_member: AtomicBool,
+    /// Review 15 M6: the bank forks, to find the certified block when a
+    /// candidate precedes it (weak: the status outlives nothing).
+    bank_forks: RwLock<Option<Weak<RwLock<BankForks>>>>,
 }
 
 impl PqFinalityStatus {
@@ -420,6 +428,26 @@ impl PqFinalityStatus {
         true
     }
 
+    /// Review 15 M6: the bank forks the certified block is looked up in.
+    pub fn set_bank_forks(&self, bank_forks: &Arc<RwLock<BankForks>>) {
+        *self.bank_forks.write().unwrap() = Some(Arc::downgrade(bank_forks));
+    }
+
+    /// The bank at `slot` in the bank forks, if set and held. Takes the bank
+    /// forks read lock: not for callers that hold it (they pass their own
+    /// lookup to the `_with` methods).
+    fn lookup_bank(&self, slot: Slot) -> Option<Arc<Bank>> {
+        let bank_forks = self.bank_forks.read().unwrap().as_ref()?.upgrade()?;
+        let bank = bank_forks.read().unwrap().get(slot);
+        bank
+    }
+
+    /// Review 15 M5: whether this node is in the root epoch's checkpoint
+    /// committee (only then are its roots capped).
+    pub fn set_consensus_member(&self, member: bool) {
+        self.consensus_member.store(member, Ordering::Release);
+    }
+
     /// SIGAUDIT GD1: turn the consensus binding off (the gate is not active).
     pub fn stop_consensus(&self) {
         self.consensus.store(false, Ordering::Release);
@@ -447,9 +475,11 @@ impl PqFinalityStatus {
     }
 
     /// SIGAUDIT GD1: the highest slot this node may root under the binding
-    /// (`None`: no cap).
+    /// (`None`: no cap). Review 15 M5: only a committee member is capped (a
+    /// node outside the committee receives no checkpoint votes, so nothing
+    /// would ever move its cap).
     pub fn root_limit(&self) -> Option<Slot> {
-        if !self.is_consensus_bound() {
+        if !self.is_consensus_bound() || !self.consensus_member.load(Ordering::Acquire) {
             return None;
         }
         let base = self
@@ -466,29 +496,78 @@ impl PqFinalityStatus {
         !(self.is_consensus_bound() && self.is_halted())
     }
 
-    /// SIGAUDIT GD1: whether `bank` (a block Votor would vote on) descends
-    /// from the newest certified checkpoint, or precedes it. Always yes
-    /// without the binding.
+    /// SIGAUDIT GD1: whether `bank` (a block Votor would vote on) is on the
+    /// newest certified checkpoint's chain: it descends from the certified
+    /// block, or (Review 15 M6) it precedes it and is the certified block's
+    /// ancestor. A candidate below a certified block this node does not hold
+    /// is admitted (the checkpoint service halts if the rooted chain
+    /// contradicts a certificate). Always yes without the binding.
     pub fn admits_block(&self, bank: &Bank) -> bool {
+        self.admits_block_with(bank, |slot| self.lookup_bank(slot))
+    }
+
+    /// [`Self::admits_block`], with the certified block looked up by `lookup`
+    /// (for callers that hold the bank forks lock).
+    pub fn admits_block_with(
+        &self,
+        bank: &Bank,
+        lookup: impl FnOnce(Slot) -> Option<Arc<Bank>>,
+    ) -> bool {
         if !self.is_consensus_bound() {
             return true;
         }
         let Some((slot, block_id)) = self.certified_checkpoint() else {
             return true;
         };
-        descends_from(bank, slot, &block_id)
+        if bank.slot() >= slot {
+            return descends_from(bank, slot, &block_id);
+        }
+        let Some(certified) = lookup(slot).filter(|certified| {
+            certified
+                .block_id()
+                .is_some_and(|id| *id.as_bytes() == block_id)
+        }) else {
+            return true;
+        };
+        match bank.block_id() {
+            Some(id) => descends_from(&certified, bank.slot(), id.as_bytes()),
+            None => certified.ancestors.contains_key(&bank.slot()),
+        }
+    }
+
+    /// SIGAUDIT GD1, Review 15 S4: whether the block (`slot`, `block_id`) may
+    /// be notarized: [`Self::admits_block`] on its bank. Under the binding
+    /// with a certified checkpoint, a block whose bank this node does not
+    /// hold is not admitted.
+    pub fn admits(&self, slot: Slot, block_id: &[u8; 32]) -> bool {
+        if !self.is_consensus_bound() || self.certified_checkpoint().is_none() {
+            return true;
+        }
+        self.lookup_bank(slot)
+            .filter(|bank| bank.block_id().is_some_and(|id| id.as_bytes() == block_id))
+            .is_some_and(|bank| self.admits_block(&bank))
     }
 
     /// SIGAUDIT GD1: whether Votor may root `bank`: always without the
     /// binding; with it, not while halted, not past [`Self::root_limit`],
     /// and only on the newest certified checkpoint's chain.
     pub fn root_allowed(&self, bank: &Bank) -> bool {
+        self.root_allowed_with(bank, |slot| self.lookup_bank(slot))
+    }
+
+    /// [`Self::root_allowed`], with the certified block looked up by
+    /// `lookup` (for callers that hold the bank forks lock).
+    pub fn root_allowed_with(
+        &self,
+        bank: &Bank,
+        lookup: impl FnOnce(Slot) -> Option<Arc<Bank>>,
+    ) -> bool {
         if !self.is_consensus_bound() {
             return true;
         }
         !self.is_halted()
             && self.root_limit().is_none_or(|limit| bank.slot() <= limit)
-            && self.admits_block(bank)
+            && self.admits_block_with(bank, lookup)
     }
 }
 
@@ -566,6 +645,9 @@ mod tests {
         let pq = PqFinalityStatus::default();
         assert!(pq.start_consensus(1, 4));
         assert!(!pq.start_consensus(1, 4));
+        // Review 15 M5: a node outside the committee is not capped.
+        assert_eq!(pq.root_limit(), None);
+        pq.set_consensus_member(true);
         // No certificate yet: the cap counts from the start root.
         assert_eq!(
             pq.root_limit(),
@@ -596,6 +678,30 @@ mod tests {
         // Off again: as upstream.
         pq.stop_consensus();
         assert!(pq.voting_allowed() && pq.root_allowed(&far) && pq.admits_block(&b4));
+
+        // Review 15 M6: a candidate below the certified slot must be the
+        // certified block's ancestor (when this node holds that block).
+        let pq = PqFinalityStatus::default();
+        assert!(pq.start_consensus(1, 4));
+        pq.record_certified(3, [0xa3; 32]);
+        let holds_a3 = |slot: Slot| (slot == 3).then(|| a3.clone());
+        assert!(pq.admits_block_with(&a2, holds_a3));
+        assert!(pq.admits_block_with(&bank1, holds_a3));
+        assert!(!pq.admits_block_with(&b2, holds_a3));
+        assert!(!pq.root_allowed_with(&b2, holds_a3));
+        assert!(pq.root_allowed_with(&a2, holds_a3));
+        // Not held (or another block at that slot): admitted.
+        assert!(pq.admits_block_with(&b2, |_| None));
+        assert!(pq.admits_block_with(&b2, |_| Some(b4.clone())));
+        // Through the bank forks.
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        pq.set_bank_forks(&bank_forks);
+        assert!(pq.admits_block(&b2));
+        drop(bank_forks);
+        assert!(pq.admits_block(&b2));
+        // `admits` needs the block's bank once a checkpoint is certified.
+        assert!(!pq.admits(2, &[0xb2; 32]));
+        assert!(PqFinalityStatus::default().admits(2, &[0xb2; 32]));
     }
 
     /// Review 3 M1: the finalized bank below the root reads the account

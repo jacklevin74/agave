@@ -134,9 +134,20 @@ const COMMITTEE_REFRESH: Duration = Duration::from_secs(30);
 /// Capacity of the datagram channel from the BLS sigverifier.
 pub const PQ_DATAGRAM_CHANNEL_SIZE: usize = 4_096;
 
-/// Own votes kept to answer catch-up requests, in intervals (about 16
-/// hours at the default interval).
-const RETAINED_VOTES: u64 = 64;
+/// Own votes kept to answer catch-up requests, in slots (about 16 hours):
+/// Review 15 M5, so a node that restarts that far behind can still collect
+/// the certificates that move its rooting cap, whatever the interval.
+const RETAINED_VOTE_SLOTS: u64 = 57_600;
+/// ... and at least this many intervals.
+const MIN_RETAINED_VOTES: u64 = 64;
+
+/// Own votes kept to answer catch-up requests at `interval`, in intervals.
+fn retained_votes(interval: u64) -> u64 {
+    RETAINED_VOTE_SLOTS
+        .checked_div(interval)
+        .unwrap_or_default()
+        .max(MIN_RETAINED_VOTES)
+}
 /// A node asks for the votes of its newest uncertified rooted checkpoint
 /// this long after rooting it (the live votes usually certify it before),
 /// and again after the same delay while it stays uncertified.
@@ -461,8 +472,9 @@ impl PqCheckpointState {
         self.my_votes.retain(|k, _| *k >= lowest);
         self.certified.retain(|k, _| *k >= lowest);
         self.certificates.retain(|k, _| *k >= lowest);
+        let retained = retained_votes(self.interval);
         self.served
-            .retain(|k, _| k.saturating_add(RETAINED_VOTES) >= lowest);
+            .retain(|k, _| k.saturating_add(retained) >= lowest);
         let mut out = Vec::new();
         for (i, checkpoint) in rooted.checkpoints.iter().enumerate() {
             self.reset_failures();
@@ -591,6 +603,16 @@ impl PqCheckpointState {
     pub fn catch_up(&mut self, now: Instant) -> Option<PqObject> {
         let catch_up = self.catch_up.as_mut()?;
         let k = catch_up.interval_index;
+        if catch_up.requests >= MAX_CATCH_UP_REQUESTS && self.status.is_consensus_bound() {
+            // Review 15 M5: under the binding a member's root may be held at
+            // the cap until this checkpoint is certified, and no new rooted
+            // checkpoint would ask again: keep asking, more slowly.
+            catch_up.requests = 0;
+            catch_up.next_request = now
+                .checked_add(CATCH_UP_RETRY.saturating_mul(6))
+                .unwrap_or(now);
+            return None;
+        }
         if self.certified.contains_key(&k)
             || self.status.is_halted()
             || catch_up.requests >= MAX_CATCH_UP_REQUESTS
@@ -911,6 +933,10 @@ impl PqCheckpointService {
         let mut last_resend = Instant::now();
         let mut last_committee_publish: Option<(Epoch, Instant)> = None;
         let mut reported_stall: Option<u64> = None;
+        // Review 15 S7: the highest root Votor reported; the shared root bank
+        // can lag it (PqRooted is sent before the root is set), and syncing
+        // the domain against an older root could switch the interval back.
+        let mut highest_rooted: Slot = 0;
         // SIGAUDIT NC3: the certificate a pinned bootstrap left, applied once
         // checkpoints are active and its committee is known.
         let mut boot_certificate = status.boot_certificate();
@@ -994,14 +1020,22 @@ impl PqCheckpointService {
             if status.is_enforced() && !is_active(&root_bank) {
                 status.stop_enforcing();
             }
-            Self::sync_domain(
-                &root_bank,
-                &cluster_info,
-                base_interval,
-                &mut state,
-                &status,
-            );
+            if root_bank.slot() >= highest_rooted {
+                Self::sync_domain(
+                    &root_bank,
+                    &cluster_info,
+                    base_interval,
+                    &mut state,
+                    &status,
+                );
+            }
             let domain = *state.domain();
+            // Review 15 M5: only a committee member's roots are capped.
+            if status.is_consensus_bound() {
+                status.set_consensus_member(
+                    committee_for(root_bank.slot()).is_some_and(|c| c.get(&me).is_some()),
+                );
+            }
             if is_active(&root_bank)
                 && let Some(encoded) = boot_certificate.as_deref()
             {
@@ -1072,6 +1106,7 @@ impl PqCheckpointService {
                     // shared root bank can be one root behind): its account
                     // state is still complete there, and is pinned.
                     let new_root_bank = rooted.root_bank.clone().unwrap_or_else(|| root_bank.clone());
+                    highest_rooted = highest_rooted.max(new_root_bank.slot());
                     if status.start_enforcing(&new_root_bank) {
                         info!(
                             "X1 PQ finality enforced from slot {}: finalized follows \
@@ -1880,6 +1915,26 @@ mod tests {
         );
         state.halt("test");
         assert!(state.catch_up(at + CATCH_UP_RETRY * 4).is_none());
+
+        // Review 15 M5: under the consensus binding the request is not
+        // dropped after MAX_CATCH_UP_REQUESTS: it pauses, then asks again.
+        let mut net = Network::new(4);
+        net.root(0, 6, c);
+        let state = &mut net.states[0];
+        assert!(state.status().start_consensus(0, 4));
+        let mut at = now;
+        let mut requests = 0;
+        for _ in 0..(u32::from(MAX_CATCH_UP_REQUESTS) * 4) {
+            at += CATCH_UP_RETRY;
+            if state.catch_up(at).is_some() {
+                requests += 1;
+            }
+        }
+        assert!(requests > u32::from(MAX_CATCH_UP_REQUESTS), "{requests}");
+        // Votes are kept about 16 hours, whatever the interval.
+        assert_eq!(retained_votes(900), 64);
+        assert_eq!(retained_votes(64), 900);
+        assert_eq!(retained_votes(0), 64);
     }
 
     #[test]

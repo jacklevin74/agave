@@ -437,6 +437,8 @@ impl EventHandler {
                     || vctx
                         .vote_history
                         .voted_notar_fallback(block.slot, block.block_id)
+                    // SIGAUDIT GD1, Review 15 S4: not off the certified chain.
+                    || !vctx.x1_admits(&block)
                 {
                     return Ok(votes);
                 }
@@ -786,6 +788,13 @@ impl EventHandler {
         if voting_context.vote_history.voted(slot) {
             return Ok(false);
         }
+        // SIGAUDIT GD1, Review 15 S4: every notarize path (pending blocks
+        // included) skips a block off the newest certified checkpoint's
+        // chain, and none while PQ finality is halted under the binding.
+        if voting_context.x1_voting_halted() || !voting_context.x1_admits(&Block { slot, block_id })
+        {
+            return Ok(false);
+        }
 
         if leader_slot_index(slot) == 0 || slot == 1 {
             if !voting_context
@@ -1006,7 +1015,7 @@ impl EventHandler {
                     && bank.block_id().is_some_and(|bid| bid == block.block_id)
                     // SIGAUDIT GD1: under the consensus binding not while
                     // halted, not past the cap, only on the certified chain.
-                    && vctx.x1_root_allowed(&bank))
+                    && vctx.x1_root_allowed(&bank, |slot| bank_forks_r.get(slot)))
                 .then_some((block, bank.hash()))
             })
             .max_by_key(|(block, _)| block.slot)
@@ -2209,6 +2218,7 @@ mod tests {
     fn test_x1_pq_consensus_binding(on_chain: bool) {
         let mut test_context = setup();
         let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        status.set_bank_forks(&test_context.bank_forks);
         test_context.voting_context.x1_pq_finality = Some(status.clone());
         assert!(status.start_consensus(0, 4));
         let root_bank = test_context
@@ -2256,6 +2266,50 @@ mod tests {
         assert!(!test_context.voting_context.vote_history.voted(2));
         test_context.send_finalized_event(block_1, true);
         assert_eq!(test_context.bank_forks.read().unwrap().root(), 0);
+    }
+
+    /// Review 15 S4: the pending-block path and notarize-fallback also skip a
+    /// block off the newest certified checkpoint's chain.
+    #[test]
+    fn test_x1_pq_consensus_binding_pending_and_fallback() {
+        let mut test_context = setup();
+        let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        status.set_bank_forks(&test_context.bank_forks);
+        test_context.voting_context.x1_pq_finality = Some(status.clone());
+        assert!(status.start_consensus(0, 4));
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let bank = Bank::new_from_parent(root_bank, SlotLeader::new_unique(), 1);
+        bank.set_block_id(Some(BlockId::new_unique()));
+        bank.freeze();
+        let bank1 = {
+            let mut bank_forks_w = test_context.bank_forks.write().unwrap();
+            bank_forks_w.insert(bank);
+            bank_forks_w.get(1).unwrap()
+        };
+        let block_1 = Block {
+            slot: 1,
+            block_id: bank1.block_id().unwrap(),
+        };
+        // The block arrives before its parent is ready: pending (admitted then).
+        test_context.send_block_event(1, bank1.clone());
+        assert!(!test_context.voting_context.vote_history.voted(1));
+        // A certificate on another fork arrives; then the parent is ready.
+        status.record_certified(1, [0xee; 32]);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        assert!(!test_context.voting_context.vote_history.voted(1));
+        // Nor a notarize-fallback vote.
+        test_context.send_safe_to_notar_event(block_1);
+        assert!(
+            !test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(1, block_1.block_id)
+        );
     }
 
     #[test]

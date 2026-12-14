@@ -152,12 +152,25 @@ impl VotingContext {
             .is_none_or(|status| status.admits_block(bank))
     }
 
-    /// SIGAUDIT GD1: whether `bank` may be rooted (not while halted, not past
-    /// the cap, only on the newest certified checkpoint's chain).
-    pub(crate) fn x1_root_allowed(&self, bank: &solana_runtime::bank::Bank) -> bool {
+    /// SIGAUDIT GD1, Review 15 S4: whether the block (`slot`, `block_id`)
+    /// may be notarized (any notarize vote, fallback included).
+    pub(crate) fn x1_admits(&self, block: &agave_votor_messages::consensus_message::Block) -> bool {
         self.x1_pq_finality
             .as_ref()
-            .is_none_or(|status| status.root_allowed(bank))
+            .is_none_or(|status| status.admits(block.slot, block.block_id.as_bytes()))
+    }
+
+    /// SIGAUDIT GD1: whether `bank` may be rooted (not while halted, not past
+    /// the cap, only on the newest certified checkpoint's chain). `lookup`
+    /// finds a bank by slot (the caller holds the bank forks lock).
+    pub(crate) fn x1_root_allowed(
+        &self,
+        bank: &solana_runtime::bank::Bank,
+        lookup: impl FnOnce(solana_clock::Slot) -> Option<Arc<solana_runtime::bank::Bank>>,
+    ) -> bool {
+        self.x1_pq_finality
+            .as_ref()
+            .is_none_or(|status| status.root_allowed_with(bank, lookup))
     }
 }
 

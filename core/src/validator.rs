@@ -1166,6 +1166,8 @@ impl Validator {
                 solana_runtime::x1_pq_finality::halt_marker_path(ledger_path),
             ),
         );
+        // Review 15 M6: the consensus binding looks up certified blocks.
+        x1_pq_finality.set_bank_forks(&bank_forks);
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
             starting_snapshot_hashes,
