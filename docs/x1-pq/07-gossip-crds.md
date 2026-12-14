@@ -132,6 +132,34 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   (`CrdsAttestationTable::hold_dropped`). When the matching attestation is recorded, the held value is inserted. This
   matters for SnapshotHashes, which are pushed once. A forger with newer wallclocks can push honest values out of that
   buffer; they then come back through pull, as before.
+* **Cold start (deadlock fix, Dec 14).** Upstream's shred-version check admits a value other than a ContactInfo only
+  from an origin with a record in the CRDS table (`matches_shred_version`). An attested origin's ContactInfo is held
+  out of the table until its attestation verifies, so its attestation and binding chunks were dropped as values of an
+  unknown node, and the attestation never arrived. With every genesis validator anchored and the gate active at
+  genesis (`--activate-x1-pq-features`), a 3-node cluster never left slot 0: each node saw only itself in gossip
+  (`skip_pull_response_shred_version` and `crds_unattested_dropped` rising). Now a held ContactInfo with this node's
+  shred version counts as the record, for that origin's attestation and binding chunks only
+  (`CrdsAttestationTable::held_contact_info_origins`, taken before the CRDS lock). That reopens nothing: the held
+  ContactInfo is Ed25519-signed by its origin and passed the shred-version check, as the record upstream requires
+  would have, and it still enters the table only with a verified attestation. The set is bounded by the attested
+  (anchored, staked) origins and 4 held values each. Chunks in the same batch as the first ContactInfo are checked
+  before it is held; they come again with the next pull or push.
+  * Second half, found on the live cluster with the first half alone: the two nodes started with an entrypoint
+    admitted the bootstrap node's ContactInfo (they pull from it as their entrypoint), but the bootstrap node, which
+    learns its peers only from their pushed ContactInfo (pull-request callers are not inserted), never pulled from
+    them: upstream chooses pull peers among the ContactInfos in the table, and a held one is not there. The peers'
+    attestation chunks are pushed once (then hourly), so they never reached it. Now a node also sends pull requests
+    to the gossip address of up to 8 held ContactInfos (this node's shred version) per round, each at most every
+    7.5 s, as upstream pulls from an entrypoint (`ClusterInfo::mldsa_held_pulls`,
+    `CrdsAttestationTable::take_held_pull_targets`, counted in `pull_from_entrypoint_count`). The responses carry the
+    peer's attestation chunks; once its attestation verifies, the ContactInfo is inserted and the peer is pulled from
+    as usual. A forged held ContactInfo can make the node send a pull request to its address every 7.5 s at most,
+    for at most 8 such addresses a round, as an entrypoint would.
+  * Measured (3 nodes, `--activate-x1-pq-features`, 3 anchors, ML-DSA-87): before the fix the cluster stays at slot
+    0 and node 0 (the bootstrap node) sees only itself, with the first half alone it reaches slot 7 and stalls the
+    same way; with both halves node 0 verifies the peers' bindings and attestations about 90 s after start (about
+    17 KB of binding and attestation chunks per peer, one pull every 7.5 s), every node sees 3 nodes, and the
+    cluster finalized slot 512 about 4 minutes after start.
 
 **Duplicate-instance check (SIGAUDIT NC2).** Upstream, a ContactInfo of this node's identity with a newer `outset`
 makes the node exit (`check_duplicate_instance`, run before any attestation check). Anyone who can forge the identity's
@@ -175,7 +203,12 @@ dropped duplicate at error level (once per pending duplicate) with the datapoint
   * `recorded_attestations_check_held_values`: a forged value held from before the origin was attested is removed as
     soon as the origin becomes attested (SIGAUDIT GD5) and the honest, held value inserted when its attestation is
     recorded; a SnapshotHashes that arrived before its attestation is inserted when it is recorded; gate off forgets
-    everything.
+    everything;
+  * `held_contact_info_admits_its_attestation_chunks_cold_start` (the deadlock): through the shred-version check and
+    the pull path, a peer's ContactInfo is held, the node pulls from its gossip address at most every 7.5 s (and no
+    longer once it is inserted), its attestation and binding chunks are admitted on the next round,
+    the recorded attestation inserts the ContactInfo; chunks of an origin without a held ContactInfo, or with one of
+    another shred version, are still dropped. It fails without the fix.
 * `solana-gossip`, `cluster_info::mldsa_duplicate_instance_tests` (SIGAUDIT NC2): without an ML-DSA identity a
   duplicate stops the node; with one, a forged duplicate is dropped, and neither an attestation by another key nor one
   of other content stops the node; an attestation of the duplicate by the node's own key does.

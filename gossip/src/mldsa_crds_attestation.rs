@@ -34,7 +34,10 @@
 use {
     crate::{crds_data::CrdsData, crds_value::CrdsValue},
     solana_pubkey::Pubkey,
-    std::collections::{HashMap, HashSet},
+    std::{
+        collections::{HashMap, HashSet},
+        net::SocketAddr,
+    },
     x1_mldsa_pq::attestation::{CrdsKind, crds_value_hash},
 };
 
@@ -85,6 +88,9 @@ pub struct CrdsAttestationTable {
     /// (origin, kind) → the newest values dropped for lack of a matching
     /// attestation (at most [`MAX_HELD_PER_KEY`], attested origins only).
     held: HashMap<(Pubkey, CrdsKind), Vec<CrdsValue>>,
+    /// Cold start: when this node last pulled from each origin whose
+    /// ContactInfo it holds ([`Self::take_held_pull_targets`]).
+    held_pulled: HashMap<Pubkey, u64>,
 }
 
 impl CrdsAttestationTable {
@@ -94,6 +100,7 @@ impl CrdsAttestationTable {
             self.attested_origins.clear();
             self.verified.clear();
             self.held.clear();
+            self.held_pulled.clear();
         }
     }
 
@@ -112,6 +119,8 @@ impl CrdsAttestationTable {
         self.verified
             .retain(|(origin, _), _| origins.contains(origin));
         self.held.retain(|(origin, _), _| origins.contains(origin));
+        self.held_pulled
+            .retain(|origin, _| origins.contains(origin));
         let added = origins
             .difference(&self.attested_origins)
             .copied()
@@ -182,6 +191,81 @@ impl CrdsAttestationTable {
             .find(|value| {
                 attested_value_hash(value.data()).is_some_and(|(_, hash)| hash == *value_hash)
             })
+    }
+
+    /// Cold-start deadlock fix: the attested origins of which a ContactInfo
+    /// with this node's `shred_version` is held for lack of an attestation.
+    /// Upstream gossip admits a non-ContactInfo value only from an origin
+    /// with a record in the CRDS table; an attested origin's ContactInfo is
+    /// kept out of the table until its attestation verifies, so its
+    /// attestation (and binding) chunks were never admitted, and a cluster
+    /// whose validators are all anchored never met. A held ContactInfo
+    /// counts as that record for those chunks
+    /// ([`crate::cluster_info`] `matches_shred_version`). Bounded by the
+    /// attested (anchored) origins; a held value is Ed25519-signed by its
+    /// origin and passed the shred-version check, as a record would have.
+    pub fn held_contact_info_origins(&self, shred_version: u16) -> HashSet<Pubkey> {
+        if !self.active {
+            return HashSet::new();
+        }
+        self.held
+            .iter()
+            .filter(|((_, kind), _)| *kind == CrdsKind::ContactInfo)
+            .filter(|(_, values)| {
+                values.iter().any(|value| {
+                    matches!(value.data(), CrdsData::ContactInfo(node)
+                        if node.shred_version() == shred_version)
+                })
+            })
+            .map(|((origin, _), _)| *origin)
+            .collect()
+    }
+
+    /// Cold start, second half: the gossip addresses of up to `max` origins
+    /// whose ContactInfo (with `shred_version`) is held, not pulled from in
+    /// the last `throttle_ms`, to pull from as upstream pulls from an
+    /// entrypoint. Upstream chooses pull peers among the ContactInfos in the
+    /// table, so a node that only holds a peer's ContactInfo (a bootstrap
+    /// node with no entrypoint, which learns its peers from their pull
+    /// requests) never pulled the peer's attestation chunks, which are
+    /// pushed once (and then hourly). Bounded by the attested origins.
+    pub fn take_held_pull_targets(
+        &mut self,
+        shred_version: u16,
+        now: u64,
+        throttle_ms: u64,
+        max: usize,
+    ) -> Vec<SocketAddr> {
+        if !self.active {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for ((origin, kind), values) in &self.held {
+            if targets.len() >= max {
+                break;
+            }
+            if *kind != CrdsKind::ContactInfo
+                || self
+                    .held_pulled
+                    .get(origin)
+                    .is_some_and(|pulled| now < pulled.saturating_add(throttle_ms))
+            {
+                continue;
+            }
+            let gossip = values.iter().find_map(|value| match value.data() {
+                CrdsData::ContactInfo(node) if node.shred_version() == shred_version => {
+                    node.gossip()
+                }
+                _ => None,
+            });
+            if let Some(gossip) = gossip {
+                targets.push((*origin, gossip));
+            }
+        }
+        for (origin, _) in &targets {
+            self.held_pulled.insert(*origin, now);
+        }
+        targets.into_iter().map(|(_, gossip)| gossip).collect()
     }
 
     /// The newest verified attestation of `origin`'s value of `kind`.

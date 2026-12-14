@@ -1912,17 +1912,58 @@ impl ClusterInfo {
             .map(|(addr, ping)| (addr, Protocol::PingMessage(ping)));
         let (pulls, unknown_entrypoint) =
             self.append_entrypoint_to_pulls(thread_pool, max_bloom_filter_bytes, pulls);
+        // X1 (cold-start deadlock): also pull from peers whose ContactInfo is
+        // held for its attestation, as from an entrypoint.
+        let held_pulls = self.mldsa_held_pulls(thread_pool, max_bloom_filter_bytes, now);
         // Push our contact info along with the pull request to an entrypoint not yet in CRDS.
         let intro = unknown_entrypoint.and_then(|addr| {
             let label = CrdsValueLabel::ContactInfo(keypair.pubkey());
             let value = self.gossip.crds.read().get::<&CrdsValue>(&label)?.clone();
             Some((addr, Protocol::PushMessage(keypair.pubkey(), vec![value])))
         });
-        let pulls = pulls.map(move |(gossip_addr, filter)| {
+        let pulls = pulls.chain(held_pulls).map(move |(gossip_addr, filter)| {
             let request = Protocol::PullRequest(filter, self_info.clone());
             (gossip_addr, request)
         });
         intro.into_iter().chain(pulls).chain(pings)
+    }
+
+    /// X1 (cold-start deadlock): pull requests to up to 8 peers whose
+    /// ContactInfo, with this node's shred version, is held for lack of an
+    /// attestation, each at most every 7.5 s (the entrypoint throttle).
+    /// Their pull responses carry their attestation chunks, which a held
+    /// ContactInfo admits (`matches_shred_version`); without this a node
+    /// that learned a peer only from its pull requests never got them.
+    fn mldsa_held_pulls(
+        &self,
+        thread_pool: &ThreadPool,
+        max_bloom_filter_bytes: usize,
+        now: u64,
+    ) -> Vec<(SocketAddr, CrdsFilter)> {
+        const THROTTLE_MS: u64 = CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2;
+        const MAX_TARGETS: usize = 8;
+        let targets: Vec<SocketAddr> = self
+            .mldsa_crds_attestations
+            .write()
+            .take_held_pull_targets(self.my_shred_version(), now, THROTTLE_MS, MAX_TARGETS)
+            .into_iter()
+            .filter(|addr| self.socket_addr_space.check(addr))
+            .collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        self.stats
+            .pull_from_entrypoint_count
+            .add_relaxed(targets.len() as u64);
+        let filters = self.gossip.pull.build_crds_filters(
+            thread_pool,
+            &self.gossip.crds,
+            max_bloom_filter_bytes,
+        );
+        targets
+            .into_iter()
+            .flat_map(|addr| filters.iter().cloned().map(move |filter| (addr, filter)))
+            .collect()
     }
 
     pub fn flush_push_queue(&self) {
@@ -2636,6 +2677,12 @@ impl ClusterInfo {
                 | Protocol::PongMessage(_) => None,
             })
             .peekable();
+        // X1: taken before the crds lock (the attestation table is locked
+        // before the crds table elsewhere).
+        let held_origins = self
+            .mldsa_crds_attestations
+            .read()
+            .held_contact_info_origins(self_shred_version);
         let mut chunk = ArrayVec::<_, LOCK_CHUNK_SIZE>::new();
         let mut keep_flags = [false; LOCK_CHUNK_SIZE];
         loop {
@@ -2664,7 +2711,12 @@ impl ClusterInfo {
                     .iter_mut()
                     .zip(chunk.iter().flat_map(|(values, _)| values.iter()))
                 {
-                    *keep = matches_shred_version(value, self_shred_version, &gossip_crds);
+                    *keep = matches_shred_version(
+                        value,
+                        self_shred_version,
+                        &gossip_crds,
+                        &held_origins,
+                    );
                 }
             }
             let mut keep = keep_flags.iter().copied();
@@ -3183,9 +3235,26 @@ fn check_pull_request_shred_version(self_shred_version: u16, caller: &CrdsValue)
 
 // Returns false if the value is from a node with a different shred-version, or
 // isn't a ContactInfo and the table has nothing from its node.
-fn matches_shred_version(value: &CrdsValue, self_shred_version: u16, crds: &Crds) -> bool {
+//
+// X1 (cold-start deadlock): `held_origins` are the attested origins whose
+// ContactInfo, with this node's shred version, is held out of the table until
+// its ML-DSA attestation verifies (`CrdsAttestationTable::
+// held_contact_info_origins`). Their attestation and binding chunks count it
+// as the record; without that, the chunks that verify the ContactInfo were
+// never admitted, and validators that are all anchored never met.
+fn matches_shred_version(
+    value: &CrdsValue,
+    self_shred_version: u16,
+    crds: &Crds,
+    held_origins: &HashSet<Pubkey>,
+) -> bool {
     match value.data() {
         CrdsData::ContactInfo(ci) => ci.shred_version() == self_shred_version,
+        CrdsData::MlDsaCrdsAttestationChunk(_) | CrdsData::MlDsaIdentityBindingChunk(_)
+            if held_origins.contains(&value.pubkey()) =>
+        {
+            true
+        }
         // for any other CRDS types we check if we store anything already
         // for this pubkey, if we do we allow more values in
         _ => crds.has_records(&value.pubkey()),
@@ -4849,7 +4918,7 @@ mod tests {
         let ci = CrdsValue::new(CrdsData::ContactInfo(contact_info), &keypair);
 
         assert!(
-            matches_shred_version(&ci, self_shred_version, &crds),
+            matches_shred_version(&ci, self_shred_version, &crds, &HashSet::new()),
             "ContactInfo with a matching shred version must be kept"
         );
 
@@ -4861,14 +4930,19 @@ mod tests {
         );
 
         assert!(
-            !matches_shred_version(&ci_wrong_shred_version, self_shred_version, &crds),
+            !matches_shred_version(
+                &ci_wrong_shred_version,
+                self_shred_version,
+                &crds,
+                &HashSet::new()
+            ),
             "ContactInfo with a different shred version must be discarded"
         );
 
         let epoch_slots = EpochSlots::new_rand(&mut rng, Some(keypair.pubkey()));
         let es = CrdsValue::new_unsigned(CrdsData::EpochSlots(0, epoch_slots));
         assert!(
-            !matches_shred_version(&es, self_shred_version, &crds),
+            !matches_shred_version(&es, self_shred_version, &crds, &HashSet::new()),
             "EpochSlots must be discarded while the table has nothing from its node"
         );
 
@@ -4888,7 +4962,7 @@ mod tests {
         let epoch_slots = EpochSlots::new_rand(&mut rng, Some(keypair.pubkey()));
         let es: CrdsValue = CrdsValue::new_unsigned(CrdsData::EpochSlots(0, epoch_slots));
         assert!(
-            !matches_shred_version(&es, self_shred_version, &crds),
+            !matches_shred_version(&es, self_shred_version, &crds, &HashSet::new()),
             "EpochSlots must be discarded while the table only has other nodes' values"
         );
 
@@ -4896,7 +4970,7 @@ mod tests {
         crds.insert(ci.clone(), /*now=*/ 0, GossipRoute::LocalMessage)
             .expect("table has nothing from keypair");
         assert!(
-            matches_shred_version(&es, self_shred_version, &crds),
+            matches_shred_version(&es, self_shred_version, &crds, &HashSet::new()),
             "EpochSlots must be kept once the table has a value from its node"
         );
 
@@ -4934,7 +5008,12 @@ mod tests {
             ),
         ];
         assert_eq!(
-            entries.map(|value| matches_shred_version(&value, self_shred_version, &crds)),
+            entries.map(|value| matches_shred_version(
+                &value,
+                self_shred_version,
+                &crds,
+                &HashSet::new()
+            )),
             [true, false, true, true],
             "only the ContactInfo with a different shred version must be discarded"
         );
@@ -4974,7 +5053,12 @@ mod tests {
             ),
         ];
         assert_eq!(
-            entries.map(|value| matches_shred_version(&value, self_shred_version, &crds)),
+            entries.map(|value| matches_shred_version(
+                &value,
+                self_shred_version,
+                &crds,
+                &HashSet::new()
+            )),
             [true, false, false, true],
             "the ContactInfo with a different shred version and the EpochSlots must be discarded"
         );
@@ -5273,6 +5357,145 @@ mod mldsa_crds_attestation_tests {
     fn content_hash(value: &CrdsValue) -> (CrdsKind, [u8; 32]) {
         let (kind, content) = attested_content(value.data()).unwrap();
         (kind, crds_value_hash(kind, &content))
+    }
+
+    /// Cold-start deadlock (3-node benchmark, every genesis validator
+    /// anchored, `enable_mldsa_crds_attestation` on): a peer's ContactInfo
+    /// is held until its attestation verifies, and upstream's shred-version
+    /// check admitted its attestation and binding chunks only once the CRDS
+    /// table had a record of the peer, which the held ContactInfo never
+    /// became. The pull responses below are what each node received again
+    /// and again; before the fix the chunks were dropped every round (and
+    /// `skip_pull_response_shred_version` rose), so the ContactInfo was never
+    /// inserted. Now a held ContactInfo with this node's shred version counts
+    /// as the record for those chunks only; chunks of an origin without one,
+    /// and its other values, are dropped as upstream.
+    #[test]
+    fn held_contact_info_admits_its_attestation_chunks_cold_start() {
+        use crate::protocol::Protocol;
+        let me = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(me);
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        let shred_version = cluster_info.my_shred_version();
+        let peer = Keypair::new();
+        let stranger = Keypair::new();
+        cluster_info.set_mldsa_attested_origins(HashSet::from([peer.pubkey(), stranger.pubkey()]));
+        let stakes = HashMap::from([(peer.pubkey(), 1), (stranger.pubkey(), 1)]);
+        let contact_info = contact_info_value(&peer, timestamp(), shred_version);
+        let (kind, hash) = content_hash(&contact_info);
+        // The peer's attestation chunks (their content is checked by the
+        // identity service against the anchored key, not here).
+        let attestation = chunk_values(&peer, kind, &[5; 2_500]);
+        let binding = chunks::split(&[6; 2_500], timestamp())
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                CrdsValue::new(
+                    CrdsData::MlDsaIdentityBindingChunk(MlDsaIdentityBindingChunk::from_chunk(
+                        peer.pubkey(),
+                        c,
+                    )),
+                    &peer,
+                )
+            })
+            .collect::<Vec<_>>();
+        let stranger_chunks = chunk_values(&stranger, kind, &[7; 2_500]);
+        let pull_round = |values: Vec<CrdsValue>| {
+            let from = "127.0.0.1:8001".parse().unwrap();
+            let mut packets = vec![vec![(from, Protocol::PullResponse(peer.pubkey(), values))]];
+            cluster_info.retain_matching_shred_versions(&mut packets, shred_version);
+            let Some((_, Protocol::PullResponse(_, values))) = packets[0].pop() else {
+                unreachable!()
+            };
+            cluster_info.handle_batch_pull_responses(values, &stakes);
+        };
+        let chunks_held = |origin: &Pubkey| {
+            cluster_info
+                .get_mldsa_crds_attestation_chunks(origin, kind)
+                .len()
+        };
+        let mut everything = vec![contact_info.clone()];
+        everything.extend(attestation.iter().cloned());
+        everything.extend(binding.iter().cloned());
+        everything.extend(stranger_chunks.iter().cloned());
+        // Round 1: the ContactInfo passes the shred-version check and is
+        // held (no attestation yet); the chunks in the same batch were
+        // checked before it was held.
+        pull_round(everything.clone());
+        assert_eq!(
+            cluster_info.lookup_contact_info(&peer.pubkey(), |node| node.shred_version()),
+            None
+        );
+        assert_eq!(chunks_held(&peer.pubkey()), 0);
+        // Second half: a node that knows the peer only by its held
+        // ContactInfo (a bootstrap node, no entrypoint) pulls from it, as
+        // from an entrypoint, at most every 7.5 s.
+        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let peer_gossip = match contact_info.data() {
+            CrdsData::ContactInfo(node) => node.gossip().unwrap(),
+            _ => unreachable!(),
+        };
+        let now = timestamp();
+        let held_pulls = cluster_info.mldsa_held_pulls(&thread_pool, 1_000, now);
+        assert!(!held_pulls.is_empty());
+        assert!(held_pulls.iter().all(|(addr, _)| *addr == peer_gossip));
+        assert!(
+            cluster_info
+                .mldsa_held_pulls(&thread_pool, 1_000, now + 1)
+                .is_empty()
+        );
+        assert!(
+            !cluster_info
+                .mldsa_held_pulls(
+                    &thread_pool,
+                    1_000,
+                    now + CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2
+                )
+                .is_empty()
+        );
+        // Round 2 (the next pull): the chunks of the held peer are
+        // admitted, its binding too; the stranger's (no ContactInfo
+        // anywhere) are still dropped.
+        pull_round(everything.clone());
+        assert_eq!(chunks_held(&peer.pubkey()), attestation.len());
+        assert_eq!(chunks_held(&stranger.pubkey()), 0);
+        assert_eq!(
+            cluster_info
+                .get_mldsa_identity_binding_chunks(&peer.pubkey())
+                .len(),
+            binding.len()
+        );
+        // The identity service verifies the assembled attestation and
+        // records it: the held ContactInfo is inserted, and the peers met.
+        assert!(cluster_info.record_mldsa_crds_attestation(peer.pubkey(), kind, 10, hash));
+        assert_eq!(
+            cluster_info.lookup_contact_info(&peer.pubkey(), |node| node.shred_version()),
+            Some(shred_version)
+        );
+        // Not held any more: no more pulls by this path (the upstream pull
+        // peers include it now).
+        assert!(
+            cluster_info
+                .mldsa_held_pulls(&thread_pool, 1_000, now + 60_000)
+                .is_empty()
+        );
+        // A ContactInfo held with another shred version admits nothing (the
+        // shred-version check drops it before it can be held).
+        let other = Keypair::new();
+        cluster_info.set_mldsa_attested_origins(HashSet::from([
+            peer.pubkey(),
+            stranger.pubkey(),
+            other.pubkey(),
+        ]));
+        let mut values = vec![contact_info_value(
+            &other,
+            timestamp(),
+            shred_version.wrapping_add(1),
+        )];
+        values.extend(chunk_values(&other, kind, &[8; 2_500]));
+        pull_round(values.clone());
+        pull_round(values);
+        assert_eq!(chunks_held(&other.pubkey()), 0);
     }
 
     /// Sizes: an ML-DSA-87 attestation (4,702 bytes) is 5 chunk values, an
