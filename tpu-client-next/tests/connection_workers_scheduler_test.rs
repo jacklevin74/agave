@@ -1226,3 +1226,77 @@ async fn test_x1_mldsa_server_attestation_checked_before_sending() {
     assert!(client_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
     assert_eq!(client_handle.num_server_verified.load(Ordering::Relaxed), 0);
 }
+
+/// X1 SIGAUDIT GD7 (`require_mldsa_tpu_identity`): a client that pins the
+/// leader's TPU address to an anchored identity sends nothing to a server
+/// presenting another identity there (an attacker at the leader's address
+/// with its own, unanchored identity), and sends as usual when the pinned
+/// identity is the one presented.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_x1_tpu_identity_pin() {
+    use {
+        solana_tls_utils::get_remote_pubkey, x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
+    };
+    let run = |pin_to_server: bool| async move {
+        let SpawnTestServerResult {
+            join_handle: server_join,
+            receiver,
+            server_address,
+            stats: _stats,
+            cancel,
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig::default_for_tests(),
+            SwQosConfig::default(),
+        );
+        let conn = make_client_endpoint(&server_address, None).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        conn.close(0u32.into(), b"done");
+        let pinned = if pin_to_server {
+            server
+        } else {
+            Pubkey::new_unique()
+        };
+        let client_handle = Arc::new(MlDsaPeerAttestation::default());
+        client_handle.set_expected_identities(Some([(pinned, server_address)]));
+
+        let SpawnTransactionGenerator {
+            transaction_receiver,
+            transaction_sender_shutdown,
+            ..
+        } = spawn_transaction_sender(1, 20, Duration::from_millis(10));
+        let mut config = test_config(None);
+        config.mldsa_peer_attestation = Some(client_handle.clone());
+        let (update_identity_sender, update_identity_receiver) = watch::channel(None);
+        let scheduler_cancel = CancellationToken::new();
+        let scheduler = ConnectionWorkersScheduler::new(
+            create_pinned_leader_updater(server_address),
+            transaction_receiver,
+            update_identity_receiver,
+            scheduler_cancel.clone(),
+        );
+        let scheduler = tokio::spawn(scheduler.run(config));
+        let received = count_received_packets_for(receiver, 1, Duration::from_secs(4)).await;
+        transaction_sender_shutdown.await;
+        scheduler_cancel.cancel();
+        let _ = scheduler.await;
+        drop(update_identity_sender);
+        cancel.cancel();
+        server_join.await.unwrap();
+        (received, client_handle)
+    };
+
+    let (received, client_handle) = run(false).await;
+    assert_eq!(
+        received, 0,
+        "a transaction reached a server with another identity"
+    );
+    assert!(client_handle.num_identity_mismatch.load(Ordering::Relaxed) >= 1);
+
+    let (received, client_handle) = run(true).await;
+    assert!(received > 0, "nothing delivered to the pinned identity");
+    assert_eq!(
+        client_handle.num_identity_mismatch.load(Ordering::Relaxed),
+        0
+    );
+}

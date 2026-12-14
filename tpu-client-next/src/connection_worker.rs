@@ -475,6 +475,26 @@ impl ConnectionWorker {
                 );
                 match res {
                     Ok(Ok(connection)) => {
+                        // X1 SIGAUDIT GD7 (`require_mldsa_tpu_identity`): at
+                        // an anchored validator's TPU address, only its
+                        // identity (whose ML-DSA server attestation is then
+                        // checked below) is accepted.
+                        if let Some(handle) = &self.mldsa_peer_attestation
+                            && !handle.identity_matches(
+                                &self.peer,
+                                get_remote_pubkey(&connection).as_ref(),
+                            )
+                        {
+                            warn!(
+                                "{} presented another identity than the anchored validator \
+                                 advertising this address: refused",
+                                self.peer
+                            );
+                            connection.close(0u32.into(), b"x1_identity_mismatch");
+                            self.connection =
+                                ConnectionState::Retry(retries_attempt.saturating_add(1));
+                            return;
+                        }
                         // X1 gap 8: this node's attestation goes on the first
                         // stream, and an anchored leader's ML-DSA attestation
                         // of this session is checked, both before any

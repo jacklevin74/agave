@@ -186,7 +186,7 @@ transport server (`wait_for_complete_handshake`).
   impostor). Activation precondition: anchored validators run their anchored key (README activation plan).
 * Views can still disagree for a moment (epoch boundary, a new anchor): the client retries; the next connection
   succeeds once the server's root catches up.
-* The legacy connection cache (`--vote-use-quic` TowerBFT votes) does not check.
+* The legacy connection cache (`--vote-use-quic` TowerBFT votes) does not check (never built by the validator; retired under `require_mldsa_tpu_identity`, §8).
 
 **What it closes.** A quantum attacker that forges an anchored validator's Ed25519 certificate can no longer pose as
 its server: anchored clients send it no transactions (it cannot drop or delay them as that leader) and no votes.
@@ -265,3 +265,69 @@ stacks is by construction of the draft layout; the tests check both sides of thi
   ML-KEM ciphertext gives another secret.
 * `solana-tls-utils` `tests/x1_hybrid_kex_quic.rs`, real QUIC (quinn) with the validator's TLS configuration: off,
   X25519; on, X25519MLKEM768 on both sides (counters) and a 5,000-byte stream delivered; off again, X25519.
+
+## 8. Identity pin, hybrid only, legacy client, certificates (SIGAUDIT GD7, phase 16)
+
+Gate **`require_mldsa_tpu_identity`** (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisites
+`enable_mldsa_server_attestation` and `enable_mlkem_hybrid_kex`). Read by the ML-DSA identity service from the root
+bank. It is active only while the server attestation config is (§6).
+
+**Identity pin (tpu-client-next).**
+* **The gap.** `tpu-client-next` checked a server's ML-DSA attestation against whatever identity the certificate
+  named. An attacker at a leader's TPU address presenting its own, unanchored identity needs no attestation
+  (`NotRequired`), and gets the transactions sent to that leader.
+* **The fix.** With the gate, the identity service pins, once per root, every gossip TPU QUIC address (TPU, TPU
+  forward, TPU vote) of each staked anchored validator to that validator's identity
+  (`MlDsaPeerAttestation::set_expected_identities`). `ConnectionWorker::create_connection` closes a connection whose
+  certificate names another identity (`x1_identity_mismatch`, `num_identity_mismatch`) and retries. At the right
+  identity the server attestation of §6 is then required.
+* **Shared addresses.** An address two identities claim is not pinned, so a member cannot break another's
+  connections by advertising its address; it only falls back to today's behaviour.
+* **Forged ContactInfo.** A forged ContactInfo of an anchored validator (Ed25519 only) pins its identity to the
+  forger's address, where the forger then needs that validator's ML-DSA server attestation. Refused.
+* **Other paths.** The Votor transport already pinned the identity (`votor-transport/src/client.rs`). The forwarding
+  stage and RPC send-transaction service use `tpu-client-next` and get the pin through the shared handle.
+
+**Hybrid only (clients).**
+* With the gate, `solana_tls_utils::x1_hybrid_kex::set_required` makes every QUIC client of the process refuse plain
+  X25519. The hybrid share no longer carries the free X25519 share, and a retry request for X25519 fails the
+  handshake (`num_classical_refused`).
+* Servers are unchanged and still accept X25519 from wallets.
+* With the gate active, every validator runs the hybrid group as a server, so validator-to-validator sessions,
+  committee members included, are X25519MLKEM768 only. A quantum attacker in the path can no longer downgrade them
+  by answering as an X25519-only server.
+* The server-side variant ("refuse plain X25519 from a committee client") is not built. The vendored quinn does not
+  expose the negotiated group per connection, and the client-side rule already covers every session between gated
+  validators.
+
+**Legacy client.**
+* The legacy `ConnectionCache` QUIC client has no attestation, pin or hybrid-only rule. In this tree the validator
+  never builds it: `--vote-use-quic` is a no-op, the TPU config hardcodes `false`, and Alpenglow votes use the Votor
+  transport.
+* With the gate, `Validator::new` also ignores `vote_use_quic` from a library caller (UDP, with a warning). It is
+  retired rather than wired.
+* `solana-client` users outside the validator (wallets, bots) are clients of the public TPU and are out of scope.
+
+**ML-DSA certificates: design note (not built).**
+* The TLS certificate stays an Ed25519 self-signed X.509: rustls 0.23 has no ML-DSA signature scheme.
+* An ML-DSA certificate would need:
+  * a `SignatureScheme` for ML-DSA-44/87 (codepoints from draft-ietf-tls-mldsa) in a custom `CryptoProvider`, plus a
+    `ServerCertVerifier` / `ClientCertVerifier` that checks the ML-DSA key against the identity anchor;
+  * X.509 encoding of ML-DSA keys (RFC 9881 OIDs) in the self-signed certificate generator (`tls-utils`
+    `new_dummy_x509_certificate`);
+  * every peer to take the new scheme before any node uses it: an all-or-nothing switch at an epoch boundary, as
+    for any signature scheme.
+* Size: an ML-DSA-44 CertificateVerify is 2,420 bytes plus a 1,312-byte key in the certificate (ML-DSA-87: 4,627 and
+  2,592). The server's first flight grows past QUIC's 3x anti-amplification budget for a 1,200-byte Initial, so it
+  costs one extra round trip unless clients pad their Initial.
+* What it would buy over §5-§8: authentication inside the handshake instead of on the first stream. The
+  attestations give the same binding (exporter, both identities, anchored key) one round trip later.
+* Decision: keep the attestations. Revisit when rustls ships ML-DSA and the cluster has the hybrid KEX everywhere.
+
+Tests:
+* `x1-mldsa-pq` `peer_attestation::tests::expected_identities_pin_tpu_addresses`: a pinned address takes only its
+  identity; addresses claimed twice, or unknown, are not pinned; the gate off pins nothing.
+* `solana-tpu-client-next` `test_x1_tpu_identity_pin`, real QUIC: a server presenting another identity at the pinned
+  address receives nothing; pinned to its own identity it receives the transactions.
+* `solana-tls-utils` `x1_hybrid_kex::tests::required_client_refuses_plain_x25519`: hybrid with a hybrid server; an
+  X25519-only server fails the handshake; servers still accept X25519 clients.

@@ -1326,6 +1326,24 @@ impl Validator {
         let mut tpu_transactions_forwards_client_sockets =
             Some(node.sockets.tpu_transaction_forwarding_clients);
 
+        // X1 SIGAUDIT GD7: the legacy QUIC client (`ConnectionCache`) has no
+        // ML-DSA attestation, identity pin or hybrid-only rule. The validator
+        // never enables it (`--vote-use-quic` is a no-op, Alpenglow votes go
+        // through the Votor transport); a library caller that does gets UDP
+        // under `require_mldsa_tpu_identity`.
+        let legacy_quic_retired = bank_forks
+            .read()
+            .unwrap()
+            .root_bank()
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_tpu_identity::id());
+        if vote_use_quic && legacy_quic_retired {
+            warn!(
+                "vote_use_quic ignored: the legacy QUIC vote client is retired under \
+                 require_mldsa_tpu_identity"
+            );
+        }
+        let vote_use_quic = vote_use_quic && !legacy_quic_retired;
         let vote_connection_cache = if vote_use_quic {
             let vote_connection_cache = ConnectionCache::new_with_client_options(
                 "connection_cache_vote_quic",

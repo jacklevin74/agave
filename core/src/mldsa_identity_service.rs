@@ -47,7 +47,7 @@ use {
     agave_feature_set as feature_set,
     log::{debug, info, warn},
     solana_account::ReadableAccount,
-    solana_gossip::{cluster_info::ClusterInfo, crds::Cursor},
+    solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol, crds::Cursor},
     solana_pubkey::Pubkey,
     solana_runtime::bank_forks::BankForks,
     solana_time_utils::timestamp,
@@ -940,6 +940,7 @@ impl MlDsaIdentityService {
             state = state.with_persistence(path);
         }
         let mut anchors_slot = u64::MAX;
+        let mut pins_slot = u64::MAX;
         let mut last_report = Instant::now();
         let thread_hdl = Builder::new()
             .name("solMlDsaIdent".to_string())
@@ -1037,6 +1038,41 @@ impl MlDsaIdentityService {
                     let hybrid_kex = root_bank
                         .feature_set
                         .is_active(&feature_set::enable_mlkem_hybrid_kex::id());
+                    // SIGAUDIT GD7: TPU identity pins (at most once per
+                    // root) and hybrid-only clients.
+                    let tpu_pin = server_active
+                        && root_bank
+                            .feature_set
+                            .is_active(&feature_set::require_mldsa_tpu_identity::id());
+                    solana_tls_utils::x1_hybrid_kex::set_required(tpu_pin);
+                    if !tpu_pin {
+                        pins_slot = u64::MAX;
+                        peer_attestation.set_expected_identities(None::<Vec<_>>);
+                    } else if pins_slot != root_bank.slot()
+                        && let Some(config) = peer_attestation.config()
+                    {
+                        pins_slot = root_bank.slot();
+                        let pairs: Vec<(Pubkey, std::net::SocketAddr)> = staked_nodes
+                            .keys()
+                            .filter(|identity| config.expects(identity))
+                            .flat_map(|identity| {
+                                cluster_info
+                                    .lookup_contact_info(identity, |node| {
+                                        [
+                                            node.tpu(Protocol::QUIC),
+                                            node.tpu_forwards(Protocol::QUIC),
+                                            node.tpu_vote(Protocol::QUIC),
+                                        ]
+                                    })
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .map(|addr| (*identity, addr))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        peer_attestation.set_expected_identities(Some(pairs));
+                    }
                     if hybrid_kex != solana_tls_utils::x1_hybrid_kex::is_enabled() {
                         info!("enable_mlkem_hybrid_kex active: {hybrid_kex}");
                         solana_tls_utils::x1_hybrid_kex::set_enabled(hybrid_kex);

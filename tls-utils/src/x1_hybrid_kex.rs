@@ -36,6 +36,19 @@
 //! completes whichever share it is given, decided by its length, so a gate
 //! flip in the middle of a handshake cannot mismatch.
 //!
+//! # Hybrid only, as a client (SIGAUDIT GD7, `require_mlkem_hybrid_kex`)
+//!
+//! A second process-wide switch ([`set_required`]) makes this process's
+//! *clients* refuse plain X25519. The hybrid share no longer carries the
+//! free X25519 share, and a server's retry request for X25519 fails the
+//! handshake. Without it, a quantum attacker in the path could answer the
+//! ClientHello as a server without the hybrid group (an Ed25519 server
+//! certificate it forges) and get an X25519-only session. Servers are
+//! unchanged: they still accept X25519 from wallets and other clients. With
+//! the gate active cluster-wide, every validator (and every committee
+//! member) runs with the hybrid group as a server, so validator-to-validator
+//! sessions are hybrid only.
+//!
 //! # Limits
 //!
 //! The hybrid ClientHello is about 1.5 kB: QUIC carries it in two Initial
@@ -69,6 +82,10 @@ pub const SERVER_SHARE_LEN: usize = MLKEM768_CIPHERTEXT_LEN + X25519_LEN;
 
 /// The process-wide switch (`enable_mlkem_hybrid_kex` on the root bank).
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// SIGAUDIT GD7: clients refuse plain X25519 (`require_mlkem_hybrid_kex`).
+static REQUIRED: AtomicBool = AtomicBool::new(false);
+static NEVER: AtomicBool = AtomicBool::new(false);
+static NUM_CLIENT_CLASSICAL_REFUSED: AtomicU64 = AtomicU64::new(0);
 static NUM_CLIENT_HYBRID: AtomicU64 = AtomicU64::new(0);
 static NUM_SERVER_HYBRID: AtomicU64 = AtomicU64::new(0);
 
@@ -79,6 +96,21 @@ pub fn set_enabled(enabled: bool) {
 
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// SIGAUDIT GD7: set the client-side hybrid-only switch; it applies only
+/// while [`is_enabled`].
+pub fn set_required(required: bool) {
+    REQUIRED.store(required, Ordering::Relaxed);
+}
+
+pub fn is_required() -> bool {
+    REQUIRED.load(Ordering::Relaxed)
+}
+
+/// Client handshakes refused for want of the hybrid group (SIGAUDIT GD7).
+pub fn num_classical_refused() -> u64 {
+    NUM_CLIENT_CLASSICAL_REFUSED.load(Ordering::Relaxed)
 }
 
 /// Handshakes completed with X25519MLKEM768 by this process, as a client
@@ -95,6 +127,7 @@ pub fn num_hybrid_handshakes() -> (u64, u64) {
 #[derive(Debug)]
 pub struct Preferred {
     switch: &'static AtomicBool,
+    required: &'static AtomicBool,
 }
 
 /// X25519 after [`Preferred`], usable only while `switch` is on (then it is
@@ -102,10 +135,21 @@ pub struct Preferred {
 #[derive(Debug)]
 pub struct ClassicalFallback {
     switch: &'static AtomicBool,
+    required: &'static AtomicBool,
 }
 
-pub static PREFERRED: &dyn SupportedKxGroup = &Preferred { switch: &ENABLED };
-pub static CLASSICAL_FALLBACK: &dyn SupportedKxGroup = &ClassicalFallback { switch: &ENABLED };
+pub static PREFERRED: &dyn SupportedKxGroup = &Preferred {
+    switch: &ENABLED,
+    required: &REQUIRED,
+};
+pub static CLASSICAL_FALLBACK: &dyn SupportedKxGroup = &ClassicalFallback {
+    switch: &ENABLED,
+    required: &REQUIRED,
+};
+
+fn hybrid_required(switch: &AtomicBool, required: &AtomicBool) -> bool {
+    switch.load(Ordering::Relaxed) && required.load(Ordering::Relaxed)
+}
 
 /// The provider's key exchange groups, read from the process-wide switch.
 pub fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
@@ -115,9 +159,17 @@ pub fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
 /// The same groups read from another switch (tests of mixed clusters in one
 /// process). Leaks two small values per call.
 pub fn kx_groups_with_switch(switch: &'static AtomicBool) -> Vec<&'static dyn SupportedKxGroup> {
+    kx_groups_with_switches(switch, &NEVER)
+}
+
+/// The same with a hybrid-only switch too (SIGAUDIT GD7 tests).
+pub fn kx_groups_with_switches(
+    switch: &'static AtomicBool,
+    required: &'static AtomicBool,
+) -> Vec<&'static dyn SupportedKxGroup> {
     vec![
-        Box::leak(Box::new(Preferred { switch })),
-        Box::leak(Box::new(ClassicalFallback { switch })),
+        Box::leak(Box::new(Preferred { switch, required })),
+        Box::leak(Box::new(ClassicalFallback { switch, required })),
     ]
 }
 
@@ -135,6 +187,7 @@ impl SupportedKxGroup for Preferred {
             classical,
             decapsulation_key,
             pub_key,
+            offer_classical: !hybrid_required(self.switch, self.required),
         }))
     }
 
@@ -180,7 +233,15 @@ impl SupportedKxGroup for Preferred {
 }
 
 impl SupportedKxGroup for ClassicalFallback {
+    /// Client side only (a server completes the client's share): refused
+    /// while the hybrid is required (SIGAUDIT GD7).
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        if hybrid_required(self.switch, self.required) {
+            NUM_CLIENT_CLASSICAL_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::General(
+                "X1: plain X25519 refused (require_mlkem_hybrid_kex)".into(),
+            ));
+        }
         X25519.start()
     }
 
@@ -206,6 +267,9 @@ struct HybridClient {
     classical: Box<dyn ActiveKeyExchange>,
     decapsulation_key: mlkem::DecapsulationKey,
     pub_key: Vec<u8>,
+    /// Whether the free X25519 share goes along (not while the hybrid is
+    /// required, SIGAUDIT GD7).
+    offer_classical: bool,
 }
 
 impl ActiveKeyExchange for HybridClient {
@@ -226,7 +290,8 @@ impl ActiveKeyExchange for HybridClient {
     }
 
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        Some((NamedGroup::X25519, self.classical.pub_key()))
+        self.offer_classical
+            .then(|| (NamedGroup::X25519, self.classical.pub_key()))
     }
 
     fn complete_hybrid_component(
@@ -541,6 +606,64 @@ mod tests {
         assert_eq!(group, NamedGroup::X25519);
         assert_eq!(c, s);
         // Client off, server on: X25519.
+        let (group, _, c, s) = handshake(client_config(&OFF), server_config(&ON));
+        assert_eq!(group, NamedGroup::X25519);
+        assert_eq!(c, s);
+    }
+
+    /// SIGAUDIT GD7: a client with the hybrid required completes the hybrid
+    /// with a hybrid server and fails against an X25519-only server (no
+    /// free X25519 share, and the retry for X25519 is refused). A server
+    /// with the switch keeps accepting X25519 clients.
+    #[test]
+    fn required_client_refuses_plain_x25519() {
+        static REQ: AtomicBool = AtomicBool::new(true);
+        let required_client = || {
+            let mut provider = rustls::crypto::ring::default_provider();
+            provider.kx_groups = kx_groups_with_switches(&ON, &REQ);
+            client_config_with_provider(Arc::new(provider))
+        };
+        let (group, _, c, s) = handshake(required_client(), server_config(&ON));
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(c, s);
+        let refused = num_classical_refused();
+        let mut client = ClientConnection::new(
+            required_client(),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(server_config(&OFF)).unwrap();
+        let mut failed = false;
+        for _ in 0..4 {
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            let mut read = &buf[..];
+            while !read.is_empty() {
+                server.read_tls(&mut read).unwrap();
+            }
+            if server.process_new_packets().is_err() {
+                failed = true;
+                break;
+            }
+            buf.clear();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            let mut read = &buf[..];
+            while !read.is_empty() {
+                client.read_tls(&mut read).unwrap();
+            }
+            if client.process_new_packets().is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "an X25519-only server must not complete");
+        assert!(client.is_handshaking());
+        assert!(num_classical_refused() > refused);
+        // The server side is unchanged: an X25519 client still connects.
         let (group, _, c, s) = handshake(client_config(&OFF), server_config(&ON));
         assert_eq!(group, NamedGroup::X25519);
         assert_eq!(c, s);

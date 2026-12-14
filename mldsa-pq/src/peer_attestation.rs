@@ -36,8 +36,12 @@ use {
     },
     solana_pubkey::Pubkey,
     std::{
-        collections::HashSet,
-        sync::{Arc, RwLock, atomic::AtomicU64},
+        collections::{HashMap, HashSet},
+        net::SocketAddr,
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicU64, Ordering},
+        },
         time::Duration,
     },
     x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
@@ -210,9 +214,67 @@ pub struct MlDsaPeerAttestation {
     pub num_server_sent: AtomicU64,
     pub num_server_verified: AtomicU64,
     pub num_server_refused: AtomicU64,
+    /// SIGAUDIT GD7 (`require_mldsa_tpu_identity`): the identity expected at
+    /// each TPU address of a staked anchored validator; `None` while the
+    /// gate is off.
+    expected_identities: RwLock<Option<Arc<HashMap<SocketAddr, Pubkey>>>>,
+    /// Connections closed: the certificate named another identity.
+    pub num_identity_mismatch: AtomicU64,
 }
 
 impl MlDsaPeerAttestation {
+    /// SIGAUDIT GD7: set the pinned identities, from `(identity, address)`
+    /// pairs; `None` while the gate is off. An address claimed by more
+    /// than one identity is not pinned (a member cannot make another's
+    /// connections fail by advertising its address).
+    pub fn set_expected_identities(
+        &self,
+        pairs: Option<impl IntoIterator<Item = (Pubkey, SocketAddr)>>,
+    ) {
+        let map = pairs.map(|pairs| {
+            let mut map: HashMap<SocketAddr, Option<Pubkey>> = HashMap::new();
+            for (identity, addr) in pairs {
+                map.entry(addr)
+                    .and_modify(|pinned| {
+                        if *pinned != Some(identity) {
+                            *pinned = None;
+                        }
+                    })
+                    .or_insert(Some(identity));
+            }
+            Arc::new(
+                map.into_iter()
+                    .filter_map(|(addr, identity)| Some((addr, identity?)))
+                    .collect(),
+            )
+        });
+        *self.expected_identities.write().unwrap() = map;
+    }
+
+    /// SIGAUDIT GD7: the identity a connection to `addr` must present, if
+    /// pinned.
+    pub fn expected_identity(&self, addr: &SocketAddr) -> Option<Pubkey> {
+        self.expected_identities
+            .read()
+            .unwrap()
+            .as_ref()?
+            .get(addr)
+            .copied()
+    }
+
+    /// SIGAUDIT GD7: whether a connection to `addr` whose certificate names
+    /// `presented` may be used (counts a mismatch).
+    pub fn identity_matches(&self, addr: &SocketAddr, presented: Option<&Pubkey>) -> bool {
+        let Some(expected) = self.expected_identity(addr) else {
+            return true;
+        };
+        let ok = presented == Some(&expected);
+        if !ok {
+            self.num_identity_mismatch.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
     /// Set the state; `None` while the gate is off.
     pub fn set(&self, config: Option<PeerAttestationConfig>) {
         *self.config.write().unwrap() = config.map(Arc::new);
@@ -463,6 +525,39 @@ mod tests {
     use {super::*, crate::committee::tests::make_committee};
 
     const G: [u8; 32] = [0x6e; 32];
+
+    /// SIGAUDIT GD7: a pinned address takes only its identity; an address
+    /// two identities claim, or an unknown one, is not pinned; the gate
+    /// off pins nothing.
+    #[test]
+    fn expected_identities_pin_tpu_addresses() {
+        let handle = MlDsaPeerAttestation::default();
+        let (a, b, c) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let addr = |port| SocketAddr::from(([10, 0, 0, 1], port));
+        handle.set_expected_identities(Some([
+            (a, addr(1)),
+            (a, addr(2)),
+            (b, addr(3)),
+            (c, addr(3)),
+            (a, addr(1)),
+        ]));
+        assert_eq!(handle.expected_identity(&addr(1)), Some(a));
+        assert!(handle.identity_matches(&addr(1), Some(&a)));
+        assert!(handle.identity_matches(&addr(2), Some(&a)));
+        assert!(!handle.identity_matches(&addr(1), Some(&b)));
+        assert!(!handle.identity_matches(&addr(1), None));
+        assert_eq!(handle.num_identity_mismatch.load(Ordering::Relaxed), 2);
+        // Claimed by two identities: not pinned.
+        assert_eq!(handle.expected_identity(&addr(3)), None);
+        assert!(handle.identity_matches(&addr(3), Some(&b)));
+        assert!(handle.identity_matches(&addr(4), Some(&c)));
+        handle.set_expected_identities(None::<Vec<(Pubkey, SocketAddr)>>);
+        assert!(handle.identity_matches(&addr(1), Some(&b)));
+    }
 
     #[test]
     fn config_signs_and_checks_client_attestations() {
