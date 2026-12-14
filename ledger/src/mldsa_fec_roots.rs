@@ -254,6 +254,15 @@ impl MlDsaFecRoots {
         self.active.load(Ordering::Acquire)
     }
 
+    /// Whether `slot` is past what is tracked ahead of the root, with the
+    /// gate active (reviews 7 M1, 9 M1: a signing leader's turbine shreds
+    /// there are dropped by the ingest, not passed unchecked, whatever its
+    /// lead clock says).
+    pub fn beyond_tracked(&self, slot: Slot) -> bool {
+        let root_plus_one = self.root.load(Ordering::Acquire);
+        self.is_active() && slot > root_plus_one.saturating_add(MAX_SLOTS_AHEAD)
+    }
+
     /// Whether `slot` is tracked (gate on, past the root, not too far ahead).
     pub fn tracks(&self, slot: Slot) -> bool {
         let root_plus_one = self.root.load(Ordering::Acquire);
@@ -663,11 +672,14 @@ mod tests {
             roots.record_verified(12 + MAX_SLOTS_AHEAD, 0, h(1)),
             Recorded::Ignored
         );
+        assert!(!roots.beyond_tracked(11 + MAX_SLOTS_AHEAD));
+        assert!(roots.beyond_tracked(12 + MAX_SLOTS_AHEAD));
         assert_eq!(roots.record_verified(11, 0, h(1)), Recorded::New);
         assert!(!roots.keep(11, 0, h(9), h(0)));
         // Gate off again: everything passes.
         roots.set_root(10, false);
         assert!(roots.keep(11, 0, h(9), h(0)));
+        assert!(!roots.beyond_tracked(12 + MAX_SLOTS_AHEAD));
         assert_eq!(roots.verified_root(11, 0), None);
     }
 

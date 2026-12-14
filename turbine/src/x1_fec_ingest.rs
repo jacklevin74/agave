@@ -50,15 +50,21 @@
 //! [`MAX_INVALID_PER_SET`] failures its signatures are verified last
 //! (review 5 M1); a full queue still evicts or refuses the lowest class.
 //! A slot past the lead limit is not verified, and a signing leader's
-//! turbine shreds for it are dropped (review 7 M1): no signature could
-//! decide them in time, and an honest leader never broadcasts that far
-//! ahead. That is safe only while the lead clock is not behind the tip:
-//! it follows wall time from the newest root plus the root bank's age, so
-//! a restarted node starts at the tip (review 8 M1) and a node replaying
-//! behind stays there (review 6 M1); it comes back by the median of how
-//! far it is ahead of recent signed slots (review 7 M2), never below the
-//! projection of the highest signed slot or of the root plus its age, which
-//! a replayed or late signature cannot lower (review 8 M2).
+//! turbine shreds for it, or for a slot past the 4,096 slots
+//! `MlDsaFecRoots` tracks ahead of the root, are dropped (reviews 7 M1,
+//! 9 M1): no signature could decide them in time, and an honest leader
+//! never broadcasts that far ahead. The lead-limit drop is safe only while
+//! the lead clock is not behind the tip: it follows wall time from the
+//! newest root plus the root bank's age, so a restarted node starts at the
+//! tip (review 8 M1) and a node replaying behind stays there (review 6
+//! M1); it comes back by the median of how far it is ahead of recent signed
+//! slots (review 7 M2), never below the projection of the highest signed
+//! slot or of the root plus its age (review 8 M2; a late signature for a
+//! higher slot lowers the first, review 9 S1). A clock ahead of the tip (a
+//! chain clock behind wall time after a halt, a fast local clock) only
+//! widens the limit, and the tracked-range drop bounds that: a node more
+//! than 4,096 slots behind drops a signing leader's current turbine shreds
+//! and repairs them.
 //!
 //! Shreds that block-id repair fetches into the alternate column are never
 //! held nor filtered, and a slot released by block-id repair
@@ -222,7 +228,7 @@ pub struct FecIngestStats {
     /// Shreds dropped over a hold cap.
     pub num_hold_full: usize,
     /// A signing leader's turbine shreds dropped for a slot past the lead
-    /// limit or past what is tracked ahead of the root (review 7 M1).
+    /// limit or past what is tracked ahead of the root (reviews 7 M1, 9 M1).
     pub num_dropped_ahead: usize,
 }
 
@@ -537,9 +543,15 @@ impl FecSignatureIngest {
         // Floors (review 8 M2): the newest root's projection, the root-time
         // clock's, and that of the highest slot with a verified signature.
         // A signature first seen late (a replay, or a backlog after a stall)
-        // measures its lateness, not the clock's lead; it cannot lower the
-        // highest signed slot, and the tip cannot be past that slot's
-        // projection at the nominal (fastest) duration.
+        // measures its lateness, not the clock's lead; one for a slot at or
+        // below the highest signed slot cannot lower these. One first seen
+        // late for a higher slot (the slots a node missed in a cut) does
+        // lower the last floor, and then only the root-time floor holds the
+        // clock at the tip, which needs a local clock less than 64 slots'
+        // time slow (review 9 S1). The highest projection of any signed slot
+        // would not have this gap, but after slower-than-nominal slots it
+        // follows the oldest signature and keeps the clock ahead for good,
+        // undoing review 7 M2; the node cannot tell the two apart.
         let floor = [
             self.root_anchor,
             self.root_time_anchor,
@@ -816,7 +828,12 @@ impl FecSignatureIngest {
 
     /// Whether `slot` is past the lead limit or past what is tracked ahead of
     /// the root, and its leader signs (the leader looked up without caching
-    /// it in `slots`: the shred filter accepts 30,000 slots ahead).
+    /// it in `slots`: the shred filter accepts 30,000 slots ahead). The
+    /// tracked range does not depend on the lead clock, so a clock put far
+    /// ahead of the tip (a chain clock behind wall time, a fast local clock)
+    /// never lets a forged set for an untracked slot through (review 9 M1);
+    /// a node more than 4,096 slots behind drops these shreds and repairs
+    /// them.
     fn signing_leader_far_ahead(
         &self,
         slot: Slot,
@@ -825,7 +842,8 @@ impl FecSignatureIngest {
         now: Instant,
     ) -> bool {
         fec_roots.is_active()
-            && self.lead_limit(now).is_some_and(|limit| slot > limit)
+            && (self.lead_limit(now).is_some_and(|limit| slot > limit)
+                || fec_roots.beyond_tracked(slot))
             && context
                 .leader(slot)
                 .and_then(|leader| self.signing_leaders.get(&leader))
@@ -895,7 +913,8 @@ impl FecSignatureIngest {
             // never be decided by its signature in time: dropped, not passed
             // (an honest leader never broadcasts that far ahead of wall
             // time, and the lead clock is never behind the tip for a node
-            // that was once near it).
+            // that was once near it; review 9 M1: the tracked range bounds
+            // what a lead clock far ahead of the tip would let through).
             if location.is_none()
                 && matches!(verdict, Verdict::Unfiltered | Verdict::Unverified)
                 && let Some(slot) = shred::layout::get_slot(shred.as_ref())
@@ -2482,11 +2501,11 @@ mod tests {
         assert!(ingest.lead_limit(later).unwrap() >= SLOT + 1_000 + MAX_SIGNATURE_LEAD);
     }
 
-    /// Review 7 M1: a forged FEC set of a signing leader sent for a slot past
-    /// the lead limit, or past what is tracked ahead of the root, is dropped
-    /// by `admit` and never comes out of `poll`; a leader that does not sign
-    /// is not affected; when the slot comes the leader's own shreds go
-    /// through.
+    /// Reviews 7 M1, 9 M1: a forged FEC set of a signing leader sent for a
+    /// slot past the lead limit, or past what is tracked ahead of the root,
+    /// is dropped by `admit` and never comes out of `poll`; a leader that
+    /// does not sign is not affected; when the slot comes the leader's own
+    /// shreds go through.
     #[test]
     fn far_ahead_forgeries_are_dropped() {
         let leader = Leader::new();
@@ -2512,7 +2531,7 @@ mod tests {
                 .is_empty()
         );
         let (_, untracked) = make_slot_at(SLOT - 1 + 5_000, &leader.identity, 1, 0, 78);
-        assert!(!roots.tracks(SLOT - 1 + 5_000));
+        assert!(roots.beyond_tracked(SLOT - 1 + 5_000));
         assert!(
             ingest
                 .admit(payloads(&untracked), &context, &roots, t0)
@@ -2693,6 +2712,62 @@ mod tests {
         assert_eq!(
             (stats.num_signatures_verified, stats.num_signatures_refused),
             (1, 0)
+        );
+    }
+
+    /// Review 9 M1: a lead clock 5,000 slots ahead of the root (a chain
+    /// clock that far behind wall time, or a local clock that far ahead)
+    /// puts slots past the 4,096 that `MlDsaFecRoots` tracks inside the
+    /// lead limit. A signing leader's forged set for such a slot is dropped
+    /// by `admit`, not passed; one for a tracked slot inside the limit is
+    /// held, not passed.
+    #[test]
+    fn untracked_forgeries_are_dropped_under_a_clock_far_ahead() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        let nominal = context.slot_duration();
+        let root = SLOT - 1;
+        ingest.set_root_aged(root, t0, nominal * 5_000, nominal);
+        assert_eq!(ingest.present_slot(t0), Some(root + 5_000));
+        let (signed, _) = make_slot_at(root + 10, &leader.identity, 1, 0, 9_999);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&signed[0]),
+            &context,
+            &roots,
+            t0,
+        );
+        assert_eq!(ingest.take_stats().num_signatures_verified, 1);
+
+        let untracked_slot = root + 4_500;
+        assert!(untracked_slot <= ingest.lead_limit(t0).unwrap());
+        assert!(roots.beyond_tracked(untracked_slot));
+        let (_, untracked) = make_slot_at(untracked_slot, &leader.identity, 1, 0, 79);
+        assert!(
+            ingest
+                .admit(payloads(&untracked), &context, &roots, t0)
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_dropped_ahead, untracked.len());
+        assert_eq!(ingest.num_held(), 0);
+
+        let tracked_slot = root + 4_000;
+        assert!(roots.tracks(tracked_slot));
+        let (_, tracked) = make_slot_at(tracked_slot, &leader.identity, 1, 0, 80);
+        assert!(
+            ingest
+                .admit(payloads(&tracked), &context, &roots, t0)
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_dropped_ahead, 0);
+        assert_eq!(ingest.num_held(), tracked.len());
+        assert!(
+            ingest
+                .poll(&context, &roots, t0 + Duration::from_secs(60))
+                .is_empty()
         );
     }
 

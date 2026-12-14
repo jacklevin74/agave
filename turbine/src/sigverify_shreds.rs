@@ -731,13 +731,23 @@ impl X1Ingest {
             self.last_root = Some(root_bank.slot());
             // Review 8 M1: the root's age (wall time now minus the root
             // bank's timestamp) puts a restarted node's lead clock at the
-            // tip, not at its old root.
-            let now_unix = SystemTime::now()
+            // tip, not at its old root. The block footer's nanosecond time
+            // when the bank has it, else the clock sysvar's seconds (review
+            // 9 nit: whole seconds are off by up to 5 slots at 200 ms).
+            let now_nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
+                .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or_default();
-            let root_unix = u64::try_from(root_bank.clock().unix_timestamp).unwrap_or_default();
-            let root_age = Duration::from_secs(now_unix.saturating_sub(root_unix));
+            let root_nanos = root_bank
+                .get_nanosecond_clock()
+                .map(i128::from)
+                .unwrap_or_else(|| {
+                    i128::from(root_bank.clock().unix_timestamp).saturating_mul(1_000_000_000)
+                });
+            let root_nanos = u128::try_from(root_nanos).unwrap_or_default();
+            let root_age = Duration::from_nanos(
+                u64::try_from(now_nanos.saturating_sub(root_nanos)).unwrap_or(u64::MAX),
+            );
             let slot_duration =
                 Duration::from_nanos(u64::try_from(root_bank.ns_per_slot).unwrap_or(u64::MAX));
             self.ingest

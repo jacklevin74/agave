@@ -2048,8 +2048,8 @@ pub mod enable_mldsa_fec_signatures {
     //! lowest class. A node replaying behind the tip keeps verifying current
     //! signatures (the lead limit follows wall time from the root plus the
     //! root bank's age, not its lagging root, and comes back when signed
-    //! slots show it ahead, never below the highest signed slot); a signing
-    //! leader's turbine shreds for a slot past that limit are dropped.
+    //! slots show it ahead, never below the highest signed slot); a signing leader's turbine shreds for a slot past that limit,
+    //! or past the 4,096 slots tracked ahead of the root, are dropped.
     //! Nodes need the Votor checkpoint service and anchored identity cache,
     //! which publish the committees. A certified block always gets through:
     //! the filter stops for a slot (and releases what it holds) once block-id
