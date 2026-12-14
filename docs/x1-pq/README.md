@@ -84,7 +84,10 @@ epoch boundary, after checking its precondition.
      authorization. Precondition: the window is over (doc 05 §7).
 7. **`require_mldsa_identity_anchor`** (gap 4). Preconditions:
    * `enable_mldsa_slot_signatures` is active; without it only the `OP_SET` half runs;
-   * **every** leader in the schedules of the activation epoch and the next is anchored, otherwise its slots are dead.
+   * **every** leader in the schedules of the activation epoch and the next is anchored, otherwise its slots are dead;
+   * **every staked validator** has anchored (SIGAUDIT GD4): under the gate an unanchored vote account gets no vote
+     weight and is frozen (no authority change, identity change or withdraw), and an identity that is not anchored
+     yet can be anchored first by a forger of its Ed25519 key (doc 04 §2, §4).
 
    A validator that changes its node identity keeps the old identity's already-scheduled slots: its retired record
    still anchors them, with the same ML-DSA key (review S2, doc 04 §3). The new identity needs an `OP_SET` before the

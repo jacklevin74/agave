@@ -1893,12 +1893,17 @@ impl Bank {
 
         // Apply stake rewards and commission using the VAT-filtered distribution
         // vote-account snapshot.
-        let filtered_distribution_vote_accounts = unfiltered_distribution_vote_accounts
-            .clone_and_filter_for_vat(
-                MAX_ALPENGLOW_VOTE_ACCOUNTS,
-                self.minimum_vote_account_balance_for_vat(),
-                self.feature_set.snapshot().block_revenue_sharing,
-            );
+        let filtered_distribution_vote_accounts = self.x1_filter_for_vat(
+            |admit| {
+                unfiltered_distribution_vote_accounts.clone_and_filter_for_vat_where(
+                    MAX_ALPENGLOW_VOTE_ACCOUNTS,
+                    self.minimum_vote_account_balance_for_vat(),
+                    self.feature_set.snapshot().block_revenue_sharing,
+                    admit,
+                )
+            },
+            VoteAccounts::is_empty,
+        );
         if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
             reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         }
@@ -6978,11 +6983,56 @@ impl Bank {
     /// Returns the `Stakes` as filtered by SIMD-0357
     /// See `VoteAccounts::clone_and_filter_for_vat` for the full criteria
     pub fn get_top_epoch_stakes(&self) -> Stakes<StakeAccount<Delegation>> {
-        self.stakes_cache.stakes().clone_and_filter_for_vat(
-            MAX_ALPENGLOW_VOTE_ACCOUNTS,
-            self.minimum_vote_account_balance_for_vat(),
-            self.feature_set.snapshot().block_revenue_sharing,
+        let stakes = self.stakes_cache.stakes();
+        self.x1_filter_for_vat(
+            |admit| {
+                stakes.clone_and_filter_for_vat_where(
+                    MAX_ALPENGLOW_VOTE_ACCOUNTS,
+                    self.minimum_vote_account_balance_for_vat(),
+                    self.feature_set.snapshot().block_revenue_sharing,
+                    admit,
+                )
+            },
+            |stakes| stakes.vote_accounts().is_empty(),
         )
+    }
+
+    /// X1 SIGAUDIT GD4 (`require_mldsa_identity_anchor`): the SIMD-0357 VAT
+    /// filter also drops every vote account without an active ML-DSA
+    /// identity anchor for its node identity, so an unanchored account gets
+    /// no vote weight (BLS rank map, total stake, leader schedule, VAT and
+    /// vote rewards all come from the filtered set). If no staked account is
+    /// anchored at all (the gate activated before the validators anchored:
+    /// the README precondition was not met), the filter is not applied, so
+    /// the cluster keeps a committee instead of panicking on zero stake.
+    /// With the gate off nothing changes.
+    fn x1_filter_for_vat<T>(
+        &self,
+        filter: impl Fn(&dyn Fn(&VoteAccount) -> bool) -> T,
+        is_empty: impl Fn(&T) -> bool,
+    ) -> T {
+        if !self
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
+        {
+            return filter(&|_| true);
+        }
+        let anchored = filter(&|account: &VoteAccount| {
+            x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                account.account().data(),
+                account.node_pubkey(),
+            )
+            .is_some()
+        });
+        if is_empty(&anchored) {
+            warn!(
+                "require_mldsa_identity_anchor: no staked vote account is anchored; vote weight \
+                 is not filtered by anchors"
+            );
+            filter(&|_| true)
+        } else {
+            anchored
+        }
     }
 
     /// Calculates and sets block id for `bank`.

@@ -16188,6 +16188,146 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
     assert_eq!(process_one(&bank, tx), Ok(()));
     let record = anchor_record(&bank, &vote2).unwrap();
     assert_eq!(record.node_identity, node_pk);
+
+    // SIGAUDIT GD4: under the gate the unanchored `vote` (its OP_SET was
+    // refused above) changes no authority with its Ed25519 withdrawer.
+    if gate {
+        let authorize = vote_instruction::authorize(
+            &vote,
+            &withdrawer_pk,
+            &Pubkey::new_unique(),
+            VoteAuthorize::Withdrawer,
+        );
+        let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
+            &[authorize],
+            Some(&payer.pubkey()),
+            &[&payer, &withdrawer],
+            bank.last_blockhash(),
+        ));
+        assert_eq!(
+            process_one(&bank, tx),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    }
+
+    // SIGAUDIT GD4: creating and anchoring a new vote account in one
+    // transaction does not fit: with an ML-DSA withdrawer (required for
+    // OP_SET under the gate) InitializeAccount plus OP_SET carries two
+    // ML-DSA-44 signatures and exceeds the 8,192-byte v1 limit. So the
+    // account is created and initialized first; until OP_SET it has no
+    // vote weight and, under the gate, changes no authority.
+    let vote3 = Keypair::new_from_array([44; 32]);
+    let vote3_pk = vote3.pubkey();
+    let create = vote_instruction::create_account_with_config(
+        &payer.pubkey(),
+        &vote3_pk,
+        &VoteInit {
+            node_pubkey: node_pk,
+            authorized_voter: node_pk,
+            authorized_withdrawer: mldsa_address,
+            commission: 0,
+        },
+        bank.get_minimum_balance_for_rent_exemption(VoteStateV4::size_of()),
+        vote_instruction::CreateVoteAccountConfig::default(),
+    );
+    let set3 = set_anchor_instructions(
+        &key,
+        &genesis,
+        AnchorTarget {
+            vote_account: &vote3_pk,
+            node_identity: &node_pk,
+            withdrawer: &mldsa_address,
+        },
+        RecordPosition::default(),
+    )
+    .unwrap();
+    let one_tx = build_v1_transaction(
+        &mldsa_withdrawer,
+        &[&create[1..], &set3[..]].concat(),
+        &[&node],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert!(wincode::serialized_size(&one_tx).unwrap() > 8192);
+    let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
+        &create,
+        Some(&payer.pubkey()),
+        &[&payer, &vote3, &node],
+        bank.last_blockhash(),
+    ));
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    assert_eq!(anchor_record(&bank, &vote3_pk), None);
+    let tx = build_v1_transaction(
+        &mldsa_withdrawer,
+        &set3,
+        &[&node],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    let record = anchor_record(&bank, &vote3_pk).unwrap();
+    assert_eq!(record.node_identity, node_pk);
+}
+
+/// X1 SIGAUDIT GD4: with `require_mldsa_identity_anchor` active an
+/// unanchored vote account gets no vote weight (it is dropped by the VAT
+/// filter that feeds epoch stakes, the BLS rank map and the leader
+/// schedule); if no staked account is anchored, nothing is dropped. Without
+/// the gate nothing changes.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_require_mldsa_identity_anchor_vote_weight(gate: bool) {
+    let keypairs: Vec<_> = (0..3).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
+    let votes: Vec<Pubkey> = keypairs.iter().map(|k| k.vote_keypair.pubkey()).collect();
+    let top = |anchored: &[usize]| {
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_vote_accounts(
+            1_000_000_000_000,
+            &keypairs,
+            vec![100_000_000_000; 3],
+        );
+        for index in anchored {
+            crate::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis_config,
+                &votes[*index],
+                44,
+                &[*index as u8 + 1; x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
+            )
+            .unwrap();
+        }
+        if gate {
+            crate::genesis_utils::activate_feature(
+                &mut genesis_config,
+                feature_set::require_mldsa_identity_anchor::id(),
+            );
+        }
+        let bank = Bank::new_for_tests(&genesis_config);
+        let mut kept: Vec<Pubkey> = bank
+            .get_top_epoch_stakes()
+            .vote_accounts()
+            .delegated_stakes()
+            .map(|(vote, _)| *vote)
+            .collect();
+        kept.sort();
+        kept
+    };
+    let mut all = votes.clone();
+    all.sort();
+    // None anchored: nothing dropped (no committee would be left).
+    assert_eq!(top(&[]), all);
+    let mut two = vec![votes[0], votes[1]];
+    two.sort();
+    if gate {
+        assert_eq!(top(&[0, 1]), two);
+    } else {
+        assert_eq!(top(&[0, 1]), all);
+    }
 }
 
 /// X1 `disable_classical_signature_verifiers` (gap 10 of `docs/x1-pq`):

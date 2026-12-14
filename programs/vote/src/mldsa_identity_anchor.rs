@@ -335,6 +335,48 @@ pub(crate) fn is_authority_change(instruction: &VoteInstruction, balance: u64) -
     }
 }
 
+/// X1 SIGAUDIT GD4 (`require_mldsa_identity_anchor`, with
+/// `enable_mldsa_identity_anchor`): whether `instruction` controls the vote
+/// account or its funds and is therefore refused on an **unanchored**
+/// account: every authority change ([`is_authority_change`]), the node
+/// identity change and every `Withdraw` (a full one closes the account).
+pub(crate) fn needs_anchor_under_require(instruction: &VoteInstruction, balance: u64) -> bool {
+    is_authority_change(instruction, balance)
+        || matches!(
+            instruction,
+            VoteInstruction::UpdateValidatorIdentity | VoteInstruction::Withdraw(_)
+        )
+}
+
+/// X1 SIGAUDIT GD4: with `require_mldsa_identity_anchor` (and
+/// `enable_mldsa_identity_anchor`) active, an instruction for which
+/// [`needs_anchor_under_require`] holds fails with
+/// `MissingRequiredSignature` on a vote account without an active record
+/// for its node identity. Such an account's withdrawer, voter, BLS key and
+/// funds would otherwise answer to Ed25519 signatures alone; it can still
+/// vote (with no weight: the runtime drops unanchored accounts from the
+/// vote weight under the same gate) and be anchored with `OP_SET`, which
+/// under this gate needs an ML-DSA withdrawer. An unanchored account whose
+/// withdrawer is an Ed25519 key is frozen. No-op while either gate is off
+/// or the account is anchored.
+pub(crate) fn require_anchored(
+    invoke_context: &InvokeContext,
+    vote_account: &BorrowedInstructionAccount,
+) -> Result<(), InstructionError> {
+    let feature_set = invoke_context.get_feature_set();
+    if !(feature_set.enable_mldsa_identity_anchor && feature_set.require_mldsa_identity_anchor) {
+        return Ok(());
+    }
+    let data = vote_account.get_data();
+    let anchored = vote_account_node_identity(data)
+        .is_some_and(|node_identity| AnchorRecord::for_identity(data, &node_identity).is_some());
+    if anchored {
+        Ok(())
+    } else {
+        Err(InstructionError::MissingRequiredSignature)
+    }
+}
+
 /// X1 (`enable_mldsa_anchor_authority`, with `enable_mldsa_identity_anchor`):
 /// if `vote_account` holds an active record, the transaction must carry the
 /// anchored key's ML-DSA signature over the current instruction (op

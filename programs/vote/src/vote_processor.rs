@@ -131,6 +131,11 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
     // X1 (`enable_mldsa_anchor_authority`): an anchored vote account changes
     // its authorities, commission, collector or (partially) its balance only
     // with the anchored ML-DSA key too.
+    // X1 SIGAUDIT GD4 (`require_mldsa_identity_anchor`): an unanchored vote
+    // account changes no authority, identity or balance.
+    if crate::mldsa_identity_anchor::needs_anchor_under_require(&instruction, me.get_lamports()) {
+        crate::mldsa_identity_anchor::require_anchored(invoke_context, &me)?;
+    }
     if crate::mldsa_identity_anchor::is_authority_change(&instruction, me.get_lamports()) {
         crate::mldsa_identity_anchor::authorize_authority_change(
             invoke_context,
@@ -524,6 +529,8 @@ mod tests {
         alpenglow_migration_succeeded: bool,
         /// X1 `enable_mldsa_anchor_authority` (off in the upstream tests).
         mldsa_anchor_authority: bool,
+        /// X1 `require_mldsa_identity_anchor` (off in the upstream tests).
+        require_mldsa_identity_anchor: bool,
     }
 
     impl VoteProgramFeatures {
@@ -535,6 +542,7 @@ mod tests {
                 vote_account_initialize_v2: true,
                 alpenglow_migration_succeeded: false,
                 mldsa_anchor_authority: false,
+                require_mldsa_identity_anchor: false,
             }
         }
     }
@@ -571,6 +579,7 @@ mod tests {
             vote_account_initialize_v2,
             alpenglow_migration_succeeded,
             mldsa_anchor_authority,
+            require_mldsa_identity_anchor,
         } = features;
         let cu_consumed = RefCell::new(0u64);
         let accounts = mock_process_instruction_with_feature_set(
@@ -601,6 +610,7 @@ mod tests {
                 block_revenue_sharing,
                 vote_account_initialize_v2,
                 enable_mldsa_anchor_authority: mldsa_anchor_authority,
+                require_mldsa_identity_anchor,
                 ..SVMFeatureSet::all_enabled()
             },
         );
@@ -987,6 +997,7 @@ mod tests {
             vote_account_initialize_v2,
             alpenglow_migration_succeeded: false,
             mldsa_anchor_authority: false,
+            require_mldsa_identity_anchor: false,
         };
 
         let accounts = process_instruction(
@@ -1119,6 +1130,7 @@ mod tests {
             vote_account_initialize_v2,
             alpenglow_migration_succeeded: false,
             mldsa_anchor_authority: false,
+            require_mldsa_identity_anchor: false,
         };
 
         let all_v2_features_enabled = bls_pubkey_management_in_vote_account
@@ -5640,12 +5652,16 @@ mod tests {
             };
             vote_account.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.encode());
             let mut retired = vote_account.clone();
-            retired.data_as_mut_slice()[RECORD_OFFSET..]
-                .copy_from_slice(&record.retire().encode());
+            retired.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.retire().encode());
             let new_key = Pubkey::new_unique();
             let to = Pubkey::new_unique();
             let gated = [
-                authorize(&keys.vote, &keys.withdrawer, &new_key, VoteAuthorize::Withdrawer),
+                authorize(
+                    &keys.vote,
+                    &keys.withdrawer,
+                    &new_key,
+                    VoteAuthorize::Withdrawer,
+                ),
                 authorize(&keys.vote, &keys.voter, &new_key, VoteAuthorize::Voter),
                 update_commission(&keys.vote, &keys.withdrawer, 5),
                 withdraw(&keys.vote, &keys.withdrawer, 1_000, &to),
@@ -5672,6 +5688,85 @@ mod tests {
                 &tower_sync(&keys.vote, &keys.voter, tower),
                 Ok(()),
                 gate,
+            );
+        }
+
+        /// X1 SIGAUDIT GD4 (`require_mldsa_identity_anchor`): an unanchored
+        /// (or retired-record) vote account changes no authority, identity
+        /// or balance, whatever its Ed25519 signers; an anchored one, the
+        /// gate off, and votes are unaffected.
+        #[test]
+        fn require_gate_freezes_unanchored_accounts() {
+            let keys = Keys {
+                vote: Pubkey::new_unique(),
+                node: Pubkey::new_unique(),
+                voter: Pubkey::new_unique(),
+                withdrawer: Pubkey::new_unique(),
+            };
+            let require = VoteProgramFeatures {
+                require_mldsa_identity_anchor: true,
+                ..VoteProgramFeatures::default()
+            };
+            let mut unanchored =
+                AccountSharedData::new(1_000_000_000, VoteStateV4::size_of(), &id());
+            unanchored
+                .set_state(&VoteStateVersions::V4(Box::new(max_v4(&keys, 1))))
+                .unwrap();
+            let record = AnchorRecord {
+                level: 44,
+                retired: false,
+                sequence: 1,
+                anchored_slot: 42,
+                node_identity: keys.node,
+                commitment: [0xAB; 32],
+            };
+            let mut anchored = unanchored.clone();
+            anchored.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.encode());
+            let mut retired = unanchored.clone();
+            retired.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.retire().encode());
+            let new_key = Pubkey::new_unique();
+            let to = Pubkey::new_unique();
+            let refused = [
+                authorize(
+                    &keys.vote,
+                    &keys.withdrawer,
+                    &new_key,
+                    VoteAuthorize::Withdrawer,
+                ),
+                authorize(&keys.vote, &keys.voter, &new_key, VoteAuthorize::Voter),
+                update_commission(&keys.vote, &keys.withdrawer, 5),
+                withdraw(&keys.vote, &keys.withdrawer, 1_000, &to),
+                withdraw(&keys.vote, &keys.withdrawer, 1_000_000_000, &to),
+                update_validator_identity(&keys.vote, &new_key, &keys.withdrawer),
+            ];
+            for ix in &refused {
+                for account in [&unanchored, &retired] {
+                    let after = run_with_features(
+                        &keys,
+                        account,
+                        ix,
+                        Err(InstructionError::MissingRequiredSignature),
+                        require,
+                    );
+                    assert_eq!(after, *account);
+                }
+            }
+            // Gate off: as upstream (the full withdraw and identity change
+            // are left out: they close or re-point the account).
+            for ix in &refused[..4] {
+                run(&keys, &unanchored, ix);
+                // An anchored account passes the require rule (the authority
+                // gate, off here, decides the rest).
+                run_with_features(&keys, &anchored, ix, Ok(()), require);
+            }
+            // A vote is not refused.
+            let tower = TowerSync::new_from_slot(LAST_VOTE + 1, Hash::new_from_array([9; 32]));
+            run_with_features(
+                &keys,
+                &unanchored,
+                &tower_sync(&keys.vote, &keys.voter, tower),
+                Ok(()),
+                require,
             );
         }
 

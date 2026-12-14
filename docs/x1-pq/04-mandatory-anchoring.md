@@ -27,7 +27,27 @@ genesis leaves it off.
      refused (`IncorrectAuthority`).
    * `OP_ROTATE`, `OP_CHANGE_IDENTITY` and `OP_CLOSE` already need the anchored ML-DSA key, so they are unchanged.
 
-Together: every block needs a valid ML-DSA record by an anchored key, and no anchor can be created by Ed25519 alone.
+3. **Vote weight (SIGAUDIT GD4).** The SIMD-0357 VAT filter that builds epoch stakes (`Bank::x1_filter_for_vat`, at
+   both call sites: `get_top_epoch_stakes` and the reward distribution) also drops every vote account without an
+   active record for its node identity. An unanchored account therefore has no vote weight: it is not in the BLS
+   rank map or the total stake, gets no leader slots and no vote rewards, and pays no VAT. The set is sampled at the
+   epoch boundary like the rest of the filter, so an `OP_SET` in epoch N counts from the epoch stakes computed after
+   it. If **no** staked account is anchored (the gate activated against the precondition below) the filter is not
+   applied and a warning is logged, so the cluster keeps a committee instead of panicking on zero total stake.
+4. **Unanchored accounts are frozen (SIGAUDIT GD4).** With the gate (and `enable_mldsa_identity_anchor`), on a vote
+   account without an active record every authority change (`Authorize*`, commission and collector updates),
+   `UpdateValidatorIdentity` and every `Withdraw` fail with `MissingRequiredSignature`
+   (`mldsa_identity_anchor::require_anchored`). Its withdrawer, voter, BLS key and funds would otherwise answer to
+   Ed25519 signatures alone. It can still vote (with no weight) and be anchored with `OP_SET`, which needs an
+   ML-DSA withdrawer; an unanchored account whose withdrawer is an Ed25519 key stays frozen.
+5. **New vote accounts.** Creating and anchoring a vote account in **one** transaction does not fit: with the ML-DSA
+   withdrawer `OP_SET` needs, `InitializeAccount` plus `OP_SET` carry two ML-DSA-44 signatures (the anchor key's
+   precompile instruction and the withdrawer's auth entry, about 3.7 KB each) and exceed the 8,192-byte v1 limit.
+   A new account is created and initialized in one transaction and anchored in the next; in between rules 3 and 4
+   make it inert (no weight, no authority change), so nothing depends on the two being atomic.
+
+Together: every block needs a valid ML-DSA record by an anchored key, no anchor can be created by Ed25519 alone, and
+an unanchored account neither weighs in consensus nor moves its authorities or funds.
 
 ## 3. Requirements and migration
 
@@ -113,10 +133,16 @@ anchors itself:
 
 * **Before activation, the anchor-first race is still open** for accounts whose withdrawer is Ed25519. Operators
   should move to an ML-DSA withdrawer and anchor early.
+* **Identities that are not anchored yet (SIGAUDIT GD4).** Replay takes the earliest anchor among all vote accounts
+  naming a node identity. A forger of a not-yet-anchored identity's Ed25519 key can create a vote account for it
+  with its own ML-DSA withdrawer and anchor its own key first; rules 3 to 5 do not stop that. The README
+  precondition (every staked validator anchors before activation) is what closes it. Already-anchored identities are
+  safe.
 * **Identity change:** the old identity's remaining slots need a node still running it with the same ML-DSA key (§3).
-* **A cluster restart** with `ledger-tool create-snapshot --remove-account/...` that rebuilds vote accounts erases
-  anchors (audit X5). With this gate active the restarted cluster would halt until leaders re-anchor. Procedure:
-  keep vote accounts (do not wipe), or deactivate the gate in the restart snapshot.
+* **A cluster restart** with `ledger-tool create-snapshot --bootstrap-validator` rebuilds every vote account. Since
+  SIGAUDIT NC7 a kept validator (the same node identity at the same vote address) keeps its BLS key and its anchor
+  record; one given a new vote address must anchor again (the record's commitment binds the vote address), and
+  `ledger-tool` warns about it.
 
 ## 5. Tests
 
@@ -124,4 +150,13 @@ anchors itself:
 * `runtime`: `test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer`, gate on and off:
   * an Ed25519 withdrawer is refused (`IncorrectAuthority`) with the gate, accepted without it;
   * an ML-DSA account withdrawer (fee payer, v1 8 KB transaction with the ML-DSA-44 anchor signature) anchors;
-  * `FeatureSet::all_enabled` leaves the gate off.
+  * `FeatureSet::all_enabled` leaves the gate off;
+  * SIGAUDIT GD4: under the gate the unanchored account's Ed25519 withdrawer cannot `Authorize`; a new vote account
+    with an ML-DSA withdrawer is created and initialized, then anchored (`InitializeAccount` plus `OP_SET` in one
+    v1 transaction is checked to exceed 8,192 bytes).
+* `runtime`: `test_require_mldsa_identity_anchor_vote_weight` (SIGAUDIT GD4), gate on and off: three staked
+  validators, two anchored in genesis; under the gate the top epoch stakes hold only the two (fails without the
+  filter); with none anchored nothing is dropped.
+* `vote program`: `require_gate_freezes_unanchored_accounts` (SIGAUDIT GD4): `Authorize` (voter, withdrawer),
+  `UpdateCommission`, partial and full `Withdraw` and `UpdateValidatorIdentity` are refused on an unanchored or
+  retired-record account under the gate; anchored accounts, the gate off and votes are unaffected.
