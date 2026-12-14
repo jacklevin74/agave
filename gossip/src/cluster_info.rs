@@ -1167,14 +1167,30 @@ impl ClusterInfo {
                 return true;
             }
             let other = value.contact_info().expect("duplicate is a ContactInfo");
-            warn!(
-                "ContactInfo of a newer instance of this node ({}) dropped: it stops this node \
-                 only with an attestation by its ML-DSA key",
-                self.id()
-            );
             self.num_unverified_duplicate_instances
                 .fetch_add(1, Ordering::Relaxed);
-            *self.mldsa_pending_duplicate.lock().unwrap() = Some((other.clone(), timestamp()));
+            let first = self
+                .mldsa_pending_duplicate
+                .lock()
+                .unwrap()
+                .replace((other.clone(), timestamp()))
+                .is_none();
+            if !first {
+                return false;
+            }
+            // Review 15 S12: a second instance started without the ML-DSA
+            // key never attests, so it never stops this one; make it loud
+            // (once per pending duplicate).
+            error!(
+                "ContactInfo of a newer instance of this node ({}) dropped: it stops this node \
+                 only with an attestation by its ML-DSA key. If another instance of this \
+                 identity is running (possibly without --mldsa-identity), stop one of them",
+                self.id()
+            );
+            solana_metrics::datapoint_error!(
+                "x1-gossip-unattested-duplicate-instance",
+                ("identity", self.id().to_string(), String),
+            );
             false
         });
         Ok(())
