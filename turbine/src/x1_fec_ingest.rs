@@ -123,11 +123,13 @@ pub const MAX_ROOT_AGE_SLOTS: Slot =
 /// A signing leader's turbine shreds for a slot `MlDsaFecRoots` does not
 /// track ([`Verdict::Untracked`]: past its window or no room) are dropped
 /// only while this node's newest root was first seen less than this many
-/// nominal slot durations ago (review 10 M2). The table fills only once
-/// more than its 1,024 slots past the root carry shreds, which takes at
-/// least that many slot durations; past this the cluster has not finalized
-/// for that long, every node's root is behind, and repair could not
-/// recover the shreds: they pass unfiltered until the root moves.
+/// nominal slot durations ago (review 10 M2). A current slot is untracked
+/// only above root + 1,024 (it needs the 1,024 kept entries below it; a
+/// forger can fill the table at once, but not move that bound), and the tip
+/// gets there at least 1,024 slot durations after the root; past this the
+/// cluster has not finalized for that long, every node's root is behind,
+/// and repair could not recover the shreds: they pass unfiltered until the
+/// root moves.
 pub const FRESH_ROOT_SLOTS: u32 = 512;
 /// Lead clock offsets kept (review 7 M2).
 const LEAD_OFFSET_SAMPLES: usize = 16;
@@ -402,8 +404,10 @@ impl FecSignatureIngest {
                 continue;
             }
             // Not for a slot this node no longer filters (released, or the
-            // leader equivocated), nor for a gate that is off.
-            if !fec_roots.filters(packet.slot) {
+            // leader equivocated), nor for a gate that is off, nor for one
+            // the tracker has no room for (review 11 nit: it would be
+            // verified and then ignored).
+            if !fec_roots.filters(packet.slot) || !fec_roots.has_room(packet.slot) {
                 continue;
             }
             // Not for a slot far past the present (review 5 M2).
@@ -648,7 +652,9 @@ impl FecSignatureIngest {
                 break;
             };
             let (slot, fec_set_index, root, digest, tree) = key;
-            if !fec_roots.filters(slot) || self.relayed.contains(&(slot, fec_set_index, root, tree))
+            if !fec_roots.filters(slot)
+                || !fec_roots.has_room(slot)
+                || self.relayed.contains(&(slot, fec_set_index, root, tree))
             {
                 continue;
             }
@@ -1088,7 +1094,8 @@ impl FecSignatureIngest {
             let verdicts =
                 fec_roots.classify_payloads(held.shreds.iter().map(|shred| shred.as_ref()));
             // A held set whose slot lost its tracker entry (review 10 M1: a
-            // lower slot took the room) is not decided: it stays held.
+            // lower slot took the room) is not decided: it stays held until
+            // its deadline (below).
             if verdicts
                 .iter()
                 .all(|verdict| !matches!(verdict, Verdict::Unverified | Verdict::Untracked))
@@ -1105,6 +1112,20 @@ impl FecSignatureIngest {
                 continue;
             }
             if self.deadline(key, held, &ends) > now {
+                continue;
+            }
+            // Review 11 S1: past the deadline, a set whose slot is untracked
+            // (it lost its entry, so no signature can be recorded for it)
+            // gets the rule `admit` uses: dropped while the root is fresh,
+            // else released; neither counts as a timeout nor demotes the
+            // leader (its signatures for the slot were ignored, not missing).
+            if verdicts.contains(&Verdict::Untracked) {
+                let shreds = self.take_held(key);
+                if self.root_fresh(now) {
+                    self.stats.num_dropped_ahead += shreds.len();
+                } else {
+                    ready.extend(shreds);
+                }
                 continue;
             }
             // Past the deadline: let the set go unchecked.
@@ -2829,8 +2850,10 @@ mod tests {
     /// forger fills the tracker's 1,024 slots with one shred each, below its
     /// target. A signing leader's forged set for a slot with no room (2,000
     /// past the root, inside the window and the limit) is dropped by
-    /// `admit`, never out of `poll`; another leader's shreds there pass. A held set whose
-    /// slot loses its entry to lower slots stays held.
+    /// `admit`, never out of `poll`; another leader's shreds there pass. A
+    /// held set whose slot loses its entry to lower slots stays held until
+    /// its deadline, and is then dropped while the root is fresh, without
+    /// demoting its leader (review 11 S1).
     #[test]
     fn full_tracker_does_not_pass_far_ahead_forgeries() {
         let leader = Leader::new();
@@ -2887,6 +2910,33 @@ mod tests {
                 .poll(&context, &roots, t0 + Duration::from_secs(60))
                 .is_empty()
         );
+        // A signature for the slot with no room is not even reassembled.
+        assert!(!roots.has_room(root + 1_100));
+
+        // Past its deadline, with a root seen 355 slots earlier (fresh):
+        // dropped, not released; the leader is not demoted, so its next
+        // forged set for the target is still dropped.
+        let seen = t0 + nominal * 1_100;
+        ingest.set_root(root + 1_000, seen);
+        let late = seen + nominal * 355;
+        assert!(ingest.poll(&context, &roots, late).is_empty());
+        assert_eq!(ingest.num_held(), 0);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (
+                stats.num_dropped_ahead,
+                stats.num_hold_expired,
+                stats.num_hold_stale
+            ),
+            (held.len(), 0, 0)
+        );
+        let (_, forged) = make_slot_at(target, &leader.identity, 1, 0, 83);
+        assert!(
+            ingest
+                .admit(payloads(&forged), &context, &roots, late)
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_dropped_ahead, forged.len());
 
         // A leader that does not sign: passes as before.
         let other = Leader::new();
@@ -2977,6 +3027,42 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ingest.take_stats().num_dropped_ahead, sets[0].len());
+
+        // Review 11 nit: a slot with no room in a full table (the case a
+        // stalled cluster reaches first), at the boundary: dropped one slot
+        // before FRESH_ROOT_SLOTS, passed at it.
+        let roots = active_roots();
+        fill_tracker(&roots, root + 1..=root + 1_024);
+        let mut ingest = FecSignatureIngest::default();
+        ingest.set_root_aged(root, t0, nominal * 1_000, nominal);
+        let (signed, _) = make_slot_at(root + 2, &leader.identity, 1, 0, 9_999);
+        deliver_at(
+            &mut ingest,
+            leader.signature(&signed[0]),
+            &context,
+            &roots,
+            t0,
+        );
+        assert_eq!(ingest.take_stats().num_signatures_verified, 1);
+        let no_room = root + 1_100;
+        assert!(roots.tracks(no_room) && !roots.has_room(no_room));
+        let (sets, _) = make_slot_at(no_room, &leader.identity, 1, 0, 9_999);
+        let fresh = t0 + nominal * (FRESH_ROOT_SLOTS - 1);
+        assert!(no_room <= ingest.lead_limit(fresh).unwrap());
+        assert!(
+            ingest
+                .admit(payloads(&sets[0]), &context, &roots, fresh)
+                .is_empty()
+        );
+        assert_eq!(ingest.take_stats().num_dropped_ahead, sets[0].len());
+        let stale = t0 + nominal * FRESH_ROOT_SLOTS;
+        assert_eq!(
+            ingest
+                .admit(payloads(&sets[0]), &context, &roots, stale)
+                .len(),
+            sets[0].len()
+        );
+        assert_eq!(ingest.take_stats().num_dropped_ahead, 0);
     }
 
     /// Review 7 M2: with the lead clock 20 slots ahead of the slot being

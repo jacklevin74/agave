@@ -93,7 +93,8 @@ pub enum Recorded {
     /// The leader signed another root for this FEC set: filtering stops for
     /// the slot.
     Equivocation,
-    /// Not tracked (gate off, at or below the root, or too far ahead).
+    /// Not tracked (gate off, at or below the root, too far ahead, or no
+    /// room among the [`MAX_SLOTS`] kept).
     Ignored,
 }
 
@@ -271,6 +272,16 @@ impl MlDsaFecRoots {
         self.is_active()
             && slot >= root_plus_one
             && slot <= root_plus_one.saturating_add(MAX_SLOTS_AHEAD)
+    }
+
+    /// Whether `slot` has, or would get, an entry in the table: false when
+    /// the [`MAX_SLOTS`] kept are all below it (review 11 nit: a signature
+    /// for such a slot would be verified and then ignored).
+    pub fn has_room(&self, slot: Slot) -> bool {
+        let slots = self.slots.lock().unwrap();
+        slots.len() < MAX_SLOTS
+            || slots.contains_key(&slot)
+            || slots.last_key_value().is_some_and(|(last, _)| slot < *last)
     }
 
     fn slot_entry(slots: &mut BTreeMap<Slot, SlotRoots>, slot: Slot) -> Option<&mut SlotRoots> {
@@ -1007,6 +1018,9 @@ mod tests {
             roots.classify(&untracked_check(MAX_SLOTS as Slot + 10)),
             Verdict::Untracked
         );
+        assert!(!roots.has_room(MAX_SLOTS as Slot + 10));
+        assert!(roots.has_room(MAX_SLOTS as Slot));
+        assert!(roots.has_room(5));
         assert_eq!(roots.classify(&untracked_check(1)), Verdict::Verified);
         for i in 0..(MAX_ROOTS_PER_SLOT as u32 + 10) {
             let mut root = [0u8; 32];
