@@ -6850,7 +6850,10 @@ fn test_x1_feature_governance(governance: bool) {
         // An approval with the wrong owner does not count; the right one
         // (created by the governance key's seed transaction) does.
         let approval = approval_address(&target).unwrap();
-        bank.store_account(&approval, &AccountSharedData::new(1, 0, &Pubkey::new_unique()));
+        bank.store_account(
+            &approval,
+            &AccountSharedData::new(1, 0, &Pubkey::new_unique()),
+        );
         assert!(!bank.compute_active_feature_set(true).0.is_active(&target));
         bank.store_account(&approval, &AccountSharedData::new(1, 0, &target));
         let (active, pending) = bank.compute_active_feature_set(true);
@@ -16951,6 +16954,39 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
     tx.signatures[0] = owner.sign_message(&tx.message.serialize());
     assert_eq!(run(tx), Err(TransactionError::SignatureFailure));
 
+    // External audit I3: under the sunset only v1 auth entries count. A
+    // legacy transaction with the committed key's entry and the record is
+    // refused by the check itself; the same instructions in v1 pass it.
+    if sunset {
+        let instructions = [
+            system_instruction::transfer(&owner.pubkey(), &mint.pubkey(), 1),
+            x1_mldsa_rekey_program::prove(&owner.pubkey()),
+            x1_mldsa_account::builder::new_unsigned_auth_instruction(0, key.public_key()),
+        ];
+        let legacy = Transaction::new_signed_with_payer(
+            &instructions,
+            Some(&owner.pubkey()),
+            &[&owner],
+            bank.last_blockhash(),
+        );
+        let legacy = RuntimeTransaction::from_transaction_for_tests(legacy);
+        assert_eq!(
+            bank.check_rekeyed_signers(&legacy, bank.mldsa_account_features()),
+            Err(TransactionError::SignatureFailure)
+        );
+        let v1 = ed25519_v1(&instructions, &[&owner]);
+        let v1 = bank
+            .verify_transaction(
+                transaction_view_from_versioned_transaction(v1).unwrap(),
+                TransactionVerificationMode::HashOnly,
+            )
+            .unwrap();
+        assert_eq!(
+            bank.check_rekeyed_signers(&v1, bank.mldsa_account_features()),
+            Ok(())
+        );
+    }
+
     // 4. Addresses without a record are unaffected.
     assert_eq!(
         run(ed25519_v1(
@@ -17251,23 +17287,84 @@ fn test_x1_feature_governance_transactions() {
     let (_, id) = derive_feature_id(&governance, "enable_mldsa_repair_ping").unwrap();
     assert!(!id.is_on_curve());
     let ix = activation_instruction(&governance, "enable_mldsa_repair_ping", rent).unwrap();
-    let tx = build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config)
-        .unwrap();
+    let tx =
+        build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
     assert_eq!(process_one(&bank, tx), Ok(()));
     let account = bank.get_account(&id).unwrap();
     assert_eq!(account.owner(), &solana_sdk_ids::feature::id());
-    assert_eq!(
-        feature::from_account(&account).unwrap().activated_at,
-        None
-    );
+    assert_eq!(feature::from_account(&account).unwrap().activated_at, None);
 
     // Approval of an on-curve feature id.
     let target = feature_set::disable_classical_signature_verifiers::id();
     let ix = approval_instruction(&governance, &target, rent).unwrap();
     let address = ix.accounts[1].pubkey;
     assert!(!address.is_on_curve());
-    let tx = build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config)
-        .unwrap();
+    let tx =
+        build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
     assert_eq!(process_one(&bank, tx), Ok(()));
     assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
+}
+
+/// External audit M3: an Ed25519-only v1 transaction with an auth
+/// instruction, sanitized (sigverified) in the epoch before re-key auth
+/// activates, is refused by `resanitize_transaction_minimally` in the
+/// activation epoch, so it never enters a block whose replay verifies its
+/// (unverified) auth entry. Sanitized in the activation epoch, or without an
+/// auth instruction, it passes.
+#[test]
+fn test_resanitize_refuses_unverified_rekey_auth_across_activation() {
+    let (mut genesis_config, mint) = create_genesis_config(1_000_000_000_000);
+    genesis_config.epoch_schedule = EpochSchedule::custom(32, 32, false);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    bank.activate_feature(&feature_set::enable_x1_tx_v1_fees::id());
+    bank.activate_feature(&feature_set::enable_mldsa_accounts::id());
+    assert!(!bank.mldsa_account_features().enable_rekey_auth);
+    bank.store_account(
+        &feature_set::enable_mldsa_account_rekey::id(),
+        &feature::create_account(&Feature::default(), 42),
+    );
+    let (bank0, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank1 = new_from_parent_next_epoch(bank0, bank_forks.as_ref(), 1);
+    assert_eq!(bank1.epoch(), 1);
+    assert!(bank1.mldsa_account_features().enable_rekey_auth);
+
+    let mut data = vec![1u8, x1_mldsa_account::AUTH_VERSION, 0, 1];
+    data.resize(
+        x1_mldsa_account::AUTH_HEADER_SIZE + x1_mldsa_account::AUTH_ENTRY_SIZE,
+        0,
+    );
+    let v1_tx = |instructions: &[Instruction]| {
+        let message = v1::Message::try_compile_with_config(
+            &mint.pubkey(),
+            instructions,
+            bank1.last_blockhash(),
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&mint]).unwrap();
+        verify_versioned_transaction(&bank1, tx, TransactionVerificationMode::HashOnly).unwrap()
+    };
+    let junk = v1_tx(&[Instruction::new_with_bytes(
+        x1_mldsa_account::id(),
+        &data,
+        vec![],
+    )]);
+    assert_eq!(
+        bank1.resanitize_transaction_minimally(&junk, 0, Slot::MAX),
+        Err(TransactionError::SignatureFailure)
+    );
+    assert_eq!(
+        bank1.resanitize_transaction_minimally(&junk, 1, Slot::MAX),
+        Ok(())
+    );
+    let plain = v1_tx(&[system_instruction::transfer(
+        &mint.pubkey(),
+        &Pubkey::new_unique(),
+        1,
+    )]);
+    assert_eq!(
+        bank1.resanitize_transaction_minimally(&plain, 0, Slot::MAX),
+        Ok(())
+    );
 }

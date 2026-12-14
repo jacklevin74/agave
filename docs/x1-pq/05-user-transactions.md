@@ -128,6 +128,14 @@ the address.
   transactions (`check_mldsa_account_transaction`) is lifted under the gate.
 * Fees and cost: the entry is priced like a native ML-DSA signer (the fee and cost models count auth entries).
 * Client: `x1_mldsa_account::builder::build_v1_rekeyed_transaction`.
+* Replay (SIGAUDIT GD2) routes such transactions to the same verifier, so a block never holds one whose entry was not
+  verified.
+* **Activation boundary** (external audit M3). While re-key auth is off, sigverify drops an Ed25519-only v1
+  transaction with an auth instruction (the bank would refuse it anyway). Banking re-checks a transaction sanitized in
+  an earlier epoch (`resanitize_transaction_minimally`): if re-key auth activated since, an Ed25519-only v1
+  transaction with an auth instruction is refused, because its entry was never verified and replay would mark the
+  block dead. Tests: `solana-perf` `test_verify_packet_drops_unverified_rekey_auth`, `solana-runtime`
+  `test_resanitize_refuses_unverified_rekey_auth_across_activation`.
 
 **The sunset** (`require_mldsa_rekey_signature`, `Bank::check_rekeyed_signers` in `check_transactions`, before fees).
 For every Ed25519 signer with a record, the transaction is refused (`SignatureFailure`: not processed, **no fee**, fee
@@ -136,6 +144,8 @@ payer included) unless:
   sigverify);
 * the record is among its static account keys (add `x1_mldsa_rekey_program::prove(A)`). The record is then read under
   the transaction's account lock, so a `replace` in a parallel batch cannot race the check.
+* the transaction is v1 (external audit I3): entries of legacy and v0 transactions are never counted, since only v1
+  entries are verified by sigverify and replay.
 
 Whether a signer *has* a record is read without a lock. That is deterministic because records are created only
 before the sunset and never closed. Signers without a record are unaffected (the "policy: allowed" row).

@@ -4151,6 +4151,16 @@ impl Bank {
                     return Err(solana_transaction_error::TransactionError::SanitizeFailure);
                 }
             }
+
+            // External audit M3: an Ed25519-only transaction with an auth
+            // instruction was sigverified without its auth entries when
+            // re-key auth was off; if re-key auth activated since, replay
+            // verifies those entries, so it must not enter a block.
+            if self.x1_rekey_auth_activated_after(sanitized_epoch)
+                && x1_unverified_rekey_auth(transaction)
+            {
+                return Err(TransactionError::SignatureFailure);
+            }
         }
 
         if self.slot() > alt_invalidation_slot {
@@ -4166,6 +4176,23 @@ impl Bank {
         }
 
         Ok(())
+    }
+
+    /// External audit M3: re-key auth entries (`enable_rekey_auth` of
+    /// [`Self::mldsa_account_features`]) are verified in this bank but were
+    /// not in `epoch`.
+    fn x1_rekey_auth_activated_after(&self, epoch: Epoch) -> bool {
+        self.mldsa_account_features().enable_rekey_auth
+            && [
+                agave_feature_set::enable_mldsa_accounts::id(),
+                agave_feature_set::enable_mldsa_account_rekey::id(),
+            ]
+            .iter()
+            .any(|id| {
+                self.feature_set
+                    .activated_slot(id)
+                    .is_some_and(|slot| self.epoch_schedule.get_epoch(slot) > epoch)
+            })
     }
 
     /// Run transactions against a frozen bank without committing the results
@@ -7763,4 +7790,18 @@ pub mod test_utils {
         bank.store_account(pubkey, &account);
         Ok(account.lamports())
     }
+}
+
+/// External audit M3: a v1 transaction without ML-DSA signer slots that
+/// carries an auth instruction, whose entries sigverify checks only with
+/// re-key auth on.
+pub(crate) fn x1_unverified_rekey_auth(transaction: &impl TransactionWithMeta) -> bool {
+    transaction.version() == solana_transaction::versioned::TransactionVersion::Number(1)
+        && !transaction
+            .signatures()
+            .iter()
+            .any(|signature| x1_mldsa_account::slot_scheme(signature).is_some())
+        && transaction
+            .program_instructions_iter()
+            .any(|(program_id, _)| x1_mldsa_account::check_id(program_id))
 }

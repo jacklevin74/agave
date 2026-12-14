@@ -471,7 +471,12 @@ impl Bank {
             }) else {
                 continue;
             };
+            // External audit I3: auth entries count in v1 transactions only
+            // (the only version whose entries sigverify and replay verify).
             let auth_entries = auth_entries.get_or_insert_with(|| {
+                if tx.version() != TransactionVersion::Number(1) {
+                    return Vec::new();
+                }
                 tx.program_instructions_iter()
                     .filter(|(program_id, _)| x1_mldsa_account::check_id(program_id))
                     .flat_map(|(_, ix)| x1_mldsa_account::auth_entry_keys(ix.data))
