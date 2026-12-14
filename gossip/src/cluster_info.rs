@@ -257,7 +257,26 @@ pub struct ClusterInfo {
     /// shared with the broadcast stage, which signs the slots this node leads
     /// once `enable_mldsa_slot_signatures` is active.
     mldsa_slot_signer: MlDsaSlotSignerHandle,
+    /// X1 SIGAUDIT NC2: the genesis hash ML-DSA attestations are signed
+    /// over (set by the validator's ML-DSA identity service).
+    mldsa_genesis_hash: std::sync::RwLock<Option<[u8; 32]>>,
+    /// X1 SIGAUDIT NC2: the last ContactInfo claiming to be a newer instance
+    /// of this node, dropped because this node runs with an ML-DSA identity,
+    /// and when it was seen (ms). It stops this node only once an
+    /// attestation of it verifies under this node's own ML-DSA key.
+    mldsa_pending_duplicate: std::sync::Mutex<Option<(ContactInfo, u64)>>,
+    /// X1 SIGAUDIT NC2: such ContactInfos dropped.
+    num_unverified_duplicate_instances: AtomicU64,
+    /// X1 SIGAUDIT NC2: this node attests its own ContactInfo (CRDS
+    /// attestation active, own key anchored; set by the identity service),
+    /// so a real second instance would attest its own: only then does a
+    /// duplicate need an attestation to stop the node.
+    mldsa_attests_own_contact_info: AtomicBool,
 }
+
+/// X1 SIGAUDIT NC2: how long a dropped duplicate ContactInfo waits for an
+/// attestation of it under this node's own key.
+pub const MLDSA_DUPLICATE_INSTANCE_WAIT_MS: u64 = 60_000;
 
 impl ClusterInfo {
     pub fn new(
@@ -301,6 +320,10 @@ impl ClusterInfo {
             num_unattested_values_dropped: AtomicU64::default(),
             num_unattested_values_removed: AtomicU64::default(),
             mldsa_slot_signer: MlDsaSlotSignerHandle::default(),
+            mldsa_genesis_hash: std::sync::RwLock::default(),
+            mldsa_pending_duplicate: std::sync::Mutex::default(),
+            num_unverified_duplicate_instances: AtomicU64::default(),
+            mldsa_attests_own_contact_info: AtomicBool::default(),
         };
         me.refresh_my_gossip_contact_info();
         me
@@ -986,12 +1009,65 @@ impl ClusterInfo {
         self.mldsa_crds_attestations.read().is_active()
     }
 
-    /// X1 gap 7: the origins (anchored, binding known) whose ContactInfo
-    /// and SnapshotHashes are accepted only with a matching attestation.
+    /// X1 gap 7: the origins (anchored on chain; SIGAUDIT GD5) whose
+    /// ContactInfo and SnapshotHashes are accepted only with a matching
+    /// attestation. Values of a newly attested origin already in the CRDS
+    /// table (received before it was attested, or restored from
+    /// `contact-info.bin`) that no recorded attestation matches are removed
+    /// and held, so a matching one comes back when its attestation is
+    /// recorded (SIGAUDIT GD5); this node's own values are never removed.
     pub fn set_mldsa_attested_origins(&self, origins: HashSet<Pubkey>) {
-        self.mldsa_crds_attestations
+        let added = self
+            .mldsa_crds_attestations
             .write()
             .set_attested_origins(origins);
+        self.purge_unattested(&added);
+    }
+
+    /// SIGAUDIT GD5: remove (and hold) the CRDS values of `origins` that
+    /// the attestation table does not accept.
+    fn purge_unattested(&self, origins: &[Pubkey]) {
+        let id = self.id();
+        let labels: Vec<CrdsValueLabel> = origins
+            .iter()
+            .filter(|origin| **origin != id)
+            .flat_map(|origin| {
+                [
+                    CrdsValueLabel::ContactInfo(*origin),
+                    CrdsValueLabel::SnapshotHashes(*origin),
+                ]
+            })
+            .collect();
+        if labels.is_empty() {
+            return;
+        }
+        let refused: Vec<(CrdsValueLabel, CrdsValue)> = {
+            let table = self.mldsa_crds_attestations.read();
+            let crds = self.gossip.crds.read();
+            labels
+                .into_iter()
+                .filter_map(|label| {
+                    let value = crds.get::<&CrdsValue>(&label)?;
+                    (!table.retain(value)).then(|| (label, value.clone()))
+                })
+                .collect()
+        };
+        if refused.is_empty() {
+            return;
+        }
+        let now = timestamp();
+        {
+            let mut crds = self.gossip.crds.write();
+            for (label, _) in &refused {
+                crds.remove(label, now);
+            }
+        }
+        self.num_unattested_values_removed
+            .fetch_add(refused.len() as u64, Ordering::Relaxed);
+        let mut table = self.mldsa_crds_attestations.write();
+        for (_, value) in refused {
+            table.hold_dropped(value);
+        }
     }
 
     /// X1 gap 7: record an attestation verified against `origin`'s anchored
@@ -1037,6 +1113,133 @@ impl ClusterInfo {
             let _ = crds.insert(value, now, GossipRoute::PullResponse);
         }
         true
+    }
+
+    /// X1 SIGAUDIT NC2: set the genesis hash attestations are signed over.
+    pub fn set_mldsa_genesis_hash(&self, genesis_hash: [u8; 32]) {
+        *self.mldsa_genesis_hash.write().unwrap() = Some(genesis_hash);
+    }
+
+    /// X1 SIGAUDIT NC2: whether this node attests its own ContactInfo
+    /// (`enable_mldsa_crds_attestation` active and its ML-DSA key anchored).
+    pub fn set_mldsa_attests_own_contact_info(&self, attests: bool) {
+        self.mldsa_attests_own_contact_info
+            .store(attests, Ordering::Relaxed);
+    }
+
+    /// X1 SIGAUDIT NC2: duplicate-instance ContactInfos dropped because this
+    /// node runs with an ML-DSA identity and they carried no attestation by
+    /// its key (yet).
+    pub fn num_unverified_duplicate_instances(&self) -> u64 {
+        self.num_unverified_duplicate_instances
+            .load(Ordering::Relaxed)
+    }
+
+    /// X1 SIGAUDIT NC2: the duplicate-instance check of received values.
+    /// Upstream, a ContactInfo of this node's identity with a newer outset
+    /// stops the node; anyone who can forge the identity's Ed25519 signature
+    /// could stop any validator that way. With an ML-DSA identity
+    /// (`--mldsa-identity`) whose own ContactInfo this node attests
+    /// (`has_mldsa_identity`) such a ContactInfo is dropped and remembered
+    /// instead ([`Self::check_mldsa_duplicate_instance`] stops the node once
+    /// an attestation of it verifies under the node's own ML-DSA key: a
+    /// real second instance runs with the same key and attests its
+    /// ContactInfo). Without an ML-DSA identity, as upstream.
+    fn filter_duplicate_instances(
+        &self,
+        my_contact_info: &ContactInfo,
+        has_mldsa_identity: bool,
+        values: &mut Vec<CrdsValue>,
+    ) -> Result<(), GossipError> {
+        let is_duplicate = |value: &CrdsValue| {
+            value
+                .contact_info()
+                .is_some_and(|other| my_contact_info.check_duplicate(other))
+        };
+        if !values.iter().any(is_duplicate) {
+            return Ok(());
+        }
+        if !has_mldsa_identity {
+            return Err(GossipError::DuplicateNodeInstance);
+        }
+        values.retain(|value| {
+            if !is_duplicate(value) {
+                return true;
+            }
+            let other = value.contact_info().expect("duplicate is a ContactInfo");
+            warn!(
+                "ContactInfo of a newer instance of this node ({}) dropped: it stops this node \
+                 only with an attestation by its ML-DSA key",
+                self.id()
+            );
+            self.num_unverified_duplicate_instances
+                .fetch_add(1, Ordering::Relaxed);
+            *self.mldsa_pending_duplicate.lock().unwrap() = Some((other.clone(), timestamp()));
+            false
+        });
+        Ok(())
+    }
+
+    /// X1 SIGAUDIT NC2: `Err(DuplicateNodeInstance)` if the last dropped
+    /// duplicate ContactInfo ([`Self::filter_duplicate_instances`]) has an
+    /// attestation (ContactInfo kind, this node's identity, its content
+    /// hash) in the CRDS table that verifies under one of this node's own
+    /// ML-DSA keys. A pending duplicate is forgotten after
+    /// [`MLDSA_DUPLICATE_INSTANCE_WAIT_MS`].
+    pub fn check_mldsa_duplicate_instance(&self) -> Result<(), GossipError> {
+        let pending = {
+            let mut pending = self.mldsa_pending_duplicate.lock().unwrap();
+            match &*pending {
+                Some((_, seen))
+                    if timestamp() > seen.saturating_add(MLDSA_DUPLICATE_INSTANCE_WAIT_MS) =>
+                {
+                    *pending = None;
+                    None
+                }
+                other => other.clone(),
+            }
+        };
+        let Some((other, _)) = pending else {
+            return Ok(());
+        };
+        if self.duplicate_instance_attested(&other) {
+            Err(GossipError::DuplicateNodeInstance)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn duplicate_instance_attested(&self, other: &ContactInfo) -> bool {
+        let Some(genesis_hash) = *self.mldsa_genesis_hash.read().unwrap() else {
+            return false;
+        };
+        let keys: Vec<MlDsaSlotKey> = self
+            .mldsa_slot_signer
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|signer| signer.keys.clone())
+            .unwrap_or_default();
+        let id = self.id();
+        let Some((_, value_hash)) = attested_value_hash(&CrdsData::ContactInfo(other.clone()))
+        else {
+            return false;
+        };
+        let chunks = self.get_mldsa_crds_attestation_chunks(&id, CrdsKind::ContactInfo);
+        let Some(encoded) = x1_mldsa_identity::chunks::assemble(&chunks) else {
+            return false;
+        };
+        let Ok(attestation) = x1_mldsa_pq::attestation::CrdsAttestation::decode(&encoded) else {
+            return false;
+        };
+        attestation.origin == id
+            && attestation.kind == CrdsKind::ContactInfo
+            && attestation.value_hash == value_hash
+            && keys.iter().any(|key| {
+                attestation
+                    .verify_signature(&genesis_hash, key.level(), key.public_key())
+                    .is_ok()
+            })
     }
 
     /// X1 gap 7: held values removed when an attestation that they do not
@@ -2468,13 +2671,18 @@ impl ClusterInfo {
         // this node with more recent timestamp.
         let check_duplicate_instance = {
             let my_contact_info = self.my_contact_info();
-            move |values: &[CrdsValue]| {
-                let mut nodes = values.iter().filter_map(CrdsValue::contact_info);
-                if nodes.any(|other| my_contact_info.check_duplicate(other)) {
-                    Err(GossipError::DuplicateNodeInstance)
-                } else {
-                    Ok(())
-                }
+            // X1 SIGAUDIT NC2: when this node attests its own ContactInfo
+            // (so a real second instance does too), a duplicate is dropped
+            // and stops the node only with an attestation by its key.
+            let has_mldsa_identity = self.mldsa_attests_own_contact_info.load(Ordering::Relaxed)
+                && self
+                    .mldsa_slot_signer
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|signer| !signer.keys.is_empty());
+            move |values: &mut Vec<CrdsValue>| {
+                self.filter_duplicate_instances(&my_contact_info, has_mldsa_identity, values)
             }
         };
         let mut pings = Vec::new();
@@ -2522,7 +2730,7 @@ impl ClusterInfo {
                 }
                 Protocol::PullResponse(_, mut data) => {
                     if should_check_duplicate_instance {
-                        check_duplicate_instance(&data)?;
+                        check_duplicate_instance(&mut data)?;
                     }
                     data.retain(&mut verify_gossip_addr);
                     if !data.is_empty() {
@@ -2531,7 +2739,7 @@ impl ClusterInfo {
                 }
                 Protocol::PushMessage(from, mut data) => {
                     if should_check_duplicate_instance {
-                        check_duplicate_instance(&data)?;
+                        check_duplicate_instance(&mut data)?;
                     }
                     data.retain(&mut verify_gossip_addr);
                     if !data.is_empty() {
@@ -2773,14 +2981,22 @@ impl ClusterInfo {
             .name("solGossipListen".to_string())
             .spawn(move || {
                 while !exit.load(Ordering::Relaxed) {
-                    let result = self.run_listen(
-                        &mut epoch_specs,
-                        &requests_receiver,
-                        &response_sender,
-                        &thread_pool,
-                        should_check_duplicate_instance,
-                        &mut packet_buf,
-                    );
+                    let result = self
+                        .run_listen(
+                            &mut epoch_specs,
+                            &requests_receiver,
+                            &response_sender,
+                            &thread_pool,
+                            should_check_duplicate_instance,
+                            &mut packet_buf,
+                        )
+                        .and_then(|()| {
+                            if should_check_duplicate_instance {
+                                self.check_mldsa_duplicate_instance()
+                            } else {
+                                Ok(())
+                            }
+                        });
                     if let Err(err) = result {
                         match err {
                             GossipError::RecvError(_) => break,
@@ -5126,10 +5342,11 @@ mod mldsa_crds_attestation_tests {
         );
     }
 
-    /// Review 2 S2: recording an attestation checks the held value too. A
-    /// forged ContactInfo inserted before its origin was attested (with a
-    /// newer wallclock than the honest one) is removed and the honest value,
-    /// dropped earlier for lack of the attestation, is inserted; a
+    /// Review 2 S2 and SIGAUDIT GD5: a forged ContactInfo inserted before
+    /// its origin was attested (with a newer wallclock than the honest one)
+    /// is removed as soon as the origin becomes attested (it was kept until
+    /// an attestation was recorded before GD5); the honest value, dropped
+    /// for lack of the attestation, is inserted when it is recorded; a
     /// SnapshotHashes that arrived before its attestation is inserted once
     /// the attestation is recorded.
     #[test]
@@ -5147,12 +5364,16 @@ mod mldsa_crds_attestation_tests {
         cluster_info.handle_batch_pull_responses(vec![forged], &stakes);
         assert_eq!(lookup(), Some(7));
         cluster_info.set_mldsa_attested_origins(HashSet::from([origin.pubkey()]));
+        // SIGAUDIT GD5: the origin is attested now; the forged value is
+        // removed at once (and held, in case an attestation matches it).
+        assert_eq!(lookup(), None);
+        assert_eq!(cluster_info.num_unattested_values_removed(), 1);
         // The honest value (older wallclock) arrives before its
         // attestation: dropped and held.
         let honest = contact_info_value(&origin, now, 1);
         cluster_info.handle_batch_pull_responses(vec![honest.clone()], &stakes);
-        assert_eq!(lookup(), Some(7));
-        // The attestation: the forged value is removed, the honest inserted.
+        assert_eq!(lookup(), None);
+        // The attestation: the honest value is inserted.
         let (kind, hash) = content_hash(&honest);
         assert!(cluster_info.record_mldsa_crds_attestation(origin.pubkey(), kind, 10, hash));
         assert_eq!(lookup(), Some(1));
@@ -5290,5 +5511,124 @@ mod mldsa_crds_attestation_tests {
             cluster_info.own_mldsa_attested_content(CrdsKind::SnapshotHashes),
             None
         );
+    }
+}
+
+/// X1 SIGAUDIT NC2: a forged duplicate ContactInfo no longer stops a node
+/// that runs with an ML-DSA identity.
+#[cfg(test)]
+mod mldsa_duplicate_instance_tests {
+    use {
+        super::*,
+        x1_mldsa_identity::{Level, MlDsaIdentityKeypair, chunks},
+        x1_mldsa_pq::attestation::CrdsAttestation,
+    };
+
+    const GENESIS: [u8; 32] = [9; 32];
+
+    fn setup(with_mldsa: bool) -> (Arc<Keypair>, ClusterInfo, Arc<MlDsaIdentityKeypair>) {
+        let me = Arc::new(Keypair::new());
+        let contact_info = ContactInfo::new_localhost(&me.pubkey(), timestamp());
+        let cluster_info = ClusterInfo::new(contact_info, me.clone(), SocketAddrSpace::Unspecified);
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[7; 32]).unwrap());
+        if with_mldsa {
+            cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+                keys: vec![key.clone()],
+                vote_account: Pubkey::new_unique(),
+            }));
+            cluster_info.set_mldsa_genesis_hash(GENESIS);
+            cluster_info.set_mldsa_attests_own_contact_info(true);
+        }
+        (me, cluster_info, key)
+    }
+
+    /// A ContactInfo of `me` with a newer outset (a second instance).
+    fn duplicate(me: &Keypair) -> CrdsValue {
+        std::thread::sleep(Duration::from_millis(2));
+        let node = ContactInfo::new_localhost(&me.pubkey(), timestamp());
+        CrdsValue::new(CrdsData::ContactInfo(node), me)
+    }
+
+    fn has_mldsa(cluster_info: &ClusterInfo) -> bool {
+        cluster_info.mldsa_slot_signer.read().unwrap().is_some()
+    }
+
+    /// Put the attestation chunks of `node` signed by `key` in the table.
+    fn insert_attestation(
+        cluster_info: &ClusterInfo,
+        me: &Keypair,
+        key: &MlDsaIdentityKeypair,
+        node: &ContactInfo,
+    ) {
+        let (kind, content) = attested_content(&CrdsData::ContactInfo(node.clone())).unwrap();
+        let attestation =
+            CrdsAttestation::sign(key, &GENESIS, me.pubkey(), kind, timestamp(), &content);
+        let now = timestamp();
+        let mut crds = cluster_info.gossip.crds.write();
+        for chunk in chunks::split(&attestation.encode(), now).unwrap() {
+            let value = CrdsValue::new(
+                CrdsData::MlDsaCrdsAttestationChunk(MlDsaCrdsAttestationChunk::from_chunk(
+                    me.pubkey(),
+                    kind,
+                    chunk,
+                )),
+                me,
+            );
+            crds.insert(value, now, GossipRoute::LocalMessage).unwrap();
+        }
+    }
+
+    #[test]
+    fn without_mldsa_identity_a_duplicate_stops_the_node() {
+        let (me, cluster_info, _) = setup(false);
+        let mut values = vec![duplicate(&me)];
+        assert!(matches!(
+            cluster_info.filter_duplicate_instances(
+                &cluster_info.my_contact_info(),
+                has_mldsa(&cluster_info),
+                &mut values
+            ),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+    }
+
+    #[test]
+    fn forged_duplicate_is_dropped_and_an_attested_one_stops_the_node() {
+        let (me, cluster_info, key) = setup(true);
+        let my_contact_info = cluster_info.my_contact_info();
+        let other = Keypair::new();
+        let unrelated = CrdsValue::new(
+            CrdsData::ContactInfo(ContactInfo::new_localhost(&other.pubkey(), timestamp())),
+            &other,
+        );
+        let forged = duplicate(&me);
+        let mut values = vec![forged.clone(), unrelated.clone()];
+        // Dropped, not fatal.
+        assert!(
+            cluster_info
+                .filter_duplicate_instances(&my_contact_info, true, &mut values)
+                .is_ok()
+        );
+        assert_eq!(values, vec![unrelated]);
+        assert_eq!(cluster_info.num_unverified_duplicate_instances(), 1);
+        // No attestation: the node keeps running.
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        // An attestation of it by another ML-DSA key (a forger's): still
+        // running.
+        let forger = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[8; 32]).unwrap();
+        let node = forged.contact_info().unwrap().clone();
+        insert_attestation(&cluster_info, &me, &forger, &node);
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        // An attestation of another ContactInfo by this node's key (its own
+        // value): still running.
+        insert_attestation(&cluster_info, &me, &key, &my_contact_info);
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        // An attestation of the duplicate by this node's own key: a real
+        // second instance; the node stops.
+        insert_attestation(&cluster_info, &me, &key, &node);
+        assert!(matches!(
+            cluster_info.check_mldsa_duplicate_instance(),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
     }
 }

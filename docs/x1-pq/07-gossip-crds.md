@@ -87,10 +87,22 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
 * with the cluster's genesis hash, so an attestation from one cluster never verifies on another.
 
 **Consumer.**
-* The service hands gossip the attested origins: identities whose gossip binding opens their on-chain anchor.
-* For those origins it assembles and verifies attestation chunks against the anchored key, and records them in
-  `ClusterInfo`. Attestations that arrived before the origin's binding are re-checked once it becomes an attested
-  origin.
+* The service hands gossip the attested origins: **every identity anchored on chain** (SIGAUDIT GD5, fail closed).
+  Before GD5 only the anchored identities whose gossip binding this node held were attested, so a node that never
+  assembled an origin's binding (a restart, or a forger overwriting the binding chunks with garbage) accepted any
+  ContactInfo or SnapshotHashes of it. Now an anchored origin's values are dropped (and held) until its binding has
+  arrived and a matching attestation is verified; a forger who keeps the binding from assembling delays the origin's
+  values instead of getting its own accepted.
+* For origins whose anchored key is known (binding opens the anchor) it assembles and verifies attestation chunks
+  against that key, and records them in `ClusterInfo`. Attestations that arrived before the origin's binding are
+  re-checked when the key becomes known (`checkable_origins`).
+* **Age bound** (SIGAUDIT GD5). An attestation signed more than `MAX_CRDS_ATTESTATION_AGE_MS` (3 hours, three refresh
+  intervals) ago is not recorded, so an old genuine attestation (of a ContactInfo whose address an attacker now
+  holds) cannot be replayed to a node that starts fresh. Every node re-signs its values at least hourly.
+* **Binding cache on disk** (SIGAUDIT GD5). The anchored bindings are saved to `<ledger>/mldsa-identity-bindings.bin`
+  (at most once a minute, when changed; temporary file then rename) and read at start. An entry is restored only
+  once the on-chain anchors are loaded and only if its key opens a current anchor of its identity, so the file is not
+  trusted; a restarted node does not wait for every binding to come back over gossip.
 * Gossip then drops a received ContactInfo or SnapshotHashes (push or pull response) of an attested origin unless it
   matches the newest recorded attestation (`ClusterInfo::retain_attested`, counter `num_unattested_values_dropped`).
   The value it holds stays.
@@ -98,18 +110,32 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   Votor peer list, snapshot peers.
 * **Held values** (review 2 S2). When an attestation is recorded (`ClusterInfo::record_mldsa_crds_attestation`), the
   value the table holds for that origin and kind is checked too:
-  * a value with other content is removed (counter `num_unattested_values_removed`). Such a value was inserted before
-    the origin became attested (node start, gate activation, binding arriving late), or it is outdated. This also
-    clears a forged value whose wallclock is ahead of the honest one, which would otherwise block it;
+  * a value with other content is removed (counter `num_unattested_values_removed`). Such a value is outdated, or was
+    inserted before the origin became attested. This also clears a forged value whose wallclock is ahead of the honest
+    one, which would otherwise block it;
   * this node's own values are never removed this way.
+* **Purge when an origin becomes attested** (SIGAUDIT GD5). `ClusterInfo::set_mldsa_attested_origins` checks the
+  values already in the table of every newly attested origin (received before, or restored from `contact-info.bin`,
+  which is inserted without the check) and removes and holds the ones no recorded attestation matches, at once rather
+  than when an attestation is recorded.
 * **Ordering.** A node pushes a changed ContactInfo or SnapshotHashes immediately, and its attestation within a
   second. A receiver drops the value first and keeps the newest 4 dropped values per origin and kind
   (`CrdsAttestationTable::hold_dropped`). When the matching attestation is recorded, the held value is inserted. This
   matters for SnapshotHashes, which are pushed once. A forger with newer wallclocks can push honest values out of that
   buffer; they then come back through pull, as before.
 
+**Duplicate-instance check (SIGAUDIT NC2).** Upstream, a ContactInfo of this node's identity with a newer `outset`
+makes the node exit (`check_duplicate_instance`, run before any attestation check). Anyone who can forge the identity's
+Ed25519 signature could stop any validator with one value. With `--mldsa-identity`, while the node attests its own
+ContactInfo (`enable_mldsa_crds_attestation` active and its key anchored, so a real second instance attests its own
+too), such a ContactInfo is dropped and remembered (`ClusterInfo::filter_duplicate_instances`, counter `num_unverified_duplicate_instances`); the node exits
+only once an attestation of that ContactInfo (its content hash, this identity, ContactInfo kind, this cluster's genesis
+hash) verifies under one of the node's **own** ML-DSA keys (`check_mldsa_duplicate_instance`, checked after every
+batch for 60 s). A real second instance runs with the same key and attests its ContactInfo, so the operator safeguard
+still works. Without `--mldsa-identity`, with the gate off or with an unanchored key, as upstream.
+
 **Not covered.**
-* Nodes without an anchored key and binding: unchanged.
+* Unanchored origins (RPC nodes, unanchored known validators): unchanged, Ed25519 only.
 * A node that bootstraps has no bank, hence no anchors, so its own snapshot download does not check SnapshotHashes yet.
   That needs the anchors before the first bank, for example from the genesis config or a trusted list.
 * Values other than ContactInfo and SnapshotHashes: unchanged.
@@ -126,9 +152,18 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
   * unattested and forged values not inserted (pull path), refreshed values kept, no rollback, SnapshotHashes, other
     origins, gate off;
   * own content ignores the wallclock;
-  * `recorded_attestations_check_held_values`: a forged value held from before the origin was attested is removed and
-    the honest, held value inserted; a SnapshotHashes that arrived before its attestation is inserted when it is
-    recorded; gate off forgets everything.
+  * `recorded_attestations_check_held_values`: a forged value held from before the origin was attested is removed as
+    soon as the origin becomes attested (SIGAUDIT GD5) and the honest, held value inserted when its attestation is
+    recorded; a SnapshotHashes that arrived before its attestation is inserted when it is recorded; gate off forgets
+    everything.
+* `solana-gossip`, `cluster_info::mldsa_duplicate_instance_tests` (SIGAUDIT NC2): without an ML-DSA identity a
+  duplicate stops the node; with one, a forged duplicate is dropped, and neither an attestation by another key nor one
+  of other content stops the node; an attestation of the duplicate by the node's own key does.
+* `solana-core`, `crds_attestation_fails_closed_and_bindings_persist` (SIGAUDIT GD5): an anchored origin without a
+  binding is attested and its held ContactInfo purged; when the binding arrives the held attestation is checked and
+  the value inserted; the binding is saved and restored by a restarted node only under a matching anchor; the age
+  bound. Fails if the attested set needs the binding.
+* `x1-mldsa-identity`, `cache::tests::persisted_anchored_entries_restore_only_under_their_anchor`.
 * `solana-core`, `mldsa_identity_service::tests::crds_attestations_end_to_end`:
   * A signs, B verifies and records;
   * attestation before binding;

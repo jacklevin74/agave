@@ -101,13 +101,23 @@ impl CrdsAttestationTable {
         self.active
     }
 
-    /// The origins whose ContactInfo and SnapshotHashes need an attestation
-    /// (anchored, binding known). Records of other origins are dropped.
-    pub fn set_attested_origins(&mut self, origins: HashSet<Pubkey>) {
+    /// The origins whose ContactInfo and SnapshotHashes need an attestation:
+    /// every origin anchored on chain (SIGAUDIT GD5: fail closed; before,
+    /// only the anchored origins whose gossip binding this node held, so a
+    /// node that never received an origin's binding accepted any value of
+    /// it). Records of other origins are dropped. Returns the origins that
+    /// were not attested before, whose values already in the CRDS table
+    /// the caller must check again ([`Self::retain`]).
+    pub fn set_attested_origins(&mut self, origins: HashSet<Pubkey>) -> Vec<Pubkey> {
         self.verified
             .retain(|(origin, _), _| origins.contains(origin));
         self.held.retain(|(origin, _), _| origins.contains(origin));
+        let added = origins
+            .difference(&self.attested_origins)
+            .copied()
+            .collect();
         self.attested_origins = origins;
+        added
     }
 
     pub fn is_attested_origin(&self, origin: &Pubkey) -> bool {

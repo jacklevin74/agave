@@ -1652,6 +1652,8 @@ impl Validator {
             mldsa_identity_cache.clone(),
             mldsa_peer_attestation.clone(),
             mldsa_repair_sessions.clone(),
+            // SIGAUDIT GD5: the anchored bindings survive a restart.
+            Some(ledger_path.join(crate::mldsa_identity_service::MLDSA_IDENTITY_BINDINGS_FILE)),
             exit.clone(),
         );
         let serve_repair = {

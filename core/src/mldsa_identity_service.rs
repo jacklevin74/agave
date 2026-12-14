@@ -54,7 +54,7 @@ use {
     solana_vote::vote_account::VoteAccountsHashMap,
     std::{
         collections::{HashMap, HashSet},
-        path::Path,
+        path::{Path, PathBuf},
         sync::{
             Arc, RwLock,
             atomic::{AtomicBool, Ordering},
@@ -274,9 +274,41 @@ pub(crate) struct State {
     attestation_cursor: Cursor,
     /// Gap 7: this node's pushed attestations by kind.
     attested: HashMap<CrdsKind, PublishedAttestation>,
-    /// Gap 7: the origins whose attestations are checked (anchored, binding
-    /// known), as last handed to gossip.
+    /// Gap 7: the origins whose values need an attestation (every
+    /// anchored identity; SIGAUDIT GD5), as last handed to gossip.
     attested_origins: HashSet<Pubkey>,
+    /// SIGAUDIT GD5: the attested origins whose anchored key is known (their
+    /// gossip binding opens the anchor), so their attestations can be
+    /// checked; when one joins, its held attestations are checked again.
+    checkable_origins: HashSet<Pubkey>,
+    /// SIGAUDIT GD5: where the anchored bindings are saved
+    /// (`<ledger>/mldsa-identity-bindings.bin`), the entries read from it at
+    /// start and not yet restored (they need the on-chain anchors), and the
+    /// bytes last written.
+    persist_path: Option<PathBuf>,
+    pending_restore: Vec<(Pubkey, x1_mldsa_identity::Level, u64, Vec<u8>)>,
+    persisted: Vec<u8>,
+    persisted_at: Option<Instant>,
+}
+
+/// SIGAUDIT GD5: the file the anchored identity bindings are saved to,
+/// under the ledger directory.
+pub const MLDSA_IDENTITY_BINDINGS_FILE: &str = "mldsa-identity-bindings.bin";
+
+/// SIGAUDIT GD5: how often the binding cache is saved (when it changed).
+pub const BINDINGS_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// SIGAUDIT GD5: the oldest CRDS attestation recorded: three refresh
+/// intervals (every node re-signs its values at least once per
+/// [`BINDING_REFRESH_INTERVAL`]), so an old genuine attestation (of a
+/// ContactInfo an attacker now matches, e.g. an address since given up)
+/// cannot be replayed to a node that starts fresh.
+pub const MAX_CRDS_ATTESTATION_AGE_MS: u64 = 3 * BINDING_REFRESH_INTERVAL.as_millis() as u64;
+
+/// SIGAUDIT GD5: whether an attestation signed at `wallclock` (ms) is too
+/// old to be recorded at `now` (ms).
+pub(crate) fn attestation_too_old(wallclock: u64, now: u64) -> bool {
+    wallclock.saturating_add(MAX_CRDS_ATTESTATION_AGE_MS) < now
 }
 
 impl State {
@@ -294,6 +326,69 @@ impl State {
             attestation_cursor: Cursor::default(),
             attested: HashMap::new(),
             attested_origins: HashSet::new(),
+            checkable_origins: HashSet::new(),
+            persist_path: None,
+            pending_restore: Vec::new(),
+            persisted: Vec::new(),
+            persisted_at: None,
+        }
+    }
+
+    /// SIGAUDIT GD5: save the anchored bindings to `path` and restore the
+    /// ones saved there (once the on-chain anchors are known: an entry is
+    /// restored only if its key opens a current anchor, so the file is not
+    /// trusted).
+    pub(crate) fn with_persistence(mut self, path: PathBuf) -> Self {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                self.pending_restore = MlDsaIdentityCache::decode_persisted(&bytes);
+                self.persisted = bytes;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => warn!("{}: {e}", path.display()),
+        }
+        self.persist_path = Some(path);
+        self
+    }
+
+    /// SIGAUDIT GD5: restore the saved bindings the anchors now authorize.
+    fn restore_persisted(&mut self) {
+        if self.pending_restore.is_empty() || self.anchors.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.write().unwrap();
+        let restored = self
+            .pending_restore
+            .drain(..)
+            .filter(|(identity, level, issued_at, public_key)| {
+                cache.restore_anchored(identity, *level, *issued_at, public_key)
+            })
+            .count();
+        info!("ML-DSA identity bindings restored from disk: {restored}");
+    }
+
+    /// SIGAUDIT GD5: save the anchored bindings if they changed and the last
+    /// save is [`BINDINGS_SAVE_INTERVAL`] old (write to a temporary file,
+    /// then rename).
+    pub(crate) fn persist(&mut self, now: Instant) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        if self
+            .persisted_at
+            .is_some_and(|at| now.saturating_duration_since(at) < BINDINGS_SAVE_INTERVAL)
+        {
+            return;
+        }
+        self.persisted_at = Some(now);
+        let bytes = self.cache.read().unwrap().encode_anchored();
+        if bytes == self.persisted || (bytes.is_empty() && !self.pending_restore.is_empty()) {
+            return;
+        }
+        let tmp = path.with_extension("bin.tmp");
+        match std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+            Ok(()) => self.persisted = bytes,
+            Err(e) => warn!("{}: {e}", path.display()),
         }
     }
 
@@ -323,6 +418,8 @@ impl State {
             "ML-DSA identity anchors loaded: {} identities",
             anchors.len()
         );
+        self.anchors = anchors.clone();
+        self.restore_persisted();
         if cluster_info.mldsa_identity_binding_active() {
             for identity in anchors.keys() {
                 if self.cache.read().unwrap().get(identity).is_some() {
@@ -462,31 +559,45 @@ impl State {
         if !active {
             self.attested.clear();
             self.attested_origins.clear();
+            self.checkable_origins.clear();
             return;
         }
-        let origins: HashSet<Pubkey> = self
-            .anchors
-            .keys()
+        // SIGAUDIT GD5: fail closed. Every anchored origin's ContactInfo and
+        // SnapshotHashes need an attestation, whether or not its gossip
+        // binding has arrived here (a forger who keeps the binding from
+        // assembling now only delays the origin's values, instead of
+        // getting its own accepted).
+        let origins: HashSet<Pubkey> = self.anchors.keys().copied().collect();
+        if origins != self.attested_origins {
+            cluster_info.set_mldsa_attested_origins(origins.clone());
+            self.attested_origins = origins;
+        }
+        // Attestations of origins whose key just became known (binding
+        // arrived, or restored) may have arrived before: look at them again.
+        let checkable: HashSet<Pubkey> = self
+            .attested_origins
+            .iter()
             .filter(|identity| self.anchored_key(identity).is_some())
             .copied()
             .collect();
-        if origins != self.attested_origins {
-            cluster_info.set_mldsa_attested_origins(origins.clone());
-            // Attestations of origins that just became checkable may have
-            // arrived before their binding: look at them again.
-            for origin in origins.difference(&self.attested_origins) {
-                for kind in ATTESTED_KINDS {
-                    self.apply_attestation(cluster_info, genesis_hash, origin, kind);
-                }
+        for origin in checkable.difference(&self.checkable_origins) {
+            for kind in ATTESTED_KINDS {
+                self.apply_attestation(cluster_info, genesis_hash, origin, kind);
             }
-            self.attested_origins = origins;
         }
+        self.checkable_origins = checkable;
         self.publish_attestations(cluster_info, genesis_hash, now);
         for (origin, kind) in
             cluster_info.get_mldsa_crds_attestation_origins(&mut self.attestation_cursor)
         {
             self.apply_attestation(cluster_info, genesis_hash, &origin, kind);
         }
+    }
+
+    /// SIGAUDIT NC2: whether this node attests its own values as `identity`
+    /// (its key is anchored for it).
+    pub(crate) fn attests_own(&self, identity: &Pubkey) -> bool {
+        self.own_anchored_key(identity).is_some()
     }
 
     /// This node's key anchored on chain for `identity`, if any.
@@ -637,6 +748,14 @@ impl State {
                 return;
             }
         };
+        // SIGAUDIT GD5: no attestation older than the age bound.
+        if attestation_too_old(attestation.wallclock, timestamp()) {
+            debug!(
+                "ML-DSA attestation of {kind:?} of {} too old",
+                short_pubkey(origin)
+            );
+            return;
+        }
         match attestation.verify_signature(genesis_hash, level, &public_key) {
             Ok(()) => {
                 if cluster_info.record_mldsa_crds_attestation(
@@ -714,9 +833,13 @@ impl MlDsaIdentityService {
         cache: Arc<RwLock<MlDsaIdentityCache>>,
         peer_attestation: Arc<MlDsaPeerAttestation>,
         repair_sessions: Arc<MlDsaRepairSessions>,
+        bindings_path: Option<PathBuf>,
         exit: Arc<AtomicBool>,
     ) -> Self {
         let mut state = State::new(keys, cache);
+        if let Some(path) = bindings_path {
+            state = state.with_persistence(path);
+        }
         let mut anchors_slot = u64::MAX;
         let mut last_report = Instant::now();
         let thread_hdl = Builder::new()
@@ -740,6 +863,14 @@ impl MlDsaIdentityService {
                         &root_bank.genesis_hash().to_bytes(),
                         Instant::now(),
                     );
+                    // SIGAUDIT NC2: attestations of a duplicate instance are
+                    // checked against this genesis hash; GD5: the anchored
+                    // bindings are saved.
+                    cluster_info.set_mldsa_genesis_hash(root_bank.genesis_hash().to_bytes());
+                    cluster_info.set_mldsa_attests_own_contact_info(
+                        attestation_active && state.attests_own(&cluster_info.id()),
+                    );
+                    state.persist(Instant::now());
                     if root_bank.slot() != anchors_slot {
                         anchors_slot = root_bank.slot();
                         let anchors = if root_bank
@@ -1399,5 +1530,135 @@ mod tests {
         // Not anchored: nothing to sign, no server attestation required.
         assert!(enforced.peer.key.is_none());
         assert!(!enforced.requires_server_attestation(&staked));
+    }
+
+    /// SIGAUDIT GD5: an anchored origin is attested whether or not its
+    /// binding arrived (fail closed): before the binding, a ContactInfo of
+    /// it is not inserted; once the binding arrives the held attestation is
+    /// checked and the value accepted. The anchored binding is saved and a
+    /// restarted node restores it once the anchors are loaded (not before,
+    /// and not for a key no anchor names). Old attestations are refused.
+    #[test]
+    fn crds_attestation_fails_closed_and_bindings_persist() {
+        use solana_gossip::crds_value::CrdsValueLabel;
+        let genesis = [7u8; 32];
+        let a = Arc::new(Keypair::new());
+        let ci_a = new_cluster_info(a.clone());
+        let key_a = key(Level::MlDsa44, 1);
+        let vote = Pubkey::new_unique();
+        let anchors = HashMap::from([(
+            a.pubkey(),
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: key_a.level().as_u8(),
+                commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                    &key_a,
+                    &a.pubkey(),
+                    &vote,
+                ),
+            }],
+        )]);
+        let t0 = Instant::now();
+        let mut state_a = State::new(
+            vec![key_a.clone()],
+            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+        );
+        state_a.run_once(&ci_a, true, t0);
+        state_a.update_anchors(&ci_a, anchors.clone());
+        state_a.run_attestations(&ci_a, true, &genesis, t0);
+        ci_a.flush_push_queue();
+        let a_values = |labels: Vec<CrdsValueLabel>| -> Vec<CrdsValue> {
+            let crds = ci_a.gossip.crds.read();
+            labels
+                .iter()
+                .filter_map(|label| crds.get::<&CrdsValue>(label).cloned())
+                .collect()
+        };
+        let binding = a_values(
+            (0..8)
+                .map(|i| CrdsValueLabel::MlDsaIdentityBindingChunk(i, a.pubkey()))
+                .collect(),
+        );
+        let attestation = a_values(
+            (0..3)
+                .map(|i| CrdsValueLabel::MlDsaCrdsAttestationChunk(1, i, a.pubkey()))
+                .collect(),
+        );
+        let contact_info = a_values(vec![CrdsValueLabel::ContactInfo(a.pubkey())]);
+        assert_eq!(contact_info.len(), 1);
+
+        // B knows A's anchor but not its binding.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MLDSA_IDENTITY_BINDINGS_FILE);
+        let b = new_cluster_info(Arc::new(Keypair::new()));
+        let mut state_b = State::new(vec![], Arc::new(RwLock::new(MlDsaIdentityCache::new())))
+            .with_persistence(path.clone());
+        let lookup = |b: &ClusterInfo| b.lookup_contact_info(&a.pubkey(), |node| node.wallclock());
+        // A's ContactInfo is in B's table before A is attested (received
+        // earlier, or restored from contact-info.bin).
+        insert(&b, contact_info);
+        assert!(lookup(&b).is_some());
+        state_b.update_anchors(&b, anchors.clone());
+        state_b.run_once(&b, true, t0);
+        insert(&b, attestation.clone());
+        state_b.run_attestations(&b, true, &genesis, t0);
+        assert!(state_b.attested_origins.contains(&a.pubkey()));
+        assert!(!state_b.checkable_origins.contains(&a.pubkey()));
+        // Attested without its binding: the value is purged (and held).
+        assert_eq!(lookup(&b), None);
+        assert_eq!(b.num_unattested_values_removed(), 1);
+        // The binding arrives: the held attestation is checked, the held
+        // ContactInfo goes in.
+        insert(&b, binding.clone());
+        state_b.run_once(&b, true, t0);
+        state_b.run_attestations(&b, true, &genesis, t0);
+        assert!(state_b.checkable_origins.contains(&a.pubkey()));
+        assert!(
+            b.mldsa_crds_attestation(&a.pubkey(), CrdsKind::ContactInfo)
+                .is_some()
+        );
+        assert!(lookup(&b).is_some());
+
+        // Saved, and restored by a restarted node once anchors are known.
+        state_b.persist(t0);
+        assert!(path.exists());
+        let cache_c = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let c = new_cluster_info(Arc::new(Keypair::new()));
+        let mut state_c = State::new(vec![], cache_c.clone()).with_persistence(path.clone());
+        assert!(cache_c.read().unwrap().get(&a.pubkey()).is_none());
+        state_c.update_anchors(&c, anchors.clone());
+        assert_eq!(
+            cache_c
+                .read()
+                .unwrap()
+                .get(&a.pubkey())
+                .unwrap()
+                .public_key
+                .as_slice(),
+            key_a.public_key()
+        );
+        // A node whose anchors name another key restores nothing.
+        let other_anchor = HashMap::from([(
+            a.pubkey(),
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: 44,
+                commitment: [1; 32],
+            }],
+        )]);
+        let cache_d = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let d = new_cluster_info(Arc::new(Keypair::new()));
+        let mut state_d = State::new(vec![], cache_d.clone()).with_persistence(path);
+        state_d.update_anchors(&d, other_anchor);
+        assert!(cache_d.read().unwrap().get(&a.pubkey()).is_none());
+
+        // The age bound.
+        let now = timestamp();
+        assert!(!attestation_too_old(now, now));
+        assert!(!attestation_too_old(now - MAX_CRDS_ATTESTATION_AGE_MS, now));
+        assert!(attestation_too_old(
+            now - MAX_CRDS_ATTESTATION_AGE_MS - 1,
+            now
+        ));
     }
 }

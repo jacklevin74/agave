@@ -251,6 +251,91 @@ impl MlDsaIdentityCache {
         self.insert(signer, &binding)
     }
 
+    /// X1 SIGAUDIT GD5: the anchored entries in their persisted form (the
+    /// cache is saved under the ledger directory and restored at start, so
+    /// a restarted node does not wait for every binding to come back over
+    /// gossip). Only entries whose key opens one of the identity's on-chain
+    /// anchors are written: they are the ones [`Self::restore_anchored`]
+    /// accepts. Layout per entry: identity (32), level (1), issued_at (8 LE),
+    /// key length (2 LE), key.
+    pub fn encode_anchored(&self) -> Vec<u8> {
+        let mut identities: Vec<&Pubkey> = self.entries.keys().collect();
+        identities.sort();
+        let mut out = Vec::new();
+        for identity in identities {
+            let bound = &self.entries[identity];
+            if !self
+                .anchors(identity)
+                .iter()
+                .any(|a| a.matches(identity, bound.level, &bound.public_key))
+            {
+                continue;
+            }
+            let Ok(len) = u16::try_from(bound.public_key.len()) else {
+                continue;
+            };
+            out.extend_from_slice(identity.as_ref());
+            out.push(bound.level.as_u8());
+            out.extend_from_slice(&bound.issued_at.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&bound.public_key);
+        }
+        out
+    }
+
+    /// Decode [`Self::encode_anchored`]'s output (stops at the first
+    /// malformed entry). Nothing here is trusted: see
+    /// [`Self::restore_anchored`].
+    pub fn decode_persisted(mut bytes: &[u8]) -> Vec<(Pubkey, Level, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        while bytes.len() >= 43 {
+            let identity = Pubkey::try_from(&bytes[..32]).expect("32 bytes");
+            let Some(level) = Level::from_u8(bytes[32]) else {
+                break;
+            };
+            let issued_at = u64::from_le_bytes(bytes[33..41].try_into().expect("8 bytes"));
+            let len = usize::from(u16::from_le_bytes([bytes[41], bytes[42]]));
+            let Some(public_key) = bytes.get(43..43usize.saturating_add(len)) else {
+                break;
+            };
+            out.push((identity, level, issued_at, public_key.to_vec()));
+            bytes = &bytes[43usize.saturating_add(len)..];
+        }
+        out
+    }
+
+    /// X1 SIGAUDIT GD5: restore a persisted entry, only if `public_key`
+    /// opens one of `identity`'s current on-chain anchors (so the file is
+    /// not trusted: the chain authorizes the key, as for a gossip binding
+    /// of an anchored identity) and no entry is held for `identity`.
+    pub fn restore_anchored(
+        &mut self,
+        identity: &Pubkey,
+        level: Level,
+        issued_at: u64,
+        public_key: &[u8],
+    ) -> bool {
+        if self.entries.contains_key(identity)
+            || self.entries.len() >= MAX_CACHED_IDENTITIES
+            || !self
+                .anchors(identity)
+                .iter()
+                .any(|a| a.matches(identity, level, public_key))
+        {
+            return false;
+        }
+        self.entries.insert(
+            *identity,
+            BoundKey {
+                level,
+                public_key: Arc::new(public_key.to_vec()),
+                commitment: crate::key_commitment(level, public_key),
+                issued_at,
+            },
+        );
+        true
+    }
+
     /// Drop an identity (e.g. no longer in gossip and unstaked).
     pub fn remove(&mut self, identity: &Pubkey) -> Option<BoundKey> {
         self.entries.remove(identity)
@@ -474,6 +559,62 @@ mod tests {
             level: k.level().as_u8(),
             commitment: crate::anchor::anchor_commitment(k, id, vote),
         }
+    }
+
+    /// X1 SIGAUDIT GD5: anchored entries round-trip through the persisted
+    /// form; a restored key must open a current on-chain anchor, so an
+    /// unanchored, re-anchored or tampered entry is not restored.
+    #[test]
+    fn persisted_anchored_entries_restore_only_under_their_anchor() {
+        let (id, other) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let vote = Pubkey::new_unique();
+        let (anchored, unanchored_key, next) = (
+            key(Level::MlDsa44, 1),
+            key(Level::MlDsa87, 2),
+            key(Level::MlDsa44, 3),
+        );
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([(id, vec![anchor(&anchored, &id, &vote)])]));
+        cache
+            .insert(&id, &MlDsaIdentityBinding::new(id, &anchored, 7))
+            .unwrap();
+        cache
+            .insert(
+                &other,
+                &MlDsaIdentityBinding::new(other, &unanchored_key, 8),
+            )
+            .unwrap();
+        let bytes = cache.encode_anchored();
+        let entries = MlDsaIdentityCache::decode_persisted(&bytes);
+        // Only the anchored entry is written.
+        assert_eq!(
+            entries,
+            vec![(id, Level::MlDsa44, 7, anchored.public_key().to_vec())]
+        );
+        // A restarted node: anchors loaded, then the file restored.
+        let mut restarted = MlDsaIdentityCache::new();
+        let (identity, level, issued_at, public_key) = &entries[0];
+        // Before the anchors are known nothing is restored.
+        assert!(!restarted.restore_anchored(identity, *level, *issued_at, public_key));
+        restarted.set_onchain_anchors(HashMap::from([(id, vec![anchor(&anchored, &id, &vote)])]));
+        assert!(restarted.restore_anchored(identity, *level, *issued_at, public_key));
+        assert_eq!(restarted.get(&id), cache.get(&id));
+        // Not twice; a replay of the same binding is stale afterwards.
+        assert!(!restarted.restore_anchored(identity, *level, *issued_at, public_key));
+        assert_eq!(
+            restarted.insert(&id, &MlDsaIdentityBinding::new(id, &anchored, 7)),
+            Err(IdentityError::Stale)
+        );
+        // Re-anchored to another key while the node was down: refused.
+        let mut moved = MlDsaIdentityCache::new();
+        moved.set_onchain_anchors(HashMap::from([(id, vec![anchor(&next, &id, &vote)])]));
+        assert!(!moved.restore_anchored(identity, *level, *issued_at, public_key));
+        // Tampered key bytes: refused.
+        let mut tampered = public_key.clone();
+        tampered[0] ^= 1;
+        assert!(!restarted.restore_anchored(&other, *level, 1, &tampered));
+        // Truncated input decodes to nothing past the cut.
+        assert!(MlDsaIdentityCache::decode_persisted(&bytes[..bytes.len() - 1]).is_empty());
     }
 
     #[test]
