@@ -113,6 +113,9 @@ pub const MIN_KEYED_STAKE_BPS: u64 = 8_000;
 /// External audit M5: PQ finality trailing the root by more than this many
 /// intervals raises an alert (error log and `x1-pq-finality-stalled`).
 pub const STALL_ALERT_INTERVALS: u64 = 4;
+/// SIGAUDIT NC3: how long the service retries a boot certificate (the
+/// committee needs the gossip bindings) before it gives up with an alert.
+pub const BOOT_CERTIFICATE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Intervals the aggregator accepts votes for, from one below the root's.
 const AGGREGATOR_WINDOW: u64 = 4;
 /// Sending peers with a reassembler (Votor admits staked peers only).
@@ -387,6 +390,9 @@ pub struct PqCheckpointState {
     own_banks: BTreeMap<u64, Arc<Bank>>,
     /// Certified checkpoints, by interval.
     certified: BTreeMap<u64, Checkpoint>,
+    /// SIGAUDIT NC3: their certificates (the PQ-final one is written for
+    /// bootstrapping nodes).
+    certificates: BTreeMap<u64, CheckpointCertificate>,
     /// Own votes still to be re-sent.
     my_votes: BTreeMap<u64, (PqObject, u8)>,
     /// Own votes kept to answer catch-up requests.
@@ -414,6 +420,7 @@ impl PqCheckpointState {
             own: BTreeMap::new(),
             own_banks: BTreeMap::new(),
             certified: BTreeMap::new(),
+            certificates: BTreeMap::new(),
             my_votes: BTreeMap::new(),
             served: BTreeMap::new(),
             catch_up: None,
@@ -453,6 +460,7 @@ impl PqCheckpointState {
         self.own_banks.retain(|k, _| *k >= lowest);
         self.my_votes.retain(|k, _| *k >= lowest);
         self.certified.retain(|k, _| *k >= lowest);
+        self.certificates.retain(|k, _| *k >= lowest);
         self.served
             .retain(|k, _| k.saturating_add(RETAINED_VOTES) >= lowest);
         let mut out = Vec::new();
@@ -610,6 +618,20 @@ impl PqCheckpointState {
             .collect()
     }
 
+    /// SIGAUDIT NC3: apply the certificate a pinned bootstrap verified with
+    /// the downloaded snapshot (against the pinned keys only): verified here
+    /// against the full committee like any certificate, after which the
+    /// node's rooted chain must reach its checkpoint (or PQ finality halts).
+    pub fn apply_boot_certificate(
+        &mut self,
+        encoded: &[u8],
+        committee_for: impl FnOnce(Slot) -> Option<Arc<Committee>>,
+    ) -> Result<Checkpoint, FinalityError> {
+        let certificate = CheckpointCertificate::decode(encoded)?;
+        self.verify_certificate(&certificate, committee_for)?;
+        Ok(certificate.checkpoint)
+    }
+
     fn verify_certificate(
         &mut self,
         certificate: &CheckpointCertificate,
@@ -678,6 +700,8 @@ impl PqCheckpointState {
             return;
         }
         self.certified.insert(checkpoint.interval_index, checkpoint);
+        self.certificates
+            .insert(checkpoint.interval_index, certificate.clone());
         // SIGAUDIT GD1: fork choice and rooting follow the newest certified
         // checkpoint under the consensus binding.
         self.status
@@ -692,6 +716,10 @@ impl PqCheckpointState {
             None => {}
             Some(own) if *own == certified => {
                 if self.status.record_pq_final(certified.slot) {
+                    // SIGAUDIT NC3: served to bootstrapping nodes.
+                    if let Some(certificate) = self.certificates.get(&certified.interval_index) {
+                        self.status.write_latest_certificate(&certificate.encode());
+                    }
                     info!(
                         "X1 PQ finality: slot {} PQ-finalized (interval {})",
                         certified.slot, certified.interval_index
@@ -883,6 +911,10 @@ impl PqCheckpointService {
         let mut last_resend = Instant::now();
         let mut last_committee_publish: Option<(Epoch, Instant)> = None;
         let mut reported_stall: Option<u64> = None;
+        // SIGAUDIT NC3: the certificate a pinned bootstrap left, applied once
+        // checkpoints are active and its committee is known.
+        let mut boot_certificate = status.boot_certificate();
+        let boot_deadline = Instant::now() + BOOT_CERTIFICATE_TIMEOUT;
         let send_one = |send: PqSend| {
             let (peer, object) = match send {
                 PqSend::All(object) => (None, object),
@@ -970,6 +1002,39 @@ impl PqCheckpointService {
                 &status,
             );
             let domain = *state.domain();
+            if is_active(&root_bank)
+                && let Some(encoded) = boot_certificate.as_deref()
+            {
+                match state.apply_boot_certificate(encoded, &mut committee_for) {
+                    Ok(checkpoint) => {
+                        info!(
+                            "X1 PQ finality: boot certificate for slot {} verified; the rooted \
+                             chain must reach it",
+                            checkpoint.slot
+                        );
+                        boot_certificate = None;
+                        status.remove_boot_certificate();
+                    }
+                    Err(err) if Instant::now() > boot_deadline => {
+                        // Not a halt: the committee may still lack bindings.
+                        // A verified certificate that contradicts the rooted
+                        // chain halts through `check_against_own`.
+                        error!(
+                            "X1 PQ finality: the boot certificate did not verify against the \
+                             committee within {BOOT_CERTIFICATE_TIMEOUT:?}: {err:?}"
+                        );
+                        datapoint_error!(
+                            "x1-pq-boot-certificate-unverified",
+                            ("error", format!("{err:?}"), String),
+                        );
+                        boot_certificate = None;
+                        status.remove_boot_certificate();
+                    }
+                    Err(err) => {
+                        debug!("X1 PQ finality: boot certificate not applied yet: {err:?}")
+                    }
+                }
+            }
             // External audit M5: alert when PQ finality trails the root.
             if let Some(finalized) = status.finalized_slot() {
                 let behind = root_bank.slot().saturating_sub(finalized);
@@ -1430,6 +1495,84 @@ mod tests {
         ));
         net.deliver(1, vec![first, second]);
         assert_eq!(net.states[0].status().evidence_count(), 1);
+    }
+
+    /// SIGAUDIT NC3: the certificate of a new PQ-final checkpoint is written
+    /// to the ledger directory (served to bootstrapping nodes); a boot
+    /// certificate is verified against the full committee and then holds the
+    /// rooted chain to it: a node whose rooted checkpoint differs halts.
+    #[test]
+    fn boot_certificate_and_latest_certificate_file() {
+        use solana_runtime::x1_pq_finality::{
+            BOOT_CERTIFICATE_FILE, LATEST_CERTIFICATE_FILE, halt_marker_path,
+        };
+        let net = Network::new(4);
+        let c = checkpoint(1, 5, 3);
+        let certificate = CheckpointCertificate::from_votes(
+            net.validators[..3]
+                .iter()
+                .map(|v| CheckpointVote::sign(&v.key, &GENESIS, c, v.identity)),
+        )
+        .unwrap();
+        let encoded = certificate.encode();
+        let committee = net.committee.clone();
+        let committee_for = |_| Some(committee.clone());
+        let rooted = |checkpoint| PqRooted {
+            root: 6,
+            checkpoints: vec![checkpoint],
+            banks: vec![],
+            root_bank: None,
+        };
+
+        // A booting node: the certificate left by the bootstrap is read,
+        // verified, and the node's chain reaches its checkpoint: PQ-final,
+        // and the certificate is written for the next booting node.
+        let ledger = tempfile::TempDir::new().unwrap();
+        std::fs::write(ledger.path().join(BOOT_CERTIFICATE_FILE), &encoded).unwrap();
+        let status = Arc::new(PqFinalityStatus::with_halt_marker(halt_marker_path(
+            ledger.path(),
+        )));
+        assert_eq!(status.boot_certificate().as_deref(), Some(&encoded[..]));
+        let mut node = PqCheckpointState::with_status(GENESIS, status.clone());
+        // No committee yet: retried later.
+        assert!(node.apply_boot_certificate(&encoded, |_| None).is_err());
+        assert_eq!(node.apply_boot_certificate(&encoded, committee_for), Ok(c));
+        status.remove_boot_certificate();
+        assert!(status.boot_certificate().is_none());
+        node.on_rooted(&rooted(c), &Pubkey::new_unique(), &[], committee_for);
+        assert_eq!(status.pq_finalized_slot(), Some(5));
+        let written = std::fs::read(ledger.path().join(LATEST_CERTIFICATE_FILE)).unwrap();
+        assert_eq!(
+            CheckpointCertificate::decode(&written).unwrap(),
+            certificate
+        );
+
+        // A booting node whose snapshot put it on another chain: halted.
+        let ledger = tempfile::TempDir::new().unwrap();
+        let status = Arc::new(PqFinalityStatus::with_halt_marker(halt_marker_path(
+            ledger.path(),
+        )));
+        let mut node = PqCheckpointState::with_status(GENESIS, status.clone());
+        assert_eq!(node.apply_boot_certificate(&encoded, committee_for), Ok(c));
+        node.on_rooted(
+            &rooted(checkpoint(1, 5, 4)),
+            &Pubkey::new_unique(),
+            &[],
+            committee_for,
+        );
+        assert!(status.is_halted());
+        assert!(!ledger.path().join(LATEST_CERTIFICATE_FILE).exists());
+
+        // A certificate from another cluster restart is refused.
+        let mut other = PqCheckpointState::new(CheckpointDomain {
+            shred_version: GENESIS.shred_version + 1,
+            ..GENESIS
+        });
+        assert!(
+            other
+                .apply_boot_certificate(&encoded, committee_for)
+                .is_err()
+        );
     }
 
     /// A node that only receives the certificate (an observer, or one that

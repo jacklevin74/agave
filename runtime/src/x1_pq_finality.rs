@@ -66,7 +66,7 @@
 pub use solana_accounts_db::accounts_db::CleanRootPin;
 use {
     crate::bank::Bank,
-    log::error,
+    log::{error, warn},
     solana_clock::Slot,
     std::{
         path::{Path, PathBuf},
@@ -85,6 +85,18 @@ pub const HALT_MARKER_FILE: &str = "x1-pq-finality-halted";
 pub fn halt_marker_path(ledger_path: &Path) -> PathBuf {
     ledger_path.join(HALT_MARKER_FILE)
 }
+
+/// SIGAUDIT NC3: the file in the ledger directory holding the certificate
+/// (`CheckpointCertificate::encode`) of the latest PQ-final checkpoint,
+/// written by the checkpoint service and served over RPC HTTP at
+/// [`CERTIFICATE_DOWNLOAD_PATH`] next to the snapshot archives.
+pub const LATEST_CERTIFICATE_FILE: &str = "x1-pq-checkpoint-certificate.bin";
+/// SIGAUDIT NC3: the RPC HTTP path of [`LATEST_CERTIFICATE_FILE`].
+pub const CERTIFICATE_DOWNLOAD_PATH: &str = "/x1-pq-checkpoint-certificate.bin";
+/// SIGAUDIT NC3: the certificate a pinned bootstrap verified with the
+/// downloaded snapshot; the checkpoint service re-verifies it against the
+/// full committee and holds the node's rooted chain to it.
+pub const BOOT_CERTIFICATE_FILE: &str = "x1-pq-boot-certificate.bin";
 
 /// At validator start: refuse while the ledger's halt marker exists. PQ
 /// finality halted on this node (a certified ML-DSA checkpoint contradicted
@@ -173,6 +185,40 @@ impl PqFinalityStatus {
         Self {
             halt_marker: Some(marker),
             ..Self::default()
+        }
+    }
+
+    /// The ledger directory (the halt marker's), if this status has one.
+    fn ledger_dir(&self) -> Option<&Path> {
+        self.halt_marker.as_deref().and_then(Path::parent)
+    }
+
+    /// SIGAUDIT NC3: record the encoded certificate of a new PQ-final
+    /// checkpoint in [`LATEST_CERTIFICATE_FILE`] (written whole, then
+    /// renamed, so RPC never serves a partial file).
+    pub fn write_latest_certificate(&self, encoded: &[u8]) {
+        let Some(dir) = self.ledger_dir() else {
+            return;
+        };
+        let tmp = dir.join(format!("{LATEST_CERTIFICATE_FILE}.tmp"));
+        if let Err(err) = std::fs::write(&tmp, encoded)
+            .and_then(|()| std::fs::rename(&tmp, dir.join(LATEST_CERTIFICATE_FILE)))
+        {
+            warn!("X1 PQ finality: certificate not written: {err}");
+        }
+    }
+
+    /// SIGAUDIT NC3: the boot certificate a pinned bootstrap left in the
+    /// ledger directory ([`BOOT_CERTIFICATE_FILE`]), if any.
+    pub fn boot_certificate(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.ledger_dir()?.join(BOOT_CERTIFICATE_FILE)).ok()
+    }
+
+    /// SIGAUDIT NC3: the boot certificate was applied (or refused): remove
+    /// it, so a later restart does not apply it again.
+    pub fn remove_boot_certificate(&self) {
+        if let Some(dir) = self.ledger_dir() {
+            let _ = std::fs::remove_file(dir.join(BOOT_CERTIFICATE_FILE));
         }
     }
 

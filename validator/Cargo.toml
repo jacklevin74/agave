@@ -97,8 +97,12 @@ solana-unified-scheduler-pool = { workspace = true }
 solana-validator-exit = { workspace = true }
 solana-version = { workspace = true }
 solana-vote-program = { workspace = true }
+solana-time-utils = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-pq = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = { workspace = true }

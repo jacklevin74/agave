@@ -41,6 +41,23 @@ pub fn download_genesis_if_missing(
     }
 }
 
+/// SIGAUDIT NC3: download the latest PQ-final checkpoint certificate
+/// `rpc_addr` serves next to its snapshot archives
+/// (`solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH`) to
+/// `destination`.
+pub fn download_x1_pq_certificate(rpc_addr: &SocketAddr, destination: &Path) -> Result<(), String> {
+    let _ignored = fs::remove_file(destination);
+    download_file(
+        &format!(
+            "http://{rpc_addr}{}",
+            solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH
+        ),
+        destination,
+        false,
+        &mut None,
+    )
+}
+
 /// Download a snapshot archive from `rpc_addr`.  Use `snapshot_kind` to specify downloading either
 /// a full snapshot or an incremental snapshot.
 pub fn download_snapshot_archive(

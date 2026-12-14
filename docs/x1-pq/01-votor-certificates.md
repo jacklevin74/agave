@@ -347,6 +347,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     are on. While PQ finality trails the root by more than `STALL_ALERT_INTERVALS` = 4 intervals the service logs an
     error and emits `x1-pq-finality-stalled` (once per interval).
 
+12. **Certificates for bootstrapping nodes (SIGAUDIT NC3).** When a checkpoint becomes PQ-final, the service writes
+    its certificate to `<ledger>/x1-pq-checkpoint-certificate.bin` (whole, then renamed); RPC serves it at
+    `/x1-pq-checkpoint-certificate.bin` when it serves snapshots. A node that bootstraps with
+    `--known-validator-mldsa` pins checks it against the pinned keys and leaves it in its ledger
+    (`x1-pq-boot-certificate.bin`); the service then verifies it against the full committee, and the node's rooted
+    chain must reach its checkpoint or PQ finality halts (doc 07 §7).
+
 **Tests (phase 3).**
 * `agave-votor`, `pq_checkpoint`:
   * `enforced_finality_follows_certificates`: gate on, rooted past a checkpoint with 2 of 4 votes → `finalized` stays

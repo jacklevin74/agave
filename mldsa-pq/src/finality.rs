@@ -413,6 +413,41 @@ impl CheckpointCertificate {
         }
         Ok(signed)
     }
+
+    /// SIGAUDIT NC3 (bootstrap): verify the signatures of the `pinned`
+    /// validators (node identity → level and public key, opened against the
+    /// operator's pinned commitments) that this certificate carries, and
+    /// return their voters. A pinned signer whose signature does not verify
+    /// fails the whole certificate; signers without a pin are not checked (a
+    /// booting node has no trusted stake view; the checkpoint service
+    /// re-verifies the certificate against the full committee once running).
+    pub fn verify_pinned(
+        &self,
+        domain: &CheckpointDomain,
+        pinned: &HashMap<Pubkey, (Level, Vec<u8>)>,
+    ) -> Result<Vec<Pubkey>, FinalityError> {
+        let message = self.checkpoint.message(domain);
+        let mut signers = vec![];
+        for (voter, level, signature) in &self.signatures {
+            let Some((pinned_level, public_key)) = pinned.get(voter) else {
+                continue;
+            };
+            if pinned_level != level {
+                return Err(FinalityError::LevelMismatch(*voter));
+            }
+            if !verify_protocol_message(
+                *level,
+                public_key,
+                &message,
+                PQ_FINALITY_CONTEXT,
+                signature,
+            ) {
+                return Err(FinalityError::InvalidSignature(*voter));
+            }
+            signers.push(*voter);
+        }
+        Ok(signers)
+    }
 }
 
 /// Collects checkpoint votes into certificates. Bounded: it only accepts
@@ -737,6 +772,50 @@ mod tests {
             CheckpointCertificate::from_votes([votes[0].clone(), other]),
             Err(FinalityError::MixedCheckpoints)
         );
+    }
+
+    /// SIGAUDIT NC3: a certificate checked against pinned keys only returns
+    /// the pinned signers; a pinned signer's bad signature, or another
+    /// domain, fails it; unpinned signers are not checked.
+    #[test]
+    fn certificate_verify_pinned() {
+        let (_, keys) = make_committee(Level::MlDsa44, &[30, 25, 20, 15, 10]);
+        let cp = checkpoint(1_800, 7);
+        let votes: Vec<_> = keys
+            .iter()
+            .map(|(voter, key)| CheckpointVote::sign(key, &GENESIS, cp, *voter))
+            .collect();
+        let cert = CheckpointCertificate::from_votes(votes[..3].iter().cloned()).unwrap();
+        let pin = |i: usize| (keys[i].0, (Level::MlDsa44, keys[i].1.public_key().to_vec()));
+        let pinned: HashMap<_, _> = [pin(0), pin(2), pin(4)].into_iter().collect();
+        let mut signers = cert.verify_pinned(&GENESIS, &pinned).unwrap();
+        signers.sort();
+        let mut expected = vec![keys[0].0, keys[2].0];
+        expected.sort();
+        assert_eq!(signers, expected);
+        // Another restart of the cluster.
+        let restarted = CheckpointDomain {
+            shred_version: GENESIS.shred_version + 1,
+            ..GENESIS
+        };
+        assert!(cert.verify_pinned(&restarted, &pinned).is_err());
+        // A pinned signer's forged signature fails the certificate; an
+        // unpinned one's is not looked at.
+        let position = |voter| {
+            cert.signatures
+                .iter()
+                .position(|(v, _, _)| *v == voter)
+                .unwrap()
+        };
+        let mut forged = cert.clone();
+        forged.signatures[position(keys[2].0)].2[100] ^= 1;
+        assert_eq!(
+            forged.verify_pinned(&GENESIS, &pinned),
+            Err(FinalityError::InvalidSignature(keys[2].0))
+        );
+        let mut forged = cert.clone();
+        forged.signatures[position(keys[1].0)].2[100] ^= 1;
+        assert_eq!(forged.verify_pinned(&GENESIS, &pinned).unwrap().len(), 2);
     }
 
     #[test]

@@ -564,6 +564,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
+ "x1-mldsa-program",
 ]
 
 [[package]]

@@ -44,7 +44,9 @@ like the binding.
 * **Consumers** (gate active, origin anchored):
   * turbine/repair/TPU/Votor peer selection only use a ContactInfo whose wallclock and hash match a verified
     attestation; otherwise they use the last attested one;
-  * snapshot download from known validators requires an attested SnapshotHashes.
+  * a running node keeps only attested SnapshotHashes of anchored origins in its CRDS table. A node that
+    bootstraps has no bank and no anchors: it checks SnapshotHashes only with `--known-validator-mldsa` pins (§7,
+    SIGAUDIT NC3); without them its snapshot choice is Ed25519 only, as upstream.
   * Verification is against the **committee** (anchored keys from `MlDsaIdentityCache` after on-chain anchors;
     `x1_mldsa_pq::committee`).
 * **Unanchored origins:** unchanged (no PQ key to check). With gap 4 (`require_mldsa_identity_anchor`) every leader is
@@ -141,8 +143,8 @@ still works. Without `--mldsa-identity`, with the gate off or with an unanchored
 
 **Not covered.**
 * Unanchored origins (RPC nodes, unanchored known validators): unchanged, Ed25519 only.
-* A node that bootstraps has no bank, hence no anchors, so its own snapshot download does not check SnapshotHashes yet.
-  That needs the anchors before the first bank, for example from the genesis config or a trusted list.
+* A node that bootstraps without `--known-validator-mldsa` pins (§7) has no bank, hence no anchors, so its snapshot
+  choice does not check SnapshotHashes: Ed25519 only, as upstream.
 * Values other than ContactInfo and SnapshotHashes: unchanged.
 * Gossip transport (Ed25519, DoS): unchanged.
 * **Attestation chunks are Ed25519-signed CRDS values** (review 2 S2). A forger can overwrite an origin's chunk values
@@ -175,3 +177,49 @@ still works. Without `--mldsa-identity`, with the gate off or with an unanchored
   * refresh;
   * another cluster;
   * an attestation by another ML-DSA key under A's Ed25519 signature is not recorded.
+
+## 7. Bootstrap pinned to ML-DSA keys (SIGAUDIT NC3)
+
+**Problem.** The bootstrap gossip node (`start_gossip_node`) has no bank and no identity service, so it holds no
+anchors and checks no attestation. It picks the snapshot its known validators advertise in SnapshotHashes, which only
+Ed25519 authenticates, and downloads it over plain HTTP. A quantum attacker forges SnapshotHashes for every known
+validator and a ContactInfo pointing at itself; the node loads a state the attacker chose and, with PQ finality
+enforced, reports its start root as `finalized`.
+
+**Fix (local opt-in, `agave-validator --known-validator-mldsa IDENTITY:VOTE_ACCOUNT:COMMITMENT`, needs
+`--expected-genesis-hash`; without pins nothing changes).** `validator/src/x1_bootstrap_pins.rs`:
+* The operator pins each known validator by the commitment its vote account anchors on chain
+  (`identity_anchor::commitment` of level, ML-DSA public key, node identity and vote account; 64 hex digits or
+  base58). The vote account is part of the pin because the commitment covers it.
+* The bootstrap gossip node accepts identity-binding and attestation chunks (`enable_pinned_gossip`).
+* A pinned validator's SnapshotHashes count only if its gossip binding verifies and opens the pinned commitment and
+  an attestation by that key, inside the age bound (and at most 60 s ahead), attests exactly that SnapshotHashes value
+  (`pinned_snapshot_hashes`). With pins, the pinned validators are the known validators for snapshot choice; known
+  validators without a pin no longer count. An Ed25519 forger can still hide values (denial), not substitute them.
+* **Checkpoint certificate.** An RPC node writes the certificate of its latest PQ-final checkpoint to
+  `<ledger>/x1-pq-checkpoint-certificate.bin` and serves it at `/x1-pq-checkpoint-certificate.bin`, next to its
+  snapshot archives (doc 01 §6 item 12). After the snapshot download the booting node fetches it and verifies it
+  against the pinned keys (`verify_boot_certificate`): more than half of the pins signed it, every pinned signature
+  verifies under this cluster's domain (genesis hash, shred version, the 900- or 64-slot interval), and its checkpoint
+  is at or after the snapshot slot (snapshots are advertised only at or below the PQ-finalized slot). An invalid
+  certificate fails that RPC node, and the bootstrap moves on to another one. A missing certificate fails it too with
+  `--require-pq-checkpoint-certificate`; without that flag it is logged, and the snapshot rests on the pinned
+  attestations alone.
+* The verified certificate stays in the ledger (`x1-pq-boot-certificate.bin`). Once checkpoints are active the
+  checkpoint service verifies it again against the full committee (60 % of the stake) and records it as certified:
+  the node's rooted chain must reach its checkpoint, or PQ finality halts (doc 01 §6 item 6). If it does not verify
+  within 10 minutes (the committee needs the gossip bindings), an error and `x1-pq-boot-certificate-unverified` are
+  raised and the file is dropped.
+
+**Tests.** `agave-validator`, `x1_bootstrap_pins::tests` (`pin_parses`; `snapshot_hashes_need_the_pinned_key`: a pinned
+value is accepted; another genesis, another commitment, an unattested newer value (what an Ed25519 forger can push),
+an over-age attestation and a missing binding are refused; `boot_certificate_against_pins`: half the pins, another
+shred version, a checkpoint below the snapshot and a forged pinned signature are refused) and
+`verify_args_struct_by_command_run_with_known_validator_mldsa`. `agave-votor`,
+`boot_certificate_and_latest_certificate_file`: the latest PQ-final certificate is written; a boot certificate is
+verified against the committee, makes the matching chain PQ-final and halts a node on another chain.
+`x1-mldsa-pq`, `certificate_verify_pinned`. `solana-rpc`, `test_is_file_get_path`.
+
+**Not covered.** The genesis download stays trust-on-first-use without `--expected-genesis-hash` (the pins require
+it). Unpinned bootstraps are unchanged. Snapshot archives still travel over plain HTTP; the archive hash is checked
+against the attested SnapshotHashes.

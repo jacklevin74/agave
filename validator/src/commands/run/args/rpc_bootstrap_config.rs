@@ -2,6 +2,7 @@ use {
     crate::{
         bootstrap::RpcBootstrapConfig,
         commands::{FromClapArgMatches, Result},
+        x1_bootstrap_pins::MlDsaPin,
     },
     clap::{Arg, ArgMatches, value_t},
     solana_genesis_utils::MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
@@ -21,6 +22,8 @@ impl Default for RpcBootstrapConfig {
             only_known_rpc: false,
             max_genesis_archive_unpacked_size: 10485760,
             incremental_snapshot_fetch: true,
+            known_validator_mldsa_pins: vec![],
+            require_pq_checkpoint_certificate: false,
         }
     }
 }
@@ -46,6 +49,19 @@ impl FromClapArgMatches for RpcBootstrapConfig {
 
         let no_incremental_snapshots = matches.is_present("no_incremental_snapshots");
 
+        let known_validator_mldsa_pins = matches
+            .values_of("known_validator_mldsa")
+            .into_iter()
+            .flatten()
+            .map(|pin| {
+                pin.parse::<MlDsaPin>().map_err(|err| {
+                    Box::<dyn std::error::Error>::from(format!(
+                        "failed to parse --known-validator-mldsa {pin}: {err}"
+                    ))
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
         Ok(Self {
             no_genesis_fetch,
             no_snapshot_fetch,
@@ -53,6 +69,9 @@ impl FromClapArgMatches for RpcBootstrapConfig {
             only_known_rpc,
             max_genesis_archive_unpacked_size,
             incremental_snapshot_fetch: !no_incremental_snapshots,
+            known_validator_mldsa_pins,
+            require_pq_checkpoint_certificate: matches
+                .is_present("require_pq_checkpoint_certificate"),
         })
     }
 }
@@ -96,6 +115,30 @@ pub(crate) fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
             .long("no-incremental-snapshots")
             .takes_value(false)
             .help("Disable incremental snapshots"),
+        Arg::with_name("known_validator_mldsa")
+            .long("known-validator-mldsa")
+            .value_name("IDENTITY:VOTE_ACCOUNT:COMMITMENT")
+            .takes_value(true)
+            .multiple(true)
+            .requires("expected_genesis_hash")
+            .validator(|pin| pin.parse::<MlDsaPin>().map(|_| ()))
+            .help(
+                "X1 (SIGAUDIT NC3): pin a known validator's ML-DSA identity key by its on-chain \
+                 anchor commitment (64 hex digits or base58; the commitment covers the key, the \
+                 node identity and the vote account). With pins, the bootstrap accepts only the \
+                 SnapshotHashes the pinned keys attest in gossip, and checks the RPC node's PQ \
+                 checkpoint certificate against them. May be specified multiple times. Needs \
+                 --expected-genesis-hash",
+            ),
+        Arg::with_name("require_pq_checkpoint_certificate")
+            .long("require-pq-checkpoint-certificate")
+            .takes_value(false)
+            .requires("known_validator_mldsa")
+            .help(
+                "X1 (SIGAUDIT NC3): refuse an RPC node that serves no PQ checkpoint certificate \
+                 (with --known-validator-mldsa; without this flag only an invalid certificate \
+                 is refused)",
+            ),
     ]
 }
 
@@ -181,6 +224,35 @@ mod tests {
                 expected_args,
             );
         }
+    }
+
+    /// SIGAUDIT NC3: `--known-validator-mldsa` pins (with the genesis hash
+    /// they need) and `--require-pq-checkpoint-certificate`.
+    #[test]
+    fn verify_args_struct_by_command_run_with_known_validator_mldsa() {
+        let default_run_args = RunArgs::default();
+        let identity = Pubkey::new_unique();
+        let vote = Pubkey::new_unique();
+        let pin = format!("{identity}:{vote}:{}", "0f".repeat(32));
+        let expected_args = RunArgs {
+            rpc_bootstrap_config: RpcBootstrapConfig {
+                known_validator_mldsa_pins: vec![pin.parse().unwrap()],
+                require_pq_checkpoint_certificate: true,
+                ..RpcBootstrapConfig::default()
+            },
+            ..default_run_args.clone()
+        };
+        verify_args_struct_by_command_run_with_identity_setup(
+            default_run_args,
+            vec![
+                "--expected-genesis-hash",
+                "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY",
+                "--known-validator-mldsa",
+                &pin,
+                "--require-pq-checkpoint-certificate",
+            ],
+            expected_args,
+        );
     }
 
     #[test]
