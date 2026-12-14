@@ -6872,6 +6872,22 @@ fn test_x1_feature_governance(governance: bool) {
     assert!(active.is_active(&reissued));
     assert!(active.is_active(&original));
     assert!(pending.contains(&original));
+
+    // Review 15 S2: when the governance gate is itself pending at this
+    // boundary, an unapproved on-curve request does not activate with it.
+    if !governance {
+        let governance_id = feature_set::require_mldsa_feature_governance::id();
+        bank.store_account(
+            &governance_id,
+            &feature::create_account(&Feature::default(), 42),
+        );
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert!(active.is_active(&governance_id));
+        assert!(pending.contains(&governance_id));
+        assert!(!active.is_active(&target));
+        // The reissued (off-curve) id needs no approval.
+        assert!(active.is_active(&original));
+    }
 }
 
 #[test]
@@ -16425,13 +16441,15 @@ fn test_require_mldsa_identity_anchor_activation_guard() {
     let keypairs: Vec<_> = (0..3).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
     let votes: Vec<Pubkey> = keypairs.iter().map(|k| k.vote_keypair.pubkey()).collect();
     let gate = feature_set::require_mldsa_identity_anchor::id();
-    let pending_after_request = |anchored: &[usize]| {
+    let reissued = feature_set::x1_reissued::require_mldsa_identity_anchor::id();
+    // Review 15 S3: stakes 94 / 5 / 1 (percent of the total).
+    let pending_after_request = |anchored: &[usize], request: Pubkey| {
         let GenesisConfigInfo {
             mut genesis_config, ..
         } = create_genesis_config_with_vote_accounts(
             1_000_000_000_000,
             &keypairs,
-            vec![100_000_000_000; 3],
+            vec![94_000_000_000, 5_000_000_000, 1_000_000_000],
         );
         for index in anchored {
             crate::genesis_utils::anchor_genesis_vote_account(
@@ -16444,14 +16462,34 @@ fn test_require_mldsa_identity_anchor_activation_guard() {
         }
         let bank = Bank::new_for_tests(&genesis_config);
         assert!(!bank.feature_set.is_active(&gate));
-        bank.store_account(&gate, &feature::create_account(&Feature::default(), 42));
+        bank.store_account(&request, &feature::create_account(&Feature::default(), 42));
+        // A forecast (program cache) never activates it.
+        assert!(
+            !bank
+                .compute_active_feature_set_with(true, false)
+                .0
+                .is_active(&gate)
+        );
         let (active, pending) = bank.compute_active_feature_set(true);
-        assert_eq!(active.is_active(&gate), pending.contains(&gate));
+        assert_eq!(active.is_active(&gate), pending.contains(&request));
         (bank.x1_anchored_stake_suffices(), active.is_active(&gate))
     };
-    assert_eq!(pending_after_request(&[]), (false, false));
-    assert_eq!(pending_after_request(&[0, 1]), (false, false));
-    assert_eq!(pending_after_request(&[0, 1, 2]), (true, true));
+    // Review 15 M3: the reissued id is guarded like the original.
+    for request in [gate, reissued] {
+        assert_eq!(pending_after_request(&[], request), (false, false));
+        // 94 %, 6 %: pending.
+        assert_eq!(pending_after_request(&[0], request), (false, false));
+        assert_eq!(pending_after_request(&[1, 2], request), (false, false));
+        // 99 %, 100 %: activates.
+        assert_eq!(pending_after_request(&[0, 1], request), (true, true));
+        assert_eq!(pending_after_request(&[0, 1, 2], request), (true, true));
+    }
+    // The threshold itself.
+    assert!(!crate::bank::x1_anchor_share_suffices(94, 100));
+    assert!(!crate::bank::x1_anchor_share_suffices(9_499, 10_000));
+    assert!(crate::bank::x1_anchor_share_suffices(95, 100));
+    assert!(crate::bank::x1_anchor_share_suffices(100, 100));
+    assert!(!crate::bank::x1_anchor_share_suffices(0, 0));
 }
 
 /// X1 `disable_classical_signature_verifiers` (gap 10 of `docs/x1-pq`):

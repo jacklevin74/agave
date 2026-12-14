@@ -1678,7 +1678,8 @@ impl Bank {
     }
 
     fn prepare_program_cache_for_upcoming_feature_set(&self) -> FeatureSet {
-        let (upcoming_feature_set, _newly_activated) = self.compute_active_feature_set(true);
+        let (upcoming_feature_set, _newly_activated) =
+            self.compute_active_feature_set_with(true, false);
 
         if !self.in_ebpp_recompilation_window() {
             // Not in the window, nothing to do.
@@ -1749,7 +1750,8 @@ impl Bank {
             return false;
         }
 
-        let (upcoming_feature_set, _newly_activated) = self.compute_active_feature_set(true);
+        let (upcoming_feature_set, _newly_activated) =
+            self.compute_active_feature_set_with(true, false);
         let upcoming_env = self.create_program_runtime_environment(&upcoming_feature_set);
         let current_env = self
             .transaction_processor
@@ -6727,15 +6729,46 @@ impl Bank {
     /// Compute the active feature set based on the current bank state,
     /// and return it together with the set of newly activated features.
     fn compute_active_feature_set(&self, include_pending: bool) -> (FeatureSet, AHashSet<Pubkey>) {
+        self.compute_active_feature_set_with(include_pending, include_pending)
+    }
+
+    /// [`Self::compute_active_feature_set`]; `x1_boundary`: this is the
+    /// epoch boundary's activation (the X1 anchor-stake guard of
+    /// `require_mldsa_identity_anchor` is evaluated only then; a forecast,
+    /// e.g. for the program cache, leaves that gate pending without the
+    /// stake scan; Review 15 S3).
+    fn compute_active_feature_set_with(
+        &self,
+        include_pending: bool,
+        x1_boundary: bool,
+    ) -> (FeatureSet, AHashSet<Pubkey>) {
         let mut active = self.feature_set.active().clone();
         let mut inactive = AHashSet::new();
         let mut pending = AHashSet::new();
         let slot = self.slot();
         // X1 SIGAUDIT NC1: pending activations at on-curve ids need the
-        // ML-DSA governance approval once this gate is active.
-        let governance = self
-            .feature_set
-            .is_active(&agave_feature_set::require_mldsa_feature_governance::id());
+        // ML-DSA governance approval once this gate is active. Review 15 S2:
+        // also at the boundary where the governance gate itself activates,
+        // so no unapproved gate activates alongside it.
+        let governance_id = agave_feature_set::require_mldsa_feature_governance::id();
+        let governance = self.feature_set.is_active(&governance_id)
+            || (include_pending
+                && self
+                    .get_account(&governance_id)
+                    .and_then(|account| feature::state::from_account(&account))
+                    .is_some_and(|feature| {
+                        feature
+                            .activated_at
+                            .is_none_or(|activation_slot| slot >= activation_slot)
+                    }));
+        // Review 15 M3: the anchor-stake guard covers the gate under its
+        // original id and its reissued (governance-derived) id.
+        let is_require_anchor = |feature_id: &Pubkey| {
+            *feature_id == agave_feature_set::require_mldsa_identity_anchor::id()
+                || *feature_id
+                    == agave_feature_set::x1_reissued::require_mldsa_identity_anchor::id()
+        };
+        let mut anchored_stake_suffices = None;
 
         for feature_id in self.feature_set.inactive() {
             let mut activated = None;
@@ -6745,6 +6778,7 @@ impl Bank {
                 match feature.activated_at {
                     None if include_pending
                         && governance
+                        && *feature_id != governance_id
                         && !crate::x1_feature_governance::approved(feature_id, |address| {
                             self.get_account(address)
                                 .map(|account| (account.lamports(), *account.owner()))
@@ -6753,17 +6787,20 @@ impl Bank {
                         // Stays pending until the governance key approves it.
                     }
                     None if include_pending
-                        && *feature_id
-                            == agave_feature_set::require_mldsa_identity_anchor::id()
-                        && !self.x1_anchored_stake_suffices() =>
+                        && is_require_anchor(feature_id)
+                        && !(x1_boundary
+                            && *anchored_stake_suffices
+                                .get_or_insert_with(|| self.x1_anchored_stake_suffices())) =>
                     {
                         // External audit R2-M2: stays pending until enough
-                        // stake is anchored.
-                        warn!(
-                            "require_mldsa_identity_anchor stays pending: less than \
-                             {X1_REQUIRE_ANCHOR_MIN_PERCENT}% of the stake of this epoch and the \
-                             next has an active ML-DSA identity anchor"
-                        );
+                        // stake is anchored (decided at the boundary only).
+                        if x1_boundary {
+                            warn!(
+                                "require_mldsa_identity_anchor stays pending: less than \
+                                 {X1_REQUIRE_ANCHOR_MIN_PERCENT}% of the stake of this epoch and \
+                                 of the stakes cache has an active ML-DSA identity anchor"
+                            );
+                        }
                     }
                     None if include_pending => {
                         // Feature activation is pending
@@ -6801,39 +6838,42 @@ impl Bank {
     }
 
     /// External audit R2-M2: whether at least
-    /// [`X1_REQUIRE_ANCHOR_MIN_PERCENT`] of the stake of this epoch and of
-    /// the next (where known) sits on vote accounts whose current data holds
-    /// an active ML-DSA identity anchor for their current node identity.
-    /// State-derived, so every node decides the same.
+    /// [`X1_REQUIRE_ANCHOR_MIN_PERCENT`] of the stake of this epoch (its
+    /// epoch stakes) and of the stakes cache (what the next epochs' stakes
+    /// are taken from; Review 15 S3: at the boundary's feature activation
+    /// the next epoch's stakes do not exist yet) sits on vote accounts whose
+    /// current data holds an active ML-DSA identity anchor for their current
+    /// node identity. State-derived, so every node decides the same.
     pub(crate) fn x1_anchored_stake_suffices(&self) -> bool {
-        let epochs: Vec<_> = [self.epoch(), self.epoch().saturating_add(1)]
-            .into_iter()
-            .filter_map(|epoch| self.epoch_stakes(epoch))
-            .collect();
-        !epochs.is_empty()
-            && epochs.into_iter().all(|epoch_stakes| {
-                let vote_accounts = epoch_stakes.stakes().vote_accounts();
-                let (mut total, mut anchored) = (0u128, 0u128);
-                for (vote_pubkey, stake) in vote_accounts.delegated_stakes() {
-                    total = total.saturating_add(u128::from(stake));
-                    let is_anchored = self
-                        .get_account(vote_pubkey)
-                        .and_then(|account| VoteAccount::try_from(account).ok())
-                        .is_some_and(|account| {
-                            x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
-                                account.account().data(),
-                                account.node_pubkey(),
-                            )
-                            .is_some()
-                        });
-                    if is_anchored {
-                        anchored = anchored.saturating_add(u128::from(stake));
-                    }
+        let Some(epoch_stakes) = self.epoch_stakes(self.epoch()) else {
+            return false;
+        };
+        let stakes_cache = self.stakes_cache.stakes();
+        [
+            epoch_stakes.stakes().vote_accounts(),
+            stakes_cache.vote_accounts(),
+        ]
+        .into_iter()
+        .all(|vote_accounts| {
+            let (mut total, mut anchored) = (0u128, 0u128);
+            for (vote_pubkey, stake) in vote_accounts.delegated_stakes() {
+                total = total.saturating_add(u128::from(stake));
+                let is_anchored = self
+                    .get_account(vote_pubkey)
+                    .and_then(|account| VoteAccount::try_from(account).ok())
+                    .is_some_and(|account| {
+                        x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                            account.account().data(),
+                            account.node_pubkey(),
+                        )
+                        .is_some()
+                    });
+                if is_anchored {
+                    anchored = anchored.saturating_add(u128::from(stake));
                 }
-                total > 0
-                    && anchored.saturating_mul(100)
-                        >= total.saturating_mul(u128::from(X1_REQUIRE_ANCHOR_MIN_PERCENT))
-            })
+            }
+            x1_anchor_share_suffices(anchored, total)
+        })
     }
 
     /// External audit M5: the share (basis points) of `epoch`'s stake whose
@@ -7881,3 +7921,11 @@ pub(crate) fn x1_unverified_rekey_auth(transaction: &impl TransactionWithMeta) -
 /// this share (percent) of the stake of the activation epoch and the next is
 /// anchored ([`Bank::x1_anchored_stake_suffices`]).
 pub const X1_REQUIRE_ANCHOR_MIN_PERCENT: u64 = 95;
+
+/// External audit R2-M2: whether `anchored` of `total` stake reaches
+/// [`X1_REQUIRE_ANCHOR_MIN_PERCENT`].
+pub(crate) fn x1_anchor_share_suffices(anchored: u128, total: u128) -> bool {
+    total > 0
+        && anchored.saturating_mul(100)
+            >= total.saturating_mul(u128::from(X1_REQUIRE_ANCHOR_MIN_PERCENT))
+}
