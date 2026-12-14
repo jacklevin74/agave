@@ -485,11 +485,38 @@ impl ConnectionWorker {
                                 get_remote_pubkey(&connection).as_ref(),
                             )
                         {
-                            warn!(
-                                "{} presented another identity than the anchored validator \
-                                 advertising this address: refused",
-                                self.peer
-                            );
+                            // Review 16 nit 7: retries repeat this; warn at
+                            // most every ten seconds per process (the count
+                            // is `num_identity_mismatch`).
+                            static LAST_WARN_SECS: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let last = LAST_WARN_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                            if now_secs.saturating_sub(last) >= 10
+                                && LAST_WARN_SECS
+                                    .compare_exchange(
+                                        last,
+                                        now_secs,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                warn!(
+                                    "{} presented another identity than the anchored validator \
+                                     advertising this address: refused (further mismatches for \
+                                     10 s not logged)",
+                                    self.peer
+                                );
+                            } else {
+                                debug!(
+                                    "{} presented another identity than the anchored validator \
+                                     advertising this address: refused",
+                                    self.peer
+                                );
+                            }
                             connection.close(0u32.into(), b"x1_identity_mismatch");
                             self.connection =
                                 ConnectionState::Retry(retries_attempt.saturating_add(1));

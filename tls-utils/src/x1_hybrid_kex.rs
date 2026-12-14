@@ -36,7 +36,7 @@
 //! completes whichever share it is given, decided by its length, so a gate
 //! flip in the middle of a handshake cannot mismatch.
 //!
-//! # Hybrid only, as a client (SIGAUDIT GD7, `require_mlkem_hybrid_kex`)
+//! # Hybrid only, as a client (SIGAUDIT GD7, `require_mldsa_tpu_identity`)
 //!
 //! A second process-wide switch ([`set_required`]) makes this process's
 //! *clients* refuse plain X25519. The hybrid share no longer carries the
@@ -82,7 +82,7 @@ pub const SERVER_SHARE_LEN: usize = MLKEM768_CIPHERTEXT_LEN + X25519_LEN;
 
 /// The process-wide switch (`enable_mlkem_hybrid_kex` on the root bank).
 static ENABLED: AtomicBool = AtomicBool::new(false);
-/// SIGAUDIT GD7: clients refuse plain X25519 (`require_mlkem_hybrid_kex`).
+/// SIGAUDIT GD7: clients refuse plain X25519 (`require_mldsa_tpu_identity`).
 static REQUIRED: AtomicBool = AtomicBool::new(false);
 static NEVER: AtomicBool = AtomicBool::new(false);
 static NUM_CLIENT_CLASSICAL_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -239,7 +239,7 @@ impl SupportedKxGroup for ClassicalFallback {
         if hybrid_required(self.switch, self.required) {
             NUM_CLIENT_CLASSICAL_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(Error::General(
-                "X1: plain X25519 refused (require_mlkem_hybrid_kex)".into(),
+                "X1: plain X25519 refused (require_mldsa_tpu_identity)".into(),
             ));
         }
         X25519.start()

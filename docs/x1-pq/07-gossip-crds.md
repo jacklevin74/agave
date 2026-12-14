@@ -270,8 +270,9 @@ it). Unpinned bootstraps are unchanged. Snapshot archives still travel over plai
   gossip wallclock under 15 s. The wallclock is covered by the Ed25519 signature only, so a quantum attacker forges
   fresh ContactInfos (or re-pushes an attested one with a new wallclock) for offline validators. A restarting
   cluster could then leave the wait without a real supermajority.
-* **The gate.** `require_mldsa_wfsm_attestation` (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisite
-  `enable_mldsa_crds_attestation`), read from the bank the node waits on. A staked node counts only if:
+* **The gate.** `require_mldsa_wfsm_attestation` (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisites
+  `enable_mldsa_crds_attestation` and, since Review 16 S16, `require_mldsa_identity_anchor`, whose activation guard
+  needs 95 % of the stake anchored), read from the bank the node waits on. A staked node counts only if:
   * its current ContactInfo matches the newest recorded ML-DSA attestation of it (gap 7; the hash covers the content
     with the wallclock zeroed);
   * that attestation's own wallclock, which the ML-DSA signature covers, is at most `X1_WFSM_MAX_ATTESTATION_AGE_MS`
@@ -279,9 +280,17 @@ it). Unpinned bootstraps are unchanged. Snapshot archives still travel over plai
 
   This node counts itself. The identity service, which records attestations, starts before the wait.
 * **Residual.** A validator that went offline less than about 65 minutes ago can still be counted, through a replay
-  of its last attested ContactInfo with a forged wallclock.
-* **Precondition.** Unanchored stake no longer counts, so the wait needs 80% of the stake anchored and online.
-  Activate only when the anchored stake is well above that.
+  of its last attested ContactInfo with a forged wallclock. That holds for a restart with the same shred version
+  only (Review 16 nit 17): a hard-fork restart changes the shred version, so ContactInfos attested before it no
+  longer match the restarted cluster's and are not counted.
+* **Precondition.** Unanchored stake no longer counts, so the wait needs 80% of the stake anchored, attested and
+  online. Activate only when the anchored stake is well above that.
+* **Recovery** (Review 16 S16). The waiting line now also logs the share of stake that is in gossip without a recent
+  attestation (`x1_unattested_stake` in the `wfsm_gossip` datapoint). If too little stake is attested for the wait to
+  end (for example many validators restarted on a build without attestations, or their identity service is not
+  running), first fix those nodes (the right build, the ML-DSA identity key loaded) so they attest. Failing that,
+  operators restart without `--wait-for-supermajority`, after agreeing out of band that a supermajority is up. A
+  feature gate cannot be deactivated, so there is no switch to turn this one off.
 * Test: `solana-core` `validator::tests::test_x1_wfsm_counts_only_attested_stake`.
   * Without the gate, 100%.
   * With it: no attestation 50%; an attestation of other content 50%; a matching one 100%.

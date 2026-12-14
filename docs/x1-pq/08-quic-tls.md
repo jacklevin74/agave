@@ -269,8 +269,10 @@ stacks is by construction of the draft layout; the tests check both sides of thi
 ## 8. Identity pin, hybrid only, legacy client, certificates (SIGAUDIT GD7, phase 16)
 
 Gate **`require_mldsa_tpu_identity`** (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisites
-`enable_mldsa_server_attestation` and `enable_mlkem_hybrid_kex`). Read by the ML-DSA identity service from the root
-bank. It is active only while the server attestation config is (§6).
+`enable_mldsa_server_attestation`, `enable_mlkem_hybrid_kex`, and since Review 16 `enable_mldsa_peer_attestation`
+(S13: the pins are built from the peer attestation committee, so without it the gate would turn on hybrid-only and pin
+nothing, silently) and `enable_mldsa_crds_attestation` (S14, below)). Read by the ML-DSA identity service from the
+root bank. It is active only while the server attestation config is (§6).
 
 **Identity pin (tpu-client-next).**
 * **The gap.** `tpu-client-next` checked a server's ML-DSA attestation against whatever identity the certificate
@@ -282,11 +284,21 @@ bank. It is active only while the server attestation config is (§6).
   certificate names another identity (`x1_identity_mismatch`, `num_identity_mismatch`) and retries. At the right
   identity the server attestation of §6 is then required.
 * **Shared addresses.** An address two identities claim is not pinned, so a member cannot break another's
-  connections by advertising its address; it only falls back to today's behaviour.
+  connections by advertising its address; it only falls back to today's behaviour. Without CRDS attestation, one
+  forged Ed25519 ContactInfo of another staked anchored identity claiming leader L's TPU address would unpin it this
+  way (Review 16 S14). Hence the CRDS attestation prerequisite: an anchored origin's ContactInfo is then inserted only
+  with its ML-DSA attestation.
 * **Forged ContactInfo.** A forged ContactInfo of an anchored validator (Ed25519 only) pins its identity to the
   forger's address, where the forger then needs that validator's ML-DSA server attestation. Refused.
 * **Other paths.** The Votor transport already pinned the identity (`votor-transport/src/client.rs`). The forwarding
   stage and RPC send-transaction service use `tpu-client-next` and get the pin through the shared handle.
+* **Activation checklist** (Review 16 S15). The pin closes connections from the activation slot on, with no grace
+  period. Before activating, every staked anchored validator whose advertised TPU address is served by another
+  process with its own identity (a relayer, a TPU proxy, a vortexor) must either advertise that process's own
+  address or have it present the validator's identity and ML-DSA attestation; otherwise it receives no forwarded
+  transactions. Which identity the in-tree vortexor presents has not been checked. A log-only first epoch is not
+  built; watch `num_identity_mismatch` on a gated test cluster first. Mismatches are logged at most every ten seconds
+  per process (nit 7).
 
 **Hybrid only (clients).**
 * With the gate, `solana_tls_utils::x1_hybrid_kex::set_required` makes every QUIC client of the process refuse plain
@@ -304,8 +316,9 @@ bank. It is active only while the server attestation config is (§6).
 * The legacy `ConnectionCache` QUIC client has no attestation, pin or hybrid-only rule. In this tree the validator
   never builds it: `--vote-use-quic` is a no-op, the TPU config hardcodes `false`, and Alpenglow votes use the Votor
   transport.
-* With the gate, `Validator::new` also ignores `vote_use_quic` from a library caller (UDP, with a warning). It is
-  retired rather than wired.
+* With the gate active at start, `Validator::new` also ignores `vote_use_quic` from a library caller (UDP, with a
+  warning). It is read once at start (Review 16 nit 3): a node that started before the activation keeps what it
+  started with until restarted. It is retired rather than wired.
 * `solana-client` users outside the validator (wallets, bots) are clients of the public TPU and are out of scope.
 
 **ML-DSA certificates: design note (not built).**

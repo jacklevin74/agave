@@ -3418,13 +3418,18 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
         .epoch_staked_nodes(bank.epoch())
         .expect("epoch stakes for the current epoch must exist");
 
+    // Review 16 S16: stake seen in gossip but not (recently) attested.
+    let mut unattested_stake = 0;
     for (node_pubkey, activated_stake) in staked_nodes.iter() {
         let activated_stake = *activated_stake;
         total_activated_stake += activated_stake;
 
-        let visible = peers
-            .get(node_pubkey)
+        let in_gossip = peers.get(node_pubkey);
+        let visible = in_gossip
             .is_some_and(|node| !attested_only || x1_wfsm_attested(cluster_info, node, now));
+        if !visible && in_gossip.is_some() && *node_pubkey != my_id {
+            unattested_stake += activated_stake;
+        }
         if visible {
             trace!("observed {node_pubkey} in gossip, (activated_stake={activated_stake})");
             online_stake += activated_stake;
@@ -3439,6 +3444,16 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
     let online_stake_percentage = (online_stake as f64 / total_activated_stake as f64) * 100.;
     if log {
         info!("{online_stake_percentage:.3}% of active stake visible in gossip");
+        if attested_only {
+            // Review 16 S16: tell the operator why the wait does not end.
+            info!(
+                "require_mldsa_wfsm_attestation: {:.3}% of active stake is in gossip without a \
+                 recent ML-DSA attestation and does not count (restart without \
+                 --wait-for-supermajority to recover if too little stake is attested; see \
+                 docs/x1-pq/07-gossip-crds.md §8)",
+                (unattested_stake as f64 / total_activated_stake as f64) * 100.
+            );
+        }
 
         if !offline_nodes.is_empty() {
             info!(
@@ -3458,6 +3473,7 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
             "wfsm_gossip",
             ("online_stake", online_stake, i64),
             ("offline_stake", offline_stake, i64),
+            ("x1_unattested_stake", unattested_stake, i64),
             ("total_activated_stake", total_activated_stake, i64),
         );
     }
