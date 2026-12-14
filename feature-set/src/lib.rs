@@ -278,6 +278,7 @@ pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
     disable_classical_zk_elgamal_proof::ID,
     disable_classical_curve_syscalls::ID,
     require_mldsa_repair_pong::ID,
+    require_mldsa_fec_signatures::ID,
     x1_reissued::require_mldsa_identity_anchor::ID,
     x1_reissued::disable_classical_signature_verifiers::ID,
     x1_reissued::enforce_mldsa_identity_binding::ID,
@@ -303,6 +304,7 @@ pub const X1_PHASE16_FEATURES: &[Pubkey] = &[
     disable_classical_zk_elgamal_proof::ID,
     disable_classical_curve_syscalls::ID,
     require_mldsa_repair_pong::ID,
+    require_mldsa_fec_signatures::ID,
 ];
 
 /// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
@@ -397,6 +399,10 @@ pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
         disable_classical_curve_syscalls::ID,
     ),
     ("require_mldsa_repair_pong", require_mldsa_repair_pong::ID),
+    (
+        "require_mldsa_fec_signatures",
+        require_mldsa_fec_signatures::ID,
+    ),
 ];
 
 /// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
@@ -584,6 +590,13 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
         &[
             enable_mldsa_repair_ping::ID,
             enable_mldsa_repair_sessions::ID,
+        ],
+    ),
+    (
+        require_mldsa_fec_signatures::ID,
+        &[
+            enable_mldsa_fec_signatures::ID,
+            enable_mldsa_shred_equivocation_proofs::ID,
         ],
     ),
 ];
@@ -2615,6 +2628,20 @@ pub mod require_mldsa_repair_pong {
     solana_pubkey::declare_id!("AbkFZkvrPoUDwiaqbj6A5o5oHWCABGfrVjVZ8t7Yjs2A");
 }
 
+pub mod require_mldsa_fec_signatures {
+    //! X1 SIGAUDIT GD6 (opt-in, phase 16; after `enable_mldsa_fec_signatures`):
+    //! whether a leader signs is decided by its anchor, not by having seen one of
+    //! its signatures. Every anchored leader (in the slot's Votor committee) must
+    //! ML-DSA-sign its FEC set roots: its turbine **and repair** shreds are held
+    //! until their set is verified, a set still unverified past its deadline is
+    //! dropped (not released), the leader is never demoted, and a malformed
+    //! parent marker of its slot no longer marks the slot dead without an ML-DSA
+    //! equivocation proof. Slots released by block-id repair (the certified block)
+    //! are not filtered, as before. See `docs/x1-pq/06-shreds.md`.
+    //! Seed `require_mldsa_fec_signatures/2`.
+    solana_pubkey::declare_id!("MsuuTsHHpu7vxGH5f65APahDGhbZfPbR31xvLqb37sE");
+}
+
 pub mod x1_reissued {
     //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
     //! governance address (`super::x1_feature_governance`, seed in each
@@ -4020,6 +4047,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_mldsa_transaction_signers::id(),
             "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            require_mldsa_fec_signatures::id(),
+            "X1: anchored leaders must ML-DSA-sign every FEC set; their turbine and repair shreds wait for it (opt-in)",
         ),
         (
             require_mldsa_repair_pong::id(),

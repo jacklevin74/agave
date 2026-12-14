@@ -185,6 +185,9 @@ pub struct MlDsaFecRoots {
     /// the Votor checkpoint service, against which shred sigverify checks
     /// the leaders' FEC set signatures.
     committees: RwLock<BTreeMap<u64, Arc<Committee>>>,
+    /// SIGAUDIT GD6 (`require_mldsa_fec_signatures` on the root bank, with
+    /// this gate): every anchored leader must sign.
+    required: AtomicBool,
 }
 
 /// What [`MlDsaFecRoots::classify`] knows about a shred's FEC set.
@@ -245,6 +248,7 @@ impl Default for MlDsaFecRoots {
             num_sign_stale: AtomicU64::default(),
             num_sign_send_failed: AtomicU64::default(),
             committees: RwLock::default(),
+            required: AtomicBool::default(),
         }
     }
 }
@@ -264,6 +268,18 @@ impl MlDsaFecRoots {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// SIGAUDIT GD6: set `require_mldsa_fec_signatures` (read from the root
+    /// bank by [`crate::mldsa_shred_guard::MlDsaShredGuard::set_root`]).
+    pub fn set_required(&self, required: bool) {
+        self.required.store(required, Ordering::Release);
+    }
+
+    /// SIGAUDIT GD6: whether every anchored leader must sign (the gate is
+    /// active too).
+    pub fn is_required(&self) -> bool {
+        self.is_active() && self.required.load(Ordering::Acquire)
     }
 
     /// Whether `slot` is tracked (gate on, past the root, not too far ahead).
@@ -627,6 +643,12 @@ pub fn gate_id() -> solana_pubkey::Pubkey {
 pub fn is_gate_active(bank: &solana_runtime::bank::Bank) -> bool {
     bank.feature_set
         .is_active(&agave_feature_set::enable_mldsa_fec_signatures::id())
+}
+
+/// SIGAUDIT GD6: whether `require_mldsa_fec_signatures` is active on `bank`.
+pub fn is_required_on(bank: &solana_runtime::bank::Bank) -> bool {
+    bank.feature_set
+        .is_active(&agave_feature_set::require_mldsa_fec_signatures::id())
 }
 
 /// Phase 4: whether `bytes` is a FEC set signature packet of the shred path

@@ -606,3 +606,62 @@ end: the sigverify test below builds the leader's packets with the signer's own 
 * `agave-votor`, `test_x1_votor_rate_limit_is_the_transport_test_rate`.
 * `agave-bls-sigverify`, `test_x1_pq_checkpoint_fragments_are_routed`: fragments are routed under gap 1's gate only,
   not `enable_mldsa_fec_signatures`.
+
+## 8. Required signing (SIGAUDIT GD6, phase 16)
+
+Gate **`require_mldsa_fec_signatures`** (opt-in, governance-derived, `X1_PHASE16_FEATURES`; prerequisites
+`enable_mldsa_fec_signatures` and `enable_mldsa_shred_equivocation_proofs`). It is read from the root bank by
+`MlDsaShredGuard::set_root` (`MlDsaFecRoots::set_required`). It is a node-side ingest rule: no bank hash and no replay
+rule change.
+
+* **"Signs" is decided by the anchor.** Without the gate a leader is held to signing only after this node verified
+  one of its signatures (and is demoted after an unsigned slot), so the first slots after a restart, or a leader
+  that stops signing, pass on Ed25519 alone. With it, every leader in the slot's committee (anchored and staked:
+  `FecIngestContext::leader_required`) is held from its first shred. Its sets never get the hold-off after
+  `MAX_TIMEOUTS_PER_SLOT`, and it is never demoted.
+* **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
+  (`num_dropped_required`), not released. A lost signature is recovered by the next set's verified shreds (its
+  chained root decides the set) and repair. A slot without any signature is recovered only through the certified
+  block (block-id repair into the alternate column, which is never filtered, as before). The untracked-slot rules
+  of reviews 10-14 are unchanged and come first.
+* **Repair shreds.** Repaired shreds of the original column of such a leader are held like turbine shreds
+  (`num_held_repaired`). They keep their location (`poll_located`, `drain_located`), so they still go to the original
+  column once their set is verified. Without the gate they are filtered (dropped if contradicted), not held, as
+  before.
+* **Parent-marker dead mark.** `mark_invalid_parent_info_dead` (a malformed or conflicting block header or
+  `UpdateParent` marker) no longer marks an anchored leader's slot dead without an ML-DSA equivocation proof
+  (`MlDsaShredGuard::keeps_alive_on_parent_marker`; the slot becomes suspect and block-id repair fetches the certified
+  version). The marker itself is still refused, as with the other dead marks of §6.
+* **Rollout.** Activate only once every staked anchored validator signs its FEC sets (`num_sign_skipped` zero across
+  the cluster). An anchored leader that does not sign gets its slots only through block-id repair on gated nodes.
+
+**Not done: the trailing set in the signed root.** The slot signature covers the entry FEC sets, not the trailing
+set that carries the record (it cannot: the record holds the signature). Replay checks that the trailing set holds
+the record and nothing else, but its merkle root still varies with fields the signature does not fix:
+* the reference tick (6 bits) in its data shreds;
+* the coding shred indices.
+
+So someone who can forge the leader's Ed25519 shred signature can build other trailing sets with the same valid
+record, and therefore other block ids. They are not an ML-DSA equivocation (same signed root), so no false proof
+follows. Votor certifies one block id, and a node holding another version repairs the certified one. This is a
+liveness nuisance, not a forged block.
+
+The fix is a replay rule: re-shred `record.encode()` with the canonical parameters and compare the trailing set's
+merkle root:
+* the reference tick of the last entry set;
+* code index = data index;
+* the chained root.
+
+It is deferred. It is a block validity rule on every node, and it needs the canonical parameters pinned against
+every leader shredding path, including resigned sets and both block-id kinds. A mistake would mark honest blocks
+dead cluster-wide. It needs its own gate and a test against the broadcast stage's real output.
+
+Tests:
+* `solana-turbine` `x1_fec_ingest::tests::required_leader_turbine_and_repair_shreds_wait_for_signatures`.
+  * Without the gate, a forged set (turbine and repair) passes at once.
+  * With it, forged turbine and repaired sets, and the honest repaired set 0, are held before any signature.
+  * Set 0's signature releases its repaired shreds with `Some(BlockLocation::Original)`.
+  * Set 1's signature drops both forged copies.
+  * An unsigned set 2 is dropped past its deadline, not released.
+* `solana-ledger` `mldsa_shred_guard::tests::parent_marker_dead_mark_guard`: kept alive only with both gates and an
+  anchored leader; `MlDsaFecRoots::is_required` follows the gate.

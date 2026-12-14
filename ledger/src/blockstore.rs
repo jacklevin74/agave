@@ -1413,6 +1413,15 @@ impl Blockstore {
                  slot as dead.",
             );
         }
+        // X1 SIGAUDIT GD6: as for the other dead marks, an anchored leader's
+        // slot is kept alive (suspect) without an ML-DSA equivocation proof,
+        // under `require_mldsa_fec_signatures`: a forged marker (Ed25519
+        // only) cannot kill it. The marker itself is still refused.
+        if matches!(location, BlockLocation::Original)
+            && self.mldsa_shred_guard.keeps_alive_on_parent_marker(slot)
+        {
+            return Ok(());
+        }
         self.dead_slots_cf.put_in_batch(write_batch, slot, &true)
     }
 

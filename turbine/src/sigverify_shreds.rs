@@ -423,25 +423,15 @@ fn run_shred_sigverify(
             .ingest
             .on_packets(x1_signature_packets, &context, fec_roots, now);
         extracted = x1_ingest.ingest.admit(extracted, &context, fec_roots, now);
-        extracted.extend(
-            x1_ingest
-                .ingest
-                .poll(&context, fec_roots, now)
-                .into_iter()
-                .map(|shred| (shred, None)),
-        );
+        // Each with its location (SIGAUDIT GD6: held repaired shreds go
+        // back to the original column).
+        extracted.extend(x1_ingest.ingest.poll_located(&context, fec_roots, now));
         let x1_stats = x1_ingest.ingest.take_stats();
         stats.num_x1_fec_root_conflicts += x1_stats.num_dropped;
         stats.x1_fec.accumulate(&x1_stats);
     } else if x1_ingest.ingest.num_held() > 0 {
         // The gate went off: let everything held go.
-        extracted.extend(
-            x1_ingest
-                .ingest
-                .drain()
-                .into_iter()
-                .map(|shred| (shred, None)),
-        );
+        extracted.extend(x1_ingest.ingest.drain_located());
     }
 
     // Relayed signature packets go down the tree first, ahead of the
@@ -698,6 +688,16 @@ impl ShredSigVerifyStats {
             ("num_x1_fec_hold_expired", self.x1_fec.num_hold_expired, i64),
             ("num_x1_fec_hold_stale", self.x1_fec.num_hold_stale, i64),
             (
+                "num_x1_fec_dropped_required",
+                self.x1_fec.num_dropped_required,
+                i64
+            ),
+            (
+                "num_x1_fec_held_repaired",
+                self.x1_fec.num_held_repaired,
+                i64
+            ),
+            (
                 "num_x1_fec_dropped_ahead",
                 self.x1_fec.num_dropped_ahead,
                 i64
@@ -796,6 +796,16 @@ impl FecIngestContext for X1IngestContext<'_> {
 
     fn slot_duration(&self) -> Duration {
         Duration::from_nanos(u64::try_from(self.root_bank.ns_per_slot).unwrap_or(u64::MAX))
+    }
+
+    /// SIGAUDIT GD6: under `require_mldsa_fec_signatures`, the slot's leader
+    /// must sign if it is in the slot's committee (anchored, staked).
+    fn leader_required(&self, slot: Slot) -> bool {
+        self.fec_roots.is_required()
+            && self.leader(slot).is_some_and(|leader| {
+                self.committee(slot)
+                    .is_some_and(|committee| committee.get(&leader).is_some())
+            })
     }
 }
 

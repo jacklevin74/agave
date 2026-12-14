@@ -182,6 +182,12 @@ pub trait FecIngestContext {
     fn committee(&self, slot: Slot) -> Option<Arc<Committee>>;
     fn genesis_hash(&self) -> [u8; 32];
     fn slot_duration(&self) -> Duration;
+    /// SIGAUDIT GD6 (`require_mldsa_fec_signatures`): whether the slot's
+    /// leader must sign (it is anchored: in the slot's committee), whatever
+    /// this node has seen of its signatures.
+    fn leader_required(&self, _slot: Slot) -> bool {
+        false
+    }
 }
 
 type ReassemblyKey = (Slot, u32, [u8; 32], [u8; 32], u8);
@@ -210,6 +216,8 @@ struct SlotHold {
     held_shreds: usize,
     /// The slot's leader, looked up once.
     leader: Option<Option<Pubkey>>,
+    /// SIGAUDIT GD6: whether the leader must sign, looked up once.
+    required: Option<bool>,
     /// Failed verifications per FEC set index.
     invalid: HashMap<u32, u32>,
     /// The slot was untracked (no room) while this node had state for it
@@ -220,10 +228,14 @@ struct SlotHold {
     was_untracked: bool,
 }
 
+/// A held shred, and where it goes (`None`: turbine; SIGAUDIT GD6: the
+/// original column for a repaired shred of a leader that must sign).
+type HeldShred = (shred::Payload, Option<BlockLocation>);
+
 struct HeldSet {
     first_arrival: Instant,
     roots: Vec<Hash>,
-    shreds: Vec<shred::Payload>,
+    shreds: Vec<HeldShred>,
 }
 
 /// Counters, reported with the shred sigverify datapoint.
@@ -258,6 +270,11 @@ pub struct FecIngestStats {
     pub num_signature_packets_no_room: usize,
     /// Held shreds of slots a new root passed (pruned, not released).
     pub num_hold_pruned: usize,
+    /// SIGAUDIT GD6: held shreds of a leader that must sign, dropped
+    /// unverified past their deadline (not released).
+    pub num_dropped_required: usize,
+    /// SIGAUDIT GD6: repaired shreds held (a leader that must sign).
+    pub num_held_repaired: usize,
 }
 
 impl FecIngestStats {
@@ -278,6 +295,8 @@ impl FecIngestStats {
         self.num_dropped_ahead += other.num_dropped_ahead;
         self.num_signature_packets_no_room += other.num_signature_packets_no_room;
         self.num_hold_pruned += other.num_hold_pruned;
+        self.num_dropped_required += other.num_dropped_required;
+        self.num_held_repaired += other.num_held_repaired;
     }
 }
 
@@ -916,10 +935,21 @@ impl FecSignatureIngest {
         fec_roots.is_active()
             && (self.lead_limit(now).is_some_and(|limit| slot > limit)
                 || (untracked && self.root_fresh(now)))
-            && context
+            && (context
                 .leader(slot)
                 .and_then(|leader| self.signing_leaders.get(&leader))
                 .is_some_and(|signed| slot <= signed.saturating_add(SIGNING_LEADER_MEMORY_SLOTS))
+                || context.leader_required(slot))
+    }
+
+    /// SIGAUDIT GD6: [`FecIngestContext::leader_required`], once per slot.
+    fn leader_required(&mut self, slot: Slot, context: &impl FecIngestContext) -> bool {
+        *self
+            .slots
+            .entry(slot)
+            .or_default()
+            .required
+            .get_or_insert_with(|| context.leader_required(slot))
     }
 
     /// Review 12 S1: `slot` is untracked; remember it if this node has state
@@ -976,6 +1006,11 @@ impl FecSignatureIngest {
         // already dropped in `admit`, review 7 M1.)
         if self.lead_limit(now).is_some_and(|limit| slot > limit) {
             return false;
+        }
+        // SIGAUDIT GD6: a leader that must sign is always held to it (no
+        // hold-off after timeouts, no demotion).
+        if self.leader_required(slot, context) {
+            return true;
         }
         let state = self.slots.entry(slot).or_default();
         if state.hold_off {
@@ -1067,11 +1102,19 @@ impl FecSignatureIngest {
                         ready.push((shred, location));
                         continue;
                     };
-                    if location.is_some() || !self.should_hold(check.slot, context, fec_roots, now)
+                    // Repaired shreds (the original column) are held only
+                    // for a leader that must sign (SIGAUDIT GD6); the
+                    // alternate column never gets here.
+                    let repaired = location.is_some();
+                    if (repaired && !self.leader_required(check.slot, context))
+                        || !self.should_hold(check.slot, context, fec_roots, now)
                     {
                         ready.push((shred, location));
                     } else {
-                        self.hold(check, shred, now);
+                        if repaired {
+                            self.stats.num_held_repaired += 1;
+                        }
+                        self.hold(check, (shred, location), now);
                     }
                 }
             }
@@ -1080,7 +1123,7 @@ impl FecSignatureIngest {
     }
 
     /// Hold `shred`, within the caps; over a cap it is dropped.
-    fn hold(&mut self, check: ShredCheck, shred: shred::Payload, now: Instant) {
+    fn hold(&mut self, check: ShredCheck, shred: HeldShred, now: Instant) {
         let key = (check.slot, check.fec_set_index);
         if let Some(held) = self.held.get(&key) {
             let new_root = !held.roots.contains(&check.root);
@@ -1127,12 +1170,28 @@ impl FecSignatureIngest {
     /// Held shreds that can go on now: those of sets verified since (the
     /// others of those sets are dropped), of released slots, and of sets
     /// past their deadline.
+    /// [`Self::poll_located`] without the locations (tests).
+    #[cfg(test)]
     pub fn poll(
         &mut self,
         context: &impl FecIngestContext,
         fec_roots: &MlDsaFecRoots,
         now: Instant,
     ) -> Vec<shred::Payload> {
+        self.poll_located(context, fec_roots, now)
+            .into_iter()
+            .map(|(shred, _)| shred)
+            .collect()
+    }
+
+    /// Held shreds that can go on now, each with where it goes (`None`:
+    /// turbine): see [`Self::poll`].
+    pub fn poll_located(
+        &mut self,
+        context: &impl FecIngestContext,
+        fec_roots: &MlDsaFecRoots,
+        now: Instant,
+    ) -> Vec<HeldShred> {
         self.slot_duration = context.slot_duration();
         let mut candidates: Vec<(Slot, u32)> = Vec::new();
         for slot in std::mem::take(&mut self.dirty) {
@@ -1168,7 +1227,7 @@ impl FecSignatureIngest {
                 continue;
             }
             let verdicts =
-                fec_roots.classify_payloads(held.shreds.iter().map(|shred| shred.as_ref()));
+                fec_roots.classify_payloads(held.shreds.iter().map(|(shred, _)| shred.as_ref()));
             // A held set whose slot lost its tracker entry (review 10 M1: a
             // lower slot took the room) is not decided: it stays held until
             // its deadline (below).
@@ -1219,6 +1278,12 @@ impl FecSignatureIngest {
                 }
                 continue;
             }
+            // SIGAUDIT GD6: a leader that must sign: dropped, never released
+            // unchecked (repair or the certified block bring it back).
+            if self.leader_required(slot, context) {
+                self.stats.num_dropped_required += self.take_held(key).len();
+                continue;
+            }
             // Past the deadline: let the set go unchecked.
             let reached = self.reached(slot, fec_set_index);
             let anchored = self.anchors.contains_key(&slot) || self.later_signed(slot);
@@ -1263,7 +1328,7 @@ impl FecSignatureIngest {
         ready
     }
 
-    fn take_held(&mut self, key: (Slot, u32)) -> Vec<shred::Payload> {
+    fn take_held(&mut self, key: (Slot, u32)) -> Vec<HeldShred> {
         let Some(held) = self.held.remove(&key) else {
             return Vec::new();
         };
@@ -1274,8 +1339,18 @@ impl FecSignatureIngest {
         held.shreds
     }
 
-    /// Everything held (the gate went off); signatures waiting are dropped.
+    /// [`Self::drain_located`] without the locations (tests).
+    #[cfg(test)]
     pub fn drain(&mut self) -> Vec<shred::Payload> {
+        self.drain_located()
+            .into_iter()
+            .map(|(shred, _)| shred)
+            .collect()
+    }
+
+    /// Everything held (the gate went off), each with where it goes;
+    /// signatures waiting are dropped.
+    pub fn drain_located(&mut self) -> Vec<HeldShred> {
         self.pending.clear();
         self.reassemblies.clear();
         self.slot_reassemblies.clear();
@@ -1674,6 +1749,122 @@ mod tests {
         assert!(ready.is_empty());
         assert_eq!(ingest.num_held(), 0);
         println!("verify time for {NUM_SETS} FEC sets: {verify_time:?}");
+    }
+
+    /// SIGAUDIT GD6: the context of a leader that must sign.
+    struct RequiredContext<'a>(&'a Leader);
+
+    impl FecIngestContext for RequiredContext<'_> {
+        fn leader(&self, slot: Slot) -> Option<Pubkey> {
+            Context(self.0).leader(slot)
+        }
+        fn committee(&self, slot: Slot) -> Option<Arc<Committee>> {
+            Context(self.0).committee(slot)
+        }
+        fn genesis_hash(&self) -> [u8; 32] {
+            GENESIS
+        }
+        fn slot_duration(&self) -> Duration {
+            Duration::from_millis(200)
+        }
+        fn leader_required(&self, _: Slot) -> bool {
+            true
+        }
+    }
+
+    /// SIGAUDIT GD6 (`require_mldsa_fec_signatures`): a leader that must
+    /// sign is held to it before any of its signatures was seen; its
+    /// repaired shreds are held too and go on with their location once
+    /// verified; a forged set (turbine or repair) is dropped when the
+    /// signature comes; a set never signed is dropped past its deadline,
+    /// not released. Without the gate, all of these pass at once.
+    #[test]
+    fn required_leader_turbine_and_repair_shreds_wait_for_signatures() {
+        let leader = Leader::new();
+        let (sets, forged) = make_slot(&leader.identity, 3, 1);
+        let repaired = |shreds: &[Shred]| -> Vec<(shred::Payload, Option<BlockLocation>)> {
+            shreds
+                .iter()
+                .map(|s| (s.payload().clone(), Some(BlockLocation::Original)))
+                .collect()
+        };
+        let t0 = Instant::now();
+
+        // Without the gate: no signature seen, nothing is held.
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let context = Context(&leader);
+        assert_eq!(
+            ingest.admit(payloads(&forged), &context, &roots, t0).len(),
+            forged.len()
+        );
+        assert_eq!(
+            ingest.admit(repaired(&forged), &context, &roots, t0).len(),
+            forged.len()
+        );
+        assert_eq!(ingest.num_held(), 0);
+
+        // With it.
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let context = RequiredContext(&leader);
+        assert!(
+            ingest
+                .admit(payloads(&forged), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(
+            ingest
+                .admit(repaired(&forged), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(
+            ingest
+                .admit(repaired(&sets[0]), &context, &roots, t0)
+                .is_empty()
+        );
+        assert_eq!(ingest.num_held(), 2 * forged.len() + sets[0].len());
+        // Set 0's signature: its repaired shreds go on, to the original
+        // column.
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
+        let ready = ingest.poll_located(&context, &roots, t0);
+        assert_eq!(ready.len(), sets[0].len());
+        assert!(
+            ready
+                .iter()
+                .all(|(_, location)| *location == Some(BlockLocation::Original))
+        );
+        // Set 1's signature: both forged copies are dropped.
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[1]),
+            &context,
+            &roots,
+            t0,
+        );
+        assert!(ingest.poll_located(&context, &roots, t0).is_empty());
+        assert_eq!(ingest.num_held(), 0);
+        // Set 2 is never signed: held, then dropped past its deadline (not
+        // released unchecked).
+        assert!(
+            ingest
+                .admit(payloads(&sets[2]), &context, &roots, t0)
+                .is_empty()
+        );
+        let late = t0 + STALE_TIMEOUT + Duration::from_secs(60);
+        assert!(ingest.poll_located(&context, &roots, late).is_empty());
+        assert_eq!(ingest.num_held(), 0);
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_dropped, 2 * forged.len());
+        assert_eq!(stats.num_dropped_required, sets[2].len());
+        assert_eq!(stats.num_held_repaired, forged.len() + sets[0].len());
+        assert_eq!(stats.num_hold_timeouts + stats.num_hold_expired, 0);
     }
 
     /// Verify `packets`, as many calls as the verification budget needs.

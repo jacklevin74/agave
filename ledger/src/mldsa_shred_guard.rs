@@ -94,6 +94,8 @@ struct GuardContext {
     leader_schedule: Arc<LeaderScheduleCache>,
     /// Anchored node identity → its vote account.
     anchored: HashMap<Pubkey, Pubkey>,
+    /// SIGAUDIT GD6: `require_mldsa_fec_signatures` is active.
+    required: bool,
 }
 
 #[derive(Default)]
@@ -132,14 +134,17 @@ impl MlDsaShredGuard {
         {
             return;
         }
+        let required = crate::mldsa_fec_roots::is_required_on(root_bank);
         let context = is_active(root_bank).then(|| GuardContext {
             root_bank: root_bank.clone(),
             leader_schedule: leader_schedule.clone(),
             anchored: anchored_identities(root_bank),
+            required,
         });
         *self.context.write().unwrap() = context;
         self.fec_roots
             .set_root(root, crate::mldsa_fec_roots::is_gate_active(root_bank));
+        self.fec_roots.set_required(required);
         let mut evidence = self.evidence.lock().unwrap();
         *evidence = evidence.split_off(&root);
         drop(evidence);
@@ -213,6 +218,19 @@ impl MlDsaShredGuard {
             }
         }
         keep
+    }
+
+    /// SIGAUDIT GD6: whether an invalid or conflicting parent marker
+    /// (block header or `UpdateParent`) must **not** mark `slot` dead:
+    /// [`Self::keeps_alive`], with `require_mldsa_fec_signatures` active.
+    pub fn keeps_alive_on_parent_marker(&self, slot: Slot) -> bool {
+        let required = self
+            .context
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|context| context.required);
+        required && self.keeps_alive(slot)
     }
 
     /// Whether insertion kept `slot` alive at least once (an invalid or
@@ -317,6 +335,10 @@ mod tests {
     }
 
     fn fixture(gate: bool, anchored: bool) -> Fixture {
+        fixture_with(gate, anchored, false)
+    }
+
+    fn fixture_with(gate: bool, anchored: bool, required: bool) -> Fixture {
         let leader = Pubkey::new_unique();
         let GenesisConfigInfo {
             mut genesis_config,
@@ -332,6 +354,12 @@ mod tests {
             activate_feature(
                 &mut genesis_config,
                 agave_feature_set::enable_mldsa_shred_equivocation_proofs::id(),
+            );
+        }
+        if required {
+            activate_feature(
+                &mut genesis_config,
+                agave_feature_set::require_mldsa_fec_signatures::id(),
             );
         }
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
@@ -357,6 +385,25 @@ mod tests {
             ),
             public_key: f.key.public_key().to_vec(),
         }
+    }
+
+    /// SIGAUDIT GD6: a bad parent marker keeps an anchored leader's slot
+    /// alive only under `require_mldsa_fec_signatures` (with the guard's
+    /// gate); `MlDsaFecRoots` follows the require gate.
+    #[test_case(true, true, false, false ; "require gate off")]
+    #[test_case(true, false, true, false ; "unanchored leader")]
+    #[test_case(false, true, true, false ; "guard gate off")]
+    #[test_case(true, true, true, true ; "anchored leader")]
+    fn parent_marker_dead_mark_guard(gate: bool, anchored: bool, required: bool, keep: bool) {
+        let f = fixture_with(gate, anchored, required);
+        let guard = MlDsaShredGuard::default();
+        guard.set_root(&f.bank, &f.cache);
+        assert_eq!(guard.keeps_alive_on_parent_marker(5), keep);
+        assert!(!guard.keeps_alive_on_parent_marker(0));
+        // `is_required` also needs `enable_mldsa_fec_signatures` (off here).
+        assert!(!guard.fec_roots().is_required());
+        guard.fec_roots().set_root(1, true);
+        assert_eq!(guard.fec_roots().is_required(), required);
     }
 
     #[test_case(false, true, false ; "gate off")]
