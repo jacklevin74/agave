@@ -268,7 +268,24 @@ pub(crate) fn authorize_end_of_anchor(
     };
     let (op, subject) = match end {
         EndOfAnchor::ChangeIdentity(new) if new == node_identity => return Ok(None),
-        EndOfAnchor::ChangeIdentity(new) => (OP_CHANGE_IDENTITY, new),
+        EndOfAnchor::ChangeIdentity(new) => {
+            // Review 15 M2: under `require_mldsa_identity_anchor` the change
+            // retires the record, and the unanchored account can then only be
+            // anchored again (`OP_SET`) with an ML-DSA withdrawer; with an
+            // Ed25519 withdrawer it would be frozen for good. Move the
+            // withdrawer to an ML-DSA account first.
+            if invoke_context
+                .get_feature_set()
+                .require_mldsa_identity_anchor
+            {
+                let withdrawer = vote_account_authorized_withdrawer(data)
+                    .ok_or(InstructionError::InvalidAccountData)?;
+                if withdrawer.is_on_curve() {
+                    return Err(InstructionError::IncorrectAuthority);
+                }
+            }
+            (OP_CHANGE_IDENTITY, new)
+        }
         EndOfAnchor::Close(recipient) => (OP_CLOSE, recipient),
     };
     let vote_pubkey = *vote_account.get_key();

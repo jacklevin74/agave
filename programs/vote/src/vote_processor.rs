@@ -5768,6 +5768,39 @@ mod tests {
                 Ok(()),
                 require,
             );
+
+            // Review 15 M2: an anchored account with an Ed25519 withdrawer
+            // cannot change identity under the gate (it would retire the
+            // record and be frozen); with an ML-DSA (off-curve) withdrawer
+            // the change goes on to need the anchored key's signature.
+            for (withdrawer, expected) in [
+                (
+                    std::iter::repeat_with(Pubkey::new_unique)
+                        .find(|key| key.is_on_curve())
+                        .unwrap(),
+                    InstructionError::IncorrectAuthority,
+                ),
+                (
+                    Pubkey::find_program_address(&[b"x1-review15-m2"], &id()).0,
+                    InstructionError::MissingRequiredSignature,
+                ),
+            ] {
+                let keys = Keys {
+                    vote: keys.vote,
+                    node: keys.node,
+                    voter: keys.voter,
+                    withdrawer,
+                };
+                let mut account =
+                    AccountSharedData::new(1_000_000_000, VoteStateV4::size_of(), &id());
+                account
+                    .set_state(&VoteStateVersions::V4(Box::new(max_v4(&keys, 1))))
+                    .unwrap();
+                account.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&record.encode());
+                let ix = update_validator_identity(&keys.vote, &new_key, &keys.withdrawer);
+                let after = run_with_features(&keys, &account, &ix, Err(expected), require);
+                assert_eq!(after, account);
+            }
         }
 
         #[test]
