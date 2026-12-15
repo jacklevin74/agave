@@ -8902,6 +8902,7 @@ dependencies = [
  "solana-gossip",
  "solana-net-utils",
  "solana-pubkey 4.4.0",
+ "solana-signer",
  "solana-version",
 ]
 

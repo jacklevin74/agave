@@ -277,6 +277,10 @@ pub struct ClusterInfo {
     /// so a real second instance would attest its own: only then does a
     /// duplicate need an attestation to stop the node.
     mldsa_attests_own_contact_info: AtomicBool,
+    /// X1 MF-1: `--mldsa-identity` is configured and the identity service has
+    /// not yet stated the gate and anchor state
+    /// ([`Self::hold_duplicate_instances_until_mldsa_state_known`]).
+    mldsa_duplicate_instance_startup_hold: AtomicBool,
 }
 
 /// X1 SIGAUDIT NC2: how long a dropped duplicate ContactInfo waits for an
@@ -330,6 +334,7 @@ impl ClusterInfo {
             mldsa_pending_duplicate: std::sync::Mutex::default(),
             num_unverified_duplicate_instances: AtomicU64::default(),
             mldsa_attests_own_contact_info: AtomicBool::default(),
+            mldsa_duplicate_instance_startup_hold: AtomicBool::default(),
         };
         me.refresh_my_gossip_contact_info();
         me
@@ -1234,9 +1239,57 @@ impl ClusterInfo {
 
     /// X1 SIGAUDIT NC2: whether this node attests its own ContactInfo
     /// (`enable_mldsa_crds_attestation` active and its ML-DSA key anchored).
+    /// MF-1: the first call states the gate and anchor state and ends the
+    /// startup hold ([`Self::hold_duplicate_instances_until_mldsa_state_known`]).
     pub fn set_mldsa_attests_own_contact_info(&self, attests: bool) {
         self.mldsa_attests_own_contact_info
             .store(attests, Ordering::Relaxed);
+        // Release: a reader that sees the hold ended sees `attests`.
+        if self
+            .mldsa_duplicate_instance_startup_hold
+            .swap(false, Ordering::Release)
+        {
+            info!(
+                "ML-DSA gate and anchor state known (own ContactInfo attested: {attests}): \
+                 duplicate-instance ContactInfos are no longer held for startup"
+            );
+        }
+    }
+
+    /// X1 MF-1: `--mldsa-identity` is configured, and gossip starts before the
+    /// gate and anchor state is known (the bootstrap gossip node of the
+    /// snapshot fetch, which has no identity service, and gossip until the
+    /// identity service's first pass): hold duplicate-instance ContactInfos
+    /// (drop and remember them, as [`Self::filter_duplicate_instances`] does
+    /// when this node attests its own ContactInfo) instead of stopping the
+    /// node, until [`Self::set_mldsa_attests_own_contact_info`] states the
+    /// state. Call before gossip starts.
+    pub fn hold_duplicate_instances_until_mldsa_state_known(&self) {
+        self.mldsa_duplicate_instance_startup_hold
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// X1 SIGAUDIT NC2, MF-1: whether a duplicate-instance ContactInfo is
+    /// dropped and remembered ([`Self::filter_duplicate_instances`]) rather
+    /// than stopping the node.
+    pub fn holds_unattested_duplicate_instances(&self) -> bool {
+        // MF-1: the gate and anchor state is not known yet.
+        if self
+            .mldsa_duplicate_instance_startup_hold
+            .load(Ordering::Acquire)
+        {
+            return true;
+        }
+        // X1 SIGAUDIT NC2: when this node attests its own ContactInfo (so a
+        // real second instance does too), a duplicate is dropped and stops
+        // the node only with an attestation by its key.
+        self.mldsa_attests_own_contact_info.load(Ordering::Relaxed)
+            && self
+                .mldsa_slot_signer
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|signer| !signer.keys.is_empty())
     }
 
     /// X1 SIGAUDIT NC2: duplicate-instance ContactInfos dropped because this
@@ -2935,18 +2988,9 @@ impl ClusterInfo {
         // this node with more recent timestamp.
         let check_duplicate_instance = {
             let my_contact_info = self.my_contact_info();
-            // X1 SIGAUDIT NC2: when this node attests its own ContactInfo
-            // (so a real second instance does too), a duplicate is dropped
-            // and stops the node only with an attestation by its key.
-            let has_mldsa_identity = self.mldsa_attests_own_contact_info.load(Ordering::Relaxed)
-                && self
-                    .mldsa_slot_signer
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|signer| !signer.keys.is_empty());
+            let hold = self.holds_unattested_duplicate_instances();
             move |values: &mut Vec<CrdsValue>| {
-                self.filter_duplicate_instances(&my_contact_info, has_mldsa_identity, values)
+                self.filter_duplicate_instances(&my_contact_info, hold, values)
             }
         };
         let mut pings = Vec::new();
@@ -6413,6 +6457,123 @@ mod mldsa_duplicate_instance_tests {
         insert_attestation(&cluster_info, &me, &key, &node);
         assert!(matches!(
             cluster_info.check_mldsa_duplicate_instance(),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+    }
+
+    /// Received gossip: `values` as a push message and as a pull response
+    /// from another node, through `process_packets` (the listen thread stops
+    /// the process on `Err(DuplicateNodeInstance)`).
+    fn receive(cluster_info: &ClusterInfo, values: Vec<CrdsValue>) -> Result<(), GossipError> {
+        let from = Pubkey::new_unique();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 8001));
+        let mut packets = vec![vec![
+            (addr, Protocol::PushMessage(from, values.clone())),
+            (addr, Protocol::PullResponse(from, values)),
+        ]];
+        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        cluster_info.process_packets(
+            &mut packets,
+            &thread_pool,
+            &sender,
+            &HashMap::new(),
+            true, // should_check_duplicate_instance
+        )
+    }
+
+    /// MF-1, the bootstrap snapshot-fetch phase: the bootstrap gossip node of
+    /// a validator started with `--mldsa-identity` has no slot signer, no
+    /// genesis hash and no identity service. A duplicate ContactInfo of its
+    /// identity (here only Ed25519 signed, no attestation) is dropped and
+    /// remembered; the node keeps running.
+    #[test]
+    fn mf1_bootstrap_phase_holds_an_unattested_duplicate() {
+        let (me, cluster_info, _) = setup(false);
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        let dup = duplicate(&me);
+        assert!(receive(&cluster_info, vec![dup.clone()]).is_ok());
+        assert_eq!(cluster_info.num_unverified_duplicate_instances(), 2);
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        // Not inserted: the node's own ContactInfo is not replaced.
+        assert!(
+            cluster_info
+                .lookup_contact_info(&me.pubkey(), |ci| ci.clone())
+                .is_none_or(|ci| ci != *dup.contact_info().unwrap())
+        );
+        // Still held later in the phase (nothing states the gate).
+        assert!(receive(&cluster_info, vec![duplicate(&me)]).is_ok());
+        assert_eq!(cluster_info.num_unverified_duplicate_instances(), 4);
+    }
+
+    /// MF-1, the first passes after normal gossip starts: the slot signer
+    /// and genesis hash are set but the identity service has not yet stated
+    /// whether this node attests its own ContactInfo. An unattested duplicate
+    /// is held; the node keeps running.
+    #[test]
+    fn mf1_early_window_holds_an_unattested_duplicate() {
+        let (me, cluster_info, key) = setup(false);
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+            keys: vec![key],
+            vote_account: Pubkey::new_unique(),
+        }));
+        cluster_info.set_mldsa_genesis_hash(GENESIS);
+        assert!(receive(&cluster_info, vec![duplicate(&me)]).is_ok());
+        assert_eq!(cluster_info.num_unverified_duplicate_instances(), 2);
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+    }
+
+    /// MF-1: once the identity service states the gate and anchor state,
+    /// the existing behavior applies: not attesting its own ContactInfo (gate
+    /// off or key not anchored), a duplicate stops the node as upstream; a
+    /// duplicate held before is not judged again. Attesting it, a duplicate
+    /// is held and stops the node once attested by its own key.
+    #[test]
+    fn mf1_existing_behavior_once_the_state_is_known() {
+        // Gate off.
+        let (me, cluster_info, _) = setup(false);
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        assert!(receive(&cluster_info, vec![duplicate(&me)]).is_ok());
+        cluster_info.set_mldsa_attests_own_contact_info(false);
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        assert!(matches!(
+            receive(&cluster_info, vec![duplicate(&me)]),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+        // Stated again later: no hold.
+        cluster_info.set_mldsa_attests_own_contact_info(false);
+        assert!(matches!(
+            receive(&cluster_info, vec![duplicate(&me)]),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+
+        // Gate on and own key anchored: a verified duplicate instance (an
+        // attestation by this node's own key) stops the node.
+        let (me, cluster_info, key) = setup(false);
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+            keys: vec![key.clone()],
+            vote_account: Pubkey::new_unique(),
+        }));
+        cluster_info.set_mldsa_genesis_hash(GENESIS);
+        cluster_info.set_mldsa_attests_own_contact_info(true);
+        let dup = duplicate(&me);
+        assert!(receive(&cluster_info, vec![dup.clone()]).is_ok());
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        insert_attestation(&cluster_info, &me, &key, dup.contact_info().unwrap());
+        assert!(matches!(
+            cluster_info.check_mldsa_duplicate_instance(),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+    }
+
+    /// MF-1: without `--mldsa-identity` (no hold), as upstream from the start.
+    #[test]
+    fn mf1_without_mldsa_identity_a_duplicate_stops_the_node() {
+        let (me, cluster_info, _) = setup(false);
+        assert!(matches!(
+            receive(&cluster_info, vec![duplicate(&me)]),
             Err(GossipError::DuplicateNodeInstance)
         ));
     }
