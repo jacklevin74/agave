@@ -539,9 +539,8 @@ fn x1_check_boot_certificate(
         {
             let _ = std::fs::remove_file(&downloaded);
             warn!(
-                "X1: the PQ checkpoint certificate from {rpc_addr} cannot vouch for the \
-                 snapshot ({err}); starting from the snapshot its pinned ML-DSA attestations \
-                 vouch for"
+                "X1: the PQ checkpoint certificate from {rpc_addr} cannot vouch for the snapshot \
+                 ({err}); starting from the snapshot its pinned ML-DSA attestations vouch for"
             );
             return Ok(());
         }

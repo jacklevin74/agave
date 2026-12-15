@@ -356,17 +356,17 @@ pub fn generate_vote_tx(
                 LAST_DERIVED_BLS_WARNING.store(slot.max(1), std::sync::atomic::Ordering::Relaxed);
                 if refuse {
                     error!(
-                        "vote account {vote_account_pubkey}: the on-chain BLS key is derived from an \
-                     Ed25519 voter key and require_standalone_bls_vote_key is active: not voting \
-                     (register a standalone key: mldsa-cli bls keygen, vote authorize-bls, \
-                     --authorized-voter-bls-keypair)"
+                        "vote account {vote_account_pubkey}: the on-chain BLS key is derived from \
+                         an Ed25519 voter key and require_standalone_bls_vote_key is active: not \
+                         voting (register a standalone key: mldsa-cli bls keygen, vote \
+                         authorize-bls, --authorized-voter-bls-keypair)"
                     );
                 } else {
                     warn!(
-                        "vote account {vote_account_pubkey}: voting with a BLS key derived from an \
-                     Ed25519 voter key on a cluster with the ML-DSA gates on (SIGAUDIT GD8); \
-                     register a standalone key (mldsa-cli bls keygen, vote authorize-bls, \
-                     --authorized-voter-bls-keypair)"
+                        "vote account {vote_account_pubkey}: voting with a BLS key derived from \
+                         an Ed25519 voter key on a cluster with the ML-DSA gates on (SIGAUDIT \
+                         GD8); register a standalone key (mldsa-cli bls keygen, vote \
+                         authorize-bls, --authorized-voter-bls-keypair)"
                     );
                 }
                 solana_metrics::datapoint_warn!(

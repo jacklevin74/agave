@@ -640,11 +640,11 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                      require_mldsa_identity_anchor and require_mldsa_stake_authority) at genesis, \
                      except the re-key sunset require_mldsa_rekey_signature and the final \
                      require_mldsa_transaction_signers (activate them later, after the re-key \
-                     registration window) and the reissued ids (aliases). Every genesis vote account must then \
-                     hold an ML-DSA identity anchor (--mldsa-identity-anchor), and no genesis \
-                     stake account may have an Ed25519 staker or withdrawer (it could never be \
-                     deactivated or withdrawn): use --bootstrap-stake-authorized-pubkey with a \
-                     native ML-DSA address",
+                     registration window) and the reissued ids (aliases). Every genesis vote \
+                     account must then hold an ML-DSA identity anchor (--mldsa-identity-anchor), \
+                     and no genesis stake account may have an Ed25519 staker or withdrawer (it \
+                     could never be deactivated or withdrawn): use \
+                     --bootstrap-stake-authorized-pubkey with a native ML-DSA address",
                 ),
         )
         .arg(

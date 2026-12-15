@@ -190,9 +190,9 @@ impl SnapshotGossipManager {
                 self.latest_snapshot_hashes = None;
                 self.cluster_info.withdraw_snapshot_hashes();
                 error!(
-                    "X1 PQ finality: the advertised full snapshot {gone}'s archive is gone and none \
-                     at or below the PQ-finalized slot {cap} is on disk: SnapshotHashes withdrawn. \
-                     Keep more full snapshot archives (doc 01 section 6, item 8)"
+                    "X1 PQ finality: the advertised full snapshot {gone}'s archive is gone and \
+                     none at or below the PQ-finalized slot {cap} is on disk: SnapshotHashes \
+                     withdrawn. Keep more full snapshot archives (doc 01 section 6, item 8)"
                 );
                 solana_metrics::datapoint_error!(
                     "x1-pq-snapshot-hashes-withdrawn",

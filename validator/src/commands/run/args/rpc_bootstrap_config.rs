@@ -138,8 +138,8 @@ pub(crate) fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
             .help(
                 "X1 (SIGAUDIT NC3): refuse an RPC node that serves no PQ checkpoint certificate, \
                  or one that cannot vouch for its snapshot (below it, or signed by too few pins) \
-                 (with --known-validator-mldsa; without this flag only an invalid certificate \
-                 is refused)",
+                 (with --known-validator-mldsa; without this flag only an invalid certificate is \
+                 refused)",
             ),
     ]
 }

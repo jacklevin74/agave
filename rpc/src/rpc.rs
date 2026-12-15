@@ -327,14 +327,13 @@ pub const X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE: i64 = -32090;
 fn x1_finalized_state_message(slot: Slot, read: X1AccountRead) -> String {
     match read {
         X1AccountRead::Scan => format!(
-            "account scans are not served at the finalized slot {slot}: it is below this \
-             node's root while ML-DSA finality checkpoints are enforced; use commitment \
-             \"confirmed\""
+            "account scans are not served at the finalized slot {slot}: it is below this node's \
+             root while ML-DSA finality checkpoints are enforced; use commitment \"confirmed\""
         ),
         X1AccountRead::Point => format!(
-            "the account state at the finalized slot {slot} is no longer available on this \
-             node (no ML-DSA finality certificate for too long, or PQ finality halted); use \
-             commitment \"confirmed\""
+            "the account state at the finalized slot {slot} is no longer available on this node \
+             (no ML-DSA finality certificate for too long, or PQ finality halted); use commitment \
+             \"confirmed\""
         ),
     }
 }

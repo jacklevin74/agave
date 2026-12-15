@@ -4031,7 +4031,8 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_mldsa_finality_checkpoints::id(),
-            "X1: ML-DSA finality checkpoint certificates next to the BLS certificates (PQ finality)",
+            "X1: ML-DSA finality checkpoint certificates next to the BLS certificates (PQ \
+             finality)",
         ),
         (
             enable_mldsa_anchor_authority::id(),
@@ -4039,7 +4040,8 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             require_mldsa_identity_anchor::id(),
-            "X1: every leader needs an ML-DSA identity anchor; an anchor can only be set by an ML-DSA withdrawer",
+            "X1: every leader needs an ML-DSA identity anchor; an anchor can only be set by an \
+             ML-DSA withdrawer",
         ),
         (
             enable_mldsa_account_rekey::id(),
@@ -4063,11 +4065,13 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             disable_classical_signature_verifiers::id(),
-            "X1: turn off the ed25519, secp256k1 and secp256r1 precompiles and sol_secp256k1_recover",
+            "X1: turn off the ed25519, secp256k1 and secp256r1 precompiles and \
+             sol_secp256k1_recover",
         ),
         (
             enforce_mldsa_identity_binding::id(),
-            "X1: replay checks unanchored leaders' slot signatures against their gossip ML-DSA binding",
+            "X1: replay checks unanchored leaders' slot signatures against their gossip ML-DSA \
+             binding",
         ),
         (
             require_mldsa_stake_authority::id(),
@@ -4115,11 +4119,13 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             require_mldsa_fec_signatures::id(),
-            "X1: anchored leaders must ML-DSA-sign every FEC set; their turbine and repair shreds wait for it (opt-in)",
+            "X1: anchored leaders must ML-DSA-sign every FEC set; their turbine and repair shreds \
+             wait for it (opt-in)",
         ),
         (
             require_mldsa_repair_pong::id(),
-            "X1: anchored repair requesters prove their address with an ML-DSA pong, not the Ed25519 one (opt-in)",
+            "X1: anchored repair requesters prove their address with an ML-DSA pong, not the \
+             Ed25519 one (opt-in)",
         ),
         (
             disable_classical_curve_syscalls::id(),

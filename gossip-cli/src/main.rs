@@ -248,8 +248,8 @@ fn process_test_duplicate_contact_info(
     let duration = Duration::from_secs(value_t_or_exit!(matches, "duration", u64));
     let interval = Duration::from_millis(value_t_or_exit!(matches, "interval_ms", u64));
     eprintln!(
-        "TEST ONLY: pushing duplicate ContactInfos of {pubkey} (shred version {shred_version}) \
-         to {targets:?} for {duration:?}"
+        "TEST ONLY: pushing duplicate ContactInfos of {pubkey} (shred version {shred_version}) to \
+         {targets:?} for {duration:?}"
     );
     let start = std::time::Instant::now();
     let mut num_sent = 0u64;

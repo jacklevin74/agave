@@ -1351,8 +1351,8 @@ impl ClusterInfo {
             // (once per pending duplicate).
             error!(
                 "ContactInfo of a newer instance of this node ({}) dropped: it stops this node \
-                 only with an attestation by its ML-DSA key. If another instance of this \
-                 identity is running (possibly without --mldsa-identity), stop one of them",
+                 only with an attestation by its ML-DSA key. If another instance of this identity \
+                 is running (possibly without --mldsa-identity), stop one of them",
                 self.id()
             );
             solana_metrics::datapoint_error!(

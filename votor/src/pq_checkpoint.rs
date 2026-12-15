@@ -989,8 +989,8 @@ impl PqCheckpointService {
             match boot_checkpoint_on_chain(&checkpoint, root_bank) {
                 Some(true) => {
                     info!(
-                        "X1 PQ finality: the rooted chain (root {}) holds the boot \
-                             certificate's checkpoint {checkpoint:?}",
+                        "X1 PQ finality: the rooted chain (root {}) holds the boot certificate's \
+                         checkpoint {checkpoint:?}",
                         root_bank.slot()
                     );
                     *boot_checkpoint = None;
@@ -998,7 +998,7 @@ impl PqCheckpointService {
                 Some(false) => {
                     let why = format!(
                         "the rooted chain (root {}) does not hold the boot certificate's \
-                             checkpoint {checkpoint:?}",
+                         checkpoint {checkpoint:?}",
                         root_bank.slot()
                     );
                     if status.halt_with_reason(&why) {
@@ -1011,9 +1011,8 @@ impl PqCheckpointService {
                     > checkpoint.slot.saturating_add(MAX_BOOT_CHECK_DISTANCE) =>
                 {
                     warn!(
-                        "X1 PQ finality: the boot certificate's checkpoint {checkpoint:?} \
-                             could not be compared with the rooted chain (root {} is past \
-                             SlotHashes)",
+                        "X1 PQ finality: the boot certificate's checkpoint {checkpoint:?} could \
+                         not be compared with the rooted chain (root {} is past SlotHashes)",
                         root_bank.slot()
                     );
                     *boot_checkpoint = None;

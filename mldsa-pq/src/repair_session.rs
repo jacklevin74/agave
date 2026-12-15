@@ -33,11 +33,11 @@
 //! with an ML-DSA ping; the requester answers with its pong and the grant.
 
 use {
-    crate::repair_ping::{KIND_PING, KIND_PONG, RepairPing, RepairPong},
     crate::{
         committee::Committee,
         fragment::{self, Reassembler},
         peer_attestation::PeerAttestationConfig,
+        repair_ping::{KIND_PING, KIND_PONG, RepairPing, RepairPong},
     },
     solana_pubkey::Pubkey,
     solana_sha256_hasher::hashv,

@@ -167,9 +167,9 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .validator(is_pubkey)
             .help(
                 "X1: start even though the chain has a feature account at this X1 v4.1-only \
-                 feature id (which this version does not implement). Anyone can create a \
-                 pending account at these ids; use only after checking that the gate is not \
-                 and will not be activated on this cluster. May be repeated.",
+                 feature id (which this version does not implement). Anyone can create a pending \
+                 account at these ids; use only after checking that the gate is not and will not \
+                 be activated on this cluster. May be repeated.",
             ),
     )
     .arg(

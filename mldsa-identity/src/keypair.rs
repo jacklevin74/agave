@@ -351,8 +351,8 @@ pub fn parse_public_key_file(text: &str) -> Result<(Level, Vec<u8>), KeyFileErro
         Some(PUBLIC_KEY_FILE_KIND) => (),
         Some(KEY_FILE_KIND) => {
             return Err(invalid(
-                "this is a secret ML-DSA key file; pass its public-key file (mldsa-cli pubkey --key \
-                 FILE --out PUBLIC_FILE)",
+                "this is a secret ML-DSA key file; pass its public-key file (mldsa-cli pubkey \
+                 --key FILE --out PUBLIC_FILE)",
             ));
         }
         _ => return Err(invalid("not an ML-DSA public-key file")),

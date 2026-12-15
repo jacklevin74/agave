@@ -416,8 +416,14 @@ mod tests {
             &[ProofInstruction::CloseContextState as u8],
             vec![
                 (context, context_account),
-                (destination, AccountSharedData::new(5, 0, &system_program::id())),
-                (authority, AccountSharedData::new(0, 0, &system_program::id())),
+                (
+                    destination,
+                    AccountSharedData::new(5, 0, &system_program::id()),
+                ),
+                (
+                    authority,
+                    AccountSharedData::new(0, 0, &system_program::id()),
+                ),
             ],
             vec![
                 AccountMeta::new(context, false),

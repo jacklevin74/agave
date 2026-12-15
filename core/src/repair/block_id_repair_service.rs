@@ -764,8 +764,8 @@ impl BlockIdRepairService {
                     .stop_filtering(block.slot)
                 {
                     info!(
-                        "{my_pubkey}: FetchBlock: slot {} released from ML-DSA FEC root \
-                         filtering for certified block_id={:?}",
+                        "{my_pubkey}: FetchBlock: slot {} released from ML-DSA FEC root filtering \
+                         for certified block_id={:?}",
                         block.slot, block.block_id
                     );
                 }

@@ -100,9 +100,9 @@ pub fn check_x1_pq_genesis_features(
     // Alpenglow at genesis.
     if features_to_deactivate.contains(&agave_feature_set::alpenglow::id()) {
         return Err(
-            "--activate-x1-pq-features: the genesis deactivates alpenglow (TowerBFT \
-                    start). Start an X1 PQ cluster in Alpenglow at genesis: TowerBFT votes and \
-                    the migration's genesis-block choice are Ed25519 only (SIGAUDIT NC5)"
+            "--activate-x1-pq-features: the genesis deactivates alpenglow (TowerBFT start). Start \
+             an X1 PQ cluster in Alpenglow at genesis: TowerBFT votes and the migration's \
+             genesis-block choice are Ed25519 only (SIGAUDIT NC5)"
                 .to_string(),
         );
     }
@@ -193,8 +193,8 @@ pub fn check_genesis_stake_authorities(genesis_config: &GenesisConfig) -> Result
         Err(format!(
             "--activate-x1-pq-features activates require_mldsa_stake_authority, under which a \
              stake account with an Ed25519 staker or withdrawer can never be deactivated or \
-             withdrawn; give genesis stake accounts native ML-DSA authorities (for the \
-             bootstrap validator: --bootstrap-stake-authorized-pubkey). Ed25519 authorities: {}",
+             withdrawn; give genesis stake accounts native ML-DSA authorities (for the bootstrap \
+             validator: --bootstrap-stake-authorized-pubkey). Ed25519 authorities: {}",
             ed25519.join(", ")
         ))
     }

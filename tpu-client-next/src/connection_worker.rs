@@ -506,8 +506,8 @@ impl ConnectionWorker {
                             {
                                 warn!(
                                     "{} presented another identity than the anchored validator \
-                                     advertising this address: refused (further mismatches for \
-                                     10 s not logged)",
+                                     advertising this address: refused (further mismatches for 10 \
+                                     s not logged)",
                                     self.peer
                                 );
                             } else {

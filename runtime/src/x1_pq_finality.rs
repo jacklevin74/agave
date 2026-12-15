@@ -111,8 +111,8 @@ pub fn check_halt_marker(ledger_path: &Path) -> Result<(), String> {
     Err(format!(
         "X1 PQ finality halted on this node before the restart ({}): {}. The rooted chain \
          disagrees with a certified ML-DSA checkpoint: treat every slot after the last \
-         PQ-finalized one as unsafe. Investigate, then delete {} to start again (PQ finality \
-         then restarts at the new root).",
+         PQ-finalized one as unsafe. Investigate, then delete {} to start again (PQ finality then \
+         restarts at the new root).",
         marker.display(),
         contents.trim().replace('\n', "; "),
         marker.display(),

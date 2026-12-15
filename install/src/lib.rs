@@ -266,9 +266,8 @@ pub fn main_init() -> Result<(), String> {
                     }
                 })
                 .help(
-                    "X1: install only archives listed in an ML-DSA-signed release \
-                             manifest (<archive url>.x1-manifest and .x1-manifest.sig) by this \
-                             release key",
+                    "X1: install only archives listed in an ML-DSA-signed release manifest \
+                     (<archive url>.x1-manifest and .x1-manifest.sig) by this release key",
                 ),
         )
         .arg(
@@ -286,8 +285,8 @@ pub fn main_init() -> Result<(), String> {
                 })
                 .help(
                     "X1: download releases from this base URL (<url>/v<version>/ and \
-                     <url>/<channel>/, each archive with its signed manifest) instead of \
-                     the upstream hosts, which carry no X1 manifests",
+                     <url>/<channel>/, each archive with its signed manifest) instead of the \
+                     upstream hosts, which carry no X1 manifests",
                 ),
         )
         .arg(

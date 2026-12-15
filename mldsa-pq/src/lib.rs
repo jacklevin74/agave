@@ -34,8 +34,8 @@
 
 pub mod attestation;
 pub mod committee;
-pub mod finality;
 pub mod fec_signature;
+pub mod finality;
 pub mod fragment;
 pub mod peer_attestation;
 pub mod rekey;

@@ -63,8 +63,7 @@ pub struct ForwardingClientConfig<'a> {
     pub node_multihoming: Arc<NodeMultihoming>,
     /// X1 gap 8: the node's ML-DSA peer attestation state; forwarded
     /// connections carry the node's client attestation.
-    pub mldsa_peer_attestation:
-        Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
+    pub mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
 }
 
 /// Maximum forwarding rate in bytes per second.
