@@ -1435,8 +1435,10 @@ struct KeptCookie {
     /// Review 21 S2: when its pong was answered.
     answered_ms: u64,
     /// When it was last sent (with its pong, or resent); `None` for a
-    /// cookie not sent yet (no session, or a failed send), which goes with
-    /// the next request.
+    /// cookie kept without a session (no packet was built), which goes with
+    /// the next request. A cookie whose socket send failed counts as sent
+    /// (the caller does not report the error) and goes with the next due
+    /// resend, at most 2 s later (Review 24 nit 2).
     sent_ms: Option<u64>,
 }
 
@@ -1721,9 +1723,10 @@ impl MlDsaRepairSessions {
             self.forget_cookies(server);
             return vec![];
         }
-        // Review 23 S1: the interval runs from the list's last send, whatever
-        // pongs come in, and then every kept cookie goes; a cookie never
-        // sent (no session, or a failed send) goes with the next request.
+        // Review 23 S1: the interval runs from the list's last resend (or its
+        // first sent cookie), whatever pongs come in, and then every kept
+        // cookie goes; a cookie kept without a session goes with the next
+        // request (Review 24 nit 2).
         let due = kept
             .last_sent_ms
             .is_none_or(|sent| now_ms.saturating_sub(sent) >= COOKIE_RESEND_INTERVAL_MS);
@@ -3190,8 +3193,9 @@ mod tests {
         assert_eq!(cookies.order.iter().collect::<Vec<_>>(), vec![&other]);
         assert_eq!(cookies.map[&other].hashes.len(), 1);
         drop(cookies);
-        // Review 23 S1: a cookie whose send failed goes with the next
-        // request; the list waits for its interval.
+        // Review 23 S1, Review 24 nit 2: a cookie kept without a session
+        // (not sent) goes with the next request; the list waits for its
+        // interval.
         client.keep_cookie(&server, [0xa1; 32], 400_000, true);
         client.keep_cookie(&server, [0xa2; 32], 400_010, false);
         assert_eq!(client.take_cookie_packets(&server, 400_020).len(), 1);

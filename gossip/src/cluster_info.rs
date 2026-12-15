@@ -1058,47 +1058,66 @@ impl ClusterInfo {
         if labels.is_empty() {
             return;
         }
-        // Review 23 M1: neither lock is held while the other is taken.
-        let present: Vec<(CrdsValueLabel, CrdsValue)> = {
-            let crds = self.gossip.crds.read();
-            labels
-                .into_iter()
-                .filter_map(|label| {
-                    let value = crds.get::<&CrdsValue>(&label)?.clone();
-                    Some((label, value))
-                })
-                .collect()
-        };
-        let refused: Vec<(CrdsValueLabel, CrdsValue)> = {
-            let table = self.mldsa_crds_attestations.read();
-            present
-                .into_iter()
-                .filter(|(_, value)| !table.retain(value))
-                .collect()
-        };
-        if refused.is_empty() {
-            return;
-        }
-        let now = timestamp();
+        // Review 23 M1: neither lock is held while the other is taken, so a
+        // value can replace the one checked between the reads and the
+        // removal: one that passed `retain_attested` just before this origin
+        // was attested. Review 24 nit 1: such a value is checked in another
+        // pass; the last pass fails closed and removes whatever is there (an
+        // attested value comes back with the origin's next refresh).
+        const PURGE_PASSES: usize = 3;
+        let mut labels = labels;
         let mut num_removed = 0u64;
-        {
-            let mut crds = self.gossip.crds.write();
-            for (label, value) in &refused {
-                // Only the value checked: one that replaced it meanwhile
-                // went through `retain_attested` itself.
-                if crds
-                    .get::<&CrdsValue>(label)
-                    .is_some_and(|current| current.hash() == value.hash())
-                {
-                    crds.remove(label, now);
-                    num_removed += 1;
+        let mut dropped = Vec::new();
+        for pass in 0..PURGE_PASSES {
+            let last = pass + 1 == PURGE_PASSES;
+            let present: Vec<(CrdsValueLabel, CrdsValue)> = {
+                let crds = self.gossip.crds.read();
+                labels
+                    .into_iter()
+                    .filter_map(|label| {
+                        let value = crds.get::<&CrdsValue>(&label)?.clone();
+                        Some((label, value))
+                    })
+                    .collect()
+            };
+            let refused: Vec<(CrdsValueLabel, CrdsValue)> = {
+                let table = self.mldsa_crds_attestations.read();
+                present
+                    .into_iter()
+                    .filter(|(_, value)| !table.retain(value))
+                    .collect()
+            };
+            if refused.is_empty() {
+                break;
+            }
+            let mut replaced = Vec::new();
+            {
+                let now = timestamp();
+                let mut crds = self.gossip.crds.write();
+                for (label, value) in &refused {
+                    match crds.get::<&CrdsValue>(label) {
+                        Some(current) if current.hash() == value.hash() || last => {
+                            crds.remove(label, now);
+                            num_removed += 1;
+                        }
+                        Some(_) => replaced.push(label.clone()),
+                        None => (),
+                    }
                 }
             }
+            dropped.extend(refused.into_iter().map(|(_, value)| value));
+            if replaced.is_empty() {
+                break;
+            }
+            labels = replaced;
+        }
+        if dropped.is_empty() {
+            return;
         }
         self.num_unattested_values_removed
             .fetch_add(num_removed, Ordering::Relaxed);
         let mut table = self.mldsa_crds_attestations.write();
-        for (_, value) in refused {
+        for value in dropped {
             table.hold_dropped(value);
         }
     }
@@ -2019,7 +2038,8 @@ impl ClusterInfo {
         let instant = Instant::now();
         let mut num_pings = 0u64;
         let targets = {
-            // The ping cache is a leaf lock.
+            // Nothing takes the attestation table or the CRDS table while
+            // holding the ping cache (Review 24 nit 4).
             let mut table = self.mldsa_crds_attestations.write();
             let mut ping_cache = self.ping_cache.lock().unwrap();
             table.take_held_pull_targets(

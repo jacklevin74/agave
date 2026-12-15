@@ -154,9 +154,9 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
     attestation chunks are pushed once (then hourly), so they never reached it. Now a node also pulls from the gossip
     address of held ContactInfos (this node's shred version): up to 8 attempts a round, each origin at most every
     7.5 s (`ClusterInfo::mldsa_held_pulls`, `CrdsAttestationTable::take_held_pull_targets`; counters
-    `x1_held_pull_pings` and `x1_held_pulls` in `cluster_info_stats`, Review 23 nit 4, so a cold start stuck at the
-    ping shows). The responses carry the peer's attestation chunks; once its attestation verifies,
-    the ContactInfo is inserted and the peer is pulled from as usual.
+    `x1_held_pull_pings` and `x1_held_pulls` in datapoint `cluster_info_stats4`, Review 23 nit 4 and Review 24 nit 5,
+    so a cold start stuck at the ping shows). The responses carry the peer's attestation chunks; once its attestation
+    verifies, the ContactInfo is inserted and the peer is pulled from as usual.
     * Review 22 S1: as upstream for any pull peer (the entrypoint, from local configuration, is the only exception),
       an attempt pulls only from an address that answered a gossip ping signed by that origin's key, and otherwise
       sends the ping, so the cold start takes about 7.5 to 15 s longer per peer (one attempt, plus the wait for the
@@ -177,12 +177,15 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
       the window open, at the cost of one ping per 7.5 s to an address that does not answer as the origin.
     * Review 23 M1, lock order: the pull-response and push paths hold the CRDS table for a whole batch, and
       `parking_lot` queues a reader behind a waiting writer, so taking the attestation table and the CRDS table in
-      opposite orders could stop gossip for good (held pulls: table, then CRDS; binding gate: CRDS, then table).
-      Now neither is held while the other is taken: the binding gate gets the gate states read beforehand, the held
-      pulls read the held origins, then the CRDS table (which of them are in it), then take the table with only the
-      ping cache (a leaf lock), and `purge_unattested` reads each table in turn (removing a value only if it is still
-      the one checked). Test `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh
-      attestation chunks, a CRDS writer, held pulls) times out with the old order and passes with the new.
+      opposite orders could stop gossip for good (held pulls: table, then CRDS; binding gate: CRDS, then table). Now
+      neither is held while the other is taken: the binding gate gets the gate states read beforehand, the held pulls
+      read the held origins, then the CRDS table (which of them are in it), then take the table with only the ping
+      cache (nothing takes the attestation table or the CRDS table while holding the ping cache; Review 24 nit 4), and
+      `purge_unattested` reads each table in turn. A value that replaced the one checked meanwhile (one that passed
+      `retain_attested` just before its origin was attested) is checked in another pass, and the third pass removes
+      whatever is there, failing closed; an attested value comes back with the origin's next refresh (Review 24
+      nit 1). Test `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh attestation
+      chunks, a CRDS writer, held pulls) times out with the old order and passes with the new.
   * Measured (3 nodes, `--activate-x1-pq-features`, 3 anchors, ML-DSA-87): before the fix the cluster stays at slot
     0 and node 0 (the bootstrap node) sees only itself, with the first half alone it reaches slot 7 and stalls the
     same way; with both halves node 0 verifies the peers' bindings and attestations about 90 s after start (about

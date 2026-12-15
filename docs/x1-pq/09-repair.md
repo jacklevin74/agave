@@ -280,20 +280,21 @@ with ping gating on (otherwise it sends no ML-DSA ping and nothing changes), and
     leaves with it; a replayed ping costs the server one refused 98-byte packet and displaces nothing. Review 20 S1:
     the requester keeps each server's last 4 cookies (the server keeps as many per pair) and sends them again with its
     requests to that server, at most once every 2 s (`COOKIE_RESEND_INTERVAL_MS`), until it answers an ML-DSA ping of
-    that server. Review 21 S1: only a resend counts toward the interval, not the immediate send with a pong, so a
-    requester that keeps asking a server (a new Ed25519 ping, pong and cookie with each request) still resends every
-    2 s; a cookie whose immediate send failed, or that was kept before the session existed, goes with the next due
-    resend. Review 23 S1: the interval runs from the list's first send, so the first resend comes 2 s after the first
-    cookie left with its pong, and then every 2 s with every kept cookie, however often pongs come (Review 22 had each
-    cookie wait 2 s after its own send, so a requester with a pong more often than every 667 ms never resent). An
-    honest requester is ML-DSA pinged within a round trip and forgets its cookies long before, so a copy of a cookie
-    the server just spent is not sent and `repair_cookies_refused` does not rise with honest traffic. A resend arrives
-    after the pong was decoded, so it matches the round trip directly, without a deferred slot (below). Review 21 S2:
-    a kept cookie is dropped 30 s after its pong (`COOKIE_LIFETIME_MS`; an unserved requester gets a new cookie with
-    every Ed25519 ping of that server), and a server with none left is forgotten. Review 22 nit 5: the cookies of
-    every server are also aged when a cookie is kept (at most every 30 s), so those of a server without a session,
-    never on the resend path, do not stay until evicted. Replayed pings can only rotate the 4 kept cookies; the real
-    one already left with its pong. Only servers in the committee get cookies, and only while
+    that server. Review 21 S1, Review 23 S1: apart from a list's first sent cookie, which starts the interval, only a
+    resend counts toward it, not the immediate send with a pong, so a requester that keeps asking a server (a new
+    Ed25519 ping, pong and cookie with each request) still resends every 2 s: the first resend comes 2 s after the
+    first cookie left with its pong, and then every 2 s with every kept cookie, however often pongs come (Review 22
+    had each cookie wait 2 s after its own send, so a requester with a pong more often than every 667 ms never
+    resent). Review 24 nit 2: a cookie kept without a session (no packet built) goes with the next request; one whose
+    socket send failed counts as sent (the error is not reported back) and goes with the next due resend, at most 2 s
+    later. An honest requester is ML-DSA pinged within a round trip and forgets its cookies long before, so a copy of
+    a cookie the server just spent is not sent and `repair_cookies_refused` does not rise with honest traffic. A
+    resend arrives after the pong was decoded, so it matches the round trip directly, without a deferred slot (below).
+    Review 21 S2: a kept cookie is dropped 30 s after its pong (`COOKIE_LIFETIME_MS`; an unserved requester gets a new
+    cookie with every Ed25519 ping of that server), and a server with none left is forgotten. Review 22 nit 5: the
+    cookies of every server are also aged when a cookie is kept (at most every 30 s), so those of a server without a
+    session, never on the resend path, do not stay until evicted. Replayed pings can only rotate the 4 kept cookies;
+    the real one already left with its pong. Only servers in the committee get cookies, and only while
     `require_mldsa_repair_pong` is on (Review 19 nit 1: without it no server records round trips, and every cookie
     would be refused).
   * **Server.** It checks the cookie first (a comparison, no budget): its own identity, a live round trip of that
