@@ -345,6 +345,25 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       (`try_notar`) and notarize-fallback (Review 15 S4). Its window times out to Skip as for any block not voted on.
       Rooting re-checks it, so a pending block admitted before the certificate arrived is never rooted off the
       certified chain.
+    * **SafeToNotar is held, not dropped** (PR4 stall fix). The check needs the block's bank with that block id.
+      The consensus pool emits `SafeToNotar` once per block, and for a block inside a leader window as soon as the
+      block is full in the blockstore, often a few ms before replay freezes the bank. A refused `SafeToNotar` was
+      dropped for good, since the node had already voted skip. With one node of three out, that left a split slot
+      (notarize vs skip, 1/3 each) with neither certificate (a 108 s stall in a local test, a permanent one with the
+      node killed). The block is now held (`LocalContext::x1_deferred_safe_to_notar`). Its notarize-fallback vote
+      is cast when the block's replay completes (`VotorEvent::Block`), or on the next `Timeout` or `Standstill`
+      (an ML-DSA leader binding mismatch freezes the bank without a Block event), if the check admits it then.
+      A block off the certified chain is still never voted on. The vote also needs this node's own vote in the slot
+      and no notarize vote for that block (set-identity reconciles the held set against the restored history).
+      Held blocks are dropped at the root; while voting is halted they stay held.
+    * **Limits of the hold** (not fixed, follow-ups). A held block that is never replayed is never voted on. (a) The
+      node holds another version of the slot: replay switches versions only on ParentReady, which needs the
+      certificate this vote would complete (e.g. an equivocating leader with 41 % notarize b, 21 % notarize b',
+      the rest crashed or silent: upstream certifies b with 62 %, here the b' voters wait for more votes). (b) The
+      first slot of a leader window: `SafeToNotar` can fire before any shred of the block arrives, and nothing
+      fetches it then; it is voted on only if turbine, eager repair or a child's orphan repair delivers it. Upstream
+      votes notarize-fallback without the block in both cases. A possible direction is to decide admission from the
+      block's parent (its slot meta names it) instead of from a held bank.
     * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
       (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
       Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
@@ -428,6 +447,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 * Review 15: `x1_pq_finality::tests::consensus_binding` also covers the committee-member cap (M5) and candidates
   below the certified slot (M6); `event_handler::tests::test_x1_pq_consensus_binding_pending_and_fallback` (S4: the
   pending-block path and notarize-fallback; fails without the `try_notar` check);
+  `event_handler::tests::test_x1_safe_to_notar_before_replay` (a SafeToNotar before the bank is held and voted on
+  at the Block event, not off the certified chain; fails without the Block-side retry),
+  `test_x1_held_safe_to_notar_retried_without_block_event` (Timeout and Standstill retry, kept while halted),
+  `test_x1_held_safe_to_notar_after_set_identity` (no panic and no notarize + notarize-fallback pair after
+  set-identity) and `test_x1_deferred_safe_to_notar_pruned_at_root`;
   `pq_checkpoint::tests::catch_up_is_rate_limited` (catch-up continues under the binding; votes kept ~16 h);
   `pq_checkpoint::tests::boot_checkpoint_against_the_rooted_chain` (M8).
 * `agave-votor` `pq_checkpoint::tests::activation_needs_anchor_gate_and_keyed_stake` (M5 and GD1): checkpoints off
