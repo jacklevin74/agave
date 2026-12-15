@@ -1002,9 +1002,6 @@ impl MlDsaIdentityService {
                     // checked against this genesis hash; GD5: the anchored
                     // bindings are saved.
                     cluster_info.set_mldsa_genesis_hash(root_bank.genesis_hash().to_bytes());
-                    cluster_info.set_mldsa_attests_own_contact_info(
-                        attestation_active && state.attests_own(&cluster_info.id()),
-                    );
                     state.persist(Instant::now());
                     if root_bank.slot() != anchors_slot {
                         anchors_slot = root_bank.slot();
@@ -1018,6 +1015,13 @@ impl MlDsaIdentityService {
                         };
                         state.update_anchors(&cluster_info, anchors);
                     }
+                    // SIGAUDIT NC2: whether this node attests its own
+                    // ContactInfo. MF-1: after the anchors are loaded, so the
+                    // first pass states it (and ends the startup hold of
+                    // duplicate ContactInfos) with the anchors of this bank.
+                    cluster_info.set_mldsa_attests_own_contact_info(
+                        attestation_active && state.attests_own(&cluster_info.id()),
+                    );
                     // Gap 8: the peer attestation state of the QUIC paths
                     // (it needs the binding gate: peers' keys come from it).
                     let peer_active = active
@@ -1215,6 +1219,87 @@ mod tests {
         for v in values {
             crds.insert(v, timestamp(), GossipRoute::LocalMessage)
                 .unwrap();
+        }
+    }
+
+    /// MF-1: a validator started with `--mldsa-identity` holds duplicate
+    /// ContactInfos from before gossip starts (`Validator::new`) until the
+    /// identity service's first pass, which states the gate and anchor state
+    /// after loading the anchors. With the gate on and its own key anchored,
+    /// there is no moment, from gossip's start on, in which an unattested
+    /// duplicate ContactInfo would stop the node; with the gate off, the
+    /// first pass ends the hold (the existing, upstream behavior).
+    #[test]
+    fn mf1_first_pass_states_the_duplicate_instance_state() {
+        agave_logger::setup();
+        for gate in [true, false] {
+            let node = Arc::new(Keypair::new());
+            let own = key(Level::MlDsa44, 1);
+            let solana_runtime::genesis_utils::GenesisConfigInfo {
+                mut genesis_config,
+                voting_keypair,
+                ..
+            } = solana_runtime::genesis_utils::create_genesis_config_with_leader(
+                1_000_000_000,
+                &node.pubkey(),
+                1_000_000,
+            );
+            solana_runtime::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis_config,
+                &voting_keypair.pubkey(),
+                own.level().as_u8(),
+                own.public_key(),
+            )
+            .unwrap();
+            // The binding and anchor gates are on; the CRDS attestation gate
+            // (an X1 opt-in feature) as `gate`.
+            for feature in [
+                feature_set::enable_mldsa_identity_binding::id(),
+                feature_set::enable_mldsa_identity_anchor::id(),
+            ]
+            .into_iter()
+            .chain(gate.then(feature_set::enable_mldsa_crds_attestation::id))
+            {
+                solana_runtime::genesis_utils::activate_feature(&mut genesis_config, feature);
+            }
+            let bank = solana_runtime::bank::Bank::new_for_tests(&genesis_config);
+            let bank_forks = BankForks::new_rw_arc(bank);
+            let cluster_info = Arc::new(new_cluster_info(node.clone()));
+            // As `Validator::new`, before gossip starts.
+            cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+            cluster_info.set_mldsa_slot_signer(Some(
+                solana_gossip::cluster_info::MlDsaSlotSigner {
+                    keys: vec![own.clone()],
+                    vote_account: voting_keypair.pubkey(),
+                },
+            ));
+            let exit = Arc::new(AtomicBool::new(false));
+            let service = MlDsaIdentityService::new(
+                cluster_info.clone(),
+                bank_forks,
+                vec![own.clone()],
+                Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+                Arc::new(MlDsaPeerAttestation::default()),
+                Arc::new(MlDsaRepairSessions::default()),
+                None,
+                exit.clone(),
+            );
+            // Sample well past the first and second passes.
+            let start = Instant::now();
+            let mut not_held = 0;
+            while start.elapsed() < POLL_INTERVAL * 5 / 2 {
+                if !cluster_info.holds_unattested_duplicate_instances() {
+                    not_held += 1;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            exit.store(true, Ordering::Relaxed);
+            service.join().unwrap();
+            if gate {
+                assert_eq!(not_held, 0, "an unattested duplicate stops the node");
+            } else {
+                assert!(!cluster_info.holds_unattested_duplicate_instances());
+            }
         }
     }
 

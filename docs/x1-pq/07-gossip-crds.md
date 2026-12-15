@@ -222,6 +222,51 @@ instance drops its ContactInfo and keeps running, and both vote with the same BL
 dropped duplicate at error level (once per pending duplicate) with the datapoint
 `x1-gossip-unattested-duplicate-instance`; operators must act on it.
 
+**Startup hold of duplicate ContactInfos (MF-1).** The check above applies once the identity service has stated that
+the node attests its own ContactInfo; before that, the node would fall back to the upstream exit. That left two
+windows in which a newer ContactInfo of the node's own identity that no attestation verifies (a stale or out-of-order
+one from an earlier run, or one only signed with the legacy Ed25519 key) stopped a starting validator, again at each
+restart that needs a snapshot: the whole snapshot fetch (the bootstrap gossip node has no bank and no identity service,
+so nothing ever stated the state, pins or not), and the first second after normal gossip starts (gossip starts before
+the identity service, and its first pass stated the flag before loading the anchors, so it turned true on the second
+pass at the earliest). With `--mldsa-identity`, gossip now holds such a ContactInfo until the gate and anchor state is
+known: `ClusterInfo::hold_duplicate_instances_until_mldsa_state_known` is called before gossip starts, by
+`validator/src/bootstrap.rs` (`start_gossip_node`) for the bootstrap node and by `Validator::new` before
+`GossipService::new`; while it holds, a duplicate is dropped and remembered exactly as above (counter
+`num_unverified_duplicate_instances`, the error log and datapoint `x1-gossip-unattested-duplicate-instance`; it stops
+the node only with an attestation by the node's own key, which during the snapshot fetch can never verify: no keys or
+genesis hash there). The identity service now sets `set_mldsa_attests_own_contact_info` after
+`update_anchors` in each pass, so its first pass states the real value and ends the hold (logged once:
+`ML-DSA gate and anchor state known`). From then on the existing behavior applies: with the gate on and the key
+anchored, a duplicate is held and stops the node once attested by its own key; with the gate off or the key unanchored,
+a duplicate stops the node as upstream. The remembered copy of a duplicate held before the state was known is not
+judged again, but a peer that holds the value can send it again (the value was dropped before the CRDS insert, so this
+node's pull filters do not list it), and with the gate off or the key unanchored (or no stake in the current epoch)
+that stops the node as upstream; a real later instance keeps gossiping its ContactInfo and is detected on its next
+value. The first pass states the gate and anchor state of the root bank the node starts from: if that root is older
+than the gate's activation, the key's anchoring or the stake's activation, it states `false` and the upstream exit
+applies until the root catches up (not the case on a new cluster with the gate, the anchors and the stake at genesis).
+Little detection is lost meanwhile: the check only fires on a **newer** `outset`, so a
+starting node is never stopped by an instance that was already running (that one is stopped by the starting node's
+ContactInfo, as upstream), only by one started after it. Which instance survives such a pair is now the reverse of
+before: a second instance B started during this node A's (long) snapshot fetch no longer stops A, and when A starts
+normal gossip with its `outset` refreshed (before `Validator::new`, so newer than B's), B sees a newer instance and
+stops (with the gate on, once A's attestation verifies). Without `--mldsa-identity` nothing changes (no hold). The hold
+takes no lock and adds no wait: no startup deadlock, and nodes past their first identity-service pass behave as
+before (the flag is now computed from the current pass's anchors instead of the previous pass's).
+
+Test-only injector for the local-cluster regression check: the hidden subcommand `solana-gossip
+x1-test-push-duplicate-contact-info --identity <node identity keypair> --target <gossip HOST:PORT> --shred-version <N>
+[--duration S] [--interval-ms MS]` (with the global `--allow-private-addr` for a local cluster) pushes, from a
+localhost socket, a fresh ContactInfo of that identity (newer `outset`, Ed25519 signed, no attestation) to the target
+every interval (it refuses a private target address without `--allow-private-addr`). It is a separate CLI tool that
+only acts when invoked; nothing in the validator changes. Expected at the starting node: it keeps running through the
+snapshot fetch and the start of normal gossip, and logs `ContactInfo of a newer instance of this node (...) dropped`
+(counter `num_unverified_duplicate_instances`). Once its identity service has logged `ML-DSA gate and anchor state
+known (own ContactInfo attested: X)`, a duplicate that still arrives is held when X is true and stops the node as
+upstream when X is false (the gate off or the key unanchored): that is the unchanged behavior, so on such a cluster stop
+the injector before that line.
+
 **Not covered.**
 * Unanchored origins (RPC nodes, unanchored known validators): unchanged, Ed25519 only.
 * **Anchored origins without stake in the current epoch** (Review 15 M1): not attested, so Ed25519 only. The binding
@@ -264,7 +309,19 @@ dropped duplicate at error level (once per pending duplicate) with the datapoint
     writer and the held pulls on three threads for 3 s; it times out with the old lock order.
 * `solana-gossip`, `cluster_info::mldsa_duplicate_instance_tests` (SIGAUDIT NC2): without an ML-DSA identity a
   duplicate stops the node; with one, a forged duplicate is dropped, and neither an attestation by another key nor one
-  of other content stops the node; an attestation of the duplicate by the node's own key does.
+  of other content stops the node; an attestation of the duplicate by the node's own key does. MF-1 (through
+  `process_packets`, push and pull paths): `mf1_bootstrap_phase_holds_an_unattested_duplicate` (no keys, no genesis
+  hash, hold set) and `mf1_early_window_holds_an_unattested_duplicate` (keys and genesis hash, state not yet stated):
+  the duplicate is dropped and counted, `Ok`; both fail without the fix. `mf1_existing_behavior_once_the_state_is_known`:
+  gate off, the next duplicate stops the node; gate on, a duplicate attested by the node's own key stops it.
+  `mf1_without_mldsa_identity_a_duplicate_stops_the_node`: no hold without `--mldsa-identity`.
+* `solana-core`, `mldsa_identity_service::tests::mf1_first_pass_states_the_duplicate_instance_state` (MF-1): the real
+  service on a bank with the key anchored; sampled every millisecond for 2.5 s from before the first pass, a duplicate
+  is held at every moment with the gate on; with `enable_mldsa_crds_attestation` off the first pass ends the hold.
+  Fails without the fix.
+* `agave-validator`, `bootstrap::tests::mf1_bootstrap_gossip_node_survives_an_unattested_duplicate` (MF-1): the
+  bootstrap gossip node with `--mldsa-identity` receives a duplicate ContactInfo over UDP and keeps running; without
+  the fix the gossip listen thread exits the test process.
 * `solana-core`, `crds_attestation_fails_closed_and_bindings_persist` (SIGAUDIT GD5): an anchored origin without a
   binding is attested and its held ContactInfo purged; when the binding arrives the held attestation is checked and
   the value inserted; the binding is saved and restored by a restarted node only under a matching anchor; the age

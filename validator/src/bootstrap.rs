@@ -148,6 +148,7 @@ fn start_gossip_node(
     expected_shred_version: u16,
     gossip_validators: Option<HashSet<Pubkey>>,
     should_check_duplicate_instance: bool,
+    mldsa_identity_configured: bool,
     socket_addr_space: SocketAddrSpace,
 ) -> (Arc<ClusterInfo>, Arc<AtomicBool>, GossipService) {
     let contact_info = ClusterInfo::gossip_contact_info(
@@ -163,6 +164,13 @@ fn start_gossip_node(
     }
     cluster_info.set_entrypoints(cluster_entrypoints.to_vec());
     cluster_info.restore_contact_info(ledger_path, 0);
+    // X1 MF-1: this gossip node has no bank and no ML-DSA identity service,
+    // so the gate and anchor state stays unknown: with `--mldsa-identity`, a
+    // duplicate ContactInfo of this identity is dropped and remembered, not
+    // fatal, for as long as the snapshot fetch runs.
+    if mldsa_identity_configured {
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+    }
     let cluster_info = Arc::new(cluster_info);
 
     let gossip_exit_flag = Arc::new(AtomicBool::new(false));
@@ -728,6 +736,7 @@ pub fn rpc_bootstrap(
                     .expect("expected_shred_version should not be None"),
                 validator_config.gossip_validators.clone(),
                 validator_config.should_check_duplicate_instance,
+                validator_config.mldsa_identity.is_some(),
                 socket_addr_space,
             ));
             if !bootstrap_config.known_validator_mldsa_pins.is_empty() {
@@ -1524,6 +1533,63 @@ mod tests {
                 },
             }
         }
+    }
+
+    /// MF-1, the bootstrap snapshot-fetch phase: the bootstrap gossip node
+    /// of a validator started with `--mldsa-identity` (no bank, no ML-DSA
+    /// identity service) keeps running when a newer ContactInfo of its own
+    /// identity, only Ed25519 signed, arrives over gossip: it is dropped and
+    /// remembered. Before the fix the gossip listen thread exits the process.
+    #[test]
+    fn mf1_bootstrap_gossip_node_survives_an_unattested_duplicate() {
+        agave_logger::setup();
+        let identity = Arc::new(Keypair::new());
+        let socket = solana_net_utils::sockets::bind_to_localhost_unique().unwrap();
+        let gossip_addr = socket.local_addr().unwrap();
+        let ledger = tempfile::tempdir().unwrap();
+        let shred_version = 42;
+        let (cluster_info, gossip_exit, gossip_service) = start_gossip_node(
+            identity.clone(),
+            &[],
+            None,
+            ledger.path(),
+            &gossip_addr,
+            Arc::from([socket]),
+            shred_version,
+            None,
+            true, // should_check_duplicate_instance
+            true, // mldsa_identity_configured
+            SocketAddrSpace::Unspecified,
+        );
+        let start = Instant::now();
+        while cluster_info.num_unverified_duplicate_instances() == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "duplicate not received"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            // A newer instance of this identity (newer outset).
+            let duplicate = ClusterInfo::gossip_contact_info(
+                identity.pubkey(),
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                shred_version,
+            );
+            solana_gossip::cluster_info::push_messages_to_peer_for_tests(
+                vec![solana_gossip::crds_value::CrdsValue::new(
+                    crds_data::CrdsData::ContactInfo(duplicate),
+                    &identity,
+                )],
+                identity.pubkey(),
+                gossip_addr,
+                &SocketAddrSpace::Unspecified,
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Still running: the gossip threads are alive and stop on request.
+        assert!(!gossip_exit.load(Ordering::Relaxed));
+        gossip_exit.store(true, Ordering::Relaxed);
+        gossip_service.join().unwrap();
     }
 
     fn default_contact_info_for_tests() -> ContactInfo {

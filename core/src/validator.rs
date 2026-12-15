@@ -1668,6 +1668,13 @@ impl Validator {
             (None, None, None, None, None, None)
         };
 
+        // X1 MF-1: with `--mldsa-identity`, a duplicate ContactInfo of this
+        // identity is dropped and remembered, not fatal, until the ML-DSA
+        // identity service's first pass states the gate and anchor state
+        // (`set_mldsa_attests_own_contact_info`).
+        if config.mldsa_identity.is_some() {
+            cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        }
         let gossip_service = GossipService::new(
             &cluster_info,
             Some(epoch_specs),
