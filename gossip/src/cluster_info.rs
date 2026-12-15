@@ -247,9 +247,10 @@ pub struct ClusterInfo {
     /// attestations (set by the validator's ML-DSA identity service; see
     /// `crate::mldsa_crds_attestation`).
     mldsa_crds_attestations: RwLock<CrdsAttestationTable>,
-    /// Review 27 S1: origins newly attested at the last
-    /// `set_mldsa_attested_origins`, purged a second time at the next
-    /// `set_mldsa_crds_attestation_active(true)` (the service's next poll).
+    /// Review 27 S1: origins newly attested by `set_mldsa_attested_origins`
+    /// since the last `set_mldsa_crds_attestation_active`, purged a second
+    /// time at the next `set_mldsa_crds_attestation_active(true)` (the
+    /// service's next poll).
     mldsa_repurge: Mutex<Vec<Pubkey>>,
     /// X1 gap 7: received ContactInfo / SnapshotHashes values of attested
     /// origins dropped for lack of a matching attestation.
@@ -1071,7 +1072,7 @@ impl ClusterInfo {
     /// looked at its label (the label was empty then, or the insert comes
     /// after the last pass) is not checked here. Review 27 S1: the origins
     /// newly attested are purged a second time at the identity service's
-    /// next poll (`set_mldsa_crds_attestation_active`, 1 s later), which
+    /// next poll (`set_mldsa_crds_attestation_active`, at least 1 s later), which
     /// catches such a value; what is left is a batch held for more than
     /// that between `retain_attested` and its insert. With honest traffic a
     /// batch is in flight for milliseconds; a sender who can forge the
@@ -5996,9 +5997,39 @@ mod mldsa_crds_attestation_tests {
         insert(&contact_info_value(&peer, timestamp() + 2, shred_version));
         cluster_info.set_mldsa_crds_attestation_active(true);
         assert!(in_table().is_some());
-        // Gate off: the list is dropped, nothing is purged.
+        // Another origin newly attested: at the next poll only it is purged
+        // again (a late value of it is removed and held), not `peer`, whose
+        // third value stays.
         let other = Keypair::new();
         cluster_info.set_mldsa_attested_origins(HashSet::from([peer.pubkey(), other.pubkey()]));
+        assert_eq!(cluster_info.mldsa_repurge.lock().unwrap().len(), 1);
+        let other_late = contact_info_value(&other, timestamp(), shred_version);
+        insert(&other_late);
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        assert!(
+            cluster_info
+                .gossip
+                .crds
+                .read()
+                .get::<&CrdsValue>(&CrdsValueLabel::ContactInfo(other.pubkey()))
+                .is_none()
+        );
+        let (kind, hash) = content_hash(&other_late);
+        assert!(
+            cluster_info
+                .mldsa_crds_attestations
+                .write()
+                .take_held(&other.pubkey(), kind, &hash)
+                .is_some()
+        );
+        assert!(in_table().is_some());
+        // Gate off: the list is dropped.
+        let third = Keypair::new();
+        cluster_info.set_mldsa_attested_origins(HashSet::from([
+            peer.pubkey(),
+            other.pubkey(),
+            third.pubkey(),
+        ]));
         assert_eq!(cluster_info.mldsa_repurge.lock().unwrap().len(), 1);
         cluster_info.set_mldsa_crds_attestation_active(false);
         assert!(cluster_info.mldsa_repurge.lock().unwrap().is_empty());
