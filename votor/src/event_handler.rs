@@ -99,6 +99,14 @@ struct LocalContext {
     /// Reset to `None` when a later finalization is observed, including through identity root
     /// reconciliation.
     pub(crate) standstill_slot: Option<Slot>,
+    /// X1 (SIGAUDIT GD1, Review 15 S4): blocks whose `SafeToNotar` arrived
+    /// while the certified-chain check could not admit them, typically
+    /// because their bank was not frozen yet. The consensus pool emits
+    /// `SafeToNotar` once per block, and for a block inside a leader window
+    /// as soon as the block is full in the blockstore, which can be before
+    /// replay has frozen its bank. The notarize-fallback vote is cast when
+    /// the block's replay completes and the check admits it then.
+    pub(crate) x1_deferred_safe_to_notar: BTreeSet<Block>,
 }
 
 impl EventHandler {
@@ -137,6 +145,7 @@ impl EventHandler {
                 received_shred: BTreeSet::default(),
                 stats: EventHandlerStats::new(),
                 standstill_slot: None,
+                x1_deferred_safe_to_notar: BTreeSet::default(),
             };
 
             // Wait until migration has completed
@@ -305,7 +314,8 @@ impl EventHandler {
                     "{}: Block {block:?} parent {parent_block:?}",
                     local_context.my_pubkey
                 );
-                if !vctx.x1_admits_block(&bank) {
+                let x1_admitted = vctx.x1_admits_block(&bank);
+                if !x1_admitted {
                     // SIGAUDIT GD1: off the newest certified checkpoint's
                     // chain; never notarized here (the window times out to
                     // skip as for any block not voted on).
@@ -334,6 +344,16 @@ impl EventHandler {
                         .entry(slot)
                         .or_default()
                         .push((block, parent_block));
+                }
+                // X1: a SafeToNotar for this block that the certified-chain
+                // check could not admit before its bank was frozen.
+                if local_context.x1_deferred_safe_to_notar.remove(&block) && x1_admitted {
+                    info!(
+                        "{}: X1 PQ finality: block {block:?} replayed after its SafeToNotar, \
+                         casting the deferred notarize-fallback vote",
+                        local_context.my_pubkey
+                    );
+                    Self::try_notar_fallback(&local_context.my_pubkey, block, vctx, &mut votes)?;
                 }
                 Self::check_rootable_blocks_and_bank_hash_mismatches(
                     &local_context.my_pubkey,
@@ -437,21 +457,32 @@ impl EventHandler {
                     || vctx
                         .vote_history
                         .voted_notar_fallback(block.slot, block.block_id)
-                    // SIGAUDIT GD1, Review 15 S4: not off the certified chain.
-                    || !vctx.x1_admits(&block)
                 {
                     return Ok(votes);
                 }
-                info!(
-                    "{}: Voting notarize-fallback for {block:?}",
-                    local_context.my_pubkey
-                );
-                if let Some(bls_op) = insert_vote_and_create_bls_message(
-                    Vote::new_notarization_fallback_vote(block),
-                    vctx,
-                )? {
-                    votes.push(bls_op);
+                // SIGAUDIT GD1, Review 15 S4: not off the certified chain.
+                if !vctx.x1_admits(&block) {
+                    // The check needs the block's frozen bank, which replay
+                    // may not have produced yet: this event is not emitted
+                    // again, so keep it and vote when the block's replay
+                    // completes (and is admitted then). Dropping it can
+                    // leave a slot with neither certificate when no other
+                    // node can supply the missing vote.
+                    let root = vctx.vote_history.root();
+                    local_context.x1_deferred_safe_to_notar =
+                        local_context.x1_deferred_safe_to_notar.split_off(&Block {
+                            slot: root,
+                            block_id: BlockId::default(),
+                        });
+                    info!(
+                        "{}: X1 PQ finality: SafeToNotar {block:?} not admitted yet (bank not \
+                         held or off the certified chain), deferring the notarize-fallback vote",
+                        local_context.my_pubkey
+                    );
+                    local_context.x1_deferred_safe_to_notar.insert(block);
+                    return Ok(votes);
                 }
+                Self::try_notar_fallback(&local_context.my_pubkey, block, vctx, &mut votes)?;
             }
 
             // We have observed the safe to skip condition, and can send a skip fallback vote
@@ -903,6 +934,33 @@ impl EventHandler {
         Ok(true)
     }
 
+    /// Cast a notarize-fallback vote for `block`, unless its slot is below
+    /// the root, this node has voted to finalize the slot or it already
+    /// voted notarize-fallback for the block.
+    /// The caller has checked the X1 certified-chain admission.
+    fn try_notar_fallback(
+        my_pubkey: &Pubkey,
+        block: Block,
+        vctx: &mut VotingContext,
+        votes: &mut Vec<BLSOp>,
+    ) -> Result<(), EventLoopError> {
+        if block.slot < vctx.vote_history.root()
+            || vctx.vote_history.its_over(block.slot)
+            || vctx
+                .vote_history
+                .voted_notar_fallback(block.slot, block.block_id)
+        {
+            return Ok(());
+        }
+        info!("{my_pubkey}: Voting notarize-fallback for {block:?}");
+        if let Some(bls_op) =
+            insert_vote_and_create_bls_message(Vote::new_notarization_fallback_vote(block), vctx)?
+        {
+            votes.push(bls_op);
+        }
+        Ok(())
+    }
+
     fn try_skip_window(
         my_pubkey: &Pubkey,
         slot: Slot,
@@ -1339,6 +1397,7 @@ mod tests {
             received_shred: BTreeSet::new(),
             stats: EventHandlerStats::default(),
             standstill_slot: None,
+            x1_deferred_safe_to_notar: BTreeSet::new(),
         };
 
         EventHandlerTestContext {
@@ -2311,6 +2370,152 @@ mod tests {
                 .vote_history
                 .voted_notar_fallback(1, block_1.block_id)
         );
+    }
+
+    /// X1 stall fix: under the binding with a certified checkpoint, a
+    /// `SafeToNotar` that arrives before the block's bank is frozen (an
+    /// intrawindow block is reported as soon as it is full in the
+    /// blockstore) is kept, and the notarize-fallback vote is cast when the
+    /// block's replay completes, if the block is on the certified chain.
+    /// Before the fix the event was dropped and never emitted again, so the
+    /// vote was never cast.
+    #[test_case::test_case(true ; "on the certified chain")]
+    #[test_case::test_case(false ; "certified on another fork")]
+    fn test_x1_safe_to_notar_before_replay(on_chain: bool) {
+        let mut test_context = setup();
+        let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        status.set_bank_forks(&test_context.bank_forks);
+        test_context.voting_context.x1_pq_finality = Some(status.clone());
+        assert!(status.start_consensus(0, 4));
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let bank1 = test_context.create_block_only(1, root_bank);
+        let block_1 = Block {
+            slot: 1,
+            block_id: bank1.block_id().unwrap(),
+        };
+        // Block 1 is the certified checkpoint, or a checkpoint on another
+        // fork is certified (then block 1 is not voted on either).
+        let certified = if on_chain {
+            *block_1.block_id.as_bytes()
+        } else {
+            [0xee; 32]
+        };
+        status.record_certified(1, certified);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.check_parent_ready_slot((1, test_context.local_context.genesis_block));
+        test_context.send_block_event(1, bank1.clone());
+        if on_chain {
+            test_context.check_for_vote(&Vote::new_notarization_vote(block_1));
+            test_context.check_for_commitment(CommitmentType::Notarize, 1);
+        }
+
+        // SafeToNotar for block 2 (child of block 1) before this node holds
+        // its bank: the rest of the window is skipped, no fallback vote yet.
+        let block_2 = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        test_context.send_safe_to_notar_event(block_2);
+        if !on_chain {
+            // Block 1 was not voted on, so the skip covers it too.
+            test_context.check_for_vote(&Vote::new_skip_vote(1));
+        }
+        test_context.check_for_vote(&Vote::new_skip_vote(2));
+        test_context.check_for_vote(&Vote::new_skip_vote(3));
+        assert!(
+            !test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(2, block_2.block_id)
+        );
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_2)
+        );
+
+        // Replay of block 2 completes.
+        let bank2 = Bank::new_from_parent(bank1, SlotLeader::new_unique(), 2);
+        bank2.set_block_id(Some(block_2.block_id));
+        bank2.freeze();
+        let bank2 = {
+            let mut bank_forks_w = test_context.bank_forks.write().unwrap();
+            bank_forks_w.insert(bank2);
+            bank_forks_w.get(2).unwrap()
+        };
+        test_context.send_block_event(2, bank2);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+        assert_eq!(
+            test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(2, block_2.block_id),
+            on_chain
+        );
+        if on_chain {
+            test_context.check_for_vote(&Vote::new_notarization_fallback_vote(block_2));
+        }
+        test_context.check_no_own_vote();
+
+        // Another SafeToNotar for the same block changes nothing.
+        test_context.send_safe_to_notar_event(block_2);
+        test_context.check_no_own_vote();
+    }
+
+    /// X1 stall fix: deferred `SafeToNotar` blocks at or below a new root
+    /// are dropped when the next one is deferred, and a block below the root
+    /// is never voted on.
+    #[test]
+    fn test_x1_deferred_safe_to_notar_pruned_below_root() {
+        let mut test_context = setup();
+        let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        status.set_bank_forks(&test_context.bank_forks);
+        test_context.voting_context.x1_pq_finality = Some(status.clone());
+        assert!(status.start_consensus(0, 4));
+        status.record_certified(1, [0xee; 32]);
+        let old = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        test_context
+            .local_context
+            .x1_deferred_safe_to_notar
+            .insert(old);
+        test_context.voting_context.vote_history.set_root(5);
+        let new = Block {
+            slot: 6,
+            block_id: BlockId::new_unique(),
+        };
+        test_context.send_safe_to_notar_event(new);
+        assert_eq!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![new]
+        );
+        let mut votes = vec![];
+        EventHandler::try_notar_fallback(
+            &test_context.local_context.my_pubkey,
+            old,
+            &mut test_context.voting_context,
+            &mut votes,
+        )
+        .unwrap();
+        assert!(votes.is_empty());
     }
 
     #[test]
