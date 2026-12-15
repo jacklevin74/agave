@@ -173,9 +173,20 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
     gossip holds (`State::update_staked_nodes`, as `update_anchors` does), instead of at the publisher's hourly
     refresh. Review S5, N13: "change" is by value (each root bank builds its own map, so a pointer comparison saw a
     change at every new root, about once a second, and re-applied and warned about a refused binding on every
-    pass); in practice at an epoch boundary or when an epoch's stakes are first known.
-  * Review N7: a not yet staked validator publishes its binding, and gossip keeps it in a cluster of fewer than 500
-    staked nodes (a new cluster). With 500 or more staked nodes gossip's staked-only filter
+    pass); in practice at an epoch boundary or when an epoch's stakes are first known. The by-value test decides
+    only that re-apply.
+  * Review M3: once the staked nodes are known, the bindings of identities staked in none of the previous, current
+    or next epoch are not cached at all (`State::ingest`, the loop of `update_anchors`), and eviction of such
+    identities runs on every pass of the service (about once a second, whether or not the root moves). In a cluster
+    under 500 staked nodes gossip carries anyone's binding chunks, so without this throwaway Ed25519 identities
+    (with one ML-DSA key) could fill the cache (8,192 identities, then `CacheFull`) and keep honest validators whose
+    binding a node does not hold yet refused until the next stake change, or for good with a stalled root (cold
+    start). Bindings of all three epochs' stakers are still cached, so the M2 boundary case stays closed. An anchored
+    identity whose chunks were skipped while it had no stake is applied by the S3 re-apply when it becomes staked
+    in any of the three epochs; an unanchored one (not expected to attest) at its next published refresh. Test:
+    `solana-core` `unstaked_flood_does_not_keep_a_staked_binding_out_{advancing,stalled}_root`.
+  * Review N7, S4 (follow-up): a not yet staked validator publishes its binding, and gossip keeps it in a cluster of
+    fewer than 500 staked nodes (a new cluster). With 500 or more staked nodes gossip's staked-only filter
     (`gossip/src/crds_filter.rs`) drops the bindings of identities below 1 SOL in the current epoch, so a validator new
     in N+1 is refused (`key unknown`) until the root reaches N+1 and its binding arrives: the M2 cycle remains possible
     there. Keeping next-epoch stakers' binding chunks in that filter is not done here (gossip would need the next
