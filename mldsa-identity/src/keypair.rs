@@ -256,10 +256,10 @@ impl MlDsaIdentityKeypair {
         );
         let key =
             Self::from_seed(level, &seed).map_err(|e| KeyFileError::Invalid(e.to_string()))?;
-        if let Some(pk) = value.get("public_key").and_then(Value::as_str) {
-            if !pk.eq_ignore_ascii_case(&hex::encode(&key.public_key)) {
-                return Err(invalid("key file public_key does not match its seed"));
-            }
+        if let Some(pk) = value.get("public_key").and_then(Value::as_str)
+            && !pk.eq_ignore_ascii_case(&hex::encode(&key.public_key))
+        {
+            return Err(invalid("key file public_key does not match its seed"));
         }
         Ok(key)
     }
