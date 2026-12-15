@@ -8,10 +8,14 @@
 //!
 //! * `X1_TEST_MF2_UNKNOWN_BINDINGS=<identity>[,<identity>...]`, on the
 //!   **server** under test: the QUIC (TPU), Votor and repair state of this
-//!   node treats the anchored keys of these identities as unknown, as on a
-//!   fresh node whose gossip binding of them has not arrived (or whose
-//!   binding chunks a forger keeps from assembling). Gossip is unchanged
-//!   (the binding is still held there, so the validator stays visible).
+//!   node is built as if the gossip bindings of these identities had not
+//!   arrived, as on a fresh node (or one whose binding chunks a forger keeps
+//!   from assembling): the bindings are hidden from
+//!   [`crate::committee::Committee::from_identity_cache_hiding`], so whether the identity
+//!   must still attest is decided from the on-chain anchors, by the code
+//!   under test (review S2). An identity without an anchor or without stake
+//!   is therefore unaffected. Gossip is unchanged (the binding is still held
+//!   there, so the validator stays visible).
 //! * `X1_TEST_MF2_SKIP_CLIENT_ATTESTATION=1`, on the **attacker**: this
 //!   node sends no ML-DSA client attestation on its QUIC (TPU, TPU-forward,
 //!   TPU-vote) and Votor connections, as a forger holding a validator's
@@ -24,7 +28,7 @@
 //! `repair_requests_key_unknown` of datapoint
 //! `x1_mldsa_network_attestations`).
 
-use crate::committee::Committee;
+use solana_pubkey::Pubkey;
 
 /// Environment variable: the identities whose anchored keys this node's
 /// QUIC, Votor and repair state treats as unknown.
@@ -69,16 +73,19 @@ mod enabled {
     }
 }
 
-/// Server hook: drop the keys of the identities in
-/// [`UNKNOWN_BINDINGS_ENV`] from `committee` (they stay anchored, see
-/// [`Committee::forget_key`]). A no-op without the feature or the variable.
-pub fn forget_keys(committee: &mut Committee) {
+/// Server hook: the identities in [`UNKNOWN_BINDINGS_ENV`], whose gossip
+/// bindings the identity service hides when it builds the QUIC, Votor and
+/// repair committee ([`crate::committee::Committee::from_identity_cache_hiding`]). Always
+/// empty without the feature or the variable.
+pub fn unknown_bindings() -> &'static [Pubkey] {
     #[cfg(feature = "x1-test-hooks")]
-    for identity in enabled::unknown_bindings() {
-        committee.forget_key(identity);
+    {
+        enabled::unknown_bindings()
     }
     #[cfg(not(feature = "x1-test-hooks"))]
-    let _ = committee;
+    {
+        &[]
+    }
 }
 
 /// Attacker hook: whether this node skips its ML-DSA client attestations
@@ -106,34 +113,46 @@ mod tests {
     fn hooks_are_off_without_the_feature() {
         const { assert!(!ENABLED) };
         assert!(!skip_client_attestation());
-        let (mut committee, keys) =
-            crate::committee::tests::make_committee(x1_mldsa_identity::Level::MlDsa44, &[1]);
-        let before = committee.clone();
-        forget_keys(&mut committee);
-        assert_eq!(committee, before);
-        assert!(committee.get(&keys[0].0).is_some());
+        assert!(unknown_bindings().is_empty());
     }
 
     /// With the feature and its variables (the only test in this process
-    /// that reads them): the listed identity's key is dropped and it stays
-    /// anchored; client attestations are skipped.
+    /// that reads them): the listed identity's binding is hidden, so the
+    /// committee records it as anchored without a key (decided from its
+    /// anchor); a listed identity without an anchor stays unanchored; client
+    /// attestations are skipped.
     #[test]
     #[cfg(feature = "x1-test-hooks")]
     fn hooks_follow_the_environment_with_the_feature() {
-        let (mut committee, keys) =
-            crate::committee::tests::make_committee(x1_mldsa_identity::Level::MlDsa44, &[1, 1]);
-        let (forgotten, kept) = (keys[0].0, keys[1].0);
+        use {
+            crate::committee::{Committee, tests::anchored_cache},
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
+        };
+        let key = |seed: u8| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap();
+        let (hidden, kept, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (k1, k2) = (key(1), key(2));
         // SAFETY: set before any reader (the hooks read them once).
         unsafe {
-            std::env::set_var(UNKNOWN_BINDINGS_ENV, format!(" {forgotten} ,"));
+            std::env::set_var(UNKNOWN_BINDINGS_ENV, format!(" {hidden} ,{unanchored}"));
             std::env::set_var(SKIP_CLIENT_ATTESTATION_ENV, "1");
         }
         const { assert!(ENABLED) };
         assert!(skip_client_attestation());
-        forget_keys(&mut committee);
-        assert!(committee.get(&forgotten).is_none());
-        assert!(committee.is_anchored(&forgotten));
+        assert_eq!(unknown_bindings(), &[hidden, unanchored]);
+        let cache = anchored_cache(&[(hidden, &k1, true), (kept, &k2, true)]);
+        let committee = Committee::from_identity_cache_hiding(
+            [(hidden, 1), (kept, 1), (unanchored, 1)],
+            &cache,
+            unknown_bindings(),
+        );
+        assert!(committee.get(&hidden).is_none());
+        assert!(committee.is_anchored(&hidden));
         assert!(committee.get(&kept).is_some());
+        assert!(!committee.is_anchored(&unanchored));
         assert_eq!(committee.num_unkeyed(), 1);
     }
 }

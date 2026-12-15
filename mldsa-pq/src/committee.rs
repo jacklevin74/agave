@@ -115,6 +115,19 @@ impl Committee {
         stakes: impl IntoIterator<Item = (Pubkey, u64)>,
         cache: &MlDsaIdentityCache,
     ) -> Self {
+        Self::from_identity_cache_hiding(stakes, cache, &[])
+    }
+
+    /// [`Self::from_identity_cache`] as if the gossip bindings of `hidden`
+    /// had not arrived (review S2: the MF-2 test hook,
+    /// [`crate::test_hooks::unknown_bindings`], hides them here so that the
+    /// decision from the on-chain anchors is the one exercised; production
+    /// passes no identity).
+    pub fn from_identity_cache_hiding(
+        stakes: impl IntoIterator<Item = (Pubkey, u64)>,
+        cache: &MlDsaIdentityCache,
+        hidden: &[Pubkey],
+    ) -> Self {
         let mut committee = Self::new(0);
         for (identity, stake) in stakes {
             committee.total_stake = committee.total_stake.saturating_add(stake);
@@ -122,7 +135,8 @@ impl Committee {
             if anchors.is_empty() {
                 continue;
             }
-            let Some((bound, anchor)) = cache.get(&identity).and_then(|bound| {
+            let bound = cache.get(&identity).filter(|_| !hidden.contains(&identity));
+            let Some((bound, anchor)) = bound.and_then(|bound| {
                 anchors
                     .iter()
                     .find(|a| a.matches(&identity, bound.level, &bound.public_key))
@@ -130,7 +144,10 @@ impl Committee {
             }) else {
                 // Only with stake (Review 15 M1, as the CRDS attestations of
                 // GD5): an unstaked identity's binding is not kept by
-                // staked-only gossip, so it would never arrive.
+                // staked-only gossip, so it would never arrive. (Gossip also
+                // drops the bindings of identities below its minimum stake
+                // once the cluster is large, MF-2 review N1: such an
+                // anchored validator stays unkeyed, doc 08 §5.1.)
                 if stake > 0 && committee.get(&identity).is_none() {
                     committee.unkeyed.insert(identity);
                 }
@@ -164,12 +181,28 @@ impl Committee {
         self.unkeyed.len()
     }
 
-    /// MF-2: treat `identity` as anchored with an unknown key (its member
-    /// entry, if any, is dropped). For tests and the opt-in test hook
-    /// ([`crate::test_hooks`]); the identity service never calls it.
-    pub fn forget_key(&mut self, identity: &Pubkey) {
-        self.members.remove(identity);
-        self.unkeyed.insert(*identity);
+    /// MF-2 review M1: also record as anchored without a key the identities
+    /// of `stakes` (another epoch's staked nodes: the next epoch's, or the
+    /// previous one's, which the Votor transport admits too) that have stake
+    /// there and an on-chain anchor, and are not members. Members and
+    /// `total_stake` are unchanged (the committee stays the current
+    /// epoch's), so such an identity is expected to attest but cannot be
+    /// verified: it is refused until it is a member (its stake is current
+    /// and its binding has arrived), instead of being admitted on its
+    /// Ed25519 certificate alone.
+    pub fn record_anchored_without_key(
+        &mut self,
+        stakes: impl IntoIterator<Item = (Pubkey, u64)>,
+        cache: &MlDsaIdentityCache,
+    ) {
+        for (identity, stake) in stakes {
+            if stake > 0
+                && !self.members.contains_key(&identity)
+                && !cache.anchors(&identity).is_empty()
+            {
+                self.unkeyed.insert(identity);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -424,5 +457,60 @@ pub(crate) mod tests {
         assert!(!committee.is_anchored(&unanchored));
         assert_eq!(committee.num_unkeyed(), 2);
         assert_eq!(committee.keyed_stake(), 10);
+    }
+
+    /// MF-2 review M1 and S2: identities anchored and staked only in
+    /// another epoch (the next one) are anchored without a key, the
+    /// members and total stake staying the current epoch's; a hidden
+    /// binding (the test hook) makes its identity unkeyed through the same
+    /// decision, and hiding an unanchored or unstaked identity changes
+    /// nothing.
+    #[test]
+    fn other_epoch_anchors_and_hidden_bindings_are_unkeyed() {
+        let key = |seed: u8| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap();
+        let (current, hidden, next, next_unstaked, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (k1, k2, k3, k4) = (key(1), key(2), key(3), key(4));
+        let cache = anchored_cache(&[
+            (current, &k1, true),
+            (hidden, &k2, true),
+            (next, &k3, false),
+            (next_unstaked, &k4, false),
+        ]);
+        let mut committee = Committee::from_identity_cache_hiding(
+            [(current, 10), (hidden, 10), (unanchored, 10)],
+            &cache,
+            &[hidden, unanchored],
+        );
+        assert!(committee.get(&current).is_some());
+        assert!(committee.get(&hidden).is_none() && committee.is_anchored(&hidden));
+        assert!(!committee.is_anchored(&unanchored));
+        let before = (
+            committee.total_stake(),
+            committee.keyed_stake(),
+            committee.len(),
+        );
+        committee.record_anchored_without_key(
+            [(next, 5), (next_unstaked, 0), (unanchored, 5), (current, 5)],
+            &cache,
+        );
+        assert!(committee.get(&next).is_none() && committee.is_anchored(&next));
+        assert!(!committee.is_anchored(&next_unstaked));
+        assert!(!committee.is_anchored(&unanchored));
+        assert!(committee.get(&current).is_some());
+        assert_eq!(
+            (
+                committee.total_stake(),
+                committee.keyed_stake(),
+                committee.len()
+            ),
+            before
+        );
+        assert_eq!(committee.num_unkeyed(), 2);
     }
 }

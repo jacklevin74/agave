@@ -152,6 +152,16 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
 * `Committee::from_identity_cache` also records each staked identity that has an anchor but no binding opening it
   (`Committee::is_anchored`, `num_unkeyed`). `PeerAttestationConfig::expects` is `is_anchored`;
   `PeerAttestationConfig::knows_key` is "its key is in the committee".
+* Other epochs (MF-2 review M1). The committee is the current epoch's, but the Votor peer list also admits the
+  trailing epoch's stakers and, near the epoch end (`NUM_SLOTS_FOR_VERIFY`, 30,000 slots: always, with short
+  epochs), the next epoch's (`votor/src/peer_list_updater.rs`). A just-joined validator's binding is not kept by
+  gossip before its stake is current, so such a validator was neither a member nor unkeyed and was admitted on its
+  Ed25519 certificate alone, and a forger's connection opened before the boundary stayed open after it. The identity
+  service now also hands the previous and the next epoch's staked nodes to
+  `Committee::record_anchored_without_key`: their anchored identities (stake > 0 there, not members) are unkeyed.
+  Members and `total_stake` stay the current epoch's. Honest cost: a validator staked only in the next epoch is
+  refused on Votor (and as a server by Votor clients) until its stake is current and its binding has arrived; one
+  staked only in the previous epoch is refused for its late votes.
 * Server (TPU, TPU-forward, TPU-vote, Votor): an anchored client whose key is unknown here is read as before (the
   stream is consumed, so it is not taken for a transaction) and refused as `key unknown`, whether it sent an
   attestation or not: unstaked QoS on TPU / TPU-forward, refused on TPU-vote and the Votor transport.
@@ -161,7 +171,9 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
 * Repair (doc 09 §5): same rule, see there.
 * Counters (datapoint `x1_mldsa_network_attestations`): `peer_refused_key_unknown`, `server_refused_key_unknown`
   (also counted in `peer_refused` / `server_refused`), `repair_requests_key_unknown`, and the gauge `peer_unkeyed`:
-  staked anchored validators whose key is unknown here.
+  anchored validators (staked this epoch, or the previous or next) whose key is unknown here. Review N3: the
+  `key unknown` refusal logs (Votor server and client, tpu-client-next) are `warn` at most every 10 s per process
+  (`PeerAttestationOutcome::warn_worthy`), `debug` otherwise; the counters have them all.
 
 **Cold start and honest nodes.** A fresh node (no `mldsa-identity-bindings.bin`) refuses, and is refused by, each
 anchored validator until that validator's binding arrives over gossip. There is no deadlock: bindings travel only over
@@ -178,6 +190,24 @@ live 3-node cold start is checked separately (hooks below, and a run with no bin
 * A rotated key: until the new binding arrives, nodes that see the new anchor refuse the validator (fail closed).
   The identity pins of §8 now also cover staked anchored validators whose key is unknown (the pin is about the
   address, not the key).
+* Review N1: gossip keeps no binding of an identity below its minimum stake once the cluster has 500 or more staked
+  nodes (`gossip/src/crds_filter.rs`). An honest anchored validator in that range stays unkeyed, so it is refused on
+  Votor and TPU-vote and unstaked on TPU for as long as that holds (GD5 already holds its ContactInfo in the same case).
+
+**Limits (not closed here).**
+* Review S1: attestation is checked only at the handshake. A connection admitted under an older view is never
+  re-checked: the TPU revalidation looks only at stake, Votor only at the peer list. So an unattested connection keeps
+  its stake or admission if it was opened before the validator's anchor was visible here (staked first, anchored
+  later), before the gate activated, in the up-to-1 s window at an epoch boundary when the staked nodes are refreshed
+  before the identity service's next pass, or before the service's first pass at start (config still `None`). The
+  next-epoch stakers are covered by review M1 above, so the boundary case is reduced to the 1 s window. Closing an
+  unattested connection when `expects` later turns true for its peer is later work.
+* Review N4: an identity that has stake only through `--staked-nodes-overrides`, or is whitelisted for repair while
+  unstaked, is not expected to attest even if anchored (operator configuration; the committee is built from on-chain
+  stake).
+* Review N2 (repair, pre-existing): an Ed25519 pong accepted while a requester's key was unknown stays in the session
+  table's pong record after the binding arrives; grants still need the ML-DSA signature, so it only lets that address
+  use the grant verification budget.
 
 **Tests (MF-2, reproduce first: each failed before the fix and passes after).**
 * `x1-mldsa-pq` `peer_attestation::tests::mf2_unknown_binding_of_anchored_peer_fails_closed`: anchored without a
@@ -190,13 +220,21 @@ live 3-node cold start is checked separately (hooks below, and a run with no bin
   refused (before: admitted); a client that knows the server is anchored but not its key sends nothing; once both
   bindings arrive the same running client is admitted (cold start).
 * `x1-mldsa-pq` `repair_session::tests::mf2_unknown_binding_requester_gets_no_stake` (doc 09).
-* `x1-mldsa-pq` `test_hooks::tests` (the hooks below are off without the feature).
+* Review M1: `agave-votor-transport` `test_x1_pq_mldsa_next_epoch_anchored_peer_fails_closed` (a forger with the
+  Ed25519 key of a validator anchored and staked only in the next epoch is refused by the Votor server, and a Votor
+  client sends nothing to a server presenting that key; before: admitted / sent);
+  `solana-core` `other_epoch_anchored_identities_must_attest` (the identity service's wiring);
+  `x1-mldsa-pq` `committee::tests::other_epoch_anchors_and_hidden_bindings_are_unkeyed`.
+* `x1-mldsa-pq` `test_hooks::tests` (the hooks below are off without the feature; with it, a hidden binding is
+  decided from the anchor).
 
 **Attacker hook for live test clusters** (`x1_mldsa_pq::test_hooks`). Compiled in only with the cargo feature
 `x1-test-hooks` (`cargo build --release -p agave-validator --features x1-test-hooks`); a validator built so logs a
 warning at start. Without the feature the hooks are constant no-ops, whatever the environment.
-* `X1_TEST_MF2_UNKNOWN_BINDINGS=<identity>[,...]` on the server under test: its QUIC, Votor and repair state treats
-  the keys of those identities as unknown (as if their bindings had not arrived). Gossip is unaffected.
+* `X1_TEST_MF2_UNKNOWN_BINDINGS=<identity>[,...]` on the server under test: its QUIC, Votor and repair committee is
+  built as if the bindings of those identities had not arrived (`Committee::from_identity_cache_hiding`, review S2),
+  so whether they must still attest is decided from the on-chain anchors by the code under test; an identity without
+  an anchor or stake is unaffected. Gossip is unaffected.
 * `X1_TEST_MF2_SKIP_CLIENT_ATTESTATION=1` on the attacker: it sends no client attestation (a forger with the
   validator's Ed25519 key and not its ML-DSA key).
 * Expected with the fix: the server's `peer_refused_key_unknown` rises for the attacker, its TPU connections are

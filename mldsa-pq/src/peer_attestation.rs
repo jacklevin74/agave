@@ -207,6 +207,9 @@ impl ServerAttestationConfig {
 /// MF-2: the reason a peer that is anchored on chain, but whose anchored
 /// key is not known here, is refused.
 pub const REFUSED_KEY_UNKNOWN: &str = "key unknown";
+/// MF-2 review N3: `key unknown` refusals are warned at most this often
+/// (per process); see [`PeerAttestationOutcome::warn_worthy`].
+pub const KEY_UNKNOWN_WARN_INTERVAL_SECS: u64 = 10;
 
 /// The result of waiting for a client's attestation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +225,28 @@ pub enum PeerAttestationOutcome {
 impl PeerAttestationOutcome {
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused(_))
+    }
+
+    /// MF-2 review N3: whether this refusal is worth a `warn` log. A
+    /// `key unknown` refusal repeats with every retry (the Votor client
+    /// retries every second) for as long as a binding is missing, so it is
+    /// warned at most every [`KEY_UNKNOWN_WARN_INTERVAL_SECS`] per process
+    /// (the counters have them all); callers log the rest at `debug`.
+    /// Other refusals are always warned.
+    pub fn warn_worthy(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        static LAST_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+        if *self != Self::Refused(REFUSED_KEY_UNKNOWN) {
+            return self.is_refused();
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = LAST_WARN_SECS.load(Ordering::Relaxed);
+        now_secs.saturating_sub(last) >= KEY_UNKNOWN_WARN_INTERVAL_SECS
+            && LAST_WARN_SECS
+                .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 }
 

@@ -381,6 +381,10 @@ pub(crate) struct State {
     /// origin's attestation could never be checked. `None` (tests, before
     /// the first root): every anchored origin counts as staked.
     staked: Option<Arc<HashMap<Pubkey, u64>>>,
+    /// MF-2 review M1: the staked nodes of the previous and the next epoch
+    /// (the Votor transport admits them too), whose anchored identities
+    /// must attest even though they are not in the current-epoch committee.
+    other_epochs_staked: Vec<Arc<HashMap<Pubkey, u64>>>,
 }
 
 /// SIGAUDIT GD5: the file the anchored identity bindings are saved to,
@@ -448,6 +452,7 @@ impl State {
             persisted: Vec::new(),
             persisted_at: None,
             staked: None,
+            other_epochs_staked: Vec::new(),
         }
     }
 
@@ -564,6 +569,12 @@ impl State {
         if changed {
             self.evict_unstaked(|identity| staked.get(identity).is_some_and(|stake| *stake > 0));
         }
+    }
+
+    /// MF-2 review M1: set the staked nodes of the epochs around the current
+    /// one (previous and next) that the Votor peer list can admit.
+    pub(crate) fn set_other_epochs_staked_nodes(&mut self, staked: Vec<Arc<HashMap<Pubkey, u64>>>) {
+        self.other_epochs_staked = staked;
     }
 
     /// Review 15 M1: whether `identity` has stake in the current epoch (true
@@ -764,7 +775,9 @@ impl State {
     /// gossip binding opens their on-chain anchor. MF-2: the committee also
     /// lists the staked identities anchored on chain whose binding has not
     /// arrived; they must attest too and are refused until it arrives
-    /// (fail closed, as gossip since SIGAUDIT GD5).
+    /// (fail closed, as gossip since SIGAUDIT GD5). Review M1: so do the
+    /// anchored identities staked in the previous or the next epoch only
+    /// (members and total stake stay the current epoch's).
     pub(crate) fn peer_attestation_config(
         &self,
         active: bool,
@@ -773,10 +786,21 @@ impl State {
         staked_nodes: impl IntoIterator<Item = (Pubkey, u64)>,
     ) -> Option<PeerAttestationConfig> {
         active.then(|| {
-            let mut committee =
-                Committee::from_identity_cache(staked_nodes, &self.cache.read().unwrap());
-            // MF-2 test hook (feature `x1-test-hooks`, off by default).
-            x1_mldsa_pq::test_hooks::forget_keys(&mut committee);
+            let cache = self.cache.read().unwrap();
+            // MF-2 test hook (feature `x1-test-hooks`, off by default; empty
+            // otherwise): bindings hidden as if they had not arrived.
+            let mut committee = Committee::from_identity_cache_hiding(
+                staked_nodes,
+                &cache,
+                x1_mldsa_pq::test_hooks::unknown_bindings(),
+            );
+            for staked in &self.other_epochs_staked {
+                committee.record_anchored_without_key(
+                    staked.iter().map(|(identity, stake)| (*identity, *stake)),
+                    &cache,
+                );
+            }
+            drop(cache);
             PeerAttestationConfig {
                 genesis_hash,
                 identity,
@@ -1026,6 +1050,18 @@ impl MlDsaIdentityService {
                     }
                     // Review 15 M1: the staked set before the attested set.
                     state.set_staked_nodes(root_bank.current_epoch_staked_nodes());
+                    // MF-2 review M1: the Votor peer list also admits the
+                    // previous (trailing) and the next epoch's stakers.
+                    state.set_other_epochs_staked_nodes(
+                        [
+                            root_bank.epoch().checked_sub(1),
+                            root_bank.epoch().checked_add(1),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|epoch| root_bank.epoch_staked_nodes(epoch))
+                        .collect(),
+                    );
                     state.run_once(&cluster_info, active, Instant::now());
                     // Gap 7: CRDS attestations need the binding gate too
                     // (the anchored key comes from the binding).
@@ -1790,6 +1826,64 @@ mod tests {
         assert!(config.expects(&node.pubkey()));
         assert!(!config.knows_key(&node.pubkey()));
         assert_eq!(config.committee.num_unkeyed(), 1);
+    }
+
+    /// MF-2 review M1: an identity anchored on chain and staked only in the
+    /// next (or previous) epoch, which the Votor peer list admits, must
+    /// attest too: it is expected, its key is not known, and the committee's
+    /// members and total stake stay the current epoch's.
+    #[test]
+    fn other_epoch_anchored_identities_must_attest() {
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let mut state = State::new(vec![key(Level::MlDsa44, 1)], cache);
+        let (joining, leaving, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let anchor_of = |identity: Pubkey, k: &MlDsaIdentityKeypair| {
+            let vote = Pubkey::new_unique();
+            (
+                identity,
+                vec![AnchoredKey {
+                    vote_account: vote,
+                    level: k.level().as_u8(),
+                    commitment: x1_mldsa_identity::anchor::anchor_commitment(k, &identity, &vote),
+                }],
+            )
+        };
+        state.update_anchors(
+            &cluster_info,
+            HashMap::from([
+                anchor_of(joining, &key(Level::MlDsa44, 2)),
+                anchor_of(leaving, &key(Level::MlDsa44, 3)),
+            ]),
+        );
+        let current = || [(node.pubkey(), 10)];
+        let config = || {
+            state
+                .peer_attestation_config(true, node.pubkey(), [3; 32], current())
+                .unwrap()
+        };
+        // Current epoch only (as before review M1): not expected.
+        assert!(!config().expects(&joining));
+        state.set_other_epochs_staked_nodes(vec![
+            Arc::new(HashMap::from([(leaving, 5)])),
+            Arc::new(HashMap::from([(joining, 7), (unanchored, 7)])),
+        ]);
+        let config = state
+            .peer_attestation_config(true, node.pubkey(), [3; 32], current())
+            .unwrap();
+        for identity in [joining, leaving] {
+            assert!(config.expects(&identity));
+            assert!(!config.knows_key(&identity));
+        }
+        assert!(!config.expects(&unanchored));
+        assert_eq!(config.committee.total_stake(), 10);
+        assert_eq!(config.committee.len(), 0);
+        assert_eq!(config.committee.num_unkeyed(), 2);
     }
 
     /// X1 gap 8, phase 3: the server attestation state exists only with
