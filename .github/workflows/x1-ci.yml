@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1, as in cargo.yml
 
       # The nightly toolchain ci/test-checks.sh uses for rustfmt
       # (ci/rust-nightly-version.toml): rustfmt.toml has unstable options.
@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1, as in cargo.yml
 
       - name: Free disk space
         run: .github/scripts/x1-ci-free-disk.sh
@@ -124,7 +124,7 @@ jobs:
               cargo test -p solana-streamer --lib mldsa
               cargo test -p solana-tpu-client-next --features agave-unstable-api,dev-context-only-utils --test connection_workers_scheduler_test x1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1, as in cargo.yml
 
       - name: Free disk space
         run: .github/scripts/x1-ci-free-disk.sh
