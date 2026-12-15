@@ -1728,7 +1728,8 @@ impl MlDsaRepairSessions {
         // Review 23 S1: the interval runs from the list's last resend (or its
         // first sent cookie), whatever pongs come in, and then every kept
         // cookie goes; a cookie kept without a session goes with the next
-        // request (Review 24 nit 2).
+        // request once there is a session, as here (Review 24 nit 2, Review
+        // 26 nit 3).
         let due = kept
             .last_sent_ms
             .is_none_or(|sent| now_ms.saturating_sub(sent) >= COOKIE_RESEND_INTERVAL_MS);
@@ -3196,8 +3197,8 @@ mod tests {
         assert_eq!(cookies.map[&other].hashes.len(), 1);
         drop(cookies);
         // Review 23 S1, Review 24 nit 2: a cookie kept without a session
-        // (not sent) goes with the next request; the list waits for its
-        // interval.
+        // (not sent) goes with the next request once there is a session (as
+        // here); the list waits for its interval.
         client.keep_cookie(&server, [0xa1; 32], 400_000, true);
         client.keep_cookie(&server, [0xa2; 32], 400_010, false);
         assert_eq!(client.take_cookie_packets(&server, 400_020).len(), 1);

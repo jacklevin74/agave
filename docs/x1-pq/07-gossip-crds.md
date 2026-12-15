@@ -188,9 +188,12 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
       test `purge_unattested_rechecks_replaced_values` (one replacement, an attested one, one before every write;
       Review 25 nit 3). Residual (older than Review 23; Review 25 nit 1): a value that passed `retain_attested` before
       its origin was attested and is inserted after the purge last looked at its label (empty then, or after the last
-      pass) is not checked. It needs a batch in flight (milliseconds) at the moment the origin becomes attested; it
-      stays until the origin's next attestation is recorded, which removes a value that does not match (for an origin
-      that never attests, until the CRDS timeout), and other nodes refuse it. Test
+      pass) is not checked. With honest traffic it needs a batch in flight (milliseconds) at the moment the origin
+      becomes attested; a sender who can forge the origin's Ed25519 signature can send continuously to meet that
+      moment. It stays until the origin's next attestation is recorded, which removes a value that does not match: up
+      to the attestation refresh (1 h) for an origin that attests (meanwhile a forged value with a newer outset is not
+      replaced by the origin's own refreshes), and the staked CRDS timeout for one that never attests (Review 26
+      nit 1). It is one value in one node's table, and other nodes refuse it. Test
       `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh attestation chunks, a CRDS
       writer, held pulls) times out with the old order and passes with the new.
   * Measured (3 nodes, `--activate-x1-pq-features`, 3 anchors, ML-DSA-87): before the fix the cluster stays at slot

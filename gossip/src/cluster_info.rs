@@ -1047,11 +1047,16 @@ impl ClusterInfo {
     /// Review 25 nit 1, residual: a value that passed `retain_attested`
     /// before its origin was attested and is inserted after this last
     /// looked at its label (the label was empty then, or the insert comes
-    /// after the last pass) is not checked here. It needs a batch in flight
-    /// (milliseconds) at the moment the origin becomes attested; the value
-    /// stays until the origin's next attestation is recorded (which removes
-    /// a value that does not match), or for an origin that never attests
-    /// until the CRDS timeout. Other nodes refuse it.
+    /// after the last pass) is not checked here. With honest traffic it
+    /// needs a batch in flight (milliseconds) at the moment the origin
+    /// becomes attested; a sender who can forge the origin's Ed25519
+    /// signature can send continuously to meet that moment. The value stays
+    /// until the origin's next attestation is recorded (which removes a
+    /// value that does not match): up to the attestation refresh (1 h) for
+    /// an origin that attests, and meanwhile a forged value with a newer
+    /// outset is not replaced by the origin's own refreshes; for an origin
+    /// that never attests, until the staked CRDS timeout (Review 26 nit 1).
+    /// Other nodes refuse it.
     fn purge_unattested(&self, origins: &[Pubkey]) {
         self.purge_unattested_with(origins, |_pass| ());
     }
@@ -5846,7 +5851,8 @@ mod mldsa_crds_attestation_tests {
                 .set_attested_origins(HashSet::from([*origin]))
         };
 
-        // One replacement: removed in pass 2 and held; the first value too.
+        // One replacement: removed in pass 2 and held (the first value is
+        // held too; `take_held` empties the list, so only one is asserted).
         let peer = Keypair::new();
         let first = contact_info_value(&peer, base, shred_version);
         let second = contact_info_value(&peer, base + 1, shred_version);
