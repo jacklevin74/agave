@@ -16,6 +16,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 [features]
 # The quinn side of the gap 8 peer attestation (`peer_attestation::quic`).
 quic = ["dep:quinn", "dep:tokio"]
+# MF-2 attacker hooks for local test clusters only (`test_hooks`): off by
+# default; without this feature the hooks are compiled out and do nothing.
+x1-test-hooks = ["solana-pubkey/std"]
 
 [dependencies]
 quinn = { workspace = true, optional = true }

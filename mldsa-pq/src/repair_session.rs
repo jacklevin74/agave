@@ -1492,6 +1492,9 @@ pub struct MlDsaRepairSessions {
     /// Requests of anchored requesters without a valid token (served as
     /// unstaked).
     pub num_requests_unauthenticated: AtomicU64,
+    /// MF-2: of those, requests of anchored requesters whose key is not
+    /// known here (their binding has not arrived).
+    pub num_requests_key_unknown: AtomicU64,
 }
 
 impl MlDsaRepairSessions {
@@ -1539,8 +1542,11 @@ impl MlDsaRepairSessions {
         if !self.refuse_ed25519_pong.load(Ordering::Relaxed) || !self.is_ping_gating() {
             return false;
         }
+        // MF-2: only a requester whose anchored key is known here can send
+        // the ML-DSA pong; one whose binding has not arrived keeps its
+        // Ed25519 pong (served as unstaked, see `authenticate`).
         self.config()
-            .is_some_and(|config| config.key.is_some() && config.expects(requester))
+            .is_some_and(|config| config.key.is_some() && config.knows_key(requester))
     }
 
     /// SIGAUDIT GD10, server side: whether `requester` answered a repair
@@ -1623,7 +1629,8 @@ impl MlDsaRepairSessions {
     /// replayed ping of `server` (signed, but for a token `server` issued to
     /// someone else) costs one refused packet and displaces nothing
     /// already sent. The kept cookies are sent again with later requests
-    /// ([`Self::take_cookie_packets`]). Only for anchored servers.
+    /// ([`Self::take_cookie_packets`]). Only for anchored servers whose key
+    /// is known here (MF-2: as before).
     pub fn on_ed25519_pong(
         &self,
         server: &Pubkey,
@@ -1631,7 +1638,7 @@ impl MlDsaRepairSessions {
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         let config = self.cookie_config()?;
-        if !config.expects(server) {
+        if !config.knows_key(server) {
             return None;
         }
         let session = self.requester.lock().unwrap().sessions.contains_key(server);
@@ -1992,7 +1999,10 @@ impl MlDsaRepairSessions {
     /// Server side: whether a verified request from `requester` keeps the
     /// requester's stake. Always while the gate is off or for a requester
     /// that is not anchored; for an anchored one, only with a valid token
-    /// of its session (which is then spent).
+    /// of its session (which is then spent). MF-2: anchored is decided from
+    /// the on-chain anchors; a requester whose anchored key is not known
+    /// here (its binding has not arrived) never keeps its stake, as it
+    /// could not have opened a session.
     pub fn authenticate(
         &self,
         requester: &Pubkey,
@@ -2004,6 +2014,13 @@ impl MlDsaRepairSessions {
         };
         if !config.expects(requester) {
             return true;
+        }
+        if !config.knows_key(requester) {
+            self.num_requests_key_unknown
+                .fetch_add(1, Ordering::Relaxed);
+            self.num_requests_unauthenticated
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         let ok = token.is_some_and(|(index, token)| {
             self.server
@@ -2383,6 +2400,57 @@ mod tests {
         let w = client.wrap_request(&server, vec![2; 100], 1_300, || [1; 32]);
         let (index, token_2, _) = unwrap_request(&w.packet).unwrap();
         assert!(serving.authenticate(&requester, Some((index, token_2)), 1_300));
+    }
+
+    /// MF-2: a staked requester anchored on chain whose gossip binding has
+    /// not arrived at this server (fresh node, lost bindings file, a forger
+    /// delaying the binding chunks) keeps no stake without a session token
+    /// (it cannot have one: its grants cannot be verified), so a forger
+    /// presenting its Ed25519 identity gets no repair priority. Its
+    /// Ed25519 pong still counts (it is served as unstaked, not refused),
+    /// and once the binding arrives it is the ordinary anchored case.
+    #[test]
+    fn mf2_unknown_binding_requester_gets_no_stake() {
+        use crate::committee::tests::anchored_cache;
+        let key = |seed: u8| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap();
+        let (server, requester, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (server_key, requester_key) = (key(1), key(2));
+        let serving = |bound: bool| {
+            let cache = anchored_cache(&[
+                (server, &server_key, true),
+                (requester, &requester_key, bound),
+            ]);
+            let sessions = MlDsaRepairSessions::default();
+            sessions.set(Some(PeerAttestationConfig {
+                genesis_hash: GENESIS,
+                identity: server,
+                key: Some(Arc::new(key(1))),
+                committee: Committee::from_identity_cache(
+                    [(server, 10), (requester, 10), (unanchored, 10)],
+                    &cache,
+                ),
+            }));
+            sessions.set_ping_gating(true);
+            sessions.set_refuse_ed25519_pong(true);
+            sessions
+        };
+        // The requester's binding is unknown here: no stake without a token.
+        let unknown = serving(false);
+        assert!(!unknown.authenticate(&requester, None, 1_000));
+        assert!(!unknown.authenticate(&requester, Some((0, [7; 32])), 1_000));
+        // Unanchored requesters are unchanged.
+        assert!(unknown.authenticate(&unanchored, None, 1_000));
+        // Its Ed25519 pong still counts (no ML-DSA pong is possible yet).
+        assert!(!unknown.refuses_ed25519_pong(&requester));
+        // Binding known: the ordinary anchored case.
+        let known = serving(true);
+        assert!(!known.authenticate(&requester, None, 1_000));
+        assert!(known.refuses_ed25519_pong(&requester));
+        assert!(known.authenticate(&unanchored, None, 1_000));
     }
 
     /// Review 2 S3, with ping gating: a flood of forged grants naming an

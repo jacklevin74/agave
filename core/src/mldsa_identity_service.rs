@@ -152,6 +152,30 @@ fn report_counters(
         ("peer_sent", load(&peer_attestation.num_sent), i64),
         ("peer_verified", load(&peer_attestation.num_verified), i64),
         ("peer_refused", load(&peer_attestation.num_refused), i64),
+        (
+            "peer_refused_key_unknown",
+            load(&peer_attestation.num_refused_key_unknown),
+            i64
+        ),
+        (
+            "server_refused_key_unknown",
+            load(&peer_attestation.num_server_refused_key_unknown),
+            i64
+        ),
+        (
+            "repair_requests_key_unknown",
+            load(&repair_sessions.num_requests_key_unknown),
+            i64
+        ),
+        // MF-2: staked anchored validators whose key is not known here
+        // (their binding has not arrived); 0 once a cold start is through.
+        (
+            "peer_unkeyed",
+            peer_attestation
+                .config()
+                .map_or(0, |config| config.committee.num_unkeyed()) as i64,
+            i64
+        ),
         ("server_sent", load(&peer_attestation.num_server_sent), i64),
         (
             "server_verified",
@@ -737,7 +761,10 @@ impl State {
     /// Gap 8: the peer attestation state while `active`
     /// (`enable_mldsa_peer_attestation` and the binding gate): this node's
     /// anchored key, and the committee of the staked identities whose
-    /// gossip binding opens their on-chain anchor.
+    /// gossip binding opens their on-chain anchor. MF-2: the committee also
+    /// lists the staked identities anchored on chain whose binding has not
+    /// arrived; they must attest too and are refused until it arrives
+    /// (fail closed, as gossip since SIGAUDIT GD5).
     pub(crate) fn peer_attestation_config(
         &self,
         active: bool,
@@ -745,11 +772,17 @@ impl State {
         genesis_hash: [u8; 32],
         staked_nodes: impl IntoIterator<Item = (Pubkey, u64)>,
     ) -> Option<PeerAttestationConfig> {
-        active.then(|| PeerAttestationConfig {
-            genesis_hash,
-            identity,
-            key: self.own_anchored_key(&identity),
-            committee: Committee::from_identity_cache(staked_nodes, &self.cache.read().unwrap()),
+        active.then(|| {
+            let mut committee =
+                Committee::from_identity_cache(staked_nodes, &self.cache.read().unwrap());
+            // MF-2 test hook (feature `x1-test-hooks`, off by default).
+            x1_mldsa_pq::test_hooks::forget_keys(&mut committee);
+            PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key: self.own_anchored_key(&identity),
+                committee,
+            }
         })
     }
 
@@ -961,6 +994,14 @@ impl MlDsaIdentityService {
         bindings_path: Option<PathBuf>,
         exit: Arc<AtomicBool>,
     ) -> Self {
+        if x1_mldsa_pq::test_hooks::ENABLED {
+            warn!(
+                "x1-test-hooks compiled in: the MF-2 test hooks ({}, {}) are honored; never use \
+                 this build outside a local test cluster",
+                x1_mldsa_pq::test_hooks::UNKNOWN_BINDINGS_ENV,
+                x1_mldsa_pq::test_hooks::SKIP_CLIENT_ATTESTATION_ENV,
+            );
+        }
         let mut state = State::new(keys, cache);
         if let Some(path) = bindings_path {
             state = state.with_persistence(path);
@@ -1739,12 +1780,16 @@ mod tests {
         assert_eq!(config.committee.total_stake(), 15);
         assert_eq!(config.genesis_hash, genesis);
         // Anchored to another key: this one is neither used nor trusted.
+        // MF-2: the identity is still anchored, so it must attest, and is
+        // refused until a binding that opens the anchor arrives.
         state.update_anchors(&cluster_info, anchor(&key(Level::MlDsa44, 2)));
         let config = state
             .peer_attestation_config(true, node.pubkey(), genesis, staked())
             .unwrap();
         assert!(config.key.is_none());
-        assert!(!config.expects(&node.pubkey()));
+        assert!(config.expects(&node.pubkey()));
+        assert!(!config.knows_key(&node.pubkey()));
+        assert_eq!(config.committee.num_unkeyed(), 1);
     }
 
     /// X1 gap 8, phase 3: the server attestation state exists only with

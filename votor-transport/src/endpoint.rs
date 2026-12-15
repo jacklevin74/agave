@@ -1096,6 +1096,167 @@ mod tests {
         assert!(client_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
     }
 
+    /// MF-2: a staked validator anchored on chain whose gossip binding this
+    /// node does not hold yet (fresh node, lost bindings file, a forger
+    /// delaying the binding chunks) is still required to attest, both ways:
+    /// the server refuses a client presenting the validator's Ed25519
+    /// certificate without an attestation, and a client does not send to a
+    /// server whose attestation it cannot verify. Cold start: once the
+    /// binding arrives (identity service refresh), the honest validator is
+    /// admitted again, with no restart (the client retries every second).
+    #[test]
+    fn test_x1_pq_mldsa_unknown_binding_fails_closed() {
+        use {
+            std::collections::HashSet,
+            x1_mldsa_identity::{
+                Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, anchor,
+                cache::AnchoredKey,
+            },
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{PeerAttestationConfig, ServerAttestationConfig},
+            },
+        };
+        let rt = make_runtime_for_tests();
+        let genesis_hash = [9u8; 32];
+        let key = |seed: u8| {
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+        };
+        let server_keypair = Keypair::new();
+        let server_pk = server_keypair.pubkey();
+        let client_keypair = Keypair::new();
+        let client_pk = client_keypair.pubkey();
+        let (server_key, client_key) = (key(1), key(2));
+        // Both are anchored on chain; a node's committee holds the keys of
+        // the gossip bindings it has (`known`).
+        let anchors: HashMap<Pubkey, Vec<AnchoredKey>> =
+            [(server_pk, &server_key), (client_pk, &client_key)]
+                .into_iter()
+                .map(|(identity, key)| {
+                    let vote = Pubkey::new_unique();
+                    (
+                        identity,
+                        vec![AnchoredKey {
+                            vote_account: vote,
+                            level: key.level().as_u8(),
+                            commitment: anchor::anchor_commitment(key, &identity, &vote),
+                        }],
+                    )
+                })
+                .collect();
+        let committee = |known: &[(Pubkey, &Arc<MlDsaIdentityKeypair>)]| {
+            let mut cache = MlDsaIdentityCache::new();
+            cache.set_onchain_anchors(anchors.clone());
+            for (identity, key) in known {
+                cache
+                    .insert(identity, &MlDsaIdentityBinding::new(*identity, key, 1))
+                    .unwrap();
+            }
+            Committee::from_identity_cache([(server_pk, 1), (client_pk, 1)], &cache)
+        };
+        let config = |identity: Pubkey, key: Option<Arc<MlDsaIdentityKeypair>>, committee| {
+            let peer = PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key,
+                committee,
+            };
+            let server = ServerAttestationConfig {
+                peer: peer.clone(),
+                attested_clients: HashSet::from([server_pk, client_pk]),
+                enforce: true,
+            };
+            (peer, server)
+        };
+        let set =
+            |handle: &MlDsaPeerAttestation,
+             (peer, server): (PeerAttestationConfig, ServerAttestationConfig)| {
+                handle.set(Some(peer));
+                handle.set_server(Some(server));
+            };
+        let spawn = |keypair: Keypair, peer_list, attestation| {
+            Node::spawn_node_with_mldsa_peer_attestation(
+                &rt,
+                keypair,
+                peer_list,
+                HIGH_PPS,
+                vec![bind_to_localhost_unique().expect("bind UDP")],
+                attestation,
+            )
+        };
+
+        // The server knows its own binding, not the client's.
+        let server_handle = Arc::new(MlDsaPeerAttestation::default());
+        set(
+            &server_handle,
+            config(
+                server_pk,
+                Some(server_key.clone()),
+                committee(&[(server_pk, &server_key)]),
+            ),
+        );
+        let server = spawn(
+            server_keypair.insecure_clone(),
+            HashMap::from([(client_pk, None)]),
+            Some(server_handle.clone()),
+        );
+
+        // The forger: the client's Ed25519 key, no ML-DSA attestation.
+        let forger = spawn(
+            client_keypair.insecure_clone(),
+            peer_list_of(server_pk, server.addr),
+            None,
+        );
+        let payload = Bytes::from_static(b"from-forger");
+        assert_not_delivered(&forger, &payload, &server.ingress_receiver, 30);
+        assert!(server_handle.num_refused.load(Ordering::Relaxed) >= 1);
+        drop(forger);
+
+        // A client that knows the server is anchored but not its key does
+        // not send to it (it cannot verify the server's attestation).
+        let blind_handle = Arc::new(MlDsaPeerAttestation::default());
+        set(
+            &blind_handle,
+            config(
+                client_pk,
+                Some(client_key.clone()),
+                committee(&[(client_pk, &client_key)]),
+            ),
+        );
+        let blind = spawn(
+            client_keypair.insecure_clone(),
+            peer_list_of(server_pk, server.addr),
+            Some(blind_handle.clone()),
+        );
+        let payload = Bytes::from_static(b"to-unverifiable-server");
+        assert_not_delivered(&blind, &payload, &server.ingress_receiver, 20);
+        assert!(blind_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
+        assert_eq!(blind_handle.num_server_verified.load(Ordering::Relaxed), 0);
+
+        // Cold start: both bindings arrive at both nodes; the same running
+        // client gets through on a later retry.
+        let both = || committee(&[(server_pk, &server_key), (client_pk, &client_key)]);
+        set(
+            &server_handle,
+            config(server_pk, Some(server_key.clone()), both()),
+        );
+        set(
+            &blind_handle,
+            config(client_pk, Some(client_key.clone()), both()),
+        );
+        let payload = Bytes::from_static(b"after-bindings");
+        send_until_received_within(
+            &blind,
+            &payload,
+            &server.ingress_receiver,
+            |d| (d.peer_pubkey == client_pk && d.message == payload).then_some(()),
+            Duration::from_secs(15),
+        )
+        .expect("the honest client was not admitted once the bindings arrived");
+        assert!(server_handle.num_verified.load(Ordering::Relaxed) >= 1);
+        assert!(blind_handle.num_server_verified.load(Ordering::Relaxed) >= 1);
+    }
+
     #[test]
     fn test_unstaked_client_push_flag_gates_outbound_connections() {
         let rt = make_runtime_for_tests();

@@ -64,6 +64,8 @@ Status: **implemented, both directions, and the hybrid key exchange** (§5, §6,
 * The ML-DSA identity service sets it from the root bank every second, while the gate and the binding gate are active.
   It holds the genesis hash, the node's identity, the node's ML-DSA key if it is the anchored one, and the committee of
   staked identities whose gossip binding opens their anchor (`Committee::from_identity_cache`).
+* MF-2: the committee also lists the staked identities that are anchored on chain but whose binding this node does
+  not hold (`Committee::is_anchored`). "Anchored" below means anchored on chain, not "binding held"; see §5.1.
 * `None` while the gate is off: nothing is sent or expected.
 
 **Wire.**
@@ -72,8 +74,8 @@ Status: **implemented, both directions, and the hybrid key exchange** (§5, §6,
 * It signs the genesis hash and the 32-byte exporter `EXPORTER-x1-mldsa-peer-v1`. The exporter is never sent.
 * It sends nothing else on that stream, and only if it has an anchored key.
 
-**Servers.** If the certificate's identity is in the committee, the server grants that one stream and reads it (≤ 4,694
-bytes, within 2 s). The client's other streams wait: the server grants no other stream until then.
+**Servers.** If the certificate's identity is anchored (`PeerAttestationConfig::expects`, MF-2: from the on-chain
+anchors), the server grants that one stream and reads it (≤ 4,694 bytes, within 2 s). The client's other streams wait: the server grants no other stream until then.
 * TPU, TPU-forward (`streamer::nonblocking::quic::setup_connection`, `QuicStreamerConfig::mldsa_peer_attestation`):
   * a verified attestation keeps the normal context;
   * a missing or invalid one gives the connection the context of an unknown identity (unstaked QoS, or refused where
@@ -113,8 +115,9 @@ A man in the middle cannot forward an attestation: the two sessions have differe
 * The attestation stream is recognized by position (first stream), not by content. An unwired anchored client loses
   its first stream, as above. A self-identifying stream that the server could hand back to the packet path when it is
   not an attestation is later work.
-* Views can disagree for a moment (the client sees its anchor, the server has not received the binding yet). Then the
-  attestation stream reaches the TPU as one invalid transaction and is dropped by sigverify.
+* Views can disagree for a moment (the client sees its anchor, the server has not loaded it yet: a root behind). Then
+  the attestation stream reaches the TPU as one invalid transaction and is dropped by sigverify. Since MF-2 a server
+  that has the anchor but not yet the binding reads the stream and refuses it (§5.1).
 * A client that does not know it is expected loses its first transaction on an expecting server. That happens only
   with an anchored identity on an outdated binary, which the activation precondition (all validators upgraded) rules
   out.
@@ -135,6 +138,71 @@ A man in the middle cannot forward an attestation: the two sessions have differe
   C with another key are refused.
 * `solana-core` `mldsa_identity_service::tests::peer_attestation_config_uses_anchored_keys`.
 
+### 5.1 Fail closed while a binding is unknown (MF-2)
+
+**What was open** (SIG-RECHECK MF-2). Whether a peer had to attest was decided by `committee.get(peer)`, and the
+committee holds only the peers whose gossip binding this node has received and that open their anchor. A staked
+validator anchored on chain whose binding had not arrived was not asked for an attestation and kept its stake on its
+Ed25519 certificate alone: stake-weighted TPU QoS, TPU-vote and the Votor transport as that validator. The binding
+chunks are Ed25519-signed, so a quantum forger can keep them from assembling. Bindings are saved to disk (SIGAUDIT
+GD5), so this mainly hit a fresh node, a lost bindings file, or a validator that just joined or rotated its key.
+Gossip had the same flaw and was made to fail closed by GD5; these paths were not.
+
+**Now** (as GD5 for gossip): the decision comes from the on-chain anchors.
+* `Committee::from_identity_cache` also records each staked identity that has an anchor but no binding opening it
+  (`Committee::is_anchored`, `num_unkeyed`). `PeerAttestationConfig::expects` is `is_anchored`;
+  `PeerAttestationConfig::knows_key` is "its key is in the committee".
+* Server (TPU, TPU-forward, TPU-vote, Votor): an anchored client whose key is unknown here is read as before (the
+  stream is consumed, so it is not taken for a transaction) and refused as `key unknown`, whether it sent an
+  attestation or not: unstaked QoS on TPU / TPU-forward, refused on TPU-vote and the Votor transport.
+* Client (`requires_server_attestation`: tpu-client-next and the Votor client): an anchored server whose key is
+  unknown here is refused as `key unknown` at once (no stream granted, nothing sent); the client retries (Votor every
+  second, `RECONCILE_INTERVAL`).
+* Repair (doc 09 §5): same rule, see there.
+* Counters (datapoint `x1_mldsa_network_attestations`): `peer_refused_key_unknown`, `server_refused_key_unknown`
+  (also counted in `peer_refused` / `server_refused`), `repair_requests_key_unknown`, and the gauge `peer_unkeyed`:
+  staked anchored validators whose key is unknown here.
+
+**Cold start and honest nodes.** A fresh node (no `mldsa-identity-bindings.bin`) refuses, and is refused by, each
+anchored validator until that validator's binding arrives over gossip. There is no deadlock: bindings travel only over
+gossip, which does not depend on QUIC, Votor or repair (gossip's own cold start was fixed for GD5, doc 07 "Cold
+start"); the identity service rebuilds the committee every second (`POLL_INTERVAL`), and both clients retry, so the
+first connection after the binding arrives is verified. Meanwhile TPU traffic is served as unstaked and Votor
+connections are retried every second; votes missed in that window are handled as after any short network outage
+(Votor timeouts and its standstill refresh, `DELTA_STANDSTILL`). Verified by the unit and integration tests below; the
+live 3-node cold start is checked separately (hooks below, and a run with no bindings file). `peer_unkeyed` falls to 0 once every binding has arrived. The difference for honest nodes:
+* the window above (seconds at a cold start, as long as gossip takes to bring a new or rotated binding);
+* an anchored validator that never publishes a binding (runs without `--mldsa-identity`) is now refused on Votor and
+  TPU-vote and gets unstaked TPU QoS everywhere, as it already was once its binding was known, and as gossip already
+  holds its ContactInfo (GD5). Activation precondition unchanged: anchored validators run their anchored key.
+* A rotated key: until the new binding arrives, nodes that see the new anchor refuse the validator (fail closed).
+  The identity pins of §8 now also cover staked anchored validators whose key is unknown (the pin is about the
+  address, not the key).
+
+**Tests (MF-2, reproduce first: each failed before the fix and passes after).**
+* `x1-mldsa-pq` `peer_attestation::tests::mf2_unknown_binding_of_anchored_peer_fails_closed`: anchored without a
+  binding: expected, a genuine attestation is not verifiable, the client requires the server's; with the binding:
+  verified both ways; unanchored peers unchanged.
+* `solana-streamer` `test_quic_server_mldsa_unknown_binding_fails_closed`, real QUIC: the validator's Ed25519
+  certificate without an attestation gets unstaked QoS (before the fix: staked); the honest client is unstaked too
+  while its binding is unknown, and staked once it arrives.
+* `agave-votor-transport` `test_x1_pq_mldsa_unknown_binding_fails_closed`: a forger with the client's Ed25519 key is
+  refused (before: admitted); a client that knows the server is anchored but not its key sends nothing; once both
+  bindings arrive the same running client is admitted (cold start).
+* `x1-mldsa-pq` `repair_session::tests::mf2_unknown_binding_requester_gets_no_stake` (doc 09).
+* `x1-mldsa-pq` `test_hooks::tests` (the hooks below are off without the feature).
+
+**Attacker hook for live test clusters** (`x1_mldsa_pq::test_hooks`). Compiled in only with the cargo feature
+`x1-test-hooks` (`cargo build --release -p agave-validator --features x1-test-hooks`); a validator built so logs a
+warning at start. Without the feature the hooks are constant no-ops, whatever the environment.
+* `X1_TEST_MF2_UNKNOWN_BINDINGS=<identity>[,...]` on the server under test: its QUIC, Votor and repair state treats
+  the keys of those identities as unknown (as if their bindings had not arrived). Gossip is unaffected.
+* `X1_TEST_MF2_SKIP_CLIENT_ATTESTATION=1` on the attacker: it sends no client attestation (a forger with the
+  validator's Ed25519 key and not its ML-DSA key).
+* Expected with the fix: the server's `peer_refused_key_unknown` rises for the attacker, its TPU connections are
+  unstaked, its Votor connections are closed (`INVALID_IDENTITY`), its repair requests are unauthenticated
+  (`repair_requests_key_unknown`). Without the fix the attacker would be staked and admitted.
+
 ## 6. Server attestation (phase 3)
 
 Gate `enable_mldsa_server_attestation`, opt-in, read on the root bank with the binding gate.
@@ -153,7 +221,7 @@ exporter, the genesis hash): 2,487 bytes at ML-DSA-44, 4,694 at ML-DSA-87. It is
 (spawned, bounded by 2 s), so it never delays the server's own handling.
 
 **Clients.** A client whose key is anchored (`requires_server_attestation`: enforcing, own key anchored, own identity
-in `attested_clients`, server in the committee) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
+in `attested_clients`, server anchored, MF-2: whether or not its key is known here, §5.1) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
 within 2 s) and verifies it against the server's anchored key, **before it sends anything**:
 * `tpu-client-next` (`ConnectionWorker::create_connection`): a refused attestation closes the connection
   (`x1_server_attestation`) and the worker retries (up to `max_reconnect_attempts`); no transaction is sent;
