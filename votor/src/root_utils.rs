@@ -37,6 +37,7 @@ pub(crate) struct RootContext {
 
 /// Sets the root for the votor event handling loop. Handles rooting all things
 /// except the certificate pool
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_root(
     my_pubkey: &Pubkey,
     new_root: Block,
@@ -47,6 +48,7 @@ pub(crate) fn set_root(
     pending_blocks: &mut PendingBlocks,
     finalized_blocks: &mut BTreeSet<Block>,
     received_shred: &mut BTreeSet<Slot>,
+    x1_deferred_safe_to_notar: &mut BTreeSet<Block>,
 ) {
     let new_root_slot = new_root.slot;
     info!("{my_pubkey}: setting root {new_root:?}");
@@ -57,6 +59,11 @@ pub(crate) fn set_root(
         block_id: BlockId::default(),
     });
     *received_shred = received_shred.split_off(&new_root_slot);
+    // X1: held SafeToNotar blocks at or below the root are never voted on.
+    *x1_deferred_safe_to_notar = x1_deferred_safe_to_notar.split_off(&Block {
+        slot: new_root_slot.saturating_add(1),
+        block_id: BlockId::default(),
+    });
 
     rctx.bank_forks_controller.enqueue_set_root(new_root);
 
