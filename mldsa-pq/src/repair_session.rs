@@ -1436,9 +1436,11 @@ struct KeptCookie {
     answered_ms: u64,
     /// When it was last sent (with its pong, or resent); `None` for a
     /// cookie kept without a session (no packet was built), which goes with
-    /// the next request. A cookie whose socket send failed counts as sent
-    /// (the caller does not report the error) and goes with the next due
-    /// resend, at most 2 s later (Review 24 nit 2).
+    /// the next request once there is a session (if within its lifetime). A
+    /// cookie that could not be sent (no serve-repair address, no grant
+    /// socket, or a failed send) counts as sent (the caller does not report
+    /// it) and goes with the next due resend, at most 2 s later (Review 24
+    /// nit 2, Review 25 nit 4).
     sent_ms: Option<u64>,
 }
 

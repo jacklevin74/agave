@@ -1043,7 +1043,23 @@ impl ClusterInfo {
 
     /// SIGAUDIT GD5: remove (and hold) the CRDS values of `origins` that
     /// the attestation table does not accept.
+    ///
+    /// Review 25 nit 1, residual: a value that passed `retain_attested`
+    /// before its origin was attested and is inserted after this last
+    /// looked at its label (the label was empty then, or the insert comes
+    /// after the last pass) is not checked here. It needs a batch in flight
+    /// (milliseconds) at the moment the origin becomes attested; the value
+    /// stays until the origin's next attestation is recorded (which removes
+    /// a value that does not match), or for an origin that never attests
+    /// until the CRDS timeout. Other nodes refuse it.
     fn purge_unattested(&self, origins: &[Pubkey]) {
+        self.purge_unattested_with(origins, |_pass| ());
+    }
+
+    /// [`Self::purge_unattested`], with `before_write(pass)` called between
+    /// each pass's table read and its CRDS write (Review 25 nit 3: a seam
+    /// for tests; a no-op otherwise).
+    fn purge_unattested_with(&self, origins: &[Pubkey], mut before_write: impl FnMut(usize)) {
         let id = self.id();
         let labels: Vec<CrdsValueLabel> = origins
             .iter()
@@ -1090,13 +1106,21 @@ impl ClusterInfo {
             if refused.is_empty() {
                 break;
             }
+            before_write(pass);
             let mut replaced = Vec::new();
+            let mut removed_unchecked = Vec::new();
             {
                 let now = timestamp();
                 let mut crds = self.gossip.crds.write();
                 for (label, value) in &refused {
                     match crds.get::<&CrdsValue>(label) {
                         Some(current) if current.hash() == value.hash() || last => {
+                            // Review 25 nit 2: on the last pass the value
+                            // removed may not be the one read; it is held
+                            // too, so a matching attestation brings it back.
+                            if current.hash() != value.hash() {
+                                removed_unchecked.push(current.clone());
+                            }
                             crds.remove(label, now);
                             num_removed += 1;
                         }
@@ -1106,6 +1130,7 @@ impl ClusterInfo {
                 }
             }
             dropped.extend(refused.into_iter().map(|(_, value)| value));
+            dropped.extend(removed_unchecked);
             if replaced.is_empty() {
                 break;
             }
@@ -5771,6 +5796,116 @@ mod mldsa_crds_attestation_tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    /// Review 25 nit 3: passes 2 and 3 of `purge_unattested`, with a value
+    /// replacing the checked one between the table read and the CRDS write.
+    #[test]
+    fn purge_unattested_rechecks_replaced_values() {
+        let cluster_info = new_cluster_info(Arc::new(Keypair::new()));
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        let shred_version = cluster_info.my_shred_version();
+        let base = timestamp();
+        let insert = |value: &CrdsValue| {
+            assert!(
+                cluster_info
+                    .gossip
+                    .crds
+                    .write()
+                    .insert(value.clone(), timestamp(), GossipRoute::LocalMessage)
+                    .is_ok()
+            );
+        };
+        let in_table = |origin: &Pubkey| {
+            cluster_info
+                .gossip
+                .crds
+                .read()
+                .get::<&CrdsValue>(&CrdsValueLabel::ContactInfo(*origin))
+                .map(|value| value.hash())
+                .copied()
+        };
+        let removed = || {
+            cluster_info
+                .num_unattested_values_removed
+                .load(Ordering::Relaxed)
+        };
+        let held = |origin: &Pubkey, value: &CrdsValue| {
+            let (kind, hash) = content_hash(value);
+            cluster_info
+                .mldsa_crds_attestations
+                .write()
+                .take_held(origin, kind, &hash)
+                .is_some()
+        };
+        // Attest the origin in the table only, so the purge is driven here.
+        let attest = |origin: &Pubkey| {
+            cluster_info
+                .mldsa_crds_attestations
+                .write()
+                .set_attested_origins(HashSet::from([*origin]))
+        };
+
+        // One replacement: removed in pass 2 and held; the first value too.
+        let peer = Keypair::new();
+        let first = contact_info_value(&peer, base, shred_version);
+        let second = contact_info_value(&peer, base + 1, shred_version);
+        insert(&first);
+        attest(&peer.pubkey());
+        let before = removed();
+        let mut passes = vec![];
+        cluster_info.purge_unattested_with(&[peer.pubkey()], |pass| {
+            passes.push(pass);
+            if pass == 0 {
+                insert(&second);
+            }
+        });
+        assert_eq!(passes, vec![0, 1]);
+        assert_eq!(in_table(&peer.pubkey()), None);
+        assert_eq!(removed() - before, 1);
+        assert!(held(&peer.pubkey(), &second));
+
+        // An attested replacement stays.
+        let peer = Keypair::new();
+        let first = contact_info_value(&peer, base, shred_version);
+        let second = contact_info_value(&peer, base + 1, shred_version);
+        insert(&first);
+        attest(&peer.pubkey());
+        let before = removed();
+        cluster_info.purge_unattested_with(&[peer.pubkey()], |pass| {
+            if pass == 0 {
+                insert(&second);
+                let (kind, hash) = content_hash(&second);
+                assert!(cluster_info.mldsa_crds_attestations.write().record(
+                    peer.pubkey(),
+                    kind,
+                    10,
+                    hash
+                ));
+            }
+        });
+        assert_eq!(in_table(&peer.pubkey()), Some(*second.hash()));
+        assert_eq!(removed() - before, 0);
+        assert!(held(&peer.pubkey(), &first));
+
+        // A replacement before every write: the third pass removes whatever
+        // is there (fail closed) and holds it (nit 2).
+        let peer = Keypair::new();
+        let values: Vec<_> = (0..4)
+            .map(|i| contact_info_value(&peer, base + i, shred_version))
+            .collect();
+        insert(&values[0]);
+        attest(&peer.pubkey());
+        let before = removed();
+        let mut passes = vec![];
+        cluster_info.purge_unattested_with(&[peer.pubkey()], |pass| {
+            passes.push(pass);
+            insert(&values[pass + 1]);
+        });
+        assert_eq!(passes, vec![0, 1, 2]);
+        assert_eq!(in_table(&peer.pubkey()), None);
+        assert_eq!(removed() - before, 1);
+        assert!(held(&peer.pubkey(), &values[3]));
     }
 
     /// Sizes: an ML-DSA-87 attestation (4,702 bytes) is 5 chunk values, an

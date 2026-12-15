@@ -184,8 +184,15 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
       `purge_unattested` reads each table in turn. A value that replaced the one checked meanwhile (one that passed
       `retain_attested` just before its origin was attested) is checked in another pass, and the third pass removes
       whatever is there, failing closed; an attested value comes back with the origin's next refresh (Review 24
-      nit 1). Test `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh attestation
-      chunks, a CRDS writer, held pulls) times out with the old order and passes with the new.
+      nit 1). Every value removed is held, including one the last pass removed without reading it (Review 25 nit 2);
+      test `purge_unattested_rechecks_replaced_values` (one replacement, an attested one, one before every write;
+      Review 25 nit 3). Residual (older than Review 23; Review 25 nit 1): a value that passed `retain_attested` before
+      its origin was attested and is inserted after the purge last looked at its label (empty then, or after the last
+      pass) is not checked. It needs a batch in flight (milliseconds) at the moment the origin becomes attested; it
+      stays until the origin's next attestation is recorded, which removes a value that does not match (for an origin
+      that never attests, until the CRDS timeout), and other nodes refuse it. Test
+      `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh attestation chunks, a CRDS
+      writer, held pulls) times out with the old order and passes with the new.
   * Measured (3 nodes, `--activate-x1-pq-features`, 3 anchors, ML-DSA-87): before the fix the cluster stays at slot
     0 and node 0 (the bootstrap node) sees only itself, with the first half alone it reaches slot 7 and stalls the
     same way; with both halves node 0 verifies the peers' bindings and attestations about 90 s after start (about
