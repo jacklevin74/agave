@@ -239,11 +239,19 @@ genesis hash there). The identity service now sets `set_mldsa_attests_own_contac
 `update_anchors` in each pass, so its first pass states the real value and ends the hold (logged once:
 `ML-DSA gate and anchor state known`). From then on the existing behavior applies: with the gate on and the key
 anchored, a duplicate is held and stops the node once attested by its own key; with the gate off or the key unanchored,
-a duplicate stops the node as upstream. A duplicate held before the state was known is not judged again by the upstream
-rule (it would exit on exactly the value the hold is for); a real later instance keeps gossiping its ContactInfo and is
-detected on its next value. Little detection is lost meanwhile: the check only fires on a **newer** `outset`, so a
+a duplicate stops the node as upstream. The remembered copy of a duplicate held before the state was known is not
+judged again, but a peer that holds the value can send it again (the value was dropped before the CRDS insert, so this
+node's pull filters do not list it), and with the gate off or the key unanchored (or no stake in the current epoch)
+that stops the node as upstream; a real later instance keeps gossiping its ContactInfo and is detected on its next
+value. The first pass states the gate and anchor state of the root bank the node starts from: if that root is older
+than the gate's activation, the key's anchoring or the stake's activation, it states `false` and the upstream exit
+applies until the root catches up (not the case on a new cluster with the gate, the anchors and the stake at genesis).
+Little detection is lost meanwhile: the check only fires on a **newer** `outset`, so a
 starting node is never stopped by an instance that was already running (that one is stopped by the starting node's
-ContactInfo, as upstream), only by one started after it. Without `--mldsa-identity` nothing changes (no hold). The hold
+ContactInfo, as upstream), only by one started after it. Which instance survives such a pair is now the reverse of
+before: a second instance B started during this node A's (long) snapshot fetch no longer stops A, and when A starts
+normal gossip with its `outset` refreshed (before `Validator::new`, so newer than B's), B sees a newer instance and
+stops (with the gate on, once A's attestation verifies). Without `--mldsa-identity` nothing changes (no hold). The hold
 takes no lock and adds no wait: no startup deadlock, and nodes past their first identity-service pass behave as
 before (the flag is now computed from the current pass's anchors instead of the previous pass's).
 

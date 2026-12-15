@@ -1303,17 +1303,20 @@ impl ClusterInfo {
     /// X1 SIGAUDIT NC2: the duplicate-instance check of received values.
     /// Upstream, a ContactInfo of this node's identity with a newer outset
     /// stops the node; anyone who can forge the identity's Ed25519 signature
-    /// could stop any validator that way. With an ML-DSA identity
-    /// (`--mldsa-identity`) whose own ContactInfo this node attests
-    /// (`has_mldsa_identity`) such a ContactInfo is dropped and remembered
-    /// instead ([`Self::check_mldsa_duplicate_instance`] stops the node once
-    /// an attestation of it verifies under the node's own ML-DSA key: a
-    /// real second instance runs with the same key and attests its
-    /// ContactInfo). Without an ML-DSA identity, as upstream.
+    /// could stop any validator that way. With `hold`
+    /// ([`Self::holds_unattested_duplicate_instances`]) such a ContactInfo is
+    /// dropped and remembered instead
+    /// ([`Self::check_mldsa_duplicate_instance`] stops the node once an
+    /// attestation of it verifies under the node's own ML-DSA key: a real
+    /// second instance runs with the same key and attests its ContactInfo).
+    /// `hold` is set while this node attests its own ContactInfo (an ML-DSA
+    /// identity, `--mldsa-identity`, the gate on and its key anchored) and,
+    /// MF-1, with `--mldsa-identity` until the gate and anchor state is known
+    /// (the startup hold). Otherwise, as upstream.
     fn filter_duplicate_instances(
         &self,
         my_contact_info: &ContactInfo,
-        has_mldsa_identity: bool,
+        hold: bool,
         values: &mut Vec<CrdsValue>,
     ) -> Result<(), GossipError> {
         let is_duplicate = |value: &CrdsValue| {
@@ -1324,7 +1327,7 @@ impl ClusterInfo {
         if !values.iter().any(is_duplicate) {
             return Ok(());
         }
-        if !has_mldsa_identity {
+        if !hold {
             return Err(GossipError::DuplicateNodeInstance);
         }
         values.retain(|value| {
@@ -6526,9 +6529,11 @@ mod mldsa_duplicate_instance_tests {
 
     /// MF-1: once the identity service states the gate and anchor state,
     /// the existing behavior applies: not attesting its own ContactInfo (gate
-    /// off or key not anchored), a duplicate stops the node as upstream; a
-    /// duplicate held before is not judged again. Attesting it, a duplicate
-    /// is held and stops the node once attested by its own key.
+    /// off or key not anchored), a duplicate stops the node as upstream; the
+    /// remembered copy of a duplicate held before is not judged again (but a
+    /// peer that holds the value can send it again, and that repeat stops the
+    /// node as upstream). Attesting it, a duplicate is held and stops the node
+    /// once attested by its own key.
     #[test]
     fn mf1_existing_behavior_once_the_state_is_known() {
         // Gate off.
