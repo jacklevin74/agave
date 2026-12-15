@@ -390,8 +390,8 @@ ones forgotten, an unanchored one's counts, the ML-DSA ping/pong opens the addre
   accepted and its tokens authenticate; the spent cookie, and the cookie from another address, are refused.
 
 `cookie_before_round_trip_and_outbox_room_at_mldsa_87` (Review 19): no cookie without `require_mldsa_repair_pong`; a
-pong answered without a session is kept and sent with the next request, then again only after 2 s (Review 20 S1), and
-forgotten once the requester answers the ML-DSA ping; 200 forged
+pong answered without a session is kept and sent with the next request once there is a session, then again only
+after 2 s (Review 20 S1), and forgotten once the requester answers the ML-DSA ping; 200 forged
 grants with no outbox drain in between fill at most half the outbox; the cookie, arriving before its round trip, is
 accepted at the iteration's recheck (a stray cookie is refused there), its 4-packet ping fits, and the requester is
 accepted. `solana-core`

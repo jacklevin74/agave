@@ -247,6 +247,10 @@ pub struct ClusterInfo {
     /// attestations (set by the validator's ML-DSA identity service; see
     /// `crate::mldsa_crds_attestation`).
     mldsa_crds_attestations: RwLock<CrdsAttestationTable>,
+    /// Review 27 S1: origins newly attested at the last
+    /// `set_mldsa_attested_origins`, purged a second time at the next
+    /// `set_mldsa_crds_attestation_active(true)` (the service's next poll).
+    mldsa_repurge: Mutex<Vec<Pubkey>>,
     /// X1 gap 7: received ContactInfo / SnapshotHashes values of attested
     /// origins dropped for lack of a matching attestation.
     num_unattested_values_dropped: AtomicU64,
@@ -317,6 +321,7 @@ impl ClusterInfo {
             migration_status: OnceLock::new(),
             mldsa_identity_binding_active: AtomicBool::new(false),
             mldsa_crds_attestations: RwLock::default(),
+            mldsa_repurge: Mutex::default(),
             num_unattested_values_dropped: AtomicU64::default(),
             num_unattested_values_removed: AtomicU64::default(),
             mldsa_slot_signer: MlDsaSlotSignerHandle::default(),
@@ -1013,10 +1018,23 @@ impl ClusterInfo {
 
     /// X1 gap 7: record whether `enable_mldsa_crds_attestation` is active.
     /// Turning it off forgets every recorded attestation.
+    ///
+    /// Review 27 S1: the identity service calls this at every poll (1 s),
+    /// before it sets the attested origins. With the gate on, the origins
+    /// newly attested at the previous poll are purged a second time here: a
+    /// value that passed `retain_attested` before its origin was attested
+    /// and was inserted after the first purge looked at its label has been
+    /// inserted long before this. No lock is held across the purge.
     pub fn set_mldsa_crds_attestation_active(&self, active: bool) {
-        let mut table = self.mldsa_crds_attestations.write();
-        if table.is_active() != active {
-            table.set_active(active);
+        {
+            let mut table = self.mldsa_crds_attestations.write();
+            if table.is_active() != active {
+                table.set_active(active);
+            }
+        }
+        let repurge = std::mem::take(&mut *self.mldsa_repurge.lock().unwrap());
+        if active && !repurge.is_empty() {
+            self.purge_unattested(&repurge);
         }
     }
 
@@ -1039,6 +1057,10 @@ impl ClusterInfo {
             .write()
             .set_attested_origins(origins);
         self.purge_unattested(&added);
+        if !added.is_empty() {
+            // Review 27 S1: purged again at the next poll.
+            self.mldsa_repurge.lock().unwrap().extend(added);
+        }
     }
 
     /// SIGAUDIT GD5: remove (and hold) the CRDS values of `origins` that
@@ -1047,16 +1069,23 @@ impl ClusterInfo {
     /// Review 25 nit 1, residual: a value that passed `retain_attested`
     /// before its origin was attested and is inserted after this last
     /// looked at its label (the label was empty then, or the insert comes
-    /// after the last pass) is not checked here. With honest traffic it
-    /// needs a batch in flight (milliseconds) at the moment the origin
-    /// becomes attested; a sender who can forge the origin's Ed25519
-    /// signature can send continuously to meet that moment. The value stays
-    /// until the origin's next attestation is recorded (which removes a
-    /// value that does not match): up to the attestation refresh (1 h) for
-    /// an origin that attests, and meanwhile a forged value with a newer
-    /// outset is not replaced by the origin's own refreshes; for an origin
-    /// that never attests, until the staked CRDS timeout (Review 26 nit 1).
-    /// Other nodes refuse it.
+    /// after the last pass) is not checked here. Review 27 S1: the origins
+    /// newly attested are purged a second time at the identity service's
+    /// next poll (`set_mldsa_crds_attestation_active`, 1 s later), which
+    /// catches such a value; what is left is a batch held for more than
+    /// that between `retain_attested` and its insert. With honest traffic a
+    /// batch is in flight for milliseconds; a sender who can forge the
+    /// origin's Ed25519 signature can send continuously to meet the moment.
+    /// A value that gets in stays until the origin's next attestation is
+    /// recorded (which removes a value that does not match): up to the
+    /// attestation refresh (1 h) while the origin's attestations reach this
+    /// node, and meanwhile a forged value with a newer outset keeps the
+    /// origin's own refreshes out. A forger who also overwrites the origin's
+    /// attestation chunks keeps it until the staked CRDS timeout (2 days,
+    /// `CRDS_GOSSIP_PURGE_DURATION`), the bound in every case. One value per
+    /// label (ContactInfo, SnapshotHashes) of each origin that became
+    /// attested at that moment (all of them at start or gate activation),
+    /// in this node's table; other nodes refuse it.
     fn purge_unattested(&self, origins: &[Pubkey]) {
         self.purge_unattested_with(origins, |_pass| ());
     }
@@ -5912,6 +5941,67 @@ mod mldsa_crds_attestation_tests {
         assert_eq!(in_table(&peer.pubkey()), None);
         assert_eq!(removed() - before, 1);
         assert!(held(&peer.pubkey(), &values[3]));
+    }
+
+    /// Review 27 S1: a value inserted after the first purge of a newly
+    /// attested origin (a batch that passed `retain_attested` before) is
+    /// removed and held by the second purge at the service's next poll.
+    #[test]
+    fn newly_attested_origins_are_purged_again_at_the_next_poll() {
+        let cluster_info = new_cluster_info(Arc::new(Keypair::new()));
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        let shred_version = cluster_info.my_shred_version();
+        let peer = Keypair::new();
+        let first = contact_info_value(&peer, timestamp(), shred_version);
+        let late = contact_info_value(&peer, timestamp() + 1, shred_version);
+        let label = CrdsValueLabel::ContactInfo(peer.pubkey());
+        let insert = |value: &CrdsValue| {
+            assert!(
+                cluster_info
+                    .gossip
+                    .crds
+                    .write()
+                    .insert(value.clone(), timestamp(), GossipRoute::LocalMessage)
+                    .is_ok()
+            );
+        };
+        let in_table = || {
+            cluster_info
+                .gossip
+                .crds
+                .read()
+                .get::<&CrdsValue>(&label)
+                .map(|value| *value.hash())
+        };
+        insert(&first);
+        cluster_info.set_mldsa_attested_origins(HashSet::from([peer.pubkey()]));
+        assert_eq!(in_table(), None);
+        // The late batch lands after the first purge.
+        insert(&late);
+        assert_eq!(in_table(), Some(*late.hash()));
+        // The service's next poll.
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        assert_eq!(in_table(), None);
+        let (kind, hash) = content_hash(&late);
+        assert!(
+            cluster_info
+                .mldsa_crds_attestations
+                .write()
+                .take_held(&peer.pubkey(), kind, &hash)
+                .is_some()
+        );
+        // Only once: a value inserted after the second purge (the attested
+        // origins unchanged) is not purged by later polls.
+        assert!(cluster_info.mldsa_repurge.lock().unwrap().is_empty());
+        insert(&contact_info_value(&peer, timestamp() + 2, shred_version));
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        assert!(in_table().is_some());
+        // Gate off: the list is dropped, nothing is purged.
+        let other = Keypair::new();
+        cluster_info.set_mldsa_attested_origins(HashSet::from([peer.pubkey(), other.pubkey()]));
+        assert_eq!(cluster_info.mldsa_repurge.lock().unwrap().len(), 1);
+        cluster_info.set_mldsa_crds_attestation_active(false);
+        assert!(cluster_info.mldsa_repurge.lock().unwrap().is_empty());
     }
 
     /// Sizes: an ML-DSA-87 attestation (4,702 bytes) is 5 chunk values, an

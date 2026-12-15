@@ -188,12 +188,17 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
       test `purge_unattested_rechecks_replaced_values` (one replacement, an attested one, one before every write;
       Review 25 nit 3). Residual (older than Review 23; Review 25 nit 1): a value that passed `retain_attested` before
       its origin was attested and is inserted after the purge last looked at its label (empty then, or after the last
-      pass) is not checked. With honest traffic it needs a batch in flight (milliseconds) at the moment the origin
-      becomes attested; a sender who can forge the origin's Ed25519 signature can send continuously to meet that
-      moment. It stays until the origin's next attestation is recorded, which removes a value that does not match: up
-      to the attestation refresh (1 h) for an origin that attests (meanwhile a forged value with a newer outset is not
-      replaced by the origin's own refreshes), and the staked CRDS timeout for one that never attests (Review 26
-      nit 1). It is one value in one node's table, and other nodes refuse it. Test
+      pass) is not checked by that purge. Review 27 S1: the origins newly attested are purged a second time at the
+      identity service's next poll (1 s later, `set_mldsa_crds_attestation_active`), which catches it; test
+      `newly_attested_origins_are_purged_again_at_the_next_poll`. What is left is a batch held for more than a second
+      between `retain_attested` and its insert. With honest traffic a batch is in flight for milliseconds; a sender
+      who can forge the origin's Ed25519 signature can send continuously to meet the moment. A value that gets in
+      stays until the origin's next attestation is recorded, which removes a value that does not match: up to the
+      attestation refresh (1 h) while the origin's attestations reach this node (meanwhile a forged value with a newer
+      outset keeps the origin's own refreshes out). A forger who also overwrites the origin's attestation chunks keeps
+      it until the staked CRDS timeout (2 days, `CRDS_GOSSIP_PURGE_DURATION`), the bound in every case. It is one
+      value per label (ContactInfo, SnapshotHashes) of each origin that became attested at that moment (all of them at
+      start or gate activation), in one node's table; other nodes refuse it. Test
       `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh attestation chunks, a CRDS
       writer, held pulls) times out with the old order and passes with the new.
   * Measured (3 nodes, `--activate-x1-pq-features`, 3 anchors, ML-DSA-87): before the fix the cluster stays at slot
@@ -233,7 +238,9 @@ dropped duplicate at error level (once per pending duplicate) with the datapoint
   attestations of that origin from assembling. Its attested values then stay frozen at the last verified ones: a
   denial of updates, not a redirection. Since GD5 the denial is larger (Review 15 S13): at a node that does not hold
   the origin's binding (fresh ledger, lost bindings file) the origin's values are not accepted at all, and a restarted
-  origin's new ContactInfo is refused everywhere while its attestation chunks are overwritten. Still denial only.
+  origin's new ContactInfo is refused everywhere while its attestation chunks are overwritten. Still denial only,
+  except for a value already in a node's table through the `purge_unattested` residual (§6), which chunk overwriting
+  keeps there until the staked CRDS timeout (2 days) (Review 27 S1).
 
 **Tests.**
 * `solana-gossip`, `cluster_info::mldsa_crds_attestation_tests`:
