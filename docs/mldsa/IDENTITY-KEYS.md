@@ -181,9 +181,13 @@ A node joining the cluster pulls N × 9.2 KB once (9.2 MB for N = 1,000). Each n
   binding has no effect.
 * A different key is accepted only as a **rotation**: `prev_commitment` names the pinned key, the pinned key signed it,
   and it is newer. Anything else is `RebindWithoutRotation`.
-* Capacity: 8,192 identities (`CRDS_UNIQUE_PUBKEY_CAPACITY`). The identity service evicts every pinned identity
-  that is no longer staked in the root bank's epoch (`MlDsaIdentityCache::retain_identities`, run when the root
-  moves), so the cache holds at most the staked set and frees room when stake leaves.
+* Capacity: 8,192 identities (`CRDS_UNIQUE_PUBKEY_CAPACITY`). Once the staked nodes are known, the identity service
+  caches only bindings of identities staked (stake > 0) in the root bank's epoch, the previous or the next epoch
+  (the Votor peer list admits all three; MF-2 review M2). On every pass of the service (about once a second, whether
+  or not the root moves) it evicts every pinned identity staked in none of them
+  (`MlDsaIdentityCache::retain_identities`), so the cache holds at most those epochs' staked sets and an unstaked
+  flood from gossip cannot fill it (MF-2 review M3). When an epoch's stakes change (compared by value), the bindings
+  of anchored identities staked in these epochs that the cache lacks are applied again from gossip (MF-2 review S3).
 * Chunk assembly picks the newest complete set; two complete sets with the same wallclock are ordered by their
   binding hash, so every node assembles the same one (`chunks::assemble`).
 * **Rotation in gossip**: a node configured with `--mldsa-identity-next` publishes the binding of whichever of its two

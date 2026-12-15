@@ -64,6 +64,8 @@ Status: **implemented, both directions, and the hybrid key exchange** (§5, §6,
 * The ML-DSA identity service sets it from the root bank every second, while the gate and the binding gate are active.
   It holds the genesis hash, the node's identity, the node's ML-DSA key if it is the anchored one, and the committee of
   staked identities whose gossip binding opens their anchor (`Committee::from_identity_cache`).
+* MF-2: the committee also lists the staked identities that are anchored on chain but whose binding this node does
+  not hold (`Committee::is_anchored`). "Anchored" below means anchored on chain, not "binding held"; see §5.1.
 * `None` while the gate is off: nothing is sent or expected.
 
 **Wire.**
@@ -72,8 +74,8 @@ Status: **implemented, both directions, and the hybrid key exchange** (§5, §6,
 * It signs the genesis hash and the 32-byte exporter `EXPORTER-x1-mldsa-peer-v1`. The exporter is never sent.
 * It sends nothing else on that stream, and only if it has an anchored key.
 
-**Servers.** If the certificate's identity is in the committee, the server grants that one stream and reads it (≤ 4,694
-bytes, within 2 s). The client's other streams wait: the server grants no other stream until then.
+**Servers.** If the certificate's identity is anchored (`PeerAttestationConfig::expects`, MF-2: from the on-chain
+anchors), the server grants that one stream and reads it (≤ 4,694 bytes, within 2 s). The client's other streams wait: the server grants no other stream until then.
 * TPU, TPU-forward (`streamer::nonblocking::quic::setup_connection`, `QuicStreamerConfig::mldsa_peer_attestation`):
   * a verified attestation keeps the normal context;
   * a missing or invalid one gives the connection the context of an unknown identity (unstaked QoS, or refused where
@@ -113,8 +115,9 @@ A man in the middle cannot forward an attestation: the two sessions have differe
 * The attestation stream is recognized by position (first stream), not by content. An unwired anchored client loses
   its first stream, as above. A self-identifying stream that the server could hand back to the packet path when it is
   not an attestation is later work.
-* Views can disagree for a moment (the client sees its anchor, the server has not received the binding yet). Then the
-  attestation stream reaches the TPU as one invalid transaction and is dropped by sigverify.
+* Views can disagree for a moment (the client sees its anchor, the server has not loaded it yet: a root behind). Then
+  the attestation stream reaches the TPU as one invalid transaction and is dropped by sigverify. Since MF-2 a server
+  that has the anchor but not yet the binding reads the stream and refuses it (§5.1).
 * A client that does not know it is expected loses its first transaction on an expecting server. That happens only
   with an anchored identity on an outdated binary, which the activation precondition (all validators upgraded) rules
   out.
@@ -135,6 +138,151 @@ A man in the middle cannot forward an attestation: the two sessions have differe
   C with another key are refused.
 * `solana-core` `mldsa_identity_service::tests::peer_attestation_config_uses_anchored_keys`.
 
+### 5.1 Fail closed while a binding is unknown (MF-2)
+
+**What was open** (SIG-RECHECK MF-2). Whether a peer had to attest was decided by `committee.get(peer)`, and the
+committee holds only the peers whose gossip binding this node has received and that open their anchor. A staked
+validator anchored on chain whose binding had not arrived was not asked for an attestation and kept its stake on its
+Ed25519 certificate alone: stake-weighted TPU QoS, TPU-vote and the Votor transport as that validator. The binding
+chunks are Ed25519-signed, so a quantum forger can keep them from assembling. Bindings are saved to disk (SIGAUDIT
+GD5), so this mainly hit a fresh node, a lost bindings file, or a validator that just joined or rotated its key.
+Gossip had the same flaw and was made to fail closed by GD5; these paths were not.
+
+**Now** (as GD5 for gossip): the decision comes from the on-chain anchors.
+* `Committee::from_identity_cache` also records each staked identity that has an anchor but no binding opening it
+  (`Committee::is_anchored`, `num_unkeyed`). `PeerAttestationConfig::expects` is `is_anchored`;
+  `PeerAttestationConfig::knows_key` is "its key is in the committee".
+* Other epochs (MF-2 review M1, M2). The committee is the current epoch's, but the Votor peer list also admits the
+  trailing epoch's stakers and, near the epoch end (`NUM_SLOTS_FOR_VERIFY`, 30,000 slots: always, with short
+  epochs), the next epoch's (`votor/src/peer_list_updater.rs`). Before review M1 such a validator was neither a member
+  nor unkeyed, so it was admitted on its Ed25519 certificate alone (and a forger's connection opened before the
+  boundary stayed open after it). The identity service hands the previous and the next epoch's staked nodes to
+  `Committee::record_other_epoch`: their anchored identities (stake > 0 there, not members) must attest.
+  * Review M2: refusing all of them until the root reaches their epoch could halt the cluster: the first slots of
+    epoch N+1 are finalized against N+1's stakes, so if validators new in N+1 held more than 40% of it (a vote account
+    back through a filter, such as the VAT balance or the anchor requirement, returns with its whole stake), no slot of
+    N+1 would finalize while they were refused. So when this node holds the binding that opens such an identity's
+    anchor, its key is kept beside the members (`Committee::peer_key`, used by `knows_key` and the client and server
+    attestation checks) and its genuine attestation verifies. Without the binding it is refused (`key unknown`).
+    Members, `total_stake`, `keyed_stake` and the PQ checkpoint committee are unchanged. Repair sessions stay on
+    members only (`PeerAttestationConfig::is_member`): such a requester is served as unstaked and keeps its Ed25519
+    pong.
+  * The bindings of identities staked in the previous or the next epoch are no longer evicted from the cache when the
+    staked nodes change (`State::set_staked_nodes`), and (review S3) when the staked nodes of any of these epochs
+    change, the bindings of anchored identities staked in them that the cache lacks are applied again from the chunks
+    gossip holds (`State::update_staked_nodes`, as `update_anchors` does), instead of at the publisher's hourly
+    refresh. Review S5, N13: "change" is by value (each root bank builds its own map, so a pointer comparison saw a
+    change at every new root, about once a second, and re-applied and warned about a refused binding on every
+    pass); in practice at an epoch boundary or when an epoch's stakes are first known. The by-value test decides
+    only that re-apply.
+  * Review M3: once the staked nodes are known, the bindings of identities staked in none of the previous, current
+    or next epoch are not cached at all (`State::ingest`, the loop of `update_anchors`), and eviction of such
+    identities runs on every pass of the service (about once a second, whether or not the root moves). In a cluster
+    under 500 staked nodes gossip carries anyone's binding chunks, so without this throwaway Ed25519 identities
+    (with one ML-DSA key) could fill the cache (8,192 identities, then `CacheFull`) and keep honest validators whose
+    binding a node does not hold yet refused until the next stake change, or for good with a stalled root (cold
+    start). Bindings of all three epochs' stakers are still cached, so the M2 boundary case stays closed. An anchored
+    identity whose chunks were skipped while it had no stake is applied by the S3 re-apply when it becomes staked
+    in any of the three epochs; an unanchored one (not expected to attest) at its next published refresh. Test:
+    `solana-core` `unstaked_flood_does_not_keep_a_staked_binding_out_{advancing,stalled}_root`.
+  * Review N7, S4 (follow-up): a not yet staked validator publishes its binding, and gossip keeps it in a cluster of
+    fewer than 500 staked nodes (a new cluster). With 500 or more staked nodes gossip's staked-only filter
+    (`gossip/src/crds_filter.rs`) drops the bindings of identities below 1 SOL in the current epoch, so a validator new
+    in N+1 is refused (`key unknown`) until the root reaches N+1 and its binding arrives: the M2 cycle remains possible
+    there. Keeping next-epoch stakers' binding chunks in that filter is not done here (gossip would need the next
+    epoch's stakes).
+  * Honest cost (review N8): a validator staked only in the next or previous epoch whose binding this node does not hold
+    is refused on Votor, as a server by Votor clients and by tpu-client-next (transactions do not reach it as a leader
+    directly), until its binding arrives.
+* Server (TPU, TPU-forward, TPU-vote, Votor): an anchored client whose key is unknown here is read as before (the
+  stream is consumed, so it is not taken for a transaction) and refused as `key unknown`, whether it sent an
+  attestation or not: unstaked QoS on TPU / TPU-forward, refused on TPU-vote and the Votor transport.
+* Client (`requires_server_attestation`: tpu-client-next and the Votor client): an anchored server whose key is
+  unknown here is refused as `key unknown` at once (no stream granted, nothing sent); the client retries (Votor every
+  second, `RECONCILE_INTERVAL`).
+* Repair (doc 09 §5): same rule, see there.
+* Counters (datapoint `x1_mldsa_network_attestations`): `peer_refused_key_unknown`, `server_refused_key_unknown`
+  (also counted in `peer_refused` / `server_refused`), `repair_requests_key_unknown`, and the gauge `peer_unkeyed`:
+  anchored validators (staked this epoch, or the previous or next) whose key is unknown here. Review N3: the
+  `key unknown` refusal logs (Votor server and client, tpu-client-next) are `warn` at most every 10 s per process
+  (`PeerAttestationOutcome::warn_worthy`), `debug` otherwise; the counters have them all.
+
+**Cold start and honest nodes.** A fresh node (no `mldsa-identity-bindings.bin`) refuses, and is refused by, each
+anchored validator until that validator's binding arrives over gossip. There is no deadlock: bindings travel only over
+gossip, which does not depend on QUIC, Votor or repair (gossip's own cold start was fixed for GD5, doc 07 "Cold
+start"); the identity service rebuilds the committee every second (`POLL_INTERVAL`), and both clients retry, so the
+first connection after the binding arrives is verified. Meanwhile TPU traffic is served as unstaked and Votor
+connections are retried every second; votes missed in that window are handled as after any short network outage
+(Votor timeouts and its standstill refresh, `DELTA_STANDSTILL`). Verified by the unit and integration tests below; the
+live 3-node cold start is checked separately (hooks below, and a run with no bindings file). `peer_unkeyed` falls, once
+the bindings have arrived, to the number of anchored validators (this, the previous or the next epoch) that never
+publish a binding or whose binding gossip does not keep (review N6: it need not reach 0 on a healthy cluster). The
+difference for honest nodes:
+* the window above (seconds at a cold start, as long as gossip takes to bring a new or rotated binding);
+* an anchored validator that never publishes a binding (runs without `--mldsa-identity`) is now refused on Votor and
+  TPU-vote and gets unstaked TPU QoS everywhere, as it already was once its binding was known, and as gossip already
+  holds its ContactInfo (GD5). Activation precondition unchanged: anchored validators run their anchored key.
+* A rotated key: until the new binding arrives, nodes that see the new anchor refuse the validator (fail closed).
+  The identity pins of §8 now also cover staked anchored validators whose key is unknown (the pin is about the
+  address, not the key).
+* Review N1: gossip keeps no binding of an identity below its minimum stake once the cluster has 500 or more staked
+  nodes (`gossip/src/crds_filter.rs`). An honest anchored validator in that range stays unkeyed, so it is refused on
+  Votor and TPU-vote and unstaked on TPU for as long as that holds (GD5 already holds its ContactInfo in the same case).
+
+**Limits (not closed here).**
+* Review S1: attestation is checked only at the handshake. A connection admitted under an older view is never
+  re-checked: the TPU revalidation looks only at stake, Votor only at the peer list. So an unattested connection keeps
+  its stake or admission if it was opened before the validator's anchor was visible here (staked first, anchored
+  later), before the gate activated, in the up-to-1 s window at an epoch boundary when the staked nodes are refreshed
+  before the identity service's next pass, or before the service's first pass at start (config still `None`). The
+  next-epoch stakers are covered by review M1 above, so the boundary case is reduced to the 1 s window. Closing an
+  unattested connection when `expects` later turns true for its peer is later work.
+* Review N4, N12: an identity that has stake only through `--staked-nodes-overrides`, is whitelisted for repair while
+  unstaked, or is a Votor peer override (it joins the peer list regardless of stake, `votor/src/peer_list_updater.rs`),
+  is not expected to attest when it has an on-chain anchor but no on-chain stake in the previous, current or next epoch
+  (operator configuration; the committee is built from on-chain stake).
+* Review N2 (repair, pre-existing): an Ed25519 pong accepted while a requester's key was unknown stays in the session
+  table's pong record after the binding arrives; grants still need the ML-DSA signature, so it only lets that address
+  use the grant verification budget.
+
+**Tests (MF-2, reproduce first: each failed before the fix and passes after).**
+* `x1-mldsa-pq` `peer_attestation::tests::mf2_unknown_binding_of_anchored_peer_fails_closed`: anchored without a
+  binding: expected, a genuine attestation is not verifiable, the client requires the server's; with the binding:
+  verified both ways; unanchored peers unchanged.
+* `solana-streamer` `test_quic_server_mldsa_unknown_binding_fails_closed`, real QUIC: the validator's Ed25519
+  certificate without an attestation gets unstaked QoS (before the fix: staked); the honest client is unstaked too
+  while its binding is unknown, and staked once it arrives.
+* `agave-votor-transport` `test_x1_pq_mldsa_unknown_binding_fails_closed`: a forger with the client's Ed25519 key is
+  refused (before: admitted); a client that knows the server is anchored but not its key sends nothing; once both
+  bindings arrive the same running client is admitted (cold start).
+* `x1-mldsa-pq` `repair_session::tests::mf2_unknown_binding_requester_gets_no_stake` (doc 09).
+* Review M1: `agave-votor-transport` `test_x1_pq_mldsa_next_epoch_anchored_peer_fails_closed` (a forger with the
+  Ed25519 key of a validator anchored and staked only in the next epoch is refused by the Votor server, and a Votor
+  client sends nothing to a server presenting that key; before: admitted / sent);
+  `solana-core` `other_epoch_anchored_identities_must_attest` (the identity service's wiring);
+  `x1-mldsa-pq` `committee::tests::other_epoch_anchors_and_hidden_bindings`.
+* Review M2, S3: `agave-votor-transport` `test_x1_pq_mldsa_next_epoch_peer_with_binding_is_verified` (a validator
+  staked only in the next epoch whose binding is held: its attestation is verified by the Votor server and it is
+  verified as a server; a forger without an attestation and an impostor server with another ML-DSA key are refused);
+  `solana-core` `next_epoch_bindings_are_kept_and_missing_ones_reapplied` (the binding is not evicted, `knows_key`
+  without membership; an evicted binding is applied again from CRDS when its identity is staked again);
+  `x1-mldsa-pq` `repair_session::tests::mf2_other_epoch_requester_is_repaired_as_unstaked`.
+* `x1-mldsa-pq` `test_hooks::tests` (the hooks below are off without the feature; with it, a hidden binding is
+  decided from the anchor).
+
+**Attacker hook for live test clusters** (`x1_mldsa_pq::test_hooks`). Compiled in only with the cargo feature
+`x1-test-hooks` (`cargo build --release -p agave-validator --features x1-test-hooks`); a validator built so logs a
+warning at start. Without the feature the hooks are constant no-ops, whatever the environment.
+* `X1_TEST_MF2_UNKNOWN_BINDINGS=<identity>[,...]` on the server under test: its QUIC, Votor and repair committee is
+  built as if the bindings of those identities had not arrived (`Committee::from_identity_cache_hiding`, review S2),
+  so whether they must still attest is decided from the on-chain anchors by the code under test; an identity without
+  an anchor or stake is unaffected. Gossip is unaffected.
+* `X1_TEST_MF2_SKIP_CLIENT_ATTESTATION=1` on the attacker: it sends no client attestation (a forger with the
+  validator's Ed25519 key and not its ML-DSA key).
+* Expected with the fix: the server's `peer_refused_key_unknown` rises for the attacker, its TPU connections are
+  unstaked, its Votor connections are closed (`INVALID_IDENTITY`), its repair requests are unauthenticated
+  (`repair_requests_key_unknown`). Without the fix the attacker would be staked and admitted.
+
 ## 6. Server attestation (phase 3)
 
 Gate `enable_mldsa_server_attestation`, opt-in, read on the root bank with the binding gate.
@@ -153,7 +301,7 @@ exporter, the genesis hash): 2,487 bytes at ML-DSA-44, 4,694 at ML-DSA-87. It is
 (spawned, bounded by 2 s), so it never delays the server's own handling.
 
 **Clients.** A client whose key is anchored (`requires_server_attestation`: enforcing, own key anchored, own identity
-in `attested_clients`, server in the committee) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
+in `attested_clients`, server anchored, MF-2: whether or not its key is known here, §5.1) grants the server one unidirectional stream (clients otherwise accept none), reads it (≤ 4,694 bytes,
 within 2 s) and verifies it against the server's anchored key, **before it sends anything**:
 * `tpu-client-next` (`ConnectionWorker::create_connection`): a refused attestation closes the connection
   (`x1_server_attestation`) and the worker retries (up to `max_reconnect_attempts`); no transaction is sent;

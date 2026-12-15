@@ -42,5 +42,6 @@ pub mod rekey;
 pub mod repair_ping;
 pub mod repair_session;
 pub mod slot_equivocation;
+pub mod test_hooks;
 
 pub use x1_mldsa_identity::Level;

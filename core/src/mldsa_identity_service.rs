@@ -152,6 +152,33 @@ fn report_counters(
         ("peer_sent", load(&peer_attestation.num_sent), i64),
         ("peer_verified", load(&peer_attestation.num_verified), i64),
         ("peer_refused", load(&peer_attestation.num_refused), i64),
+        (
+            "peer_refused_key_unknown",
+            load(&peer_attestation.num_refused_key_unknown),
+            i64
+        ),
+        (
+            "server_refused_key_unknown",
+            load(&peer_attestation.num_server_refused_key_unknown),
+            i64
+        ),
+        (
+            "repair_requests_key_unknown",
+            load(&repair_sessions.num_requests_key_unknown),
+            i64
+        ),
+        // MF-2: anchored validators (staked this epoch, the previous or the
+        // next) whose key is not known here (their binding has not arrived).
+        // Review N6: after a cold start it falls to the number of those
+        // that never publish a binding or whose binding gossip does not
+        // keep (e.g. not yet staked, in a cluster of 500+ staked nodes).
+        (
+            "peer_unkeyed",
+            peer_attestation
+                .config()
+                .map_or(0, |config| config.committee.num_unkeyed()) as i64,
+            i64
+        ),
         ("server_sent", load(&peer_attestation.num_server_sent), i64),
         (
             "server_verified",
@@ -323,6 +350,14 @@ struct Published {
     pushed_at: Instant,
 }
 
+/// MF-2 review S5: whether two staked-node maps are the same, by value.
+/// The same `Arc` is the cheap case; every new root bank builds its own
+/// `Arc` of unchanged contents (`VoteAccounts::clone` resets the cached
+/// map), so comparing pointers alone saw a change about once a second.
+fn same_staked_nodes(a: &Arc<HashMap<Pubkey, u64>>, b: &Arc<HashMap<Pubkey, u64>>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
 /// The service's state, separate from the thread so tests can drive it.
 pub(crate) struct State {
     /// `--mldsa-identity`, then `--mldsa-identity-next` if configured.
@@ -357,6 +392,10 @@ pub(crate) struct State {
     /// origin's attestation could never be checked. `None` (tests, before
     /// the first root): every anchored origin counts as staked.
     staked: Option<Arc<HashMap<Pubkey, u64>>>,
+    /// MF-2 review M1: the staked nodes of the previous and the next epoch
+    /// (the Votor transport admits them too), whose anchored identities
+    /// must attest even though they are not in the current-epoch committee.
+    other_epochs_staked: Vec<Arc<HashMap<Pubkey, u64>>>,
 }
 
 /// SIGAUDIT GD5: the file the anchored identity bindings are saved to,
@@ -424,6 +463,7 @@ impl State {
             persisted: Vec::new(),
             persisted_at: None,
             staked: None,
+            other_epochs_staked: Vec::new(),
         }
     }
 
@@ -515,7 +555,10 @@ impl State {
         self.restore_persisted();
         if cluster_info.mldsa_identity_binding_active() {
             for identity in anchors.keys() {
-                if self.cache.read().unwrap().get(identity).is_some() {
+                // MF-2 review M3: not for identities staked in no epoch.
+                if !self.is_staked_in_any_epoch(identity)
+                    || self.cache.read().unwrap().get(identity).is_some()
+                {
                     continue;
                 }
                 let chunks = cluster_info.get_mldsa_identity_binding_chunks(identity);
@@ -530,15 +573,111 @@ impl State {
 
     /// Review 15 M1: set the current epoch's staked nodes (from the root
     /// bank) and drop cached bindings of identities that are no longer
-    /// staked.
-    pub(crate) fn set_staked_nodes(&mut self, staked: Arc<HashMap<Pubkey, u64>>) {
+    /// staked. MF-2 review M2: the bindings of identities staked in the
+    /// previous or the next epoch ([`Self::set_other_epochs_staked_nodes`],
+    /// set first) are kept too, so that their peer attestations verify
+    /// before the root reaches their epoch. Eviction runs on every call (MF-2
+    /// review M3: as before round 4, also with a stalled root). Returns
+    /// whether the set changed (review S5: by value, each bank builds its
+    /// own `Arc`), which only decides the re-apply of missing bindings.
+    pub(crate) fn set_staked_nodes(&mut self, staked: Arc<HashMap<Pubkey, u64>>) -> bool {
         let changed = self
             .staked
             .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &staked));
-        self.staked = Some(staked.clone());
-        if changed {
-            self.evict_unstaked(|identity| staked.get(identity).is_some_and(|stake| *stake > 0));
+            .is_none_or(|current| !same_staked_nodes(current, &staked));
+        self.staked = Some(staked);
+        self.evict_unstaked_in_any_epoch();
+        changed
+    }
+
+    /// Drop the cached bindings of identities staked neither in the current
+    /// epoch nor in the previous or next one.
+    fn evict_unstaked_in_any_epoch(&mut self) {
+        let epochs: Vec<_> = self
+            .staked
+            .iter()
+            .chain(&self.other_epochs_staked)
+            .cloned()
+            .collect();
+        self.evict_unstaked(|identity| {
+            epochs
+                .iter()
+                .any(|nodes| nodes.get(identity).is_some_and(|stake| *stake > 0))
+        });
+    }
+
+    /// MF-2 review M3: whether `identity` has stake in the current, the
+    /// previous or the next epoch (true before the staked nodes are known).
+    /// Bindings of other identities are not cached: gossip below 500 staked
+    /// nodes carries anyone's, and throwaway identities would otherwise fill
+    /// the cache (8,192 identities) and keep staked bindings out.
+    fn is_staked_in_any_epoch(&self, identity: &Pubkey) -> bool {
+        let Some(staked) = &self.staked else {
+            return true;
+        };
+        std::iter::once(staked)
+            .chain(&self.other_epochs_staked)
+            .any(|nodes| nodes.get(identity).is_some_and(|stake| *stake > 0))
+    }
+
+    /// MF-2 review M1: set the staked nodes of the epochs around the current
+    /// one (previous and next) that the Votor peer list can admit. Returns
+    /// whether they changed.
+    pub(crate) fn set_other_epochs_staked_nodes(
+        &mut self,
+        staked: Vec<Arc<HashMap<Pubkey, u64>>>,
+    ) -> bool {
+        let changed = staked.len() != self.other_epochs_staked.len()
+            || staked
+                .iter()
+                .zip(&self.other_epochs_staked)
+                .any(|(new, old)| !same_staked_nodes(new, old));
+        self.other_epochs_staked = staked;
+        changed
+    }
+
+    /// The staked nodes of the root's epoch (`current`) and of the previous
+    /// and next epochs (`others`), as the service loop reads them each pass.
+    /// MF-2 review S3: when they change, the bindings of anchored identities
+    /// staked in any of them that are missing from the cache (evicted while
+    /// not staked, or never applied) are applied again from the chunks
+    /// gossip holds, as [`Self::update_anchors`] does, instead of waiting for
+    /// the publisher's hourly refresh.
+    pub(crate) fn update_staked_nodes(
+        &mut self,
+        cluster_info: &ClusterInfo,
+        current: Arc<HashMap<Pubkey, u64>>,
+        others: Vec<Arc<HashMap<Pubkey, u64>>>,
+    ) {
+        // The other epochs first: `set_staked_nodes` evicts against all.
+        let others_changed = self.set_other_epochs_staked_nodes(others);
+        let current_changed = self.set_staked_nodes(current);
+        if current_changed || others_changed {
+            self.apply_missing_bindings(cluster_info);
+        }
+    }
+
+    /// MF-2 review S3: apply the gossip binding chunks of anchored identities
+    /// staked this epoch, the previous or the next one, whose binding the
+    /// cache does not hold.
+    fn apply_missing_bindings(&mut self, cluster_info: &ClusterInfo) {
+        if !cluster_info.mldsa_identity_binding_active() {
+            return;
+        }
+        let missing: Vec<Pubkey> = {
+            let cache = self.cache.read().unwrap();
+            self.anchors
+                .keys()
+                .filter(|identity| cache.get(identity).is_none())
+                .filter(|identity| self.staked.is_some() && self.is_staked_in_any_epoch(identity))
+                .copied()
+                .collect()
+        };
+        for identity in missing {
+            let chunks = cluster_info.get_mldsa_identity_binding_chunks(&identity);
+            if !chunks.is_empty() {
+                self.apply(&identity, &chunks);
+            }
         }
     }
 
@@ -737,7 +876,13 @@ impl State {
     /// Gap 8: the peer attestation state while `active`
     /// (`enable_mldsa_peer_attestation` and the binding gate): this node's
     /// anchored key, and the committee of the staked identities whose
-    /// gossip binding opens their on-chain anchor.
+    /// gossip binding opens their on-chain anchor. MF-2: the committee also
+    /// lists the staked identities anchored on chain whose binding has not
+    /// arrived; they must attest too and are refused until it arrives
+    /// (fail closed, as gossip since SIGAUDIT GD5). Review M1: so do the
+    /// anchored identities staked in the previous or the next epoch only
+    /// (members and total stake stay the current epoch's); review M2: those
+    /// whose binding is held are verified against it.
     pub(crate) fn peer_attestation_config(
         &self,
         active: bool,
@@ -745,11 +890,29 @@ impl State {
         genesis_hash: [u8; 32],
         staked_nodes: impl IntoIterator<Item = (Pubkey, u64)>,
     ) -> Option<PeerAttestationConfig> {
-        active.then(|| PeerAttestationConfig {
-            genesis_hash,
-            identity,
-            key: self.own_anchored_key(&identity),
-            committee: Committee::from_identity_cache(staked_nodes, &self.cache.read().unwrap()),
+        active.then(|| {
+            let cache = self.cache.read().unwrap();
+            // MF-2 test hook (feature `x1-test-hooks`, off by default; empty
+            // otherwise): bindings hidden as if they had not arrived.
+            let mut committee = Committee::from_identity_cache_hiding(
+                staked_nodes,
+                &cache,
+                x1_mldsa_pq::test_hooks::unknown_bindings(),
+            );
+            for staked in &self.other_epochs_staked {
+                committee.record_other_epoch(
+                    staked.iter().map(|(identity, stake)| (*identity, *stake)),
+                    &cache,
+                    x1_mldsa_pq::test_hooks::unknown_bindings(),
+                );
+            }
+            drop(cache);
+            PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key: self.own_anchored_key(&identity),
+                committee,
+            }
         })
     }
 
@@ -904,6 +1067,12 @@ impl State {
 
     fn ingest(&mut self, cluster_info: &ClusterInfo) {
         for origin in cluster_info.get_mldsa_identity_binding_origins(&mut self.cursor) {
+            // MF-2 review M3: an identity staked in no epoch is not cached
+            // (the cursor moves past it; if it becomes staked and is
+            // anchored, `apply_missing_bindings` brings its binding in).
+            if !self.is_staked_in_any_epoch(&origin) {
+                continue;
+            }
             let chunks = cluster_info.get_mldsa_identity_binding_chunks(&origin);
             self.apply(&origin, &chunks);
         }
@@ -961,6 +1130,14 @@ impl MlDsaIdentityService {
         bindings_path: Option<PathBuf>,
         exit: Arc<AtomicBool>,
     ) -> Self {
+        if x1_mldsa_pq::test_hooks::ENABLED {
+            warn!(
+                "x1-test-hooks compiled in: the MF-2 test hooks ({}, {}) are honored; never use \
+                 this build outside a local test cluster",
+                x1_mldsa_pq::test_hooks::UNKNOWN_BINDINGS_ENV,
+                x1_mldsa_pq::test_hooks::SKIP_CLIENT_ATTESTATION_ENV,
+            );
+        }
         let mut state = State::new(keys, cache);
         if let Some(path) = bindings_path {
             state = state.with_persistence(path);
@@ -984,7 +1161,22 @@ impl MlDsaIdentityService {
                         state.set_keys(signer.keys.clone());
                     }
                     // Review 15 M1: the staked set before the attested set.
-                    state.set_staked_nodes(root_bank.current_epoch_staked_nodes());
+                    // MF-2 review M1: the Votor peer list also admits the
+                    // previous (trailing) and the next epoch's stakers;
+                    // review M2: their bindings are kept; review S3: missing
+                    // bindings are applied again when the sets change.
+                    state.update_staked_nodes(
+                        &cluster_info,
+                        root_bank.current_epoch_staked_nodes(),
+                        [
+                            root_bank.epoch().checked_sub(1),
+                            root_bank.epoch().checked_add(1),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|epoch| root_bank.epoch_staked_nodes(epoch))
+                        .collect(),
+                    );
                     state.run_once(&cluster_info, active, Instant::now());
                     // Gap 7: CRDS attestations need the binding gate too
                     // (the anchored key comes from the binding).
@@ -1824,12 +2016,256 @@ mod tests {
         assert_eq!(config.committee.total_stake(), 15);
         assert_eq!(config.genesis_hash, genesis);
         // Anchored to another key: this one is neither used nor trusted.
+        // MF-2: the identity is still anchored, so it must attest, and is
+        // refused until a binding that opens the anchor arrives.
         state.update_anchors(&cluster_info, anchor(&key(Level::MlDsa44, 2)));
         let config = state
             .peer_attestation_config(true, node.pubkey(), genesis, staked())
             .unwrap();
         assert!(config.key.is_none());
-        assert!(!config.expects(&node.pubkey()));
+        assert!(config.expects(&node.pubkey()));
+        assert!(!config.knows_key(&node.pubkey()));
+        assert_eq!(config.committee.num_unkeyed(), 1);
+    }
+
+    /// MF-2 review M1: an identity anchored on chain and staked only in the
+    /// next (or previous) epoch, which the Votor peer list admits, must
+    /// attest too: it is expected, its key is not known, and the committee's
+    /// members and total stake stay the current epoch's.
+    #[test]
+    fn other_epoch_anchored_identities_must_attest() {
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let mut state = State::new(vec![key(Level::MlDsa44, 1)], cache);
+        let (joining, leaving, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let anchor_of = |identity: Pubkey, k: &MlDsaIdentityKeypair| {
+            let vote = Pubkey::new_unique();
+            (
+                identity,
+                vec![AnchoredKey {
+                    vote_account: vote,
+                    level: k.level().as_u8(),
+                    commitment: x1_mldsa_identity::anchor::anchor_commitment(k, &identity, &vote),
+                }],
+            )
+        };
+        state.update_anchors(
+            &cluster_info,
+            HashMap::from([
+                anchor_of(joining, &key(Level::MlDsa44, 2)),
+                anchor_of(leaving, &key(Level::MlDsa44, 3)),
+            ]),
+        );
+        let current = || [(node.pubkey(), 10)];
+        let config = || {
+            state
+                .peer_attestation_config(true, node.pubkey(), [3; 32], current())
+                .unwrap()
+        };
+        // Current epoch only (as before review M1): not expected.
+        assert!(!config().expects(&joining));
+        state.set_other_epochs_staked_nodes(vec![
+            Arc::new(HashMap::from([(leaving, 5)])),
+            Arc::new(HashMap::from([(joining, 7), (unanchored, 7)])),
+        ]);
+        let config = state
+            .peer_attestation_config(true, node.pubkey(), [3; 32], current())
+            .unwrap();
+        for identity in [joining, leaving] {
+            assert!(config.expects(&identity));
+            assert!(!config.knows_key(&identity));
+        }
+        assert!(!config.expects(&unanchored));
+        assert_eq!(config.committee.total_stake(), 10);
+        assert_eq!(config.committee.len(), 0);
+        assert_eq!(config.committee.num_unkeyed(), 2);
+    }
+
+    /// MF-2 review M3: bindings of identities staked in none of the
+    /// previous, current or next epoch arrive over gossip (a cluster under
+    /// 500 staked nodes keeps them) while the stakes stay equal. They must
+    /// not fill the cache (8,192 identities) and keep a staked anchored
+    /// validator's binding out, whether the root advances (each pass a new
+    /// `Arc` of the same stakes) or is stalled (the same `Arc`).
+    fn unstaked_flood_does_not_keep_a_staked_binding_out(new_root: bool) {
+        use x1_mldsa_identity::cache::MAX_CACHED_IDENTITIES;
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let mut state = State::new(vec![key(Level::MlDsa44, 1)], cache.clone());
+        let honest = Keypair::new();
+        let honest_key = key(Level::MlDsa44, 2);
+        let vote = Pubkey::new_unique();
+        let same = Arc::new(HashMap::from([
+            (node.pubkey(), 10u64),
+            (honest.pubkey(), 10),
+        ]));
+        let staked = || {
+            if new_root {
+                Arc::new((*same).clone())
+            } else {
+                same.clone()
+            }
+        };
+        let anchors = HashMap::from([(
+            honest.pubkey(),
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: honest_key.level().as_u8(),
+                commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                    &honest_key,
+                    &honest.pubkey(),
+                    &vote,
+                ),
+            }],
+        )]);
+        let t0 = Instant::now();
+        // The service loop's order.
+        let pass = |state: &mut State| {
+            state.update_staked_nodes(&cluster_info, staked(), vec![staked()]);
+            state.run_once(&cluster_info, true, t0);
+            state.update_anchors(&cluster_info, anchors.clone());
+            cluster_info.flush_push_queue();
+        };
+        pass(&mut state);
+        // Throwaway Ed25519 identities and one ML-DSA key, 1,024 a pass.
+        let attacker_key = key(Level::MlDsa44, 9);
+        let mut sent = 0;
+        let mut peak = 0;
+        while sent < MAX_CACHED_IDENTITIES {
+            for _ in 0..1024 {
+                let throwaway = Keypair::new();
+                let binding = MlDsaIdentityBinding::new(throwaway.pubkey(), &attacker_key, 1);
+                insert(&cluster_info, chunk_values(&throwaway, &binding));
+                sent += 1;
+            }
+            pass(&mut state);
+            peak = peak.max(cache.read().unwrap().len());
+        }
+        // The honest validator's binding arrives now.
+        let binding = MlDsaIdentityBinding::new(honest.pubkey(), &honest_key, 1);
+        insert(&cluster_info, chunk_values(&honest, &binding));
+        pass(&mut state);
+        let config = state
+            .peer_attestation_config(
+                true,
+                node.pubkey(),
+                [3; 32],
+                staked().iter().map(|(identity, stake)| (*identity, *stake)),
+            )
+            .unwrap();
+        assert!(config.expects(&honest.pubkey()));
+        assert!(
+            config.knows_key(&honest.pubkey()),
+            "new_root={new_root}: the staked binding was kept out (cache {}, peak {peak})",
+            cache.read().unwrap().len(),
+        );
+        // At most the two staked identities' bindings (this node's own and
+        // the honest one): unstaked bindings are never cached.
+        assert!(
+            peak <= 2,
+            "new_root={new_root}: unstaked bindings cached (peak {peak})"
+        );
+    }
+
+    #[test]
+    fn unstaked_flood_does_not_keep_a_staked_binding_out_advancing_root() {
+        unstaked_flood_does_not_keep_a_staked_binding_out(true);
+    }
+
+    #[test]
+    fn unstaked_flood_does_not_keep_a_staked_binding_out_stalled_root() {
+        unstaked_flood_does_not_keep_a_staked_binding_out(false);
+    }
+
+    /// MF-2 review S5: the staked nodes count as changed only when their
+    /// contents change, not at every new root (each bank builds its own
+    /// `Arc` of them), so missing bindings are not applied again, and a
+    /// refused one not warned about, on every pass.
+    #[test]
+    fn staked_nodes_are_compared_by_value() {
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let mut state = State::new(vec![key(Level::MlDsa44, 1)], cache);
+        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let nodes =
+            |pairs: &[(Pubkey, u64)]| Arc::new(pairs.iter().copied().collect::<HashMap<_, _>>());
+        assert!(state.set_staked_nodes(nodes(&[(a, 1)])));
+        // Equal contents in a new Arc (the next root's bank): unchanged.
+        assert!(!state.set_staked_nodes(nodes(&[(a, 1)])));
+        assert!(state.set_staked_nodes(nodes(&[(a, 2)])));
+        assert!(state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)])]));
+        assert!(!state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)])]));
+        assert!(state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)]), nodes(&[(a, 1)])]));
+        assert!(state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)]), nodes(&[(a, 3)])]));
+    }
+
+    /// MF-2 review M2 and S3: the binding of an anchored identity staked
+    /// only in the next epoch is kept when the staked nodes change, and its
+    /// key is then a peer key (attestations verify, it is not a member);
+    /// a binding evicted while its identity was not staked anywhere is
+    /// applied again from the chunks gossip holds once it is staked, not
+    /// at the publisher's hourly refresh.
+    #[test]
+    fn next_epoch_bindings_are_kept_and_missing_ones_reapplied() {
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let own = key(Level::MlDsa44, 1);
+        let mut state = State::new(vec![own.clone()], cache.clone());
+        let vote = Pubkey::new_unique();
+        state.update_anchors(
+            &cluster_info,
+            HashMap::from([(
+                node.pubkey(),
+                vec![AnchoredKey {
+                    vote_account: vote,
+                    level: own.level().as_u8(),
+                    commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                        &own,
+                        &node.pubkey(),
+                        &vote,
+                    ),
+                }],
+            )]),
+        );
+        // The binding is published to this node's CRDS and applied.
+        let t0 = Instant::now();
+        state.run_once(&cluster_info, true, t0);
+        cluster_info.flush_push_queue();
+        state.run_once(&cluster_info, true, t0);
+        let held = || cache.read().unwrap().get(&node.pubkey()).is_some();
+        assert!(held());
+        let other = Pubkey::new_unique();
+        let nodes =
+            |pairs: &[(Pubkey, u64)]| Arc::new(pairs.iter().copied().collect::<HashMap<_, _>>());
+
+        // Review M2: staked in the next epoch only: the binding is kept and
+        // the identity's attestations verify against it (not a member).
+        state.update_staked_nodes(
+            &cluster_info,
+            nodes(&[(other, 10)]),
+            vec![nodes(&[(node.pubkey(), 5)])],
+        );
+        assert!(held(), "a next-epoch staker's binding was evicted");
+        let config = state
+            .peer_attestation_config(true, other, [3; 32], [(other, 10)])
+            .unwrap();
+        assert!(config.expects(&node.pubkey()));
+        assert!(config.knows_key(&node.pubkey()));
+        assert!(config.committee.get(&node.pubkey()).is_none());
+        assert_eq!(config.committee.total_stake(), 10);
+
+        // Staked nowhere: evicted (the chunks stay in CRDS).
+        state.update_staked_nodes(&cluster_info, nodes(&[(other, 10)]), vec![]);
+        assert!(!held());
+        // Review S3: staked again: applied again from CRDS at once.
+        state.update_staked_nodes(&cluster_info, nodes(&[(node.pubkey(), 5)]), vec![]);
+        assert!(held(), "the binding was not applied again from CRDS");
     }
 
     /// X1 gap 8, phase 3: the server attestation state exists only with

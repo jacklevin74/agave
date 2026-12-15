@@ -3428,4 +3428,136 @@ pub mod test {
         cancel.cancel();
         join_handle.await.unwrap();
     }
+
+    /// MF-2: a staked client anchored on chain whose gossip binding the
+    /// server does not hold yet (fresh node, lost bindings file, a forger
+    /// delaying the Ed25519-signed binding chunks) gets its stake only once
+    /// its attestation can be verified: a forger presenting its Ed25519
+    /// certificate without an attestation is unstaked, and so is the honest
+    /// client until the binding arrives (fail closed, as gossip, SIGAUDIT
+    /// GD5). Once the binding arrives the honest client is staked again
+    /// (cold start recovers).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_quic_server_mldsa_unknown_binding_fails_closed() {
+        use {
+            solana_tls_utils::get_remote_pubkey,
+            x1_mldsa_identity::{
+                Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, anchor,
+                cache::AnchoredKey,
+            },
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{
+                    MlDsaPeerAttestation, PeerAttestationConfig, quic::send_client_attestation,
+                },
+            },
+        };
+        agave_logger::setup();
+        let client_keypair = Keypair::new();
+        let client = client_keypair.pubkey();
+        let staked_nodes = StakedNodes::new(
+            Arc::new(HashMap::from([(client, 100_000)])),
+            HashMap::<Pubkey, u64>::default(),
+        );
+        let handle = Arc::new(MlDsaPeerAttestation::default());
+        let SpawnTestServerResult {
+            join_handle,
+            receiver: _receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            Some(staked_nodes),
+            QuicStreamerConfig {
+                mldsa_peer_attestation: Some(handle.clone()),
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+        let staked = || {
+            stats
+                .connection_added_from_staked_peer
+                .load(Ordering::Relaxed)
+        };
+        let unstaked = || {
+            stats
+                .connection_added_from_unstaked_peer
+                .load(Ordering::Relaxed)
+        };
+        async fn wait_for(what: impl Fn() -> bool) {
+            for _ in 0..100 {
+                if what() {
+                    return;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            panic!("timed out");
+        }
+
+        // Learn the server's identity (gate off).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        wait_for(|| staked() == 1).await;
+        conn.close(0u32.into(), b"done");
+
+        // The client's key is anchored on chain; the server's identity
+        // cache holds the anchor but not (yet) the client's gossip binding.
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([(
+            client,
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: key.level().as_u8(),
+                commitment: anchor::anchor_commitment(&key, &client, &vote),
+            }],
+        )]));
+        let genesis_hash = [5u8; 32];
+        let server_config = |cache: &MlDsaIdentityCache| PeerAttestationConfig {
+            genesis_hash,
+            identity: server,
+            key: None,
+            committee: Committee::from_identity_cache([(client, 100_000)], cache),
+        };
+        handle.set(Some(server_config(&cache)));
+        let client_handle = MlDsaPeerAttestation::default();
+        client_handle.set(Some(PeerAttestationConfig {
+            genesis_hash,
+            identity: client,
+            key: Some(key.clone()),
+            committee: Committee::default(),
+        }));
+
+        // The forger: the client's Ed25519 certificate, no attestation.
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        wait_for(|| staked() + unstaked() == 2).await;
+        assert_eq!(staked(), 1, "an unattested connection got the stake");
+        assert_eq!(unstaked(), 1);
+        conn.close(0u32.into(), b"done");
+
+        // The honest client attests, but its key is not known here yet:
+        // unstaked too (fail closed).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(send_client_attestation(&client_handle, &conn, &server).await);
+        wait_for(|| staked() + unstaked() == 3).await;
+        assert_eq!(staked(), 1);
+        assert_eq!(unstaked(), 2);
+        assert!(handle.num_refused.load(Ordering::Relaxed) >= 2);
+        conn.close(0u32.into(), b"done");
+
+        // The binding arrives (identity service refresh): verified, staked.
+        cache
+            .insert(&client, &MlDsaIdentityBinding::new(client, &key, 1))
+            .unwrap();
+        handle.set(Some(server_config(&cache)));
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(send_client_attestation(&client_handle, &conn, &server).await);
+        wait_for(|| staked() == 2).await;
+        assert_eq!(handle.num_verified.load(Ordering::Relaxed), 1);
+        conn.close(0u32.into(), b"done");
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
 }

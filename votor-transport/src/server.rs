@@ -284,7 +284,12 @@ async fn wait_for_complete_handshake(
     if let Some(handle) = &mldsa_peer_attestation {
         let outcome = receive_client_attestation(handle, &connection, &peer, true).await;
         if outcome.is_refused() {
-            warn!("ML-DSA peer attestation of {peer} ({remote_addr}) refused: {outcome:?}");
+            // MF-2 review N3: `key unknown` repeats with every retry.
+            if outcome.warn_worthy() {
+                warn!("ML-DSA peer attestation of {peer} ({remote_addr}) refused: {outcome:?}");
+            } else {
+                debug!("ML-DSA peer attestation of {peer} ({remote_addr}) refused: {outcome:?}");
+            }
             close_codes::INVALID_IDENTITY.close(&connection);
             record_server_error(&Error::InvalidIdentity(remote_addr), &stats);
             return;

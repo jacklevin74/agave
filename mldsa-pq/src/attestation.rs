@@ -350,8 +350,10 @@ impl PeerAttestation {
         if self.role != role || self.identity != *expected_identity || self.peer != *me {
             return Err(AttestationError::Mismatch);
         }
+        // MF-2 review M2: a member's key, or the key of an identity staked
+        // in the previous or next epoch (not a member).
         let member = committee
-            .get(expected_identity)
+            .peer_key(expected_identity)
             .ok_or(AttestationError::UnknownSigner(*expected_identity))?;
         if member.level != self.level {
             return Err(AttestationError::LevelMismatch);

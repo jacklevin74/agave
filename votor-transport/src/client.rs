@@ -107,7 +107,14 @@ async fn connect(
                 // own timeout, after the handshake's).
                 let outcome = receive_server_attestation(&handle, &connection, &peer).await;
                 if outcome.is_refused() {
-                    warn!("ML-DSA server attestation of ({peer}, {addr}) refused: {outcome:?}");
+                    // MF-2 review N3: `key unknown` repeats every second.
+                    if outcome.warn_worthy() {
+                        warn!("ML-DSA server attestation of ({peer}, {addr}) refused: {outcome:?}");
+                    } else {
+                        debug!(
+                            "ML-DSA server attestation of ({peer}, {addr}) refused: {outcome:?}"
+                        );
+                    }
                     close_codes::INVALID_IDENTITY.close(&connection);
                     stats.connect_failed.fetch_add(1, Ordering::Relaxed);
                     return Err(peer);

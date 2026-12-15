@@ -91,10 +91,24 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
   replay and lifetime cap, then the requester's anchored key in the committee.
 * The table is rebuilt when the server's identity changes.
 * Envelopes are stripped, the inner request is verified as before (Ed25519, recipient, time window), and then:
-  * for a requester in the committee, the request keeps its stake and whitelisting only if its token checks (and is
+  * for an anchored requester, the request keeps its stake and whitelisting only if its token checks (and is
     spent);
   * otherwise it is served as unstaked (`x1_unauthenticated_requests`).
 * Requests of unanchored requesters are unchanged.
+* MF-2: "anchored" is decided from the on-chain anchors (`PeerAttestationConfig::expects`, doc 08 §5.1), not from the
+  gossip bindings the server holds. Before, a staked requester anchored on chain whose binding had not reached the
+  server (fresh server, lost bindings file, new or rotated key, or a forger delaying the Ed25519-signed binding
+  chunks) kept its stake priority on its Ed25519 signature alone. Now such a requester never keeps its stake
+  (`MlDsaRepairSessions::authenticate`; counter `repair_requests_key_unknown`, also in
+  `repair_requests_unauthenticated`): it cannot have a session, whose grant is checked against its key. Since MF-2
+  review M2 the same holds for an anchored requester staked only in the previous or next epoch, even if its key is
+  known here (grants are checked against this epoch's members), and the counter counts it too (review N11): despite
+  its name, `repair_requests_key_unknown` counts requests of anchored requesters that are not members. It is still
+  served, as unstaked, and its Ed25519 pong still counts under §7 (it cannot send the ML-DSA pong without its key
+  being known), so a fresh server does not refuse an honest requester outright; once the binding arrives it is the
+  ordinary case. Requester side unchanged: cookies (§7) only for servers whose key is known. Test
+  `x1-mldsa-pq` `repair_session::tests::mf2_unknown_binding_requester_gets_no_stake` (failed before the fix: the
+  requester kept its stake). Live check: the `x1-test-hooks` hooks of doc 08 §5.1.
 
 **What it closes.**
 * A quantum attacker that forges an anchored validator's Ed25519 repair signature gets only unstaked priority. It no

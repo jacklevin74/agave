@@ -536,11 +536,21 @@ impl ConnectionWorker {
                                 receive_server_attestation(handle, &connection, &server),
                             );
                             if outcome.is_refused() {
-                                warn!(
-                                    "ML-DSA server attestation of {} ({server}) refused: \
-                                     {outcome:?}",
-                                    self.peer
-                                );
+                                // MF-2 review N3: `key unknown` repeats with
+                                // every retry.
+                                if outcome.warn_worthy() {
+                                    warn!(
+                                        "ML-DSA server attestation of {} ({server}) refused: \
+                                         {outcome:?}",
+                                        self.peer
+                                    );
+                                } else {
+                                    debug!(
+                                        "ML-DSA server attestation of {} ({server}) refused: \
+                                         {outcome:?}",
+                                        self.peer
+                                    );
+                                }
                                 connection.close(0u32.into(), b"x1_server_attestation");
                                 self.connection =
                                     ConnectionState::Retry(retries_attempt.saturating_add(1));

@@ -6,11 +6,23 @@
 //! [`PeerAttestation`] (role `Client`, its identity, the server's identity,
 //! signed over the session's TLS exporter and the genesis hash) and
 //! finishes the stream, before anything else. A server that knows the
-//! client's identity as anchored (a member of the committee) reads that
-//! first stream, within [`PEER_ATTESTATION_TIMEOUT`], and verifies it; a
+//! client's identity as anchored (from the on-chain anchors, MF-2:
+//! [`Committee::is_anchored`], whether or not its key is known here) reads
+//! that first stream, within [`PEER_ATTESTATION_TIMEOUT`], and verifies it; a
 //! connection whose attestation is missing or invalid is not given the
 //! identity's stake (TPU, TPU-forward: unstaked QoS; TPU-vote and the
 //! Votor transport: refused). Peers that are not anchored are unchanged.
+//!
+//! MF-2: "anchored" is decided from the on-chain anchors, not from the
+//! gossip bindings this node holds ([`Committee::is_anchored`]). A staked
+//! peer whose anchor is known but whose binding has not arrived (a fresh
+//! node, a lost bindings file, a validator that just joined or rotated its
+//! key, or a forger delaying the Ed25519-signed binding chunks) must still
+//! attest, and its attestation cannot be verified until the binding
+//! arrives: its connections get no stake (refused as `key unknown`), the
+//! way gossip holds its values since SIGAUDIT GD5. Before, such a peer was
+//! not asked for an attestation and kept its stake on its Ed25519
+//! certificate alone.
 //!
 //! The state ([`PeerAttestationConfig`]: gate, genesis hash, own identity
 //! and anchored key, committee of anchored peers) is refreshed by the ML-DSA
@@ -67,8 +79,25 @@ pub struct PeerAttestationConfig {
 }
 
 impl PeerAttestationConfig {
-    /// Whether a connection from `peer` must carry an attestation.
+    /// Whether a connection from `peer` must carry an attestation: `peer`
+    /// is anchored on chain, whether or not its key is known here (MF-2:
+    /// fail closed).
     pub fn expects(&self, peer: &Pubkey) -> bool {
+        self.committee.is_anchored(peer)
+    }
+
+    /// Whether `peer`'s anchored key is known here (its gossip binding
+    /// opens its anchor), so its attestations can be verified: a member, or
+    /// (review M2) an identity staked in the previous or next epoch
+    /// ([`Committee::peer_key`]).
+    pub fn knows_key(&self, peer: &Pubkey) -> bool {
+        self.committee.peer_key(peer).is_some()
+    }
+
+    /// Whether `peer` is a member of this epoch's committee (anchored, key
+    /// known, staked this epoch). Repair sessions need it: their grants and
+    /// ML-DSA pongs are checked against members only.
+    pub fn is_member(&self, peer: &Pubkey) -> bool {
         self.committee.get(peer).is_some()
     }
 
@@ -185,6 +214,13 @@ impl ServerAttestationConfig {
     }
 }
 
+/// MF-2: the reason a peer that is anchored on chain, but whose anchored
+/// key is not known here, is refused.
+pub const REFUSED_KEY_UNKNOWN: &str = "key unknown";
+/// MF-2 review N3: `key unknown` refusals are warned at most this often
+/// (per process); see [`PeerAttestationOutcome::warn_worthy`].
+pub const KEY_UNKNOWN_WARN_INTERVAL_SECS: u64 = 10;
+
 /// The result of waiting for a client's attestation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerAttestationOutcome {
@@ -199,6 +235,28 @@ pub enum PeerAttestationOutcome {
 impl PeerAttestationOutcome {
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused(_))
+    }
+
+    /// MF-2 review N3: whether this refusal is worth a `warn` log. A
+    /// `key unknown` refusal repeats with every retry (the Votor client
+    /// retries every second) for as long as a binding is missing, so it is
+    /// warned at most every [`KEY_UNKNOWN_WARN_INTERVAL_SECS`] per process
+    /// (the counters have them all); callers log the rest at `debug`.
+    /// Other refusals are always warned.
+    pub fn warn_worthy(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        static LAST_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+        if *self != Self::Refused(REFUSED_KEY_UNKNOWN) {
+            return self.is_refused();
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = LAST_WARN_SECS.load(Ordering::Relaxed);
+        now_secs.saturating_sub(last) >= KEY_UNKNOWN_WARN_INTERVAL_SECS
+            && LAST_WARN_SECS
+                .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 }
 
@@ -220,6 +278,10 @@ pub struct MlDsaPeerAttestation {
     expected_identities: RwLock<Option<Arc<HashMap<SocketAddr, Pubkey>>>>,
     /// Connections closed: the certificate named another identity.
     pub num_identity_mismatch: AtomicU64,
+    /// MF-2: refusals (counted in `num_refused` / `num_server_refused`
+    /// too) of anchored peers whose key is not known here.
+    pub num_refused_key_unknown: AtomicU64,
+    pub num_server_refused_key_unknown: AtomicU64,
 }
 
 impl MlDsaPeerAttestation {
@@ -308,8 +370,11 @@ impl MlDsaPeerAttestation {
             PeerAttestationOutcome::Verified => {
                 self.num_verified.fetch_add(1, Ordering::Relaxed);
             }
-            PeerAttestationOutcome::Refused(_) => {
+            PeerAttestationOutcome::Refused(reason) => {
                 self.num_refused.fetch_add(1, Ordering::Relaxed);
+                if *reason == REFUSED_KEY_UNKNOWN {
+                    self.num_refused_key_unknown.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -322,8 +387,12 @@ impl MlDsaPeerAttestation {
             PeerAttestationOutcome::Verified => {
                 self.num_server_verified.fetch_add(1, Ordering::Relaxed);
             }
-            PeerAttestationOutcome::Refused(_) => {
+            PeerAttestationOutcome::Refused(reason) => {
                 self.num_server_refused.fetch_add(1, Ordering::Relaxed);
+                if *reason == REFUSED_KEY_UNKNOWN {
+                    self.num_server_refused_key_unknown
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -363,6 +432,9 @@ pub mod quic {
         let Some(config) = handle.config() else {
             return false;
         };
+        if crate::test_hooks::skip_client_attestation() {
+            return false;
+        }
         let Some(exporter) = exporter(connection) else {
             return false;
         };
@@ -462,6 +534,12 @@ pub mod quic {
         if !config.requires_server_attestation(server) {
             return PeerAttestationOutcome::NotRequired;
         }
+        // MF-2: the server is anchored but its key is not known here (its
+        // binding has not arrived): its attestation cannot be verified, so
+        // send it nothing (the client retries; the binding comes by gossip).
+        if !config.peer.knows_key(server) {
+            return PeerAttestationOutcome::Refused(REFUSED_KEY_UNKNOWN);
+        }
         let Some(exporter) = exporter(connection) else {
             return PeerAttestationOutcome::Refused("exporter");
         };
@@ -508,6 +586,13 @@ pub mod quic {
         let bytes = timeout(PEER_ATTESTATION_TIMEOUT, read).await;
         if grant_stream {
             connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+        }
+        // MF-2: anchored, but its key is not known here (its binding has
+        // not arrived): nothing to verify against, so no stake, whether an
+        // attestation came or not. The stream was read all the same, so
+        // that it is not taken for a transaction.
+        if !config.knows_key(client) {
+            return PeerAttestationOutcome::Refused(REFUSED_KEY_UNKNOWN);
         }
         let Ok(Some(bytes)) = bytes else {
             return PeerAttestationOutcome::Refused("missing");
@@ -696,6 +781,75 @@ mod tests {
             config(server, None, true).server_attestation(&client, &session),
             None
         );
+    }
+
+    /// MF-2: a staked validator anchored on chain whose gossip binding has
+    /// not arrived here (fresh node, lost bindings file, a forger delaying
+    /// the Ed25519-signed binding chunks) must still attest: a server
+    /// expects its attestation (and cannot verify one, so the connection
+    /// gets no stake), and a client requires its server attestation (and
+    /// refuses the server). Once the binding arrives the honest peer is
+    /// verified (cold start recovers). Unanchored peers are unchanged.
+    #[test]
+    fn mf2_unknown_binding_of_anchored_peer_fails_closed() {
+        use crate::committee::tests::anchored_cache;
+        let key = |seed: u8| {
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+        };
+        let (server, client, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (server_key, client_key) = (key(1), key(2));
+        let stakes = [(server, 10), (client, 10), (unanchored, 10)];
+        let session = [5u8; 32];
+        let config = |identity, key: &Arc<MlDsaIdentityKeypair>, bound: bool| {
+            let cache =
+                anchored_cache(&[(server, &*server_key, bound), (client, &*client_key, bound)]);
+            ServerAttestationConfig {
+                peer: PeerAttestationConfig {
+                    genesis_hash: G,
+                    identity,
+                    key: Some(key.clone()),
+                    committee: Committee::from_identity_cache(stakes, &cache),
+                },
+                attested_clients: HashSet::from([server, client, unanchored]),
+                enforce: true,
+            }
+        };
+        // The peers' bindings are unknown here.
+        let server_config = config(server, &server_key, false);
+        let client_config = config(client, &client_key, false);
+        // Server side: the anchored client must attest ...
+        assert!(server_config.peer.expects(&client));
+        assert!(!server_config.peer.expects(&unanchored));
+        // ... and even its genuine attestation cannot be verified yet.
+        let bytes = config(client, &client_key, true)
+            .peer
+            .client_attestation(&server, &session)
+            .unwrap();
+        assert!(
+            server_config
+                .peer
+                .check_client_attestation(&client, &session, &bytes)
+                .is_err()
+        );
+        // Client side: the anchored server's attestation is required.
+        assert!(client_config.requires_server_attestation(&server));
+        assert!(!client_config.requires_server_attestation(&unanchored));
+        // Cold start: once the bindings have arrived, honest peers verify.
+        let server_config = config(server, &server_key, true);
+        let client_config = config(client, &client_key, true);
+        assert!(server_config.peer.expects(&client));
+        server_config
+            .peer
+            .check_client_attestation(&client, &session, &bytes)
+            .unwrap();
+        let bytes = server_config.server_attestation(&client, &session).unwrap();
+        client_config
+            .check_server_attestation(&server, &session, &bytes)
+            .unwrap();
     }
 
     #[test]
