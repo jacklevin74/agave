@@ -100,7 +100,10 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
   server (fresh server, lost bindings file, new or rotated key, or a forger delaying the Ed25519-signed binding
   chunks) kept its stake priority on its Ed25519 signature alone. Now such a requester never keeps its stake
   (`MlDsaRepairSessions::authenticate`; counter `repair_requests_key_unknown`, also in
-  `repair_requests_unauthenticated`): it cannot have a session, whose grant is checked against its key. It is still
+  `repair_requests_unauthenticated`): it cannot have a session, whose grant is checked against its key. Since MF-2
+  review M2 the same holds for an anchored requester staked only in the previous or next epoch, even if its key is
+  known here (grants are checked against this epoch's members), and the counter counts it too (review N11): despite
+  its name, `repair_requests_key_unknown` counts requests of anchored requesters that are not members. It is still
   served, as unstaked, and its Ed25519 pong still counts under §7 (it cannot send the ML-DSA pong without its key
   being known), so a fresh server does not refuse an honest requester outright; once the binding arrives it is the
   ordinary case. Requester side unchanged: cookies (§7) only for servers whose key is known. Test

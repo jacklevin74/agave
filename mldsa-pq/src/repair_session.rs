@@ -1492,8 +1492,11 @@ pub struct MlDsaRepairSessions {
     /// Requests of anchored requesters without a valid token (served as
     /// unstaked).
     pub num_requests_unauthenticated: AtomicU64,
-    /// MF-2: of those, requests of anchored requesters whose key is not
-    /// known here (their binding has not arrived).
+    /// MF-2: of those, requests of anchored requesters that are not
+    /// members of this epoch's committee: their key is not known here
+    /// (their binding has not arrived), or (review M2, N11) it is known but
+    /// they are staked only in the previous or next epoch. Neither can have
+    /// a session.
     pub num_requests_key_unknown: AtomicU64,
 }
 

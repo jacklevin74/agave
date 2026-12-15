@@ -350,6 +350,14 @@ struct Published {
     pushed_at: Instant,
 }
 
+/// MF-2 review S5: whether two staked-node maps are the same, by value.
+/// The same `Arc` is the cheap case; every new root bank builds its own
+/// `Arc` of unchanged contents (`VoteAccounts::clone` resets the cached
+/// map), so comparing pointers alone saw a change about once a second.
+fn same_staked_nodes(a: &Arc<HashMap<Pubkey, u64>>, b: &Arc<HashMap<Pubkey, u64>>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
 /// The service's state, separate from the thread so tests can drive it.
 pub(crate) struct State {
     /// `--mldsa-identity`, then `--mldsa-identity-next` if configured.
@@ -565,22 +573,34 @@ impl State {
     /// staked. MF-2 review M2: the bindings of identities staked in the
     /// previous or the next epoch ([`Self::set_other_epochs_staked_nodes`],
     /// set first) are kept too, so that their peer attestations verify
-    /// before the root reaches their epoch. Returns whether the set changed.
+    /// before the root reaches their epoch. Returns whether the set changed
+    /// (review S5: by value; each bank builds its own `Arc`).
     pub(crate) fn set_staked_nodes(&mut self, staked: Arc<HashMap<Pubkey, u64>>) -> bool {
         let changed = self
             .staked
             .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &staked));
-        self.staked = Some(staked.clone());
+            .is_none_or(|current| !same_staked_nodes(current, &staked));
+        self.staked = Some(staked);
         if changed {
-            let others = self.other_epochs_staked.clone();
-            self.evict_unstaked(|identity| {
-                std::iter::once(&staked)
-                    .chain(&others)
-                    .any(|nodes| nodes.get(identity).is_some_and(|stake| *stake > 0))
-            });
+            self.evict_unstaked_in_any_epoch();
         }
         changed
+    }
+
+    /// Drop the cached bindings of identities staked neither in the current
+    /// epoch nor in the previous or next one.
+    fn evict_unstaked_in_any_epoch(&mut self) {
+        let epochs: Vec<_> = self
+            .staked
+            .iter()
+            .chain(&self.other_epochs_staked)
+            .cloned()
+            .collect();
+        self.evict_unstaked(|identity| {
+            epochs
+                .iter()
+                .any(|nodes| nodes.get(identity).is_some_and(|stake| *stake > 0))
+        });
     }
 
     /// MF-2 review M1: set the staked nodes of the epochs around the current
@@ -594,7 +614,7 @@ impl State {
             || staked
                 .iter()
                 .zip(&self.other_epochs_staked)
-                .any(|(new, old)| !Arc::ptr_eq(new, old));
+                .any(|(new, old)| !same_staked_nodes(new, old));
         self.other_epochs_staked = staked;
         changed
     }
@@ -613,7 +633,13 @@ impl State {
         others: Vec<Arc<HashMap<Pubkey, u64>>>,
     ) {
         let others_changed = self.set_other_epochs_staked_nodes(others);
-        if self.set_staked_nodes(current) | others_changed {
+        let current_changed = self.set_staked_nodes(current);
+        if others_changed && !current_changed {
+            // Review S5: by value, the other epochs can change alone (an
+            // identity leaves the next epoch's stakes).
+            self.evict_unstaked_in_any_epoch();
+        }
+        if current_changed || others_changed {
             self.apply_missing_bindings(cluster_info);
         }
     }
@@ -1959,6 +1985,27 @@ mod tests {
         assert_eq!(config.committee.total_stake(), 10);
         assert_eq!(config.committee.len(), 0);
         assert_eq!(config.committee.num_unkeyed(), 2);
+    }
+
+    /// MF-2 review S5: the staked nodes count as changed only when their
+    /// contents change, not at every new root (each bank builds its own
+    /// `Arc` of them), so missing bindings are not applied again, and a
+    /// refused one not warned about, on every pass.
+    #[test]
+    fn staked_nodes_are_compared_by_value() {
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let mut state = State::new(vec![key(Level::MlDsa44, 1)], cache);
+        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let nodes =
+            |pairs: &[(Pubkey, u64)]| Arc::new(pairs.iter().copied().collect::<HashMap<_, _>>());
+        assert!(state.set_staked_nodes(nodes(&[(a, 1)])));
+        // Equal contents in a new Arc (the next root's bank): unchanged.
+        assert!(!state.set_staked_nodes(nodes(&[(a, 1)])));
+        assert!(state.set_staked_nodes(nodes(&[(a, 2)])));
+        assert!(state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)])]));
+        assert!(!state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)])]));
+        assert!(state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)]), nodes(&[(a, 1)])]));
+        assert!(state.set_other_epochs_staked_nodes(vec![nodes(&[(b, 1)]), nodes(&[(a, 3)])]));
     }
 
     /// MF-2 review M2 and S3: the binding of an anchored identity staked

@@ -171,7 +171,9 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
     staked nodes change (`State::set_staked_nodes`), and (review S3) when the staked nodes of any of these epochs
     change, the bindings of anchored identities staked in them that the cache lacks are applied again from the chunks
     gossip holds (`State::update_staked_nodes`, as `update_anchors` does), instead of at the publisher's hourly
-    refresh.
+    refresh. Review S5, N13: "change" is by value (each root bank builds its own map, so a pointer comparison saw a
+    change at every new root, about once a second, and re-applied and warned about a refused binding on every
+    pass); in practice at an epoch boundary or when an epoch's stakes are first known.
   * Review N7: a not yet staked validator publishes its binding, and gossip keeps it in a cluster of fewer than 500
     staked nodes (a new cluster). With 500 or more staked nodes gossip's staked-only filter
     (`gossip/src/crds_filter.rs`) drops the bindings of identities below 1 SOL in the current epoch, so a validator new
@@ -224,9 +226,10 @@ difference for honest nodes:
   before the identity service's next pass, or before the service's first pass at start (config still `None`). The
   next-epoch stakers are covered by review M1 above, so the boundary case is reduced to the 1 s window. Closing an
   unattested connection when `expects` later turns true for its peer is later work.
-* Review N4: an identity that has stake only through `--staked-nodes-overrides`, or is whitelisted for repair while
-  unstaked, is not expected to attest even if anchored (operator configuration; the committee is built from on-chain
-  stake).
+* Review N4, N12: an identity that has stake only through `--staked-nodes-overrides`, is whitelisted for repair while
+  unstaked, or is a Votor peer override (it joins the peer list regardless of stake, `votor/src/peer_list_updater.rs`),
+  is not expected to attest when it has an on-chain anchor but no on-chain stake in the previous, current or next epoch
+  (operator configuration; the committee is built from on-chain stake).
 * Review N2 (repair, pre-existing): an Ed25519 pong accepted while a requester's key was unknown stays in the session
   table's pong record after the binding arrives; grants still need the ML-DSA signature, so it only lets that address
   use the grant verification budget.
