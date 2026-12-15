@@ -55,6 +55,12 @@ pub struct Committee {
     /// MF-2: identities with an on-chain anchor whose anchored key this
     /// committee does not hold (never members).
     unkeyed: HashSet<Pubkey>,
+    /// MF-2 review M2: the anchored keys of identities staked in another
+    /// epoch the Votor transport admits (the previous or the next one),
+    /// whose binding opens their anchor. Not members: they count in no
+    /// stake and no threshold, and only peer attestations are checked
+    /// against them ([`Self::peer_key`]).
+    others: HashMap<Pubkey, Member>,
 }
 
 impl Committee {
@@ -64,6 +70,7 @@ impl Committee {
             members: HashMap::new(),
             total_stake,
             unkeyed: HashSet::new(),
+            others: HashMap::new(),
         }
     }
 
@@ -87,6 +94,7 @@ impl Committee {
             return Err(CommitteeError::Duplicate);
         }
         self.unkeyed.remove(&identity);
+        self.others.remove(&identity);
         self.members.insert(
             identity,
             Member {
@@ -172,35 +180,78 @@ impl Committee {
     /// without its key being known here. Such a peer must prove its
     /// anchored key; while the key is unknown it cannot, and is refused.
     pub fn is_anchored(&self, identity: &Pubkey) -> bool {
-        self.members.contains_key(identity) || self.unkeyed.contains(identity)
+        self.members.contains_key(identity)
+            || self.others.contains_key(identity)
+            || self.unkeyed.contains(identity)
     }
 
-    /// MF-2: how many anchored identities have no known key here (0 once
-    /// every staked anchored validator's binding has arrived).
+    /// MF-2: how many anchored identities (staked this epoch, or the
+    /// previous or next one) have no known key here (review N6: not 0 while
+    /// some never publish a binding or gossip does not keep it).
     pub fn num_unkeyed(&self) -> usize {
         self.unkeyed.len()
     }
 
-    /// MF-2 review M1: also record as anchored without a key the identities
-    /// of `stakes` (another epoch's staked nodes: the next epoch's, or the
-    /// previous one's, which the Votor transport admits too) that have stake
-    /// there and an on-chain anchor, and are not members. Members and
-    /// `total_stake` are unchanged (the committee stays the current
-    /// epoch's), so such an identity is expected to attest but cannot be
-    /// verified: it is refused until it is a member (its stake is current
-    /// and its binding has arrived), instead of being admitted on its
-    /// Ed25519 certificate alone.
-    pub fn record_anchored_without_key(
+    /// MF-2 review M1, M2: the anchored key `identity`'s peer attestations
+    /// are checked against: its member key, or the key it has as an
+    /// identity staked in another epoch ([`Self::record_other_epoch`]).
+    /// Never used for stake or thresholds.
+    pub fn peer_key(&self, identity: &Pubkey) -> Option<&Member> {
+        self.members
+            .get(identity)
+            .or_else(|| self.others.get(identity))
+    }
+
+    /// MF-2 review M1, M2: record the identities of `stakes` (another
+    /// epoch's staked nodes: the next epoch's, or the previous one's, which
+    /// the Votor transport admits too) that have stake there and an
+    /// on-chain anchor, and are not members, as anchored: they must attest.
+    /// If their gossip binding (not in `hidden`, the test hook) opens their
+    /// anchor, their key is kept beside the members ([`Self::peer_key`]), so
+    /// a genuine attestation verifies before the root reaches their epoch
+    /// (review M2: refusing them until then could keep their votes from
+    /// ever finalizing that epoch's first slot); otherwise they are refused
+    /// as `key unknown`. Members, `total_stake` and `keyed_stake` are
+    /// unchanged (the committee stays the current epoch's).
+    pub fn record_other_epoch(
         &mut self,
         stakes: impl IntoIterator<Item = (Pubkey, u64)>,
         cache: &MlDsaIdentityCache,
+        hidden: &[Pubkey],
     ) {
         for (identity, stake) in stakes {
-            if stake > 0
-                && !self.members.contains_key(&identity)
-                && !cache.anchors(&identity).is_empty()
+            if stake == 0
+                || self.members.contains_key(&identity)
+                || self.others.contains_key(&identity)
             {
-                self.unkeyed.insert(identity);
+                continue;
+            }
+            let anchors = cache.anchors(&identity);
+            if anchors.is_empty() {
+                continue;
+            }
+            let keyed = cache
+                .get(&identity)
+                .filter(|_| !hidden.contains(&identity))
+                .and_then(|bound| {
+                    anchors
+                        .iter()
+                        .find(|a| a.matches(&identity, bound.level, &bound.public_key))
+                        .map(|anchor| Member {
+                            stake,
+                            vote_account: anchor.vote_account,
+                            level: bound.level,
+                            public_key: bound.public_key.clone(),
+                        })
+                });
+            match keyed {
+                Some(member) => {
+                    self.unkeyed.remove(&identity);
+                    self.others.insert(identity, member);
+                }
+                None => {
+                    self.unkeyed.insert(identity);
+                }
             }
         }
     }
@@ -459,28 +510,33 @@ pub(crate) mod tests {
         assert_eq!(committee.keyed_stake(), 10);
     }
 
-    /// MF-2 review M1 and S2: identities anchored and staked only in
-    /// another epoch (the next one) are anchored without a key, the
-    /// members and total stake staying the current epoch's; a hidden
+    /// MF-2 review M1, M2 and S2: identities anchored and staked only in
+    /// another epoch (the next one) are anchored, without a key if their
+    /// binding is unknown, with a peer key (not a member) if it is held;
+    /// the members and total stake stay the current epoch's; a hidden
     /// binding (the test hook) makes its identity unkeyed through the same
     /// decision, and hiding an unanchored or unstaked identity changes
     /// nothing.
     #[test]
-    fn other_epoch_anchors_and_hidden_bindings_are_unkeyed() {
+    fn other_epoch_anchors_and_hidden_bindings() {
         let key = |seed: u8| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap();
-        let (current, hidden, next, next_unstaked, unanchored) = (
+        let (current, hidden, next, next_unstaked, unanchored, next_bound, next_hidden) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
         );
-        let (k1, k2, k3, k4) = (key(1), key(2), key(3), key(4));
+        let (k1, k2, k3, k4, k6, k7) = (key(1), key(2), key(3), key(4), key(6), key(7));
         let cache = anchored_cache(&[
             (current, &k1, true),
             (hidden, &k2, true),
             (next, &k3, false),
             (next_unstaked, &k4, false),
+            (next_bound, &k6, true),
+            (next_hidden, &k7, true),
         ]);
         let mut committee = Committee::from_identity_cache_hiding(
             [(current, 10), (hidden, 10), (unanchored, 10)],
@@ -495,11 +551,32 @@ pub(crate) mod tests {
             committee.keyed_stake(),
             committee.len(),
         );
-        committee.record_anchored_without_key(
-            [(next, 5), (next_unstaked, 0), (unanchored, 5), (current, 5)],
+        committee.record_other_epoch(
+            [
+                (next, 5),
+                (next_unstaked, 0),
+                (unanchored, 5),
+                (current, 5),
+                (next_bound, 5),
+                (next_hidden, 5),
+            ],
             &cache,
+            &[next_hidden],
         );
         assert!(committee.get(&next).is_none() && committee.is_anchored(&next));
+        assert!(committee.peer_key(&next).is_none());
+        // Review M2: a held binding gives a peer key, not membership.
+        assert!(committee.get(&next_bound).is_none() && committee.is_anchored(&next_bound));
+        assert_eq!(
+            committee
+                .peer_key(&next_bound)
+                .unwrap()
+                .public_key
+                .as_slice(),
+            k6.public_key()
+        );
+        assert!(committee.peer_key(&next_hidden).is_none() && committee.is_anchored(&next_hidden));
+        assert!(committee.peer_key(&current).is_some());
         assert!(!committee.is_anchored(&next_unstaked));
         assert!(!committee.is_anchored(&unanchored));
         assert!(committee.get(&current).is_some());
@@ -511,6 +588,6 @@ pub(crate) mod tests {
             ),
             before
         );
-        assert_eq!(committee.num_unkeyed(), 2);
+        assert_eq!(committee.num_unkeyed(), 3);
     }
 }

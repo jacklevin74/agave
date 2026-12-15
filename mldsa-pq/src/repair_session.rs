@@ -1542,11 +1542,12 @@ impl MlDsaRepairSessions {
         if !self.refuse_ed25519_pong.load(Ordering::Relaxed) || !self.is_ping_gating() {
             return false;
         }
-        // MF-2: only a requester whose anchored key is known here can send
-        // the ML-DSA pong; one whose binding has not arrived keeps its
-        // Ed25519 pong (served as unstaked, see `authenticate`).
+        // MF-2: only a member (anchored key known here, staked this epoch;
+        // ML-DSA pongs are checked against members) can send the ML-DSA
+        // pong; any other anchored requester keeps its Ed25519 pong (served
+        // as unstaked, see `authenticate`).
         self.config()
-            .is_some_and(|config| config.key.is_some() && config.knows_key(requester))
+            .is_some_and(|config| config.key.is_some() && config.is_member(requester))
     }
 
     /// SIGAUDIT GD10, server side: whether `requester` answered a repair
@@ -1638,7 +1639,7 @@ impl MlDsaRepairSessions {
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         let config = self.cookie_config()?;
-        if !config.knows_key(server) {
+        if !config.is_member(server) {
             return None;
         }
         let session = self.requester.lock().unwrap().sessions.contains_key(server);
@@ -2001,8 +2002,10 @@ impl MlDsaRepairSessions {
     /// that is not anchored; for an anchored one, only with a valid token
     /// of its session (which is then spent). MF-2: anchored is decided from
     /// the on-chain anchors; a requester whose anchored key is not known
-    /// here (its binding has not arrived) never keeps its stake, as it
-    /// could not have opened a session.
+    /// here (its binding has not arrived), or that is not a member of this
+    /// epoch's committee (staked only in another epoch, review M2), never
+    /// keeps its stake, as it could not have opened a session (grants are
+    /// checked against members).
     pub fn authenticate(
         &self,
         requester: &Pubkey,
@@ -2015,7 +2018,7 @@ impl MlDsaRepairSessions {
         if !config.expects(requester) {
             return true;
         }
-        if !config.knows_key(requester) {
+        if !config.is_member(requester) {
             self.num_requests_key_unknown
                 .fetch_add(1, Ordering::Relaxed);
             self.num_requests_unauthenticated
@@ -2451,6 +2454,39 @@ mod tests {
         assert!(!known.authenticate(&requester, None, 1_000));
         assert!(known.refuses_ed25519_pong(&requester));
         assert!(known.authenticate(&unanchored, None, 1_000));
+    }
+
+    /// MF-2 review M2: a requester staked only in another epoch whose key
+    /// is held here (a peer key for QUIC and Votor, not a member) keeps no
+    /// repair stake and its Ed25519 pong still counts: repair grants and
+    /// ML-DSA pongs are checked against members only, so refusing its
+    /// Ed25519 pong would leave it unserved.
+    #[test]
+    fn mf2_other_epoch_requester_is_repaired_as_unstaked() {
+        use crate::committee::tests::anchored_cache;
+        let key = |seed: u8| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap();
+        let (server, requester) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (server_key, requester_key) = (key(1), key(2));
+        let cache = anchored_cache(&[
+            (server, &server_key, true),
+            (requester, &requester_key, true),
+        ]);
+        let mut committee = Committee::from_identity_cache([(server, 10)], &cache);
+        committee.record_other_epoch([(requester, 10)], &cache, &[]);
+        let config = PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key: Some(Arc::new(key(1))),
+            committee,
+        };
+        assert!(config.expects(&requester) && config.knows_key(&requester));
+        assert!(!config.is_member(&requester));
+        let sessions = MlDsaRepairSessions::default();
+        sessions.set(Some(config));
+        sessions.set_ping_gating(true);
+        sessions.set_refuse_ed25519_pong(true);
+        assert!(!sessions.authenticate(&requester, None, 1_000));
+        assert!(!sessions.refuses_ed25519_pong(&requester));
     }
 
     /// Review 2 S3, with ping gating: a flood of forged grants naming an

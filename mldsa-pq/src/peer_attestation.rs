@@ -6,8 +6,9 @@
 //! [`PeerAttestation`] (role `Client`, its identity, the server's identity,
 //! signed over the session's TLS exporter and the genesis hash) and
 //! finishes the stream, before anything else. A server that knows the
-//! client's identity as anchored (a member of the committee) reads that
-//! first stream, within [`PEER_ATTESTATION_TIMEOUT`], and verifies it; a
+//! client's identity as anchored (from the on-chain anchors, MF-2:
+//! [`Committee::is_anchored`], whether or not its key is known here) reads
+//! that first stream, within [`PEER_ATTESTATION_TIMEOUT`], and verifies it; a
 //! connection whose attestation is missing or invalid is not given the
 //! identity's stake (TPU, TPU-forward: unstaked QoS; TPU-vote and the
 //! Votor transport: refused). Peers that are not anchored are unchanged.
@@ -86,8 +87,17 @@ impl PeerAttestationConfig {
     }
 
     /// Whether `peer`'s anchored key is known here (its gossip binding
-    /// opens its anchor), so its attestations can be verified.
+    /// opens its anchor), so its attestations can be verified: a member, or
+    /// (review M2) an identity staked in the previous or next epoch
+    /// ([`Committee::peer_key`]).
     pub fn knows_key(&self, peer: &Pubkey) -> bool {
+        self.committee.peer_key(peer).is_some()
+    }
+
+    /// Whether `peer` is a member of this epoch's committee (anchored, key
+    /// known, staked this epoch). Repair sessions need it: their grants and
+    /// ML-DSA pongs are checked against members only.
+    pub fn is_member(&self, peer: &Pubkey) -> bool {
         self.committee.get(peer).is_some()
     }
 

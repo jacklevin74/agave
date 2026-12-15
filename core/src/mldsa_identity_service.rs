@@ -167,8 +167,11 @@ fn report_counters(
             load(&repair_sessions.num_requests_key_unknown),
             i64
         ),
-        // MF-2: staked anchored validators whose key is not known here
-        // (their binding has not arrived); 0 once a cold start is through.
+        // MF-2: anchored validators (staked this epoch, the previous or the
+        // next) whose key is not known here (their binding has not arrived).
+        // Review N6: after a cold start it falls to the number of those
+        // that never publish a binding or whose binding gossip does not
+        // keep (e.g. not yet staked, in a cluster of 500+ staked nodes).
         (
             "peer_unkeyed",
             peer_attestation
@@ -559,22 +562,89 @@ impl State {
 
     /// Review 15 M1: set the current epoch's staked nodes (from the root
     /// bank) and drop cached bindings of identities that are no longer
-    /// staked.
-    pub(crate) fn set_staked_nodes(&mut self, staked: Arc<HashMap<Pubkey, u64>>) {
+    /// staked. MF-2 review M2: the bindings of identities staked in the
+    /// previous or the next epoch ([`Self::set_other_epochs_staked_nodes`],
+    /// set first) are kept too, so that their peer attestations verify
+    /// before the root reaches their epoch. Returns whether the set changed.
+    pub(crate) fn set_staked_nodes(&mut self, staked: Arc<HashMap<Pubkey, u64>>) -> bool {
         let changed = self
             .staked
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, &staked));
         self.staked = Some(staked.clone());
         if changed {
-            self.evict_unstaked(|identity| staked.get(identity).is_some_and(|stake| *stake > 0));
+            let others = self.other_epochs_staked.clone();
+            self.evict_unstaked(|identity| {
+                std::iter::once(&staked)
+                    .chain(&others)
+                    .any(|nodes| nodes.get(identity).is_some_and(|stake| *stake > 0))
+            });
         }
+        changed
     }
 
     /// MF-2 review M1: set the staked nodes of the epochs around the current
-    /// one (previous and next) that the Votor peer list can admit.
-    pub(crate) fn set_other_epochs_staked_nodes(&mut self, staked: Vec<Arc<HashMap<Pubkey, u64>>>) {
+    /// one (previous and next) that the Votor peer list can admit. Returns
+    /// whether they changed.
+    pub(crate) fn set_other_epochs_staked_nodes(
+        &mut self,
+        staked: Vec<Arc<HashMap<Pubkey, u64>>>,
+    ) -> bool {
+        let changed = staked.len() != self.other_epochs_staked.len()
+            || staked
+                .iter()
+                .zip(&self.other_epochs_staked)
+                .any(|(new, old)| !Arc::ptr_eq(new, old));
         self.other_epochs_staked = staked;
+        changed
+    }
+
+    /// The staked nodes of the root's epoch (`current`) and of the previous
+    /// and next epochs (`others`), as the service loop reads them each pass.
+    /// MF-2 review S3: when they change, the bindings of anchored identities
+    /// staked in any of them that are missing from the cache (evicted while
+    /// not staked, or never applied) are applied again from the chunks
+    /// gossip holds, as [`Self::update_anchors`] does, instead of waiting for
+    /// the publisher's hourly refresh.
+    pub(crate) fn update_staked_nodes(
+        &mut self,
+        cluster_info: &ClusterInfo,
+        current: Arc<HashMap<Pubkey, u64>>,
+        others: Vec<Arc<HashMap<Pubkey, u64>>>,
+    ) {
+        let others_changed = self.set_other_epochs_staked_nodes(others);
+        if self.set_staked_nodes(current) | others_changed {
+            self.apply_missing_bindings(cluster_info);
+        }
+    }
+
+    /// MF-2 review S3: apply the gossip binding chunks of anchored identities
+    /// staked this epoch, the previous or the next one, whose binding the
+    /// cache does not hold.
+    fn apply_missing_bindings(&mut self, cluster_info: &ClusterInfo) {
+        if !cluster_info.mldsa_identity_binding_active() {
+            return;
+        }
+        let missing: Vec<Pubkey> = {
+            let cache = self.cache.read().unwrap();
+            self.anchors
+                .keys()
+                .filter(|identity| cache.get(identity).is_none())
+                .filter(|identity| {
+                    self.staked
+                        .iter()
+                        .chain(&self.other_epochs_staked)
+                        .any(|nodes| nodes.get(identity).is_some_and(|stake| *stake > 0))
+                })
+                .copied()
+                .collect()
+        };
+        for identity in missing {
+            let chunks = cluster_info.get_mldsa_identity_binding_chunks(&identity);
+            if !chunks.is_empty() {
+                self.apply(&identity, &chunks);
+            }
+        }
     }
 
     /// Review 15 M1: whether `identity` has stake in the current epoch (true
@@ -777,7 +847,8 @@ impl State {
     /// arrived; they must attest too and are refused until it arrives
     /// (fail closed, as gossip since SIGAUDIT GD5). Review M1: so do the
     /// anchored identities staked in the previous or the next epoch only
-    /// (members and total stake stay the current epoch's).
+    /// (members and total stake stay the current epoch's); review M2: those
+    /// whose binding is held are verified against it.
     pub(crate) fn peer_attestation_config(
         &self,
         active: bool,
@@ -795,9 +866,10 @@ impl State {
                 x1_mldsa_pq::test_hooks::unknown_bindings(),
             );
             for staked in &self.other_epochs_staked {
-                committee.record_anchored_without_key(
+                committee.record_other_epoch(
                     staked.iter().map(|(identity, stake)| (*identity, *stake)),
                     &cache,
+                    x1_mldsa_pq::test_hooks::unknown_bindings(),
                 );
             }
             drop(cache);
@@ -1049,10 +1121,13 @@ impl MlDsaIdentityService {
                         state.set_keys(signer.keys.clone());
                     }
                     // Review 15 M1: the staked set before the attested set.
-                    state.set_staked_nodes(root_bank.current_epoch_staked_nodes());
                     // MF-2 review M1: the Votor peer list also admits the
-                    // previous (trailing) and the next epoch's stakers.
-                    state.set_other_epochs_staked_nodes(
+                    // previous (trailing) and the next epoch's stakers;
+                    // review M2: their bindings are kept; review S3: missing
+                    // bindings are applied again when the sets change.
+                    state.update_staked_nodes(
+                        &cluster_info,
+                        root_bank.current_epoch_staked_nodes(),
                         [
                             root_bank.epoch().checked_sub(1),
                             root_bank.epoch().checked_add(1),
@@ -1884,6 +1959,70 @@ mod tests {
         assert_eq!(config.committee.total_stake(), 10);
         assert_eq!(config.committee.len(), 0);
         assert_eq!(config.committee.num_unkeyed(), 2);
+    }
+
+    /// MF-2 review M2 and S3: the binding of an anchored identity staked
+    /// only in the next epoch is kept when the staked nodes change, and its
+    /// key is then a peer key (attestations verify, it is not a member);
+    /// a binding evicted while its identity was not staked anywhere is
+    /// applied again from the chunks gossip holds once it is staked, not
+    /// at the publisher's hourly refresh.
+    #[test]
+    fn next_epoch_bindings_are_kept_and_missing_ones_reapplied() {
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        let own = key(Level::MlDsa44, 1);
+        let mut state = State::new(vec![own.clone()], cache.clone());
+        let vote = Pubkey::new_unique();
+        state.update_anchors(
+            &cluster_info,
+            HashMap::from([(
+                node.pubkey(),
+                vec![AnchoredKey {
+                    vote_account: vote,
+                    level: own.level().as_u8(),
+                    commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                        &own,
+                        &node.pubkey(),
+                        &vote,
+                    ),
+                }],
+            )]),
+        );
+        // The binding is published to this node's CRDS and applied.
+        let t0 = Instant::now();
+        state.run_once(&cluster_info, true, t0);
+        cluster_info.flush_push_queue();
+        state.run_once(&cluster_info, true, t0);
+        let held = || cache.read().unwrap().get(&node.pubkey()).is_some();
+        assert!(held());
+        let other = Pubkey::new_unique();
+        let nodes =
+            |pairs: &[(Pubkey, u64)]| Arc::new(pairs.iter().copied().collect::<HashMap<_, _>>());
+
+        // Review M2: staked in the next epoch only: the binding is kept and
+        // the identity's attestations verify against it (not a member).
+        state.update_staked_nodes(
+            &cluster_info,
+            nodes(&[(other, 10)]),
+            vec![nodes(&[(node.pubkey(), 5)])],
+        );
+        assert!(held(), "a next-epoch staker's binding was evicted");
+        let config = state
+            .peer_attestation_config(true, other, [3; 32], [(other, 10)])
+            .unwrap();
+        assert!(config.expects(&node.pubkey()));
+        assert!(config.knows_key(&node.pubkey()));
+        assert!(config.committee.get(&node.pubkey()).is_none());
+        assert_eq!(config.committee.total_stake(), 10);
+
+        // Staked nowhere: evicted (the chunks stay in CRDS).
+        state.update_staked_nodes(&cluster_info, nodes(&[(other, 10)]), vec![]);
+        assert!(!held());
+        // Review S3: staked again: applied again from CRDS at once.
+        state.update_staked_nodes(&cluster_info, nodes(&[(node.pubkey(), 5)]), vec![]);
+        assert!(held(), "the binding was not applied again from CRDS");
     }
 
     /// X1 gap 8, phase 3: the server attestation state exists only with

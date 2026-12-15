@@ -152,16 +152,35 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
 * `Committee::from_identity_cache` also records each staked identity that has an anchor but no binding opening it
   (`Committee::is_anchored`, `num_unkeyed`). `PeerAttestationConfig::expects` is `is_anchored`;
   `PeerAttestationConfig::knows_key` is "its key is in the committee".
-* Other epochs (MF-2 review M1). The committee is the current epoch's, but the Votor peer list also admits the
+* Other epochs (MF-2 review M1, M2). The committee is the current epoch's, but the Votor peer list also admits the
   trailing epoch's stakers and, near the epoch end (`NUM_SLOTS_FOR_VERIFY`, 30,000 slots: always, with short
-  epochs), the next epoch's (`votor/src/peer_list_updater.rs`). A just-joined validator's binding is not kept by
-  gossip before its stake is current, so such a validator was neither a member nor unkeyed and was admitted on its
-  Ed25519 certificate alone, and a forger's connection opened before the boundary stayed open after it. The identity
-  service now also hands the previous and the next epoch's staked nodes to
-  `Committee::record_anchored_without_key`: their anchored identities (stake > 0 there, not members) are unkeyed.
-  Members and `total_stake` stay the current epoch's. Honest cost: a validator staked only in the next epoch is
-  refused on Votor (and as a server by Votor clients) until its stake is current and its binding has arrived; one
-  staked only in the previous epoch is refused for its late votes.
+  epochs), the next epoch's (`votor/src/peer_list_updater.rs`). Before review M1 such a validator was neither a member
+  nor unkeyed, so it was admitted on its Ed25519 certificate alone (and a forger's connection opened before the
+  boundary stayed open after it). The identity service hands the previous and the next epoch's staked nodes to
+  `Committee::record_other_epoch`: their anchored identities (stake > 0 there, not members) must attest.
+  * Review M2: refusing all of them until the root reaches their epoch could halt the cluster: the first slots of
+    epoch N+1 are finalized against N+1's stakes, so if validators new in N+1 held more than 40% of it (a vote account
+    back through a filter, such as the VAT balance or the anchor requirement, returns with its whole stake), no slot of
+    N+1 would finalize while they were refused. So when this node holds the binding that opens such an identity's
+    anchor, its key is kept beside the members (`Committee::peer_key`, used by `knows_key` and the client and server
+    attestation checks) and its genuine attestation verifies. Without the binding it is refused (`key unknown`).
+    Members, `total_stake`, `keyed_stake` and the PQ checkpoint committee are unchanged. Repair sessions stay on
+    members only (`PeerAttestationConfig::is_member`): such a requester is served as unstaked and keeps its Ed25519
+    pong.
+  * The bindings of identities staked in the previous or the next epoch are no longer evicted from the cache when the
+    staked nodes change (`State::set_staked_nodes`), and (review S3) when the staked nodes of any of these epochs
+    change, the bindings of anchored identities staked in them that the cache lacks are applied again from the chunks
+    gossip holds (`State::update_staked_nodes`, as `update_anchors` does), instead of at the publisher's hourly
+    refresh.
+  * Review N7: a not yet staked validator publishes its binding, and gossip keeps it in a cluster of fewer than 500
+    staked nodes (a new cluster). With 500 or more staked nodes gossip's staked-only filter
+    (`gossip/src/crds_filter.rs`) drops the bindings of identities below 1 SOL in the current epoch, so a validator new
+    in N+1 is refused (`key unknown`) until the root reaches N+1 and its binding arrives: the M2 cycle remains possible
+    there. Keeping next-epoch stakers' binding chunks in that filter is not done here (gossip would need the next
+    epoch's stakes).
+  * Honest cost (review N8): a validator staked only in the next or previous epoch whose binding this node does not hold
+    is refused on Votor, as a server by Votor clients and by tpu-client-next (transactions do not reach it as a leader
+    directly), until its binding arrives.
 * Server (TPU, TPU-forward, TPU-vote, Votor): an anchored client whose key is unknown here is read as before (the
   stream is consumed, so it is not taken for a transaction) and refused as `key unknown`, whether it sent an
   attestation or not: unstaked QoS on TPU / TPU-forward, refused on TPU-vote and the Votor transport.
@@ -182,7 +201,10 @@ start"); the identity service rebuilds the committee every second (`POLL_INTERVA
 first connection after the binding arrives is verified. Meanwhile TPU traffic is served as unstaked and Votor
 connections are retried every second; votes missed in that window are handled as after any short network outage
 (Votor timeouts and its standstill refresh, `DELTA_STANDSTILL`). Verified by the unit and integration tests below; the
-live 3-node cold start is checked separately (hooks below, and a run with no bindings file). `peer_unkeyed` falls to 0 once every binding has arrived. The difference for honest nodes:
+live 3-node cold start is checked separately (hooks below, and a run with no bindings file). `peer_unkeyed` falls, once
+the bindings have arrived, to the number of anchored validators (this, the previous or the next epoch) that never
+publish a binding or whose binding gossip does not keep (review N6: it need not reach 0 on a healthy cluster). The
+difference for honest nodes:
 * the window above (seconds at a cold start, as long as gossip takes to bring a new or rotated binding);
 * an anchored validator that never publishes a binding (runs without `--mldsa-identity`) is now refused on Votor and
   TPU-vote and gets unstaked TPU QoS everywhere, as it already was once its binding was known, and as gossip already
@@ -224,7 +246,13 @@ live 3-node cold start is checked separately (hooks below, and a run with no bin
   Ed25519 key of a validator anchored and staked only in the next epoch is refused by the Votor server, and a Votor
   client sends nothing to a server presenting that key; before: admitted / sent);
   `solana-core` `other_epoch_anchored_identities_must_attest` (the identity service's wiring);
-  `x1-mldsa-pq` `committee::tests::other_epoch_anchors_and_hidden_bindings_are_unkeyed`.
+  `x1-mldsa-pq` `committee::tests::other_epoch_anchors_and_hidden_bindings`.
+* Review M2, S3: `agave-votor-transport` `test_x1_pq_mldsa_next_epoch_peer_with_binding_is_verified` (a validator
+  staked only in the next epoch whose binding is held: its attestation is verified by the Votor server and it is
+  verified as a server; a forger without an attestation and an impostor server with another ML-DSA key are refused);
+  `solana-core` `next_epoch_bindings_are_kept_and_missing_ones_reapplied` (the binding is not evicted, `knows_key`
+  without membership; an evicted binding is applied again from CRDS when its identity is staked again);
+  `x1-mldsa-pq` `repair_session::tests::mf2_other_epoch_requester_is_repaired_as_unstaked`.
 * `x1-mldsa-pq` `test_hooks::tests` (the hooks below are off without the feature; with it, a hidden binding is
   decided from the anchor).
 
