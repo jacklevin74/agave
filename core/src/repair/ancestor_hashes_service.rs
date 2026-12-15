@@ -2388,8 +2388,8 @@ mod test {
             assert!(cookie.windows(32).any(|window| window == hash));
         }
         // Review 20 S1: both are kept and sent again with a later request,
-        // but (Review 22 nit 4) only 2 s after they left with their pongs,
-        // then every 2 s.
+        // 2 s after the first left with its pong (Review 23 S1: the interval
+        // runs from the list's first send), then every 2 s.
         let now = timestamp();
         assert!(
             sessions

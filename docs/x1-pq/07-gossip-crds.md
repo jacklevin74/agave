@@ -153,23 +153,36 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
     them: upstream chooses pull peers among the ContactInfos in the table, and a held one is not there. The peers'
     attestation chunks are pushed once (then hourly), so they never reached it. Now a node also pulls from the gossip
     address of held ContactInfos (this node's shred version): up to 8 attempts a round, each origin at most every
-    7.5 s (`ClusterInfo::mldsa_held_pulls`, `CrdsAttestationTable::take_held_pull_targets`, counted in
-    `pull_from_entrypoint_count`). The responses carry the peer's attestation chunks; once its attestation verifies,
+    7.5 s (`ClusterInfo::mldsa_held_pulls`, `CrdsAttestationTable::take_held_pull_targets`; counters
+    `x1_held_pull_pings` and `x1_held_pulls` in `cluster_info_stats`, Review 23 nit 4, so a cold start stuck at the
+    ping shows). The responses carry the peer's attestation chunks; once its attestation verifies,
     the ContactInfo is inserted and the peer is pulled from as usual.
     * Review 22 S1: as upstream for any pull peer (the entrypoint, from local configuration, is the only exception),
       an attempt pulls only from an address that answered a gossip ping signed by that origin's key, and otherwise
-      sends the ping, so the cold start takes one attempt (7.5 s) longer. A pulled peer gets every filter of the
+      sends the ping, so the cold start takes about 7.5 to 15 s longer per peer (one attempt, plus the wait for the
+      next one after the pong; Review 23 nit 5). A pulled peer gets every filter of the
       round (at least 8 requests of about 1 KB; the round's filters, reused), as a round with that one peer would.
       A held ContactInfo with an address of someone else's choosing costs that address one gossip ping per 7.5 s
       from each node that holds it; no pull request (which carries this node's signed ContactInfo) goes there unless
       it answers as the origin.
     * Review 22 S2: an origin whose ContactInfo is in the table is skipped (an ordinary pull peer; a later
-      ContactInfo of it can be held again, an older copy, one before its attestation, or a forgery). An origin is
-      attempted for at most 10 minutes (`MAX_HELD_PULL_MS`) after its newest held ContactInfo was first seen. A
-      ContactInfo held for good (an anchored validator that is offline or runs without `--mldsa-identity`) stops
-      costing anything then; a newer one, which only the origin's key signs, opens a new window, so a validator that
-      comes up later is pulled from again. Under Ed25519 forgery (the gate's threat model) a forger can keep the
-      window open, at the cost of one ping per 7.5 s to an address that does not answer as the origin.
+      ContactInfo of it can be held again, an older copy, one before its attestation, or a forgery), and so is one
+      whose address is outside the address space; neither takes one of the 8 attempts (Review 23 nit 3). An origin
+      is attempted for at most 10 minutes (`MAX_HELD_PULL_MS`) after its newest held ContactInfo was first seen; a
+      newer one, which only the origin's key signs, opens a new window, so a validator that comes up later is pulled
+      from again. Review 23 nit 1: an online validator re-signs its ContactInfo every 7.5 s, so the 10 minutes bound
+      only an origin whose ContactInfo no longer changes (offline, or a stale copy). An online anchored validator
+      that never attests (no `--mldsa-identity`) is pinged and pulled from by the nodes it pushes to for as long as
+      it runs, as an upstream pull peer would be. Under Ed25519 forgery (the gate's threat model) a forger can keep
+      the window open, at the cost of one ping per 7.5 s to an address that does not answer as the origin.
+    * Review 23 M1, lock order: the pull-response and push paths hold the CRDS table for a whole batch, and
+      `parking_lot` queues a reader behind a waiting writer, so taking the attestation table and the CRDS table in
+      opposite orders could stop gossip for good (held pulls: table, then CRDS; binding gate: CRDS, then table).
+      Now neither is held while the other is taken: the binding gate gets the gate states read beforehand, the held
+      pulls read the held origins, then the CRDS table (which of them are in it), then take the table with only the
+      ping cache (a leaf lock), and `purge_unattested` reads each table in turn (removing a value only if it is still
+      the one checked). Test `held_pulls_and_push_path_do_not_deadlock` (three threads: push rounds over fresh
+      attestation chunks, a CRDS writer, held pulls) times out with the old order and passes with the new.
   * Measured (3 nodes, `--activate-x1-pq-features`, 3 anchors, ML-DSA-87): before the fix the cluster stays at slot
     0 and node 0 (the bootstrap node) sees only itself, with the first half alone it reaches slot 7 and stalls the
     same way; with both halves node 0 verifies the peers' bindings and attestations about 90 s after start (about
@@ -227,6 +240,8 @@ dropped duplicate at error level (once per pending duplicate) with the datapoint
     while it is in the table); its attestation and binding chunks are admitted on the next round, and the recorded
     attestation inserts the ContactInfo; chunks of an origin without a held ContactInfo, or with one of another shred
     version, are still dropped. It fails without the fix.
+  * `held_pulls_and_push_path_do_not_deadlock` (Review 23 M1): push rounds over fresh attestation chunks, a CRDS
+    writer and the held pulls on three threads for 3 s; it times out with the old lock order.
 * `solana-gossip`, `cluster_info::mldsa_duplicate_instance_tests` (SIGAUDIT NC2): without an ML-DSA identity a
   duplicate stops the node; with one, a forged duplicate is dropped, and neither an attestation by another key nor one
   of other content stops the node; an attestation of the duplicate by the node's own key does.

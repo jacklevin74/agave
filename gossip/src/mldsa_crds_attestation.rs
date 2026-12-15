@@ -106,11 +106,14 @@ struct HeldPulls {
 }
 
 /// Review 22 S2: how long a held ContactInfo is pulled from. A cold start
-/// needs about 90 s (doc 07 §6). After this (an anchored validator that is
-/// offline or runs without `--mldsa-identity`, or a value its origin never
-/// attested) the origin is not pulled from again until a newer ContactInfo
-/// of it is held, which only its key can sign: a validator that comes up
-/// later is pulled from again.
+/// needs about 90 s (doc 07 §6). A newer held ContactInfo of the origin,
+/// which only its key signs, opens a new window, so a validator that comes up
+/// later is pulled from again. Review 23 nit 1: an online origin re-signs its
+/// ContactInfo every 7.5 s, so the window bounds only an origin whose
+/// ContactInfo no longer changes (offline, or a stale copy); an online
+/// anchored origin that never attests (no `--mldsa-identity`) is pinged and
+/// pulled from by the nodes it pushes to for as long as it runs, as an
+/// upstream pull peer would be.
 pub const MAX_HELD_PULL_MS: u64 = 10 * 60 * 1_000;
 
 impl CrdsAttestationTable {
@@ -255,17 +258,19 @@ impl CrdsAttestationTable {
     ///
     /// An origin is attempted at most every `throttle_ms`, and only within
     /// [`MAX_HELD_PULL_MS`] of when its newest held ContactInfo was first
-    /// seen (Review 22 S2). `ready` is the attempt: it decides whether to
-    /// pull (Review 22 S1, S2, nit 3: the address space, the origin not in
-    /// the CRDS table, a pong from that address, else a ping). Every attempt
-    /// counts toward `max` and starts the throttle. Bounded by the attested
-    /// origins.
+    /// seen (Review 22 S2), and only if `eligible` (the cheap checks: the
+    /// origin not in the CRDS table, the address in the address space; an
+    /// origin it refuses takes no attempt, Review 23 nit 3). `ready` is the
+    /// attempt: whether to pull (a pong from that address), else it sends a
+    /// ping (Review 22 S1). Every attempt counts toward `max` and starts the
+    /// throttle. Bounded by the attested origins.
     pub fn take_held_pull_targets(
         &mut self,
         shred_version: u16,
         now: u64,
         throttle_ms: u64,
         max: usize,
+        eligible: impl Fn(&Pubkey, SocketAddr) -> bool,
         mut ready: impl FnMut(&Pubkey, SocketAddr) -> bool,
     ) -> Vec<SocketAddr> {
         if !self.active {
@@ -308,6 +313,7 @@ impl CrdsAttestationTable {
                 || pulls
                     .last_ms
                     .is_some_and(|last| now < last.saturating_add(throttle_ms))
+                || !eligible(origin, gossip)
             {
                 continue;
             }

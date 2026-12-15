@@ -987,11 +987,28 @@ impl ClusterInfo {
     }
 
     /// Whether `value` may pass the ML-DSA identity binding gate (and, X1
-    /// gap 7, the CRDS attestation gate for attestation chunks).
+    /// gap 7, the CRDS attestation gate for attestation chunks), given the
+    /// two gates' states. Review 23 M1: called under the CRDS lock, so the
+    /// states are read by the caller beforehand; nothing takes the
+    /// attestation table while it holds the CRDS table, or the reverse.
+    fn mldsa_binding_gate_with(
+        value: &CrdsValue,
+        binding_active: bool,
+        attestation_active: bool,
+    ) -> bool {
+        (value.mldsa_identity_binding_chunk().is_none() || binding_active)
+            && (value.mldsa_crds_attestation_chunk().is_none() || attestation_active)
+    }
+
+    /// [`Self::mldsa_binding_gate_with`] with the gates' current states (not
+    /// under the CRDS lock).
+    #[cfg(test)]
     fn mldsa_binding_gate(&self, value: &CrdsValue) -> bool {
-        (value.mldsa_identity_binding_chunk().is_none() || self.mldsa_identity_binding_active())
-            && (value.mldsa_crds_attestation_chunk().is_none()
-                || self.mldsa_crds_attestation_active())
+        Self::mldsa_binding_gate_with(
+            value,
+            self.mldsa_identity_binding_active(),
+            self.mldsa_crds_attestation_active(),
+        )
     }
 
     /// X1 gap 7: record whether `enable_mldsa_crds_attestation` is active.
@@ -1041,29 +1058,45 @@ impl ClusterInfo {
         if labels.is_empty() {
             return;
         }
-        let refused: Vec<(CrdsValueLabel, CrdsValue)> = {
-            let table = self.mldsa_crds_attestations.read();
+        // Review 23 M1: neither lock is held while the other is taken.
+        let present: Vec<(CrdsValueLabel, CrdsValue)> = {
             let crds = self.gossip.crds.read();
             labels
                 .into_iter()
                 .filter_map(|label| {
-                    let value = crds.get::<&CrdsValue>(&label)?;
-                    (!table.retain(value)).then(|| (label, value.clone()))
+                    let value = crds.get::<&CrdsValue>(&label)?.clone();
+                    Some((label, value))
                 })
+                .collect()
+        };
+        let refused: Vec<(CrdsValueLabel, CrdsValue)> = {
+            let table = self.mldsa_crds_attestations.read();
+            present
+                .into_iter()
+                .filter(|(_, value)| !table.retain(value))
                 .collect()
         };
         if refused.is_empty() {
             return;
         }
         let now = timestamp();
+        let mut num_removed = 0u64;
         {
             let mut crds = self.gossip.crds.write();
-            for (label, _) in &refused {
-                crds.remove(label, now);
+            for (label, value) in &refused {
+                // Only the value checked: one that replaced it meanwhile
+                // went through `retain_attested` itself.
+                if crds
+                    .get::<&CrdsValue>(label)
+                    .is_some_and(|current| current.hash() == value.hash())
+                {
+                    crds.remove(label, now);
+                    num_removed += 1;
+                }
             }
         }
         self.num_unattested_values_removed
-            .fetch_add(refused.len() as u64, Ordering::Relaxed);
+            .fetch_add(num_removed, Ordering::Relaxed);
         let mut table = self.mldsa_crds_attestations.write();
         for (_, value) in refused {
             table.hold_dropped(value);
@@ -1941,14 +1974,16 @@ impl ClusterInfo {
     ///
     /// Up to 8 attempts a round, each origin at most every 7.5 s (the
     /// entrypoint throttle) and for at most `MAX_HELD_PULL_MS` after its
-    /// newest held ContactInfo was first seen (Review 22 S2). An attempt
-    /// skips an origin already in the CRDS table (an ordinary pull peer,
-    /// Review 22 S2) and an address outside the address space; otherwise,
-    /// as upstream for any pull peer, it pulls only from an address that
-    /// answered a ping as that origin, and else sends the ping (Review 22
-    /// S1). A pulled peer gets every filter of this round (at least 8), as
-    /// a round with that one peer would; the filters are this round's
-    /// (Review 22 nit 2), built only if the round has none.
+    /// newest held ContactInfo was first seen (Review 22 S2). An origin
+    /// already in the CRDS table (an ordinary pull peer, Review 22 S2) or
+    /// with an address outside the address space is skipped without taking
+    /// an attempt (Review 23 nit 3). As upstream for any pull peer, an
+    /// attempt pulls only from an address that answered a ping as that
+    /// origin, and else sends the ping (Review 22 S1). A pulled peer gets
+    /// every filter of this round (at least 8), as a round with that one
+    /// peer would; the filters are this round's (Review 22 nit 2), built
+    /// only if the round has none. Counted in `x1_held_pull_pings` and
+    /// `x1_held_pulls` (Review 23 nit 4).
     fn mldsa_held_pulls(
         &self,
         thread_pool: &ThreadPool,
@@ -1959,40 +1994,59 @@ impl ClusterInfo {
     ) -> Vec<(SocketAddr, CrdsFilter)> {
         const THROTTLE_MS: u64 = CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS / 2;
         const MAX_ATTEMPTS: usize = 8;
+        // Review 23 M1: neither the attestation table nor the CRDS table is
+        // held while the other is taken (the pull-response and push paths
+        // hold the CRDS table for a whole batch).
+        if !self.mldsa_crds_attestation_active() {
+            return Vec::new();
+        }
+        let shred_version = self.my_shred_version();
+        let held = self
+            .mldsa_crds_attestations
+            .read()
+            .held_contact_info_origins(shred_version);
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let in_table: HashSet<Pubkey> = {
+            let crds = self.gossip.crds.read();
+            held.into_iter()
+                .filter(|origin| crds.get::<&ContactInfo>(*origin).is_some())
+                .collect()
+        };
         let keypair = self.keypair();
         let mut rng = rand::rng();
         let instant = Instant::now();
+        let mut num_pings = 0u64;
         let targets = {
-            // Lock order: attestation table, then CRDS, then ping cache.
+            // The ping cache is a leaf lock.
             let mut table = self.mldsa_crds_attestations.write();
-            let crds = self.gossip.crds.read();
             let mut ping_cache = self.ping_cache.lock().unwrap();
             table.take_held_pull_targets(
-                self.my_shred_version(),
+                shred_version,
                 now,
                 THROTTLE_MS,
                 MAX_ATTEMPTS,
+                // Review 22 S2, Review 23 nit 3: not an attempt.
                 |origin, gossip| {
-                    if !self.socket_addr_space.check(&gossip)
-                        || crds.get::<&ContactInfo>(*origin).is_some()
-                    {
-                        return false;
-                    }
+                    !in_table.contains(origin) && self.socket_addr_space.check(&gossip)
+                },
+                |origin, gossip| {
                     let (check, ping) =
                         ping_cache.check(&mut rng, &keypair, instant, (*origin, gossip));
                     if let Some(ping) = ping {
                         pings.push((gossip, ping));
+                        num_pings += 1;
                     }
                     check
                 },
             )
         };
+        self.stats.x1_held_pull_pings.add_relaxed(num_pings);
         if targets.is_empty() {
             return Vec::new();
         }
-        self.stats
-            .pull_from_entrypoint_count
-            .add_relaxed(targets.len() as u64);
+        self.stats.x1_held_pulls.add_relaxed(targets.len() as u64);
         let mut masks = HashSet::new();
         let mut filters: Vec<CrdsFilter> = pulls
             .iter()
@@ -2028,12 +2082,15 @@ impl ClusterInfo {
         stakes: &HashMap<Pubkey, u64>,
     ) -> impl Iterator<Item = (SocketAddr, Protocol)> + use<> {
         let self_id = self.id();
+        // Review 23 M1: read before the CRDS lock is taken.
+        let binding_active = self.mldsa_identity_binding_active();
+        let attestation_active = self.mldsa_crds_attestation_active();
         let (entries, push_messages, num_pushes) = {
             let _st = ScopedTimer::from(&self.stats.new_push_requests);
             self.flush_push_queue();
             self.gossip
                 .new_push_messages(&self_id, timestamp(), stakes, |value| {
-                    self.mldsa_binding_gate(value)
+                    Self::mldsa_binding_gate_with(value, binding_active, attestation_active)
                         && should_retain_crds_value(
                             value,
                             stakes,
@@ -2419,6 +2476,9 @@ impl ClusterInfo {
         });
         let now = timestamp();
         let self_id = self.id();
+        // Review 23 M1: read before the CRDS lock is taken.
+        let binding_active = self.mldsa_identity_binding_active();
+        let attestation_active = self.mldsa_crds_attestation_active();
         let pull_responses = {
             let _st = ScopedTimer::from(&self.stats.generate_pull_responses);
             self.gossip.generate_pull_responses(
@@ -2426,7 +2486,7 @@ impl ClusterInfo {
                 output_size_limit,
                 now,
                 |value| {
-                    self.mldsa_binding_gate(value)
+                    Self::mldsa_binding_gate_with(value, binding_active, attestation_active)
                         && should_retain_crds_value(
                             value,
                             stakes,
@@ -2723,8 +2783,9 @@ impl ClusterInfo {
                 | Protocol::PongMessage(_) => None,
             })
             .peekable();
-        // X1: taken before the crds lock (the attestation table is locked
-        // before the crds table elsewhere).
+        // X1: taken and released before the crds lock (Review 23 M1: neither
+        // the attestation table nor the crds table is held while the other
+        // is taken).
         let held_origins = self
             .mldsa_crds_attestations
             .read()
@@ -5604,6 +5665,92 @@ mod mldsa_crds_attestation_tests {
         pull_round(values.clone());
         pull_round(values);
         assert_eq!(chunks_held(&other.pubkey()), 0);
+    }
+
+    /// Review 23 M1: the held pulls (attestation table, CRDS table) and the
+    /// push and pull-response paths (CRDS table held for a whole batch, the
+    /// binding gate per value) must not take the two locks in opposite
+    /// orders. Three threads, as on a busy node with the gate on: one
+    /// building push messages over fresh attestation chunks, one inserting
+    /// them (a CRDS writer, which parking_lot queues ahead of later
+    /// readers), one running the held pulls. Fails on a timeout.
+    #[test]
+    fn held_pulls_and_push_path_do_not_deadlock() {
+        use std::sync::mpsc;
+        let cluster_info = Arc::new(new_cluster_info(Arc::new(Keypair::new())));
+        cluster_info.set_mldsa_crds_attestation_active(true);
+        let shred_version = cluster_info.my_shred_version();
+        let peer = Arc::new(Keypair::new());
+        cluster_info.set_mldsa_attested_origins(HashSet::from([peer.pubkey()]));
+        // A held ContactInfo, so the held pulls take the table every round.
+        cluster_info.retain_attested(&mut vec![contact_info_value(
+            &peer,
+            timestamp(),
+            shred_version,
+        )]);
+        assert!(
+            !cluster_info
+                .mldsa_crds_attestations
+                .read()
+                .held_contact_info_origins(shred_version)
+                .is_empty()
+        );
+        let (kind, _) = content_hash(&contact_info_value(&peer, 0, shred_version));
+        let stakes = Arc::new(HashMap::from([(peer.pubkey(), 1)]));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (done, finished) = mpsc::channel();
+        let mut handles = vec![];
+        {
+            let (cluster_info, stakes, done) = (cluster_info.clone(), stakes.clone(), done.clone());
+            handles.push(std::thread::spawn(move || {
+                while Instant::now() < deadline {
+                    let _ = cluster_info.new_push_requests(&stakes).count();
+                }
+                done.send(()).unwrap();
+            }));
+        }
+        {
+            let (cluster_info, peer, done) = (cluster_info.clone(), peer.clone(), done.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut i = 0u32;
+                while Instant::now() < deadline {
+                    i = i.wrapping_add(1);
+                    let mut content = vec![0u8; 2_500];
+                    content[..4].copy_from_slice(&i.to_le_bytes());
+                    let now = timestamp();
+                    let mut crds = cluster_info.gossip.crds.write();
+                    for value in chunk_values(&peer, kind, &content) {
+                        let _ = crds.insert(value, now, GossipRoute::LocalMessage);
+                    }
+                }
+                done.send(()).unwrap();
+            }));
+        }
+        {
+            let (cluster_info, done) = (cluster_info.clone(), done.clone());
+            handles.push(std::thread::spawn(move || {
+                let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+                while Instant::now() < deadline {
+                    let mut pings = vec![];
+                    let _ = cluster_info.mldsa_held_pulls(
+                        &thread_pool,
+                        1_000,
+                        timestamp(),
+                        &[],
+                        &mut pings,
+                    );
+                }
+                done.send(()).unwrap();
+            }));
+        }
+        for _ in 0..handles.len() {
+            finished
+                .recv_timeout(Duration::from_secs(60))
+                .expect("gossip locks deadlocked");
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     /// Sizes: an ML-DSA-87 attestation (4,702 bytes) is 5 chunk values, an
