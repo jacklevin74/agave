@@ -2191,6 +2191,58 @@ mod tests {
         assert!(state.pending_repair_requests.is_empty());
     }
 
+    /// X1 (PR4 first-slot, fable r1 S3): a held fetch of a block that is
+    /// already full here queues its parent as a held fetch too
+    /// (`QueueParent`), never as `FetchBlock`, which would release FEC root
+    /// filtering for the parent's slot. A certified fetch queues a certified
+    /// one.
+    #[test]
+    fn test_x1_fetch_held_block_of_a_full_block_queues_a_held_parent() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let slot = 100;
+        let (shreds, _) = solana_ledger::blockstore::make_many_slot_entries(slot, 1, 4);
+        blockstore.insert_shreds(shreds, false).unwrap();
+        let meta = blockstore.meta(slot).unwrap().unwrap();
+        assert!(meta.is_full());
+        let block = Block {
+            slot,
+            block_id: BlockId::from(
+                blockstore
+                    .get_double_merkle_root(slot, BlockLocation::Original)
+                    .unwrap()
+                    .expect("a full slot has a block id"),
+            ),
+        };
+        let parent = Block {
+            slot: meta.parent_slot.unwrap(),
+            block_id: BlockId::from(meta.parent_block_id),
+        };
+        for (event, parent_event) in [
+            (
+                RepairEvent::FetchHeldBlock { block },
+                RepairEvent::FetchHeldBlock { block: parent },
+            ),
+            (
+                RepairEvent::FetchBlock { block },
+                RepairEvent::FetchBlock { block: parent },
+            ),
+        ] {
+            let (mut state, _bank_forks) = create_test_repair_state();
+            process_repair_event_for_test(Pubkey::new_unique(), event, 0, &blockstore, &mut state)
+                .unwrap();
+            assert_eq!(
+                state
+                    .pending_repair_events
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![parent_event]
+            );
+            assert!(state.held_requested_blocks.is_empty());
+        }
+    }
+
     /// X1: held and certified fetches are queued by block (slot first), so
     /// the bounded queue keeps the lowest slots whatever their kind.
     #[test]
