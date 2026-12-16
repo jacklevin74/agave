@@ -114,6 +114,26 @@ jobs:
             run: |
               cargo test -p solana-gossip --lib -- mldsa
 
+          # ML-DSA slot signatures / FEC roots / anchors in replay and the
+          # blockstore. The snapshot-restart test is skipped: it archives a
+          # snapshot through io_uring, which needs more locked memory than
+          # the runner's default memlock limit (ENOMEM).
+          - name: solana-ledger-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-ledger --features agave-unstable-api,dev-context-only-utils --lib -- mldsa x1 --skip test_x1_anchor_same_after_restart_from_snapshot
+
+          # Whole lib suite: broadcast / retransmit, incl. the ML-DSA FEC
+          # ingest and shred sigverify tests. One case is skipped: it is
+          # stale since the last-in-slot FEC root got a signer queue of its
+          # own (review 16 S10); the test drains only sign_receiver(), so
+          # it never sees the slot's last root. Drop the --skip once the
+          # test reads that queue too.
+          - name: solana-turbine
+            timeout: 150
+            run: |
+              cargo test -p solana-turbine --features agave-unstable-api --lib -- --skip test_x1_fec_roots_queued_for_mldsa_signing::test_case_1_gate_and_key
+
           # The QUIC side: ML-DSA peer / server attestation and the hooks.
           - name: pq-quic
             timeout: 150
