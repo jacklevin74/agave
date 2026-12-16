@@ -535,20 +535,7 @@ impl PqFinalityStatus {
         let Some((slot, block_id)) = self.certified_checkpoint() else {
             return true;
         };
-        if bank.slot() >= slot {
-            return descends_from(bank, slot, &block_id);
-        }
-        let Some(certified) = lookup(slot).filter(|certified| {
-            certified
-                .block_id()
-                .is_some_and(|id| *id.as_bytes() == block_id)
-        }) else {
-            return true;
-        };
-        match bank.block_id() {
-            Some(id) => descends_from(&certified, bank.slot(), id.as_bytes()),
-            None => certified.ancestors.contains_key(&bank.slot()),
-        }
+        admits_block_at(bank, slot, &block_id, lookup)
     }
 
     /// SIGAUDIT GD1, Review 15 S4: whether the block (`slot`, `block_id`) may
@@ -596,7 +583,9 @@ impl PqFinalityStatus {
         if slot < certified_slot {
             // `admits_block` below the certified slot needs only the id.
             if let Some(bank) = held(slot, block_id) {
-                return self.admits_block(&bank);
+                return admits_block_at(&bank, certified_slot, &certified_id, |slot| {
+                    self.lookup_bank(slot)
+                });
             }
             return match self.lookup_bank(certified_slot).filter(|certified| {
                 certified
@@ -617,7 +606,10 @@ impl PqFinalityStatus {
                 return false;
             }
             if let Some(bank) = held(slot, &block_id) {
-                return self.admits_block(&bank);
+                // `admits_block`'s rule at or above the certified slot, with
+                // the checkpoint read above: a certificate recorded since
+                // must not be applied to this ancestor alone (fable r1 M1).
+                return admits_block_at(&bank, certified_slot, &certified_id, |_| None);
             }
             let Some((parent_slot, parent_id)) = parent_of(slot, &block_id) else {
                 return false;
@@ -650,6 +642,31 @@ impl PqFinalityStatus {
         !self.is_halted()
             && self.root_limit().is_none_or(|limit| bank.slot() <= limit)
             && self.admits_block_with(bank, lookup)
+    }
+}
+
+/// [`PqFinalityStatus::admits_block`]'s rule against the certified checkpoint
+/// (`slot`, `block_id`), read once by the caller; the certified block is
+/// looked up by `lookup`.
+fn admits_block_at(
+    bank: &Bank,
+    slot: Slot,
+    block_id: &[u8; 32],
+    lookup: impl FnOnce(Slot) -> Option<Arc<Bank>>,
+) -> bool {
+    if bank.slot() >= slot {
+        return descends_from(bank, slot, block_id);
+    }
+    let Some(certified) = lookup(slot).filter(|certified| {
+        certified
+            .block_id()
+            .is_some_and(|id| id.as_bytes() == block_id)
+    }) else {
+        return true;
+    };
+    match bank.block_id() {
+        Some(id) => descends_from(&certified, bank.slot(), id.as_bytes()),
+        None => certified.ancestors.contains_key(&bank.slot()),
     }
 }
 
@@ -902,6 +919,48 @@ mod tests {
         let top = 2 + MAX_ANCESTRY_STEPS as Slot;
         assert!(pq.admits_by_ancestry(top, &[top as u8; 32], chain));
         assert!(!pq.admits_by_ancestry(top + 1, &[(top + 1) as u8; 32], chain));
+    }
+
+    /// PR4 first-slot, fable r1 M1: the walk applies one certified
+    /// checkpoint throughout. A newer certificate recorded while it runs,
+    /// above the held ancestor it reaches, must not admit a block off both
+    /// certified chains (before the fix: refused, admitted during the
+    /// recording, refused after).
+    #[test]
+    fn admits_by_ancestry_with_a_certificate_recorded_during_the_walk() {
+        use agave_votor_messages::consensus_message::BlockId;
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        let insert = |parent_slot: Slot, slot: Slot, id: u8| {
+            let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+            let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+            bank.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [id; 32],
+            ))));
+            bank_forks.write().unwrap().insert(bank);
+        };
+        // Held: 1, 2 (child of 1, certified) and 3 (child of 1: skips 2).
+        insert(0, 1, 1);
+        insert(1, 2, 2);
+        insert(1, 3, 3);
+        let pq = PqFinalityStatus::default();
+        pq.set_bank_forks(&bank_forks);
+        assert!(pq.start_consensus(1, 4));
+        pq.record_certified(2, [2; 32]);
+        // Block 5 (not held) is a child of 3.
+        let link = |slot: Slot, _: &[u8; 32]| (slot == 5).then_some((3, [3; 32]));
+        assert!(!pq.admits_by_ancestry(5, &[5; 32], link));
+        // A certificate for slot 4 (a block this node does not hold) is
+        // recorded while the walk reads the link.
+        let recorded = std::cell::Cell::new(false);
+        assert!(!pq.admits_by_ancestry(5, &[5; 32], |slot, id| {
+            if !recorded.replace(true) {
+                pq.record_certified(4, [4; 32]);
+            }
+            link(slot, id)
+        }));
+        assert_eq!(pq.certified_checkpoint(), Some((4, [4; 32])));
+        assert!(!pq.admits_by_ancestry(5, &[5; 32], link));
     }
 
     /// Review 3 M1: the finalized bank below the root reads the account
