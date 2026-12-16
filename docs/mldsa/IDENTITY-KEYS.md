@@ -228,8 +228,9 @@ review MF-2 M1; artifact T1/T2 review r1 M1), the one with the most stake wins (
 the previous; equal stake: the anchored account, then the earliest anchored, then the smaller address). Its record
 in the root bank, read as replay reads it (active, or under `require_mldsa_identity_anchor` the retired record made
 for the identity), is the identity's anchor; if that account has no record, the identity has no on-chain anchor. A
-vote account staked for the identity in none of the three epochs never counts, so an account a thief of the node
-identity key creates and anchors itself is never consulted:
+vote account staked for the identity in none of the three epochs never counts, so an unstaked account a thief of the
+node identity key creates and anchors itself is never consulted (one with more stake than the validator's wins, see
+`KNOWN-LIMITS.md`, "Moving stake moves the pin"):
 
 * an identity **with** an anchor accepts only a gossip binding whose key is an anchored key (same level, and the
   anchor commitment recomputed from the binding's public key matches). That binding replaces whatever was pinned (the
@@ -734,7 +735,9 @@ vote account needs only the node identity's signature, and its creator chooses t
 node identity key alone could create a second, unstaked account, anchor its own ML-DSA key on it, and, if it was first,
 lock the validator out (its slots then needed the thief's key). It could also take over later when the validator's
 record was retired or closed (T2). The third-party review of PR #4 (artifact 3EZYr2, T1/T2) found this. Under the new
-rule an account the thief creates holds none of the leader's stake, earns none of its slots and is never consulted.
+rule an account the thief creates holds none of the leader's stake, earns none of its slots and is never consulted
+for them (on the identity-keyed side it wins once it has more stake than the leader's; `KNOWN-LIMITS.md`, "Moving
+stake moves the pin").
 
 **What the old rule protected, and how the new rule keeps it.**
 
@@ -815,14 +818,19 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
 * **A new vote account naming the leader.** Creating a vote account with node identity `L` and anchoring a key on it
   needs only `L`'s Ed25519 signature and the forger's own ML-DSA key (the forger chooses its withdrawer). Such an
   account earns no slot of `L`'s, so it is never consulted for them, whether it anchored before or after `L`'s own
-  account (tested). Stake delegated to it gives it slots of its own in a later epoch, never `L`'s.
+  account (tested). Stake delegated to it gives it slots of its own in a later epoch, never `L`'s; with more stake
+  than `L`'s it does take `L`'s identity-keyed side (`KNOWN-LIMITS.md`, "Moving stake moves the pin").
 * **A set over an existing record:** refused (op 0 is allowed only while the account has no active record for its
   current node identity). A rotation needs the anchored ML-DSA key.
 * **The withdrawer** (closed by decision 7): pointing the account at another identity and back, or the reset path
   (withdraw everything, transfer back, `InitializeAccount`, set), needs the anchored key's signature while the record
   is active. With the R6 rule a forger holding an Ed25519 withdrawer could re-anchor from the next block; that is no
-  longer possible. So with Ed25519 keys alone (node identity, withdrawer, stake authorities) neither the anchor of
-  `L`'s pinned account nor the pin itself can be moved.
+  longer possible. So with Ed25519 keys alone (node identity, withdrawer) the anchor of `L`'s pinned account cannot
+  be moved. Forged stake authorities can still move `L`'s stake, and with it the slots of later epochs, to another
+  vote account with its own anchor, until `require_mldsa_stake_authority` is active (doc 02 section 4,
+  [`02-vote-stake-authorities.md`](../x1-pq/02-vote-stake-authorities.md)). A test cluster made with
+  `solana-genesis --activate-x1-pq-features` has that gate on from genesis, so there this applies only to a cluster
+  started without it, before the gate is activated.
 * **What remains:**
   * **Unanchored validators can be locked out.** A forger with `L`'s Ed25519 key and the Ed25519 withdrawer of `L`'s
     own vote account can anchor its own ML-DSA key on that account while it has no anchor yet (a set needs the node
@@ -834,9 +842,9 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
     new identity and vote account. This is the strongest reason to anchor before Ed25519 is at risk: an anchored
     validator is immune to it in replay, an unanchored one is not. (On the identity-keyed side an attacker with the
     node key and more stake than the validator can still take over; see KNOWN-LIMITS, "Moving stake moves the
-    pin".) A thief of the hot node identity key alone cannot do this:
-    on `L`'s own account it lacks the withdrawer, and an account it creates itself (with its own withdrawer) holds
-    none of `L`'s stake and is never consulted (artifact T1/T2; section 5, "Lockouts").
+    pin".) A thief of the hot node identity key alone cannot do this: on `L`'s own account it lacks the withdrawer,
+    and an account it creates itself (with its own withdrawer) holds none of `L`'s stake and is never consulted for
+    `L`'s slots (artifact T1/T2; section 5, "Lockouts").
   * **The race for the first anchor.** Only on `L`'s own vote account, and only for someone who holds its withdrawer
     key or, before `require_mldsa_identity_anchor`, forges an Ed25519 one: the first set to land decides, as above.
   * **Leaders without an anchor** remain forgeable (their slots need no signature).
@@ -964,11 +972,13 @@ cases).
   does not prevent is the leader itself producing two blocks for one slot (equivocation by the key holder), as with
   Ed25519 today. A forger cannot move an anchor either: a rotation needs the anchored ML-DSA key, a fresh set over an
   existing record is refused, and identity changes and closes of an anchored account need the anchored key
-  (decision 7). A vote account the forger creates for the leader's identity is never consulted: the pin is the
-  vote account the leader schedule keyed the slot by (section 6a). An **unanchored** leader can be locked out by a
-  forger who also forges the withdrawer of the leader's own vote account and anchors it first (section 6a); under
-  `require_mldsa_identity_anchor` that withdrawer is an ML-DSA account, which a forger of Ed25519 cannot sign for. Forged gossip values remain possible:
-  eclipse attempts and fake gossip votes (gossip votes are hints, while fork choice counts votes in blocks). Forged
+  (decision 7). A vote account the forger creates for the leader's identity is never consulted for the leader's
+  slots: the pin is the vote account the leader schedule keyed the slot by (section 6a); on the identity-keyed side
+  one with more stake than the leader's takes over (`KNOWN-LIMITS.md`, "Moving stake moves the pin"). An
+  **unanchored** leader can be locked out by a forger who also forges the withdrawer of the leader's own vote account
+  and anchors it first (section 6a); under `require_mldsa_identity_anchor` that withdrawer is an ML-DSA account,
+  which a forger of Ed25519 cannot sign for. Forged gossip values remain possible: eclipse attempts and fake gossip
+  votes (gossip votes are hints, while fork choice counts votes in blocks). Forged
   votes in blocks remain possible until the post-quantum Alpenglow certificate (section 8). Leaders without an anchor
   remain forgeable: that is the incentive to anchor.
 * **Ed25519 broken, `UpdateValidatorIdentity` and the reset path**: changing an anchored vote account's node identity,

@@ -283,7 +283,7 @@ replay, start-up replay and `agave-ledger-tool verify` alike. Leaders without an
 * **The pin.** Only the vote account the leader schedule keyed the slot by, the one that holds the leader's stake,
   speaks for the leader. Its active record (under `require_mldsa_identity_anchor` also its retired record for the
   leader) is the slot's anchor. A vote account someone else creates for the leader's identity, anchored before or
-  after, earns none of its slots and is never consulted. Gossip and the other identity-keyed users take the
+  after, earns none of its slots and is never consulted for them. Gossip and the other identity-keyed users take the
   identity's most staked vote account (artifact T1/T2; this replaced "the first anchored account" of 2026-12-08,
   owner sign-off pending).
 * **Rotation without a window.** During a rotation the leader runs with both keys (`--mldsa-identity-next`) and
@@ -310,8 +310,10 @@ validator runs this release (§10).
   withdrawer-authorized reset is deferred until withdrawers can be ML-DSA accounts.
 * **Anchor first.** Whoever first anchors a key for an unanchored vote account decides the key. Because a set
   needs the authorized withdrawer, a thief of the validator's hot node identity key alone cannot do it on the
-  validator's vote account. A vote account the thief creates itself (choosing the withdrawer) does not count, since
-  only the account that holds the validator's stake is consulted (§8.4). An attacker who can forge Ed25519 forges the
+  validator's vote account. A vote account the thief creates itself (choosing the withdrawer) does not count for the
+  validator's slots, since only the account that holds the validator's stake is consulted for them (§8.4; on the
+  identity-keyed side, one with more stake than the validator's takes over, see `KNOWN-LIMITS.md`, "Moving stake
+  moves the pin"). An attacker who can forge Ed25519 forges the
   withdrawer too, but only before `require_mldsa_identity_anchor`: under that gate the withdrawer is an ML-DSA
   account, which a forger of Ed25519 cannot sign for. Anchoring **early**, while Ed25519 holds, is the protection.
 

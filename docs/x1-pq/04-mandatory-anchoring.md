@@ -174,7 +174,9 @@ anchors itself:
   withdrawer signing at top level (rule 2), so the attacker must hold its ML-DSA key. Anchoring before activation
   closes this for genesis validators. A validator that joins later is exposed from the time its vote account exists
   until it is anchored, to an attacker who holds its withdrawer key (or, before the gate, forges an Ed25519 one).
-  Create and anchor the vote account before its keys are on an online machine. Already-anchored identities are safe.
+  Create and anchor the vote account before its keys are on an online machine. Already-anchored identities are safe
+  in replay; for the identity-keyed side see [`KNOWN-LIMITS.md`](../mldsa/KNOWN-LIMITS.md), "Moving stake moves the
+  pin".
 * **Identity change:** the old identity's remaining slots need a node still running it with the same ML-DSA key (§3).
 * **A cluster restart** with `ledger-tool create-snapshot --bootstrap-validator` rebuilds every vote account. Since
   SIGAUDIT NC7 a kept validator (the same node identity at the same vote address) keeps its BLS key and its anchor

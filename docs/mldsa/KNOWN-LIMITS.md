@@ -77,13 +77,14 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   proof of possession). Since artifact T1/T2 (2026-12-16, owner sign-off pending) only the vote account that holds
   the validator's stake counts: a slot's anchor is read from the vote account the leader schedule keyed it by, and
   identity-keyed users take the identity's most staked account. So the hot node identity key alone, stolen or
-  misused, can no longer do it: it lacks the withdrawer of the validator's account, and a vote account it creates
-  itself (where it chooses the withdrawer) holds none of the validator's stake and is never consulted. Before that
-  fix the first anchored account of any stake was the pin, and such an account could lock the validator out. An
-  Ed25519 forger forges an Ed25519 withdrawer too and still can, but only before `require_mldsa_identity_anchor` is
-  active: under that gate a set needs an off-curve (ML-DSA account) withdrawer signing at top level, so the attacker
-  must hold its ML-DSA key. Against the quantum threat, anchoring early is the protection
-  ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
+  misused, can no longer do it for the validator's slots: it lacks the withdrawer of the validator's account, and a
+  vote account it creates itself (where it chooses the withdrawer) holds none of the validator's stake and is never
+  consulted for them (with more stake than the validator's it does take the identity-keyed side, see "Moving stake
+  moves the pin" below). Before that fix the first anchored account of any stake was the pin, and such an account
+  could lock the validator out. An Ed25519 forger forges an Ed25519 withdrawer too and still can, but only before
+  `require_mldsa_identity_anchor` is active: under that gate a set needs an off-curve (ML-DSA account) withdrawer
+  signing at top level, so the attacker must hold its ML-DSA key. Against the quantum threat, anchoring early is the
+  protection ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
 * **Moving stake moves the pin, in a later epoch** (artifact T1/T2). A vote account that gains stake earns slots once
   that stake has activated and entered an epoch's stake snapshot, and those slots need that account's own anchor.
   The identity-keyed rule (gossip, FEC signatures, QUIC attestation, repair sessions) counts an account's stake for
@@ -99,24 +100,30 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   * **If the attacker anchors the account**, its key becomes the identity's only on-chain key, and the validator's
     own key is no longer accepted for its identity: its FEC sets are dropped under `require_mldsa_fec_signatures`
     (its broadcast signs only with the committee key, and every node holds an anchored leader's unsigned sets until
-    the deadline, then drops them, repaired ones too), its Votor and TPU connections are refused (it cannot attest
+    the deadline, then drops them, repaired ones too), its Votor connections are refused and its TPU connections
+    lose their stake priority, or are refused by clients under `enable_mldsa_server_attestation` (it cannot attest
     with the attacker's key), and the attacker's key votes PQ checkpoints with the identity's **whole** stake, the
     validator's included (the committee credits an identity with the sum of its vote accounts' stake). Since the
     attacker's account needs only a little more stake than the validator's, a little over 30 % of real stake can
     control 60 % of the checkpoint committee, and a little over 10 % can supply the 20 % needed for two conflicting
-    checkpoint certificates.
-  * **If it does not anchor the account** (possible without `require_mldsa_identity_anchor`), the identity has **no**
-    on-chain anchor: the binding cache then follows the gossip rules (first binding pinned), and everything else that
-    asks for the anchored key no longer does so for this identity: FEC signatures, QUIC attestation and TPU identity
-    pins, repair sessions, and the ContactInfo / SnapshotHashes attestations. Ed25519 alone is accepted there. The
-    identity's whole stake (the attacker's and the validator's) leaves the keyed stake of the checkpoint committee and
-    still counts in its total, so it counts against the 60 % threshold; with `enable_mldsa_checkpoint_consensus`
-    missing 60 % also stalls rooting. The 80 % activation margin does not see this: it counts per vote account, so
-    the validator's own account still counts as anchored.
+    checkpoint certificates (with the node keys of validators holding the rest).
+  * **If it does not anchor the account**, or ends its record after the snapshot (without
+    `require_mldsa_identity_anchor` it need never anchor it; under the gate it anchors the account for the snapshot,
+    then ends that record by closing the account, or by changing its node identity and anchoring it for the new
+    one), the identity has **no** on-chain anchor: the binding cache then follows the gossip rules (first binding
+    pinned), and everything else that asks for the anchored key no longer does so for this identity: FEC signatures,
+    QUIC attestation and TPU identity pins, repair sessions, and the ContactInfo / SnapshotHashes attestations.
+    Ed25519 alone is accepted there. The identity's whole stake (the attacker's and the validator's) leaves the keyed
+    stake of the checkpoint committee and still counts in its total, so it counts against the 60 % threshold; with
+    `enable_mldsa_checkpoint_consensus` missing 60 % also stalls rooting. The 80 % activation margin does not see
+    this: it counts per vote account, so the validator's own account still counts as anchored.
   * Replay still checks the validator's slots against its own account's anchor, but under the FEC gate its blocks
     normally do not reach replay. The validator is therefore protected **in replay only**. It costs the attacker
-    that stake for at least an epoch, and the node key. Whether to accept this or change the identity-keyed rule is
-    part of the pending owner decision ([`DECISIONS.md`](DECISIONS.md), top row; not built).
+    that stake for at least an epoch (an Ed25519 forger can redelegate other people's stake for this, the
+    validator's own included, until `require_mldsa_stake_authority` is active; a test cluster made with
+    `solana-genesis --activate-x1-pq-features` has that gate on from genesis), and the node key (for the 30 % and
+    10 % figures above, the node keys of validators holding the rest). Whether to accept this or change the
+    identity-keyed rule is part of the pending owner decision ([`DECISIONS.md`](DECISIONS.md), top row; not built).
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise
   trust-on-first-use.
