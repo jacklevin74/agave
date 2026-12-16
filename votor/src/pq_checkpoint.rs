@@ -72,6 +72,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks},
     std::{
+        cell::Cell,
         collections::{BTreeMap, HashMap},
         sync::{
             Arc, RwLock,
@@ -134,6 +135,27 @@ const RESEND_INTERVAL: Duration = Duration::from_secs(20);
 /// How long a committee is reused before it is rebuilt from the root bank
 /// and the identity cache (anchors and gossip bindings change).
 const COMMITTEE_REFRESH: Duration = Duration::from_secs(30);
+/// How long a committee is reused while an anchored, staked validator has
+/// no key in it ([`Committee::num_unkeyed`]): its gossip binding may have
+/// arrived since (PR4 combined review S1: under
+/// `require_mldsa_fec_signatures` such a leader's FEC sets are dropped until
+/// the shred path gets a committee with its key). A rate limit, not "every
+/// iteration": some anchored validators stay unkeyed for good (gossip drops
+/// the bindings of identities below its minimum stake, doc 08 §5.1).
+const COMMITTEE_REFRESH_UNKEYED: Duration = Duration::from_secs(5);
+
+/// Whether a committee built `age` ago is still reused
+/// ([`COMMITTEE_REFRESH`], or [`COMMITTEE_REFRESH_UNKEYED`] while it has an
+/// unkeyed anchored member).
+fn committee_is_fresh(age: Duration, committee: &Committee) -> bool {
+    let refresh = if committee.num_unkeyed() == 0 {
+        COMMITTEE_REFRESH
+    } else {
+        COMMITTEE_REFRESH_UNKEYED
+    };
+    age < refresh
+}
+
 /// Capacity of the datagram channel from the BLS sigverifier.
 pub const PQ_DATAGRAM_CHANNEL_SIZE: usize = 4_096;
 
@@ -1076,6 +1098,11 @@ impl PqCheckpointService {
         let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
         let mut last_resend = Instant::now();
         let mut last_committee_publish: Option<(Epoch, Instant)> = None;
+        // PR4 combined review S1: a rebuild changed a cached committee
+        // (a binding arrived, a key changed), so the shred path gets it at
+        // the next publish check instead of up to COMMITTEE_PUBLISH_INTERVAL
+        // later.
+        let committee_changed = Cell::new(false);
         let mut reported_stall: Option<u64> = None;
         // NEXT-REVIEW C14: the root enforcement started at in this process.
         let mut enforced_at: Option<Slot> = None;
@@ -1178,7 +1205,7 @@ impl PqCheckpointService {
                 let cache = mldsa_identity_cache.as_ref()?;
                 let epoch = root_bank.epoch_schedule().get_epoch(slot);
                 if let Some((built, committee)) = committees.get(&epoch)
-                    && built.elapsed() < COMMITTEE_REFRESH
+                    && committee_is_fresh(built.elapsed(), committee)
                 {
                     return Some(committee.clone());
                 }
@@ -1189,20 +1216,28 @@ impl PqCheckpointService {
                     &me,
                     &keys,
                 )?);
+                if committees
+                    .get(&epoch)
+                    .is_some_and(|(_, cached)| **cached != *committee)
+                {
+                    committee_changed.set(true);
+                }
                 committees.retain(|e, _| e.saturating_add(1) >= root_bank.epoch());
                 committees.insert(epoch, (Instant::now(), committee.clone()));
                 Some(committee)
             };
             // Gap 6 step 2: publish the committees of the root's epoch and
             // the next for the shred path's FEC set signatures (every few
-            // seconds; built from the cache, refreshed every
-            // COMMITTEE_REFRESH).
+            // seconds, and at once after a rebuild changed one; built from
+            // the cache, refreshed every COMMITTEE_REFRESH, or
+            // COMMITTEE_REFRESH_UNKEYED while one has an unkeyed member).
             if let Some(fec_roots) = mldsa_fec_roots
                 .as_deref()
                 .filter(|_| mldsa_fec_roots::is_gate_active(&root_bank))
-                && last_committee_publish.is_none_or(|(epoch, at)| {
-                    epoch != root_bank.epoch() || at.elapsed() >= COMMITTEE_PUBLISH_INTERVAL
-                })
+                && (committee_changed.get()
+                    || last_committee_publish.is_none_or(|(epoch, at)| {
+                        epoch != root_bank.epoch() || at.elapsed() >= COMMITTEE_PUBLISH_INTERVAL
+                    }))
             {
                 last_committee_publish = Some((root_bank.epoch(), Instant::now()));
                 for epoch in [root_bank.epoch(), root_bank.epoch().saturating_add(1)] {
@@ -1211,6 +1246,8 @@ impl PqCheckpointService {
                         fec_roots.set_committee(epoch, committee);
                     }
                 }
+                // What changed is published (rebuilds above included).
+                committee_changed.set(false);
             }
             // Enforcement follows the gate: it starts with the first root
             // advance Votor reports under the gate (at the root then), and
@@ -2325,6 +2362,61 @@ mod tests {
         // Another node's key for this identity does not enter.
         let committee = build_committee(&bank, 0, &cache, &id(0), &keys[2..]).unwrap();
         assert!(committee.get(&id(0)).is_none());
+    }
+
+    /// PR4 combined review S1: a committee with an anchored, staked member
+    /// whose key it lacks is reused for COMMITTEE_REFRESH_UNKEYED only, so a
+    /// binding that arrives meanwhile is picked up within seconds; a fully
+    /// keyed one for COMMITTEE_REFRESH. The rebuild with the binding differs
+    /// from the cached committee (what publishes it at once).
+    #[test]
+    fn committee_with_an_unkeyed_member_is_rebuilt_sooner() {
+        const { assert!(COMMITTEE_REFRESH_UNKEYED.as_secs() < COMMITTEE_REFRESH.as_secs()) };
+        let id = |i: u8| Pubkey::new_from_array([i + 1; 32]);
+        let vote = |i: u8| Pubkey::new_from_array([i + 101; 32]);
+        let keys: Vec<_> = (0..2u8)
+            .map(|i| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[i; 32]).unwrap())
+            .collect();
+        let stakes = [(id(0), 100), (id(1), 200)];
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([
+            (id(0), vec![anchor_of(&id(0), &vote(0), &keys[0])]),
+            (id(1), vec![anchor_of(&id(1), &vote(1), &keys[1])]),
+        ]));
+        cache
+            .insert(&id(0), &MlDsaIdentityBinding::new(id(0), &keys[0], 1))
+            .unwrap();
+
+        // 1 is anchored and staked but its binding has not arrived.
+        let unkeyed = Committee::from_identity_cache(stakes, &cache);
+        assert_eq!(unkeyed.num_unkeyed(), 1);
+        assert!(committee_is_fresh(Duration::ZERO, &unkeyed));
+        assert!(committee_is_fresh(
+            COMMITTEE_REFRESH_UNKEYED - Duration::from_millis(1),
+            &unkeyed
+        ));
+        assert!(!committee_is_fresh(COMMITTEE_REFRESH_UNKEYED, &unkeyed));
+        assert!(!committee_is_fresh(
+            COMMITTEE_REFRESH - Duration::from_millis(1),
+            &unkeyed
+        ));
+
+        // Its binding arrives: the rebuild differs and is fully keyed.
+        cache
+            .insert(&id(1), &MlDsaIdentityBinding::new(id(1), &keys[1], 1))
+            .unwrap();
+        let keyed = Committee::from_identity_cache(stakes, &cache);
+        assert_eq!(keyed.num_unkeyed(), 0);
+        assert!(keyed.get(&id(1)).is_some());
+        assert_ne!(keyed, unkeyed);
+        assert!(committee_is_fresh(COMMITTEE_REFRESH_UNKEYED, &keyed));
+        assert!(committee_is_fresh(
+            COMMITTEE_REFRESH - Duration::from_millis(1),
+            &keyed
+        ));
+        assert!(!committee_is_fresh(COMMITTEE_REFRESH, &keyed));
+        // A rebuild from an unchanged cache is equal (nothing to publish).
+        assert_eq!(Committee::from_identity_cache(stakes, &cache), keyed);
     }
 
     /// External audit M5: checkpoints are on only with the anchor gate and
