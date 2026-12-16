@@ -905,9 +905,10 @@ enum GovernanceCmd {
         #[command(flatten)]
         txo: TxArgs,
     },
-    /// Approve the pending activation of an on-curve feature under
-    /// require_mldsa_feature_governance. Approvals cannot be revoked: by
-    /// default the feature account must exist and be pending.
+    /// Approve the pending activation of a feature that is not a
+    /// governance-derived gate (any upstream or original X1 id, on-curve or
+    /// off-curve) under require_mldsa_feature_governance. Approvals cannot
+    /// be revoked: by default the feature account must exist and be pending.
     Approve {
         #[command(flatten)]
         gov: GovernanceArgs,

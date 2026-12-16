@@ -6836,15 +6836,20 @@ fn test_x1_unimplemented_v41_features() {
 }
 
 /// X1 SIGAUDIT NC1: with `require_mldsa_feature_governance` active a
-/// pending feature account at an on-curve id activates only with the
-/// governance approval account; without the gate as before. A reissued
-/// (governance-derived, off-curve) id activates its original X1 gate, with
-/// or without the governance gate.
+/// pending feature account at an id outside `X1_GOVERNANCE_FEATURES`
+/// activates only with the governance approval account; without the gate
+/// as before. A reissued (governance-derived, off-curve) id activates its
+/// original X1 gate, with or without the governance gate. Artifact T12: an
+/// upstream off-curve id is not governance-derived and needs the approval
+/// too.
 #[test_case(true ; "governance active")]
 #[test_case(false ; "governance inactive")]
 fn test_x1_feature_governance(governance: bool) {
     use crate::x1_feature_governance::approval_address;
     let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    let upstream = feature_set::alpenglow_fast_leader_handover::id();
+    assert!(!upstream.is_on_curve());
+    crate::genesis_utils::deactivate_features(&mut genesis_config, &vec![upstream]);
     if governance {
         crate::genesis_utils::activate_feature(
             &mut genesis_config,
@@ -6888,6 +6893,21 @@ fn test_x1_feature_governance(governance: bool) {
         assert!(pending.contains(&target));
     }
 
+    // Artifact T12: a pending account at an upstream off-curve id activates
+    // only with the approval under the gate, as upstream without it.
+    assert!(!bank.feature_set.is_active(&upstream));
+    bank.store_account(&upstream, &feature::create_account(&Feature::default(), 42));
+    let (active, pending) = bank.compute_active_feature_set(true);
+    assert_eq!(active.is_active(&upstream), !governance);
+    assert_eq!(pending.contains(&upstream), !governance);
+    if governance {
+        let approval = approval_address(&upstream).unwrap();
+        bank.store_account(&approval, &AccountSharedData::new(1, 0, &upstream));
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert!(active.is_active(&upstream));
+        assert!(pending.contains(&upstream));
+    }
+
     // A reissued id activates its original gate (and its activation hooks).
     let original = feature_set::enable_mldsa_repair_ping::id();
     let reissued = feature_set::x1_reissued::enable_mldsa_repair_ping::id();
@@ -6912,7 +6932,9 @@ fn test_x1_feature_governance(governance: bool) {
         assert!(active.is_active(&governance_id));
         assert!(pending.contains(&governance_id));
         assert!(!active.is_active(&target));
-        // The reissued (off-curve) id needs no approval.
+        // Artifact T12: nor does an upstream off-curve one.
+        assert!(!active.is_active(&upstream));
+        // The reissued (governance-derived) id needs no approval.
         assert!(active.is_active(&original));
     }
 }

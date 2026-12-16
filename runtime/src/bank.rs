@@ -6752,8 +6752,9 @@ impl Bank {
         let mut inactive = AHashSet::new();
         let mut pending = AHashSet::new();
         let slot = self.slot();
-        // X1 SIGAUDIT NC1: pending activations at on-curve ids need the
-        // ML-DSA governance approval once this gate is active. Review 15 S2:
+        // X1 SIGAUDIT NC1: pending activations at ids outside
+        // `X1_GOVERNANCE_FEATURES` need the ML-DSA governance approval once
+        // this gate is active (artifact T12). Review 15 S2:
         // also at the boundary where the governance gate itself activates,
         // so no unapproved gate activates alongside it.
         let governance_id = agave_feature_set::require_mldsa_feature_governance::id();
