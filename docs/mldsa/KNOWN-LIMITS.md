@@ -91,8 +91,11 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   epoch whose leader schedule includes the new identity). Back up the key. A withdrawer-authorized reset is
   **deferred (owner decision R9b)** until withdrawers can be ML-DSA accounts.
 * **An anchored leader that runs without its key loses its slots** (dead on every other node). Operators run with
-  `--mldsa-identity` before anchoring. The keys are not hot-swappable: loading the next key for a rotation
-  (`--mldsa-identity-next`) needs a restart, before the rotation is sent.
+  `--mldsa-identity` before anchoring. Before a rotation is sent, the node must hold the next key: either at start
+  (`--mldsa-identity-next`) or loaded at run time, without a restart, with `agave-validator authorized-voter
+  set-mldsa-identity <key file> --next <next key file>` (admin RPC `setMldsaIdentity`; refused unless a key opens
+  the vote account's active anchor). A key loaded at run time applies to the running process only: update the flags
+  too.
 * **A vote account's withdrawer** can no longer change the node identity of an anchored vote account or close it
   without the anchored key (decision of 2026-12-08). It can still withdraw down to the rent-exempt minimum and
   change the identity of an account that was never anchored; protecting the lamports with ML-DSA is the

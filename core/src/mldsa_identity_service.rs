@@ -38,9 +38,12 @@
 //! `x1_mldsa_program::identity_anchor`) from the root bank whenever they
 //! change; they take precedence over gossip (see
 //! [`MlDsaIdentityCache::set_onchain_anchors`]) and survive restarts with the
-//! bank. Replay does not read this cache: its slot signature check
-//! (`enable_mldsa_slot_signatures`) uses the bank's vote accounts only, so
-//! every node decides the same way.
+//! bank. Replay's slot signature check (`enable_mldsa_slot_signatures`) does
+//! not read this cache: it uses the bank's vote accounts only, so every node
+//! decides the same way. Replay's binding check
+//! (`enforce_mldsa_identity_binding`, `ReplayStage::check_mldsa_binding`)
+//! does read it, for leaders with no on-chain anchor only; a refusal there
+//! is not a dead slot, it only withholds this node's notarize vote.
 
 pub use x1_mldsa_identity::{MlDsaIdentityCache, MlDsaIdentityKeypair};
 use {
