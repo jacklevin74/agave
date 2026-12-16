@@ -522,7 +522,14 @@ fn maybe_clear_retransmitter_signature(shred: &mut shred::Payload) -> Result<(),
 // Marks packets as discard if:
 //   - fails to deserialize the shred slot.
 //   - slot leader is unknown.
-//   - slot leader is the node itself (circular transmission).
+//   - slot leader is the node itself (circular transmission), unless the
+//     shred is a repair response.
+//
+// A repair response for one of the node's own leader slots is kept and
+// verified against the node's own pubkey: it answers a request of this node
+// (the shred fetch stage checked its nonce) and only the node itself can
+// have signed it. A node restarted from a snapshot older than its last
+// leader slots can only get those blocks back by repair.
 fn get_slot_leaders<'a>(
     self_pubkey: &'a Pubkey,
     batch: &'a mut PacketBatch,
@@ -535,10 +542,11 @@ fn get_slot_leaders<'a>(
         .filter_map(move |packet| {
             let shred = shred::layout::get_shred(packet);
             let slot = shred.and_then(shred::layout::get_slot)?;
+            let repair = packet.meta().repair();
             let leader = leader_schedule_cache
                 .slot_leader_at(slot, Some(bank))
                 .map(|leader| leader.id)
-                .filter(|leader| leader != self_pubkey);
+                .filter(|leader| repair || leader != self_pubkey);
 
             if leader.is_none() {
                 packet.meta_mut().set_discard(true);
@@ -1556,5 +1564,73 @@ mod tests {
 
         assert_eq!(worker_stats.num_duplicates, 1);
         assert_eq!(worker_stats.num_discards_post, 1);
+    }
+
+    /// A node restarted from a snapshot older than its own last leader slots
+    /// repairs those blocks: a repair response for one of its own leader
+    /// slots is verified against its own pubkey and kept. The same shred
+    /// over turbine is still discarded (circular transmission), and a
+    /// repair response for its slot signed by another key is discarded.
+    #[test]
+    fn test_sigverify_repaired_shreds_of_own_leader_slot_are_kept() {
+        let node_keypair = Arc::new(Keypair::new());
+        let node_pubkey = node_keypair.pubkey();
+        let other_keypair = Keypair::new();
+
+        // The node is the leader of every slot.
+        let bank = Bank::new_for_tests(
+            &create_genesis_config_with_leader(100, &node_pubkey, 10).genesis_config,
+        );
+        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
+        assert_eq!(
+            leader_schedule_cache
+                .slot_leader_at(1, Some(&bank))
+                .map(|leader| leader.id),
+            Some(node_pubkey)
+        );
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let workers = new_sigverify_workers(bank_forks, leader_schedule_cache, 3);
+
+        let entries = create_ticks(1, 1, Hash::new_unique());
+        let shredder = Shredder::new(1, 0, 1, 0).unwrap();
+        let make_shreds = |keypair: &Keypair| {
+            shredder
+                .entries_to_merkle_shreds_for_tests(
+                    keypair,
+                    &entries,
+                    false,
+                    Hash::new_unique(),
+                    0,
+                    0,
+                    &mut ProcessShredsStats::default(),
+                )
+                .0
+        };
+        let own_shreds = make_shreds(&node_keypair);
+        let other_shreds = make_shreds(&other_keypair);
+        let repair_packet = |shred: &shred::Shred| {
+            let mut packet = shred.payload().to_bytes_packet(None);
+            packet.meta_mut().flags |= PacketFlags::REPAIR;
+            packet
+        };
+
+        let batch = BytesPacketBatch::from(vec![
+            // Turbine: circular transmission.
+            own_shreds[0].payload().to_bytes_packet(None),
+            // Repair responses signed by the node itself.
+            repair_packet(&own_shreds[1]),
+            repair_packet(&own_shreds[2]),
+            // A repair response for the node's slot signed by another key.
+            repair_packet(&other_shreds[3]),
+        ]);
+        let mut batches = vec![PacketBatch::from(batch)];
+
+        let worker_stats = workers.process_batches(&mut batches, &node_pubkey);
+        let discards: Vec<bool> = batches[0]
+            .iter()
+            .map(|packet| packet.meta().discard())
+            .collect();
+        assert_eq!(discards, vec![true, false, false, true]);
+        assert_eq!(worker_stats.num_discards_post, 2);
     }
 }
