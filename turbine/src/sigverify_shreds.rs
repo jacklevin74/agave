@@ -1665,6 +1665,8 @@ mod tests {
             .collect();
         assert_eq!(discards, vec![true, false, false, true]);
         assert_eq!(worker_stats.num_discards_post, 2);
+    }
+
     /// SIGAUDIT GD6 (MF-2 review note): under `require_mldsa_fec_signatures`
     /// a leader is held to signing when it is anchored and staked, with or
     /// without its key known here; not an unanchored or unstaked one, and
