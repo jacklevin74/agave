@@ -147,10 +147,15 @@ impl MlDsaAccountKeypair {
 
     /// Signs a re-key program message (`x1_mldsa_rekey_program`: proof of
     /// possession or record replacement) with [`crate::REKEY_CONTEXT`],
-    /// which no transaction signature uses.
-    pub fn sign_rekey_message(&self, message: &[u8]) -> Vec<u8> {
+    /// which no transaction signature uses. MF3: anything else (see
+    /// [`crate::is_rekey_message`]) is refused, so the re-key context signs
+    /// re-key messages only.
+    pub fn sign_rekey_message(&self, message: &[u8]) -> Result<Vec<u8>, BuildError> {
+        if !crate::is_rekey_message(message) {
+            return Err(BuildError::Sign("not a re-key program message".into()));
+        }
         const MSG: &str = "context is shorter than 256 bytes";
-        match &self.signing_key {
+        Ok(match &self.signing_key {
             Inner::P44(key) => key
                 .expanded_key()
                 .sign_deterministic(message, crate::REKEY_CONTEXT)
@@ -163,7 +168,7 @@ impl MlDsaAccountKeypair {
                 .expect(MSG)
                 .encode()
                 .to_vec(),
-        }
+        })
     }
 
     /// Signs any bytes with the reserved context. Crate-internal: negative

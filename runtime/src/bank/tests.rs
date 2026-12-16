@@ -17166,12 +17166,14 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
     };
     let genesis_hash = bank.genesis_hash().to_bytes();
     let register_ix = |address: &Keypair, key: &MlDsaAccountKeypair| {
-        let proof = key.sign_rekey_message(&register_message(
-            &genesis_hash,
-            &address.pubkey(),
-            44,
-            key.public_key(),
-        ));
+        let proof = key
+            .sign_rekey_message(&register_message(
+                &genesis_hash,
+                &address.pubkey(),
+                44,
+                key.public_key(),
+            ))
+            .unwrap();
         register(
             &address.pubkey(),
             &address.pubkey(),
@@ -17362,13 +17364,15 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
     //    is cached as existing: its new content is still read.)
     let commitment2 = rekey_commitment(44, key2.public_key());
     let replace_ix_for = |genesis_hash: &[u8; 32], current: &MlDsaAccountKeypair, sequence: u64| {
-        let signature = current.sign_rekey_message(&replace_message(
-            genesis_hash,
-            &owner.pubkey(),
-            44,
-            &commitment2,
-            sequence,
-        ));
+        let signature = current
+            .sign_rekey_message(&replace_message(
+                genesis_hash,
+                &owner.pubkey(),
+                44,
+                &commitment2,
+                sequence,
+            ))
+            .unwrap();
         replace(
             &owner.pubkey(),
             44,

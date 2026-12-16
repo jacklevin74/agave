@@ -44,9 +44,9 @@ pub const RECORD_VERSION: u8 = 1;
 /// Size of a record account.
 pub const RECORD_SIZE: usize = 1 + 1 + 32 + 32 + 8 + 8;
 /// Domain of the proof of possession.
-pub const REGISTER_DOMAIN: &[u8] = b"x1-mldsa-rekey-register-v1";
+pub const REGISTER_DOMAIN: &[u8] = x1_mldsa_account::REKEY_REGISTER_DOMAIN;
 /// Domain of a replacement authorization.
-pub const REPLACE_DOMAIN: &[u8] = b"x1-mldsa-rekey-replace-v1";
+pub const REPLACE_DOMAIN: &[u8] = x1_mldsa_account::REKEY_REPLACE_DOMAIN;
 /// Compute units of an instruction, before ML-DSA verification.
 pub const DEFAULT_COMPUTE_UNITS: u64 = 1_000;
 
@@ -529,7 +529,18 @@ mod tests {
             replace_message(&[3; 32], &address, 44, &[1; 32], 0),
             replace_message(&[4; 32], &address, 44, &[1; 32], 0)
         );
-        let proof = key.sign_rekey_message(&message);
+        let proof = key.sign_rekey_message(&message).unwrap();
+        // MF3: the re-key context signs re-key messages only.
+        assert!(x1_mldsa_account::is_rekey_message(&message));
+        assert!(x1_mldsa_account::is_rekey_message(&replace_message(
+            &[3; 32], &address, 44, &[1; 32], 0
+        )));
+        assert!(key.sign_rekey_message(&message[1..]).is_err());
+        assert!(
+            key.sign_rekey_message(&message[..message.len() - 1])
+                .is_err()
+        );
+        assert!(key.sign_rekey_message(b"any bytes").is_err());
         assert!(
             x1_mldsa_verify::verify(
                 Level::MlDsa44,

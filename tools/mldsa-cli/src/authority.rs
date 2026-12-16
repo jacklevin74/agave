@@ -371,7 +371,9 @@ pub fn rekey_register_instruction(
         parameter_set,
         account_key.public_key(),
     );
-    let proof = account_key.sign_rekey_message(&message);
+    let proof = account_key
+        .sign_rekey_message(&message)
+        .map_err(|err| anyhow!("re-key proof: {err}"))?;
     Ok(x1_mldsa_rekey_program::register(
         payer,
         owner,
@@ -401,7 +403,9 @@ pub fn rekey_replace_instruction(
         &new_commitment,
         sequence,
     );
-    let signature = current.sign_rekey_message(&message);
+    let signature = current
+        .sign_rekey_message(&message)
+        .map_err(|err| anyhow!("re-key replacement: {err}"))?;
     Ok(x1_mldsa_rekey_program::replace(
         owner,
         current.parameter_set(),
