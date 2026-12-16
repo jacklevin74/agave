@@ -87,13 +87,17 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 * **Moving stake moves the pin, in a later epoch** (artifact T1/T2). A vote account that gains stake earns slots once
   that stake has activated and entered an epoch's stake snapshot, and those slots need that account's own anchor.
   The identity-keyed rule (gossip, FEC signatures, QUIC attestation, repair sessions) counts an account's stake for
-  the node identity that epoch's snapshot names for it (Fable review r1 S1), so pointing a staked account at an
+  the node identity that epoch's snapshot names for it (artifact T1/T2 review r1 S1), so pointing a staked account at an
   identity changes nothing there until a snapshot names it so. From then on the most staked account wins: someone
   who holds the identity's node key (or forges it), points a vote account with more stake than the validator's at
-  the identity and waits for a snapshot becomes that identity's on-chain key if it also anchors the account; without
-  `require_mldsa_identity_anchor` it does not even need to anchor it, since the most staked account without a
-  record leaves the identity with **no** on-chain anchor (its gossip, FEC and QUIC checks then fall back to the
-  gossip binding rules). It costs that stake for at least an epoch. The validator's own slots stay checked against
+  the identity and waits for a snapshot becomes that identity's on-chain key if it also anchors the account. "More
+  stake" is compared in the root's epoch first, so if the validator has no stake in that epoch (it has just joined,
+  or is leaving) any account with some stake that this epoch's snapshot names for the identity wins for that epoch,
+  however small; the validator then has no slots of its own in that epoch. Without `require_mldsa_identity_anchor`
+  the attacker does not even need to anchor the account, since the most staked account without a record leaves the
+  identity with **no** on-chain anchor: the binding cache then follows the gossip rules (first binding pinned), and
+  FEC signatures and QUIC attestation are no longer required of the identity: Ed25519 alone is accepted. It costs
+  that stake for at least an epoch. The validator's own slots stay checked against
   its own account's anchor.
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise

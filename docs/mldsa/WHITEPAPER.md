@@ -312,7 +312,8 @@ validator runs this release (§10).
   needs the authorized withdrawer, a thief of the validator's hot node identity key alone cannot do it on the
   validator's vote account. A vote account the thief creates itself (choosing the withdrawer) does not count, since
   only the account that holds the validator's stake is consulted (§8.4). An attacker who can forge Ed25519 forges the
-  withdrawer too. Anchoring **early**, while Ed25519 holds, is the protection.
+  withdrawer too, but only before `require_mldsa_identity_anchor`: under that gate the withdrawer is an ML-DSA
+  account, which a forger of Ed25519 cannot sign for. Anchoring **early**, while Ed25519 holds, is the protection.
 
 **Known limits.**
 

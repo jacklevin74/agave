@@ -214,9 +214,9 @@ anchored account, only when a record's magic matches). It applies the identity-k
 (section 6a, "The pin"; `onchain_anchors` in `core/src/mldsa_identity_service.rs`): one anchor per identity, from
 the vote account that holds the identity's stake. An account's stake in an epoch counts for the node identity that
 epoch's stake snapshot names for it (as in the leader schedule and the committee stakes), never for the identity the
-account names now (Fable review r1 S1). Of the vote accounts staked for the identity in the root bank's epoch, the
+account names now (artifact T1/T2 review r1 S1). Of the vote accounts staked for the identity in the root bank's epoch, the
 next or the previous (the previous so that validators Votor still admits just after a boundary must still attest,
-review MF-2 M1; Fable review r1 M1), the one with the most stake wins (the root's epoch first, then the next, then
+review MF-2 M1; artifact T1/T2 review r1 M1), the one with the most stake wins (the root's epoch first, then the next, then
 the previous; equal stake: the anchored account, then the earliest anchored, then the smaller address). Its record
 in the root bank, read as replay reads it (active, or under `require_mldsa_identity_anchor` the retired record made
 for the identity), is the identity's anchor; if that account has no record, the identity has no on-chain anchor. A
@@ -492,8 +492,9 @@ Two ways a validator can lose an anchored vote account, both kept by decision an
     validator out;
   * the validator's own node identity cannot anchor without the withdrawer's consent;
   * an attacker who can forge Ed25519 signatures (the threat this work is for) forges both keys, so against that
-    attacker the risk is the same as before: an unanchored validator can be locked out. Anchoring early, while
-    Ed25519 holds, remains the protection.
+    attacker the risk is the same as before: an unanchored validator can be locked out. That works only before
+    `require_mldsa_identity_anchor` is active: under the gate the withdrawer is an ML-DSA account, which a forger
+    of Ed25519 cannot sign for. Anchoring early, while Ed25519 holds, remains the protection.
 
 ## 6. Shreds: one ML-DSA signature per slot (BUILT, `enable_mldsa_slot_signatures`)
 
@@ -816,15 +817,17 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
 * **What remains:**
   * **Unanchored validators can be locked out.** A forger with `L`'s Ed25519 key and the Ed25519 withdrawer of `L`'s
     own vote account can anchor its own ML-DSA key on that account while it has no anchor yet (a set needs the node
-    identity, the vote account's withdrawer and the new key's proof of possession; a forger of Ed25519 forges both).
+    identity, the vote account's withdrawer and the new key's proof of possession; a forger of Ed25519 forges both;
+    under `require_mldsa_identity_anchor` that withdrawer is an ML-DSA account, which a forger of Ed25519 cannot
+    sign for, so this works only before that gate).
     From the next block `L`'s slots need the forger's key, so `L`'s honest blocks are dead and the forger's are
     accepted. Under decision 7 the honest operator cannot end that anchor (it needs the forger's key); recovery is a
     new identity and vote account. This is the strongest reason to anchor before Ed25519 is at risk: an anchored
     validator is immune to it, an unanchored one is not. A thief of the hot node identity key alone cannot do this:
     on `L`'s own account it lacks the withdrawer, and an account it creates itself (with its own withdrawer) holds
     none of `L`'s stake and is never consulted (artifact T1/T2; section 5, "Lockouts").
-  * **The race for the first anchor.** Only on `L`'s own vote account, and only for someone who holds or forges its
-    withdrawer: the first set to land decides, as above.
+  * **The race for the first anchor.** Only on `L`'s own vote account, and only for someone who holds its withdrawer
+    key or, before `require_mldsa_identity_anchor`, forges an Ed25519 one: the first set to land decides, as above.
   * **Leaders without an anchor** remain forgeable (their slots need no signature).
 
 ### Gates

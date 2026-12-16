@@ -204,7 +204,7 @@ The owner has not yet decided on the LOW wording fix.
 * **Alpenglow:** slot signatures apply to TowerBFT blocks only. Once `alpenglow` is active they are neither produced nor checked, and each node logs this once. The signature covers the last entry FEC set's root, not the block id, so an Alpenglow port must sign the block id.
 * **Votes stay Ed25519** (decided: wait for a post-quantum Alpenglow certificate). Gossip values, QUIC TLS identity, repair and ping / pong also stay Ed25519.
 * **User wallets:** none implements ML-DSA yet (error code 4204 is a proposal; no hardware-wallet support).
-* **Leaders without an anchor** are not required to sign. An Ed25519 forger can anchor first on an unanchored validator and lock it out (kept by decision). A lost anchored key cannot be recovered on its vote account.
+* **Leaders without an anchor** are not required to sign. An Ed25519 forger can anchor first on an unanchored validator and lock it out (kept by decision; since 2026-12-16, artifact T1/T2, only on the validator's own staked vote account, and only before `require_mldsa_identity_anchor`, under which the withdrawer is an ML-DSA account). A lost anchored key cannot be recovered on its vote account.
 * **Identity-change gap:** after an identity change, the old identity's remaining slots and the new identity until its own set are unprotected (documented, decision 1).
 * **Security audit** of the parsers, the verify path and the AWS-LC integration: not done.
 * **Validators are x86_64 only.**
@@ -216,7 +216,7 @@ The owner has not yet decided on the LOW wording fix.
 1. **Replay verdict determinism:** `check_mldsa_slot_signature` reads only the parent bank and the slot's stored shreds, never gossip, arrival order or local timing.
 2. **Signed-root recomputation:** replay never trusts the trailer's `chained_merkle_root`; a reused record or broken chain makes the slot dead on every path.
 3. **Walk choice:** only live replay of another leader's slot gets the per-FEC-set walk (every `ConfirmationProgress` creator); assess the coding-shred counter-case (section 7).
-4. **Pin rule:** tie-break (smallest anchored slot, then address); rotations keep the anchored slot; retire and close remove a candidate.
+4. **Pin rule:** tie-break (smallest anchored slot, then address); rotations keep the anchored slot; retire and close remove a candidate. (Replaced 2026-12-16, artifact T1/T2, owner sign-off pending: the pin is the vote account the leader schedule keyed the slot by, so there is no tie-break and no candidate list.)
 5. **Vote program signers:** set and rotate need node identity + withdrawer + ML-DSA precompile; identity change and full withdraw of an anchored account need the anchored key; top-level precompile scan (also via CPI).
 6. **Message binding:** genesis hash, sequence and anchored slot in message v3; the first-set exception.
 7. **Record safety:** no vote-state write reaches bytes 3,634 to 3,762, including Alpenglow vote rewards; the release-build size guard.

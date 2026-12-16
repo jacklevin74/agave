@@ -109,8 +109,10 @@ struct PublishedAttestation {
 /// ([`solana_ledger::blockstore_processor::pinned_anchor_record`]: active,
 /// or with `with_retired`, i.e. under `require_mldsa_identity_anchor`, the
 /// retired record made for it); if the account has none, the identity has
-/// no on-chain anchor here (gossip bindings then apply) rather than let a
-/// less staked anchored account speak for it.
+/// no on-chain anchor here rather than let a less staked anchored account
+/// speak for it: the binding cache then follows the gossip rules (first
+/// binding pinned), and FEC signatures and QUIC attestation are no longer
+/// required of the identity (Ed25519 alone is accepted).
 ///
 /// A vote account staked for an identity in none of the three epochs never
 /// counts for it: creating a vote account needs only the node identity's
@@ -2914,7 +2916,7 @@ mod tests {
         );
     }
 
-    /// Fable review r1 S1: an account's stake counts for the identity its
+    /// artifact T1/T2 review r1 S1: an account's stake counts for the identity its
     /// epoch's snapshot names, not for the identity it names now. Identity
     /// `b` has `w` (10, anchored); `v` (100, identity `a` in the snapshots)
     /// is pointed at `b` in the root bank. `b` keeps `w`'s anchor (`v`'s
@@ -3001,7 +3003,7 @@ mod tests {
         assert_eq!(anchors_of(&entries, false), HashMap::new());
     }
 
-    /// Fable review r1 M1: an anchored validator staked only in the
+    /// artifact T1/T2 review r1 M1: an anchored validator staked only in the
     /// previous epoch (Votor still admits it just after a boundary) keeps
     /// its on-chain anchor, so the QUIC peer attestation expects it to
     /// attest (review MF-2 M1) instead of admitting it on Ed25519 alone.

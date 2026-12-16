@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(guard.keeps_alive(5), staked_anchored);
     }
 
-    /// Fable review r1 N1: the guard's retired-record branch. The leader's
+    /// artifact T1/T2 review r1 N1: the guard's retired-record branch. The leader's
     /// scheduled vote account changes its node identity (the anchored key
     /// authorized it; the record is retired). Its remaining slots for the
     /// old identity are kept alive only under
