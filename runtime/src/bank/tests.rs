@@ -17213,6 +17213,63 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
         }
     };
 
+    // 0. Review 15 S14 (4), external audit L2: `register` reached through a
+    //    cross-program invocation (a relay that forwards its accounts and
+    //    data, the address's signer flag included) is refused: the
+    //    address's signature must sign the registering transaction.
+    declare_process_instruction!(Relay, 1, |invoke_context| {
+        let instruction_context = invoke_context
+            .transaction_context
+            .get_current_instruction_context()?;
+        let last = instruction_context
+            .get_number_of_instruction_accounts()
+            .saturating_sub(1);
+        let program_id = *instruction_context.get_key_of_instruction_account(last)?;
+        let accounts = (0..last)
+            .map(|i| {
+                Ok(AccountMeta {
+                    pubkey: *instruction_context.get_key_of_instruction_account(i)?,
+                    is_signer: instruction_context.is_instruction_account_signer(i)?,
+                    is_writable: instruction_context.is_instruction_account_writable(i)?,
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, InstructionError>>()?;
+        let data = instruction_context.get_instruction_data().to_vec();
+        invoke_context.native_invoke_signed(
+            Instruction::new_with_bytes(program_id, &data, accounts),
+            &[],
+        )
+    });
+    let relay = Pubkey::new_unique();
+    bank.add_builtin(
+        relay,
+        "x1_rekey_relay",
+        ProgramCacheEntry::new_builtin(Relay::register),
+    );
+    let inner = register_ix(&newcomer, &key);
+    let mut accounts = inner.accounts.clone();
+    accounts.push(AccountMeta::new_readonly(
+        x1_mldsa_rekey_program::id(),
+        false,
+    ));
+    let relayed = Instruction::new_with_bytes(relay, &inner.data, accounts);
+    let closed_or_nested = if sunset {
+        RekeyError::RegistrationClosed
+    } else {
+        RekeyError::NotTopLevel
+    };
+    assert_eq!(
+        run(ed25519_v1(&[relayed], &[&newcomer])),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(closed_or_nested as u32)
+        ))
+    );
+    assert!(
+        bank.get_account(&record_address(&newcomer.pubkey()).0)
+            .is_none()
+    );
+
     // 1. Registration: works before the sunset (the 1312-byte key and its
     //    2420-byte proof fit a 4096-byte v1 transaction), closed under it.
     let tx = ed25519_v1(&[register_ix(&newcomer, &key)], &[&newcomer]);
@@ -17604,11 +17661,15 @@ fn test_x1_feature_governance_transactions() {
     let governance_key = MlDsaAccountKeypair::from_seed_44(&[61; 32]);
     let governance = governance_key.address();
     assert!(!governance.is_on_curve());
+    let other_key = MlDsaAccountKeypair::from_seed_44(&[63; 32]);
+    let other = other_key.address();
     let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000_000_000);
-    genesis_config.add_account(
-        governance,
-        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
-    );
+    for funded in [governance, other] {
+        genesis_config.add_account(
+            funded,
+            AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+        );
+    }
     crate::genesis_utils::deactivate_features(
         &mut genesis_config,
         &vec![feature_set::enable_mldsa_accounts::id()],
@@ -17651,6 +17712,32 @@ fn test_x1_feature_governance_transactions() {
         build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
     assert_eq!(process_one(&bank, tx), Ok(()));
     assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
+
+    // Review 15 S14 (6), negative: another key cannot create the governance's
+    // feature id or approval (it cannot sign for the governance base), and
+    // what it creates for itself lands at other addresses.
+    let name = "enable_mldsa_server_attestation";
+    let (_, id) = derive_feature_id(&governance, name).unwrap();
+    let target = feature_set::disable_classical_zk_elgamal_proof::id();
+    let approval = approval_instruction(&governance, &target, rent).unwrap();
+    let approval_address = approval.accounts[1].pubkey;
+    for ix in [
+        activation_instruction(&governance, name, rent).unwrap(),
+        approval,
+    ] {
+        let refused = build_v1_transaction(&other_key, &[ix], &[], bank.last_blockhash(), config)
+            .map_or(true, |tx| process_one(&bank, tx).is_err());
+        assert!(refused);
+    }
+    assert!(bank.get_account(&id).is_none());
+    assert!(bank.get_account(&approval_address).is_none());
+    let (_, own_id) = derive_feature_id(&other, name).unwrap();
+    assert_ne!(own_id, id);
+    let ix = activation_instruction(&other, name, rent).unwrap();
+    let tx = build_v1_transaction(&other_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    assert!(bank.get_account(&own_id).is_some());
+    assert!(bank.get_account(&id).is_none());
 }
 
 /// Review 16 M3: `mldsa-cli governance activate / approve` on a target that
