@@ -401,10 +401,16 @@ pub fn load_identity_key(path: &Path) -> Result<Arc<MlDsaIdentityKeypair>, Strin
     Ok(Arc::new(key))
 }
 
-/// X1 SIGAUDIT NC6 (admin RPC `setMldsaIdentity`): refuse identity keys
-/// none of which opens the active anchor record of `vote_account` for
-/// `identity` in `bank` (no record: any key). The first key is the current
-/// one, the second (optional) the next.
+/// X1 SIGAUDIT NC6: refuse identity keys none of which opens the active
+/// anchor record of `vote_account` for `identity` in `bank` (no record: any
+/// key). The first key is the current one, the second (optional) the next.
+///
+/// Not used by the admin RPC any more (artifact T8: `setMldsaIdentity` and
+/// set-identity match the keys against the record replay reads, in
+/// `validator/src/admin_rpc_service.rs`). It reads active records only, so
+/// it accepts any key for a vote account whose record for `identity` is
+/// retired, which `require_mldsa_identity_anchor` still checks slots
+/// against: do not use it for that check.
 pub fn check_identity_keys_against_anchor(
     bank: &solana_runtime::bank::Bank,
     identity: &Pubkey,

@@ -247,9 +247,10 @@ pub trait AdminRpc {
     fn add_authorized_voter_bls(&self, meta: Self::Metadata, keypair_file: String) -> Result<()>;
 
     /// X1 SIGAUDIT NC6: replace the ML-DSA identity key (and optionally the
-    /// next key) at run time. Refused unless one of them opens the active
-    /// anchor of the node identity's pinned vote account (if any; artifact
-    /// T8: the account replay pins, see [`pinned_identity_anchor`]).
+    /// next key) at run time. Refused unless one of them opens the node
+    /// identity's anchor, if it has one (artifact T8: active, or retired
+    /// under `require_mldsa_identity_anchor`; the identity-keyed anchor, else
+    /// the configured vote account's, see [`check_keys_against_pinned_anchor`]).
     #[rpc(meta, name = "setMldsaIdentity")]
     fn set_mldsa_identity(
         &self,
@@ -693,12 +694,17 @@ impl AdminRpc for AdminRpcImpl {
             .collect::<Result<Vec<_>>>()?;
         meta.with_post_init(|post_init| {
             let bank = post_init.bank_forks.read().unwrap().working_bank();
-            // Artifact T8: the anchor of the identity's pinned vote account
-            // (the one replay checks the node's slots against), not of the
-            // vote account this node is configured with. The key that opens
-            // the anchor record comes first (Review 16 nit 14).
-            let keys = check_keys_against_pinned_anchor(&bank, &post_init.cluster_info.id(), &keys)
-                .map_err(jsonrpc_core::error::Error::invalid_params)?;
+            // Artifact T8: the identity's identity-keyed anchor (its most
+            // staked vote account's record), else the record of the vote
+            // account this node is configured with. The key that opens the
+            // anchor record comes first (Review 16 nit 14).
+            let keys = check_keys_against_pinned_anchor(
+                &bank,
+                &post_init.cluster_info.id(),
+                &post_init.vote_account,
+                &keys,
+            )
+            .map_err(jsonrpc_core::error::Error::invalid_params)?;
             post_init.cluster_info.set_mldsa_slot_signer(Some(
                 solana_gossip::cluster_info::MlDsaSlotSigner {
                     keys: keys.clone(),
@@ -1153,7 +1159,14 @@ impl AdminRpcImpl {
                 let bank = post_init.bank_forks.read().unwrap().working_bank();
                 let given = given_mldsa_keys
                     .as_ref()
-                    .map(|keys| check_keys_against_pinned_anchor(&bank, &new_identity, keys))
+                    .map(|keys| {
+                        check_keys_against_pinned_anchor(
+                            &bank,
+                            &new_identity,
+                            &post_init.vote_account,
+                            keys,
+                        )
+                    })
                     .transpose()
                     .map_err(jsonrpc_core::error::Error::invalid_params)?;
                 if old_identity != new_identity {
@@ -1168,7 +1181,12 @@ impl AdminRpcImpl {
                             .map(|signer| signer.keys.clone())
                             .unwrap_or_default(),
                     };
-                    match check_mldsa_identity_switch(&bank, &new_identity, &configured) {
+                    match check_mldsa_identity_switch(
+                        &bank,
+                        &new_identity,
+                        &post_init.vote_account,
+                        &configured,
+                    ) {
                         Ok(()) => (),
                         Err(err) if mldsa.skip_mldsa_identity_check => {
                             warn!("{err}; switching anyway ({SKIP_MLDSA_IDENTITY_CHECK_FLAG})")
@@ -1315,21 +1333,22 @@ pub fn run(ledger_path: &Path, metadata: AdminRpcRequestMetadata) {
         .unwrap();
 }
 
-/// X1 (artifact T8): the ML-DSA options of `setIdentity` and
-/// `setIdentityFromBytes` (an optional trailing parameter; omitted, all
-/// fields take their defaults).
+/// X1 (artifact T8): the ML-DSA options of `setIdentityWithMlDsaOptions`
+/// and `setIdentityFromBytesWithMlDsaOptions` (`setIdentity` and
+/// `setIdentityFromBytes` run the check with the defaults); omitted fields
+/// take their defaults.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SetIdentityMlDsaOptions {
     /// ML-DSA identity key file to switch to together with the identity,
-    /// checked like `setMldsaIdentity` against the new identity's pinned
-    /// anchor. Without it the keys already configured are kept.
+    /// checked like `setMldsaIdentity` against the new identity's anchor.
+    /// Without it the keys already configured are kept.
     pub mldsa_identity: Option<String>,
     /// The next ML-DSA identity key file (rotation); needs `mldsa_identity`.
     pub mldsa_identity_next: Option<String>,
-    /// Switch even though no configured ML-DSA identity key opens the new
-    /// identity's pinned anchor (the node then loses its slots until the
-    /// anchored key is loaded).
+    /// Switch even though the configured ML-DSA identity keys do not open
+    /// every anchor of the new identity (the node then loses the slots of
+    /// that vote account until the anchored key is loaded).
     pub skip_mldsa_identity_check: bool,
 }
 
@@ -1337,56 +1356,120 @@ pub struct SetIdentityMlDsaOptions {
 /// [`check_mldsa_identity_switch`].
 pub const SKIP_MLDSA_IDENTITY_CHECK_FLAG: &str = "--skip-mldsa-identity-check";
 
-/// X1 (artifact T8): the ML-DSA identity anchor replay checks `identity`'s
-/// slots against, on `bank`'s vote accounts; `None` if it has none:
-/// * the active anchor of its pinned vote account
-///   (`mldsa_identity_service::onchain_anchors`, the identity-keyed form of
-///   `blockstore_processor::leader_identity_anchors`);
-/// * none active and `require_mldsa_identity_anchor` active: as replay does,
-///   the retired record made for `identity` (a vote account whose node
-///   identity changed away from it; its already-scheduled slots still need
-///   that key), the earliest by (anchored slot, vote account address).
+/// X1 (artifact T8): whether `require_mldsa_identity_anchor` is active on
+/// `bank`, i.e. whether a retired record made for an identity still anchors
+/// it (`blockstore_processor::pinned_anchor_record`).
+fn x1_with_retired_anchors(bank: &solana_runtime::bank::Bank) -> bool {
+    bank.feature_set
+        .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
+}
+
+/// X1 (artifact T8): the record of vote account `vote_account` in `bank`
+/// that speaks for `identity`, read as replay reads it
+/// (`blockstore_processor::pinned_anchor_record`: active, or the retired
+/// record made for it under `require_mldsa_identity_anchor`).
+fn x1_vote_account_anchor(
+    bank: &solana_runtime::bank::Bank,
+    identity: &Pubkey,
+    vote_account: &Pubkey,
+) -> Option<x1_mldsa_identity::cache::AnchoredKey> {
+    use solana_account::ReadableAccount;
+    let account = bank.get_account(vote_account)?;
+    solana_ledger::blockstore_processor::pinned_anchor_record(
+        account.data(),
+        identity,
+        x1_with_retired_anchors(bank),
+    )
+    .map(|record| x1_mldsa_identity::cache::AnchoredKey {
+        vote_account: *vote_account,
+        level: record.level,
+        commitment: record.commitment,
+    })
+}
+
+/// X1 (artifact T8, T1/T2): `identity`'s identity-keyed ML-DSA anchor on
+/// `bank`, by the rule the identity service uses for its gossip-side cache
+/// (`mldsa_identity_service::onchain_anchors`): the record of the vote
+/// account with the most stake for `identity` in the stake snapshots of
+/// `bank`'s epoch, the next and the previous; active, or under
+/// `require_mldsa_identity_anchor` the retired record made for `identity`.
+/// `None` if that account has no record, or no account is staked for
+/// `identity` in those epochs. This is the key the committee holds the
+/// identity to (FEC signatures, QUIC attestation, repair sessions).
 fn pinned_identity_anchor(
     bank: &solana_runtime::bank::Bank,
     identity: &Pubkey,
 ) -> Option<x1_mldsa_identity::cache::AnchoredKey> {
-    use {solana_account::ReadableAccount, x1_mldsa_program::identity_anchor::AnchorRecord};
-    let vote_accounts = bank.vote_accounts();
-    if let Some(active) = solana_core::mldsa_identity_service::onchain_anchors(&vote_accounts)
-        .remove(identity)
-        .and_then(|anchors| anchors.into_iter().next())
-    {
-        return Some(active);
-    }
-    if !bank
-        .feature_set
-        .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
-    {
-        return None;
-    }
-    vote_accounts
-        .iter()
-        .filter_map(|(address, (_, account))| {
-            AnchorRecord::retired_for_identity(account.account().data(), identity)
-                .map(|record| (*address, record))
+    let epoch = bank.epoch();
+    solana_core::mldsa_identity_service::onchain_anchors(
+        &bank.vote_accounts(),
+        [Some(epoch), epoch.checked_add(1), epoch.checked_sub(1)]
+            .map(|epoch| epoch.and_then(|epoch| bank.epoch_vote_accounts(epoch))),
+        x1_with_retired_anchors(bank),
+    )
+    .remove(identity)
+    .and_then(|anchors| anchors.into_iter().next())
+}
+
+/// X1 (artifact T8, T1/T2): every ML-DSA anchor a node running as
+/// `identity` with vote account `vote_account` must be able to open, on
+/// `bank`, without duplicates:
+/// * the identity-keyed anchor ([`pinned_identity_anchor`]);
+/// * the record ([`x1_vote_account_anchor`]) of every vote account the stake
+///   snapshot of `bank`'s epoch or the next one keys `identity`'s slots by
+///   (staked for `identity` in that snapshot): replay checks each slot
+///   against the record of the vote account the leader schedule keyed it by
+///   (`blockstore_processor::leader_identity_anchors`), so each such
+///   account's slots need its own key;
+/// * the record of `vote_account`, the account the node is configured with,
+///   even while it has no epoch stake yet.
+fn x1_identity_anchors(
+    bank: &solana_runtime::bank::Bank,
+    identity: &Pubkey,
+    vote_account: &Pubkey,
+) -> Vec<x1_mldsa_identity::cache::AnchoredKey> {
+    let epoch = bank.epoch();
+    let mut accounts: Vec<Pubkey> = [Some(epoch), epoch.checked_add(1)]
+        .into_iter()
+        .flatten()
+        .filter_map(|epoch| bank.epoch_vote_accounts(epoch))
+        .flat_map(|vote_accounts| {
+            vote_accounts
+                .iter()
+                .filter(|(_, (stake, account))| *stake > 0 && account.node_pubkey() == identity)
+                .map(|(address, _)| *address)
         })
-        .min_by_key(|(address, record)| (record.anchored_slot, *address))
-        .map(
-            |(vote_account, record)| x1_mldsa_identity::cache::AnchoredKey {
-                vote_account,
-                level: record.level,
-                commitment: record.commitment,
-            },
-        )
+        .chain(std::iter::once(*vote_account))
+        .collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    let mut anchors: Vec<_> = pinned_identity_anchor(bank, identity).into_iter().collect();
+    for account in accounts {
+        if anchors.iter().all(|anchor| anchor.vote_account != account) {
+            anchors.extend(x1_vote_account_anchor(bank, identity, &account));
+        }
+    }
+    anchors
 }
 
 /// X1 SIGAUDIT NC6 (`setMldsaIdentity`, and keys given with `setIdentity`):
-/// one current and at most one next key; if `identity` has a pinned anchor
-/// ([`pinned_identity_anchor`]), one of them must open it, and that key comes
-/// first (Review 16 nit 14). Returns the keys in that order.
+/// one current and at most one next key. If `identity` has an anchor to
+/// check, one of them must open it, and that key comes first (Review 16 nit
+/// 14). The anchor checked is the identity-keyed one
+/// ([`pinned_identity_anchor`]), or, if it has none, the record of
+/// `vote_account`, the vote account the node is configured with
+/// ([`x1_vote_account_anchor`]; it may have no epoch stake yet). Returns the
+/// keys in that order.
+///
+/// Limit: this checks one anchor, not every vote account staked for
+/// `identity` ([`x1_identity_anchors`]): two keys cannot cover a rotation
+/// on one of several accounts anchored with different keys. The broadcast
+/// stage logs a slot whose scheduled account's key is not configured;
+/// set-identity checks every account ([`check_mldsa_identity_switch`]).
 fn check_keys_against_pinned_anchor(
     bank: &solana_runtime::bank::Bank,
     identity: &Pubkey,
+    vote_account: &Pubkey,
     keys: &[Arc<x1_mldsa_identity::MlDsaIdentityKeypair>],
 ) -> std::result::Result<Vec<Arc<x1_mldsa_identity::MlDsaIdentityKeypair>>, String> {
     if keys.is_empty() || keys.len() > 2 {
@@ -1394,7 +1477,9 @@ fn check_keys_against_pinned_anchor(
             "one current and at most one next ML-DSA identity key",
         ));
     }
-    let Some(anchor) = pinned_identity_anchor(bank, identity) else {
+    let Some(anchor) = pinned_identity_anchor(bank, identity)
+        .or_else(|| x1_vote_account_anchor(bank, identity, vote_account))
+    else {
         return Ok(keys.to_vec());
     };
     // The record found above (active or retired) is matched directly, never
@@ -1413,17 +1498,22 @@ fn check_keys_against_pinned_anchor(
     Ok(keys)
 }
 
-/// X1 (artifact T8): whether this node may switch to `identity` with the
-/// ML-DSA identity keys `keys` configured. Once `enable_mldsa_slot_signatures`
-/// and `enable_mldsa_identity_anchor` are active on `bank`, an identity with
-/// an anchor ([`pinned_identity_anchor`]: active, or retired under
-/// `require_mldsa_identity_anchor`) needs a key that opens it: replay rejects every slot of
-/// that identity without a signature by the anchored key, so a leader
-/// without it would build blocks the cluster rejects. Gates off, or no
-/// anchor: always allowed. The error names [`SKIP_MLDSA_IDENTITY_CHECK_FLAG`].
+/// X1 (artifact T8): whether this node, configured with vote account
+/// `vote_account`, may switch to `identity` with the ML-DSA identity keys
+/// `keys` configured. Once `enable_mldsa_slot_signatures` and
+/// `enable_mldsa_identity_anchor` are active on `bank`, every anchor of
+/// `identity` ([`x1_identity_anchors`]: the identity-keyed one, the record of
+/// each vote account staked for it in this epoch's or the next epoch's
+/// snapshot, and the configured account's record; active, or retired under
+/// `require_mldsa_identity_anchor`) needs a configured key that opens it:
+/// replay rejects every slot keyed by an anchored account without a
+/// signature by that account's anchored key, so a leader without it would
+/// build blocks the cluster rejects. Gates off, or no anchor: always
+/// allowed. The error names [`SKIP_MLDSA_IDENTITY_CHECK_FLAG`].
 fn check_mldsa_identity_switch(
     bank: &solana_runtime::bank::Bank,
     identity: &Pubkey,
+    vote_account: &Pubkey,
     keys: &[Arc<x1_mldsa_identity::MlDsaIdentityKeypair>],
 ) -> std::result::Result<(), String> {
     if !solana_ledger::blockstore_processor::mldsa_slot_signatures_active(bank)
@@ -1433,21 +1523,25 @@ fn check_mldsa_identity_switch(
     {
         return Ok(());
     }
-    let Some(anchor) = pinned_identity_anchor(bank, identity) else {
-        return Ok(());
-    };
-    if keys
-        .iter()
-        .any(|key| anchor.matches(identity, key.level(), key.public_key()))
-    {
+    let unopened: Vec<String> = x1_identity_anchors(bank, identity, vote_account)
+        .into_iter()
+        .filter(|anchor| {
+            !keys
+                .iter()
+                .any(|key| anchor.matches(identity, key.level(), key.public_key()))
+        })
+        .map(|anchor| anchor.vote_account.to_string())
+        .collect();
+    if unopened.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "identity {identity} has an ML-DSA identity anchor (vote account {}) that none of the \
-         configured ML-DSA identity keys opens: the cluster would reject every slot it leads. \
-         Give the anchored key with --mldsa-identity, load it first with `authorized-voter \
-         set-mldsa-identity`, or use {SKIP_MLDSA_IDENTITY_CHECK_FLAG} to switch anyway",
-        anchor.vote_account
+        "identity {identity} has an ML-DSA identity anchor that none of the configured ML-DSA \
+         identity keys opens (vote account(s) {}): the cluster would reject every slot it leads \
+         for such a vote account. Give the anchored key with --mldsa-identity, load it first with \
+         `authorized-voter set-mldsa-identity`, or use {SKIP_MLDSA_IDENTITY_CHECK_FLAG} to switch \
+         anyway",
+        unopened.join(", ")
     ))
 }
 
@@ -1772,6 +1866,9 @@ mod tests {
                 &validators,
                 vec![1_000_000, 0],
             );
+            // `other` gets the rent-exempt minimum, zero under the test
+            // genesis's free rent: fund it so the account exists.
+            genesis_config.accounts.get_mut(&other).unwrap().lamports = 1_000_000;
             let (pinned_key, other_key) = (x1_test_key(1), x1_test_key(2));
             for (vote, key) in [(&pinned, &pinned_key), (&other, &other_key)] {
                 anchor_genesis_vote_account(
@@ -2041,12 +2138,18 @@ mod tests {
     /// `node`'s already-scheduled slots need. Under
     /// `require_mldsa_identity_anchor` replay checks those slots against it,
     /// and so do set-identity and `setMldsaIdentity`; without the gate the
-    /// identity has no anchor, as in replay.
+    /// identity has no anchor, as in replay. `vote` is staked for `node` in
+    /// the epoch's stake snapshot (merged with T1/T2: only then does it
+    /// count for `node`), and names another identity in the bank's state.
     #[test]
     fn test_x1_retired_anchor() {
-        use x1_mldsa_program::identity_anchor::AnchorRecord;
+        use {solana_account::WritableAccount, x1_mldsa_program::identity_anchor::AnchorRecord};
         let node = Keypair::new();
-        let validators = [ValidatorVoteKeypairs::new_rand()];
+        let validators = [ValidatorVoteKeypairs::new(
+            node.insecure_clone(),
+            Keypair::new(),
+            Keypair::new(),
+        )];
         let vote = validators[0].vote_keypair.pubkey();
         let GenesisConfigInfo {
             mut genesis_config, ..
@@ -2062,8 +2165,18 @@ mod tests {
         .retire()
         .write_to_vote_account_data(&mut genesis_config.accounts.get_mut(&vote).unwrap().data)
         .unwrap();
+        // The bank after `vote`'s node identity moved away from `node` (the
+        // identity is the V4 vote state's first field, after the tag).
+        let move_away = |bank: Bank| {
+            let mut account = bank.get_account(&vote).unwrap();
+            account.data_as_mut_slice()[4..36].copy_from_slice(Pubkey::new_unique().as_ref());
+            bank.store_account(&vote, &account);
+            let identity = *bank.vote_accounts().get(&vote).unwrap().1.node_pubkey();
+            assert_ne!(identity, node.pubkey());
+            bank
+        };
         // Gate off: no anchor.
-        let bank = Bank::new_for_tests(&genesis_config);
+        let bank = move_away(Bank::new_for_tests(&genesis_config));
         assert!(pinned_identity_anchor(&bank, &node.pubkey()).is_none());
         let fixture = X1AnchoredIdentity::with_bank(
             bank,
@@ -2079,7 +2192,7 @@ mod tests {
             agave_feature_set::require_mldsa_identity_anchor::id(),
         );
         let new_fixture = || {
-            let bank = Bank::new_for_tests(&genesis_config);
+            let bank = move_away(Bank::new_for_tests(&genesis_config));
             assert!(
                 bank.feature_set
                     .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
@@ -2167,6 +2280,193 @@ mod tests {
         assert_eq!(
             fixture.signer_keys(),
             vec![fixture.pinned_key.public_key().to_vec()]
+        );
+    }
+
+    /// X1 (artifact T8, merged with T1/T2): a bank where identity `node` is
+    /// named by one vote account per entry of `accounts` (stake, and the
+    /// ML-DSA key it is anchored with, if any), plus one staked validator of
+    /// another identity. Returns the bank and the vote accounts, in order.
+    fn x1_bank_with_vote_accounts(
+        node: &Keypair,
+        accounts: &[(u64, Option<&Arc<x1_mldsa_identity::MlDsaIdentityKeypair>>)],
+    ) -> (Bank, Vec<Pubkey>) {
+        let mut validators = vec![ValidatorVoteKeypairs::new_rand()];
+        validators.extend(accounts.iter().map(|_| {
+            ValidatorVoteKeypairs::new(node.insecure_clone(), Keypair::new(), Keypair::new())
+        }));
+        let votes: Vec<Pubkey> = validators[1..]
+            .iter()
+            .map(|validator| validator.vote_keypair.pubkey())
+            .collect();
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_vote_accounts(
+            1_000_000_000,
+            &validators,
+            std::iter::once(1_000_000)
+                .chain(accounts.iter().map(|(stake, _)| *stake))
+                .collect(),
+        );
+        for (vote, (stake, key)) in votes.iter().zip(accounts) {
+            // An unstaked genesis vote account gets the rent-exempt minimum,
+            // which is zero under the test genesis's free rent: fund it so
+            // the account exists.
+            let account = genesis_config.accounts.get_mut(vote).unwrap();
+            if *stake == 0 && account.lamports == 0 {
+                account.lamports = 1_000_000;
+            }
+            if let Some(key) = key {
+                solana_runtime::genesis_utils::anchor_genesis_vote_account(
+                    &mut genesis_config,
+                    vote,
+                    key.level().as_u8(),
+                    key.public_key(),
+                )
+                .unwrap();
+            }
+        }
+        (Bank::new_for_tests(&genesis_config), votes)
+    }
+
+    /// X1 (artifact T8, merged with T1/T2, C review r2 S2 part 3): replay
+    /// checks each slot against the record of the vote account the leader
+    /// schedule keyed it by, so set-identity needs a key for every anchored
+    /// vote account staked for the identity, not only for the identity-keyed
+    /// (most staked) one.
+    #[test]
+    fn test_x1_set_identity_checks_every_staked_vote_account() {
+        let (key_a, key_b) = (x1_test_key(7), x1_test_key(8));
+        // The most staked account is unanchored, a smaller staked one is
+        // anchored: the identity has no identity-keyed anchor, but the
+        // smaller account's slots need `key_a`.
+        let node = Keypair::new();
+        let (bank, votes) =
+            x1_bank_with_vote_accounts(&node, &[(2_000_000, None), (1_000_000, Some(&key_a))]);
+        assert!(pinned_identity_anchor(&bank, &node.pubkey()).is_none());
+        let fixture = X1AnchoredIdentity::with_bank(
+            bank,
+            node.insecure_clone(),
+            votes[1],
+            key_a.clone(),
+            key_b.clone(),
+        );
+        let old_identity = fixture.identity();
+        let response = fixture.switch(None);
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&votes[1].to_string()), "{message}");
+        assert!(!message.contains(&votes[0].to_string()), "{message}");
+        fixture.configure_keys(vec![key_b.clone()]);
+        assert!(fixture.switch(None)["error"].is_object());
+        assert_eq!(fixture.identity(), old_identity);
+        fixture.configure_keys(vec![key_a.clone()]);
+        assert_eq!(fixture.switch(None)["result"], Value::Null);
+        assert_eq!(fixture.identity(), node.pubkey());
+
+        // Two staked accounts anchored with different keys: one key alone
+        // does not do, configured or given; both do.
+        let node = Keypair::new();
+        let (bank, votes) = x1_bank_with_vote_accounts(
+            &node,
+            &[(1_000_000, Some(&key_a)), (1_000_000, Some(&key_b))],
+        );
+        let pinned = pinned_identity_anchor(&bank, &node.pubkey())
+            .unwrap()
+            .vote_account;
+        assert!(votes.contains(&pinned));
+        let fixture = X1AnchoredIdentity::with_bank(
+            bank,
+            node.insecure_clone(),
+            votes[1],
+            key_a.clone(),
+            key_b.clone(),
+        );
+        let old_identity = fixture.identity();
+        for key in [&key_a, &key_b] {
+            fixture.configure_keys(vec![key.clone()]);
+            assert!(fixture.switch(None)["error"].is_object());
+        }
+        for file in [&fixture.pinned_key_file, &fixture.other_key_file] {
+            let given = format!(r#"{{"mldsaIdentity": "{file}"}}"#);
+            assert!(fixture.switch(Some(&given))["error"].is_object());
+        }
+        assert_eq!(fixture.identity(), old_identity);
+        let given = format!(
+            r#"{{"mldsaIdentity": "{}", "mldsaIdentityNext": "{}"}}"#,
+            fixture.pinned_key_file, fixture.other_key_file
+        );
+        assert_eq!(fixture.switch(Some(&given))["result"], Value::Null);
+        assert_eq!(fixture.identity(), node.pubkey());
+        // The identity-keyed account's key comes first.
+        let pinned_key = if pinned == votes[0] { &key_a } else { &key_b };
+        assert_eq!(fixture.signer_keys()[0], pinned_key.public_key().to_vec());
+    }
+
+    /// X1 (artifact T8, merged with T1/T2, C review r2 S2 part 3): an
+    /// anchored vote account with no epoch stake yet gives its identity no
+    /// identity-keyed anchor; when the node is configured with it,
+    /// `setMldsaIdentity` and set-identity check its record instead.
+    #[test]
+    fn test_x1_set_mldsa_identity_falls_back_to_the_configured_vote_account() {
+        let (key_a, key_b) = (x1_test_key(9), x1_test_key(10));
+        let node = Keypair::new();
+        let (bank, votes) = x1_bank_with_vote_accounts(&node, &[(0, Some(&key_a))]);
+        assert!(pinned_identity_anchor(&bank, &node.pubkey()).is_none());
+        assert_eq!(
+            x1_identity_anchors(&bank, &node.pubkey(), &votes[0])
+                .iter()
+                .map(|anchor| anchor.vote_account)
+                .collect::<Vec<_>>(),
+            votes
+        );
+        let fixture = X1AnchoredIdentity::with_bank(
+            bank,
+            node.insecure_clone(),
+            votes[0],
+            key_a.clone(),
+            key_b.clone(),
+        );
+        let configure_vote_account = |vote_account| {
+            fixture
+                .rpc
+                .meta
+                .post_init
+                .write()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .vote_account = vote_account
+        };
+        // set-identity, configured with that account: its key is needed.
+        configure_vote_account(votes[0]);
+        let old_identity = fixture.identity();
+        assert!(fixture.switch(None)["error"].is_object());
+        fixture.configure_keys(vec![key_b.clone()]);
+        assert!(fixture.switch(None)["error"].is_object());
+        assert_eq!(fixture.identity(), old_identity);
+        fixture.configure_keys(vec![key_a.clone()]);
+        assert_eq!(fixture.switch(None)["result"], Value::Null);
+        assert_eq!(fixture.identity(), node.pubkey());
+
+        // setMldsaIdentity as `node`: the wrong key is refused, the
+        // account's key accepted.
+        fixture.configure_keys(Vec::new());
+        let params = format!(r#"["{}", null]"#, fixture.other_key_file);
+        assert!(fixture.call("setMldsaIdentity", params)["error"].is_object());
+        assert!(fixture.signer_keys().is_empty());
+        let params = format!(r#"["{}", null]"#, fixture.pinned_key_file);
+        assert_eq!(
+            fixture.call("setMldsaIdentity", params)["result"],
+            Value::Null
+        );
+        assert_eq!(fixture.signer_keys(), vec![key_a.public_key().to_vec()]);
+        // Configured with a vote account that holds no record for `node`
+        // (and none staked for it is anchored), any key is accepted.
+        configure_vote_account(Pubkey::new_unique());
+        let params = format!(r#"["{}", null]"#, fixture.other_key_file);
+        assert_eq!(
+            fixture.call("setMldsaIdentity", params)["result"],
+            Value::Null
         );
     }
 
