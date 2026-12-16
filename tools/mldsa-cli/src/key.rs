@@ -65,6 +65,14 @@ pub struct MlDsaKeypair {
     inner: Inner,
 }
 
+impl Drop for MlDsaKeypair {
+    fn drop(&mut self) {
+        // External audit: the seed does not outlive the key (the signing
+        // key zeroizes itself: ml-dsa `zeroize` feature).
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+
 impl std::fmt::Debug for MlDsaKeypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlDsaKeypair")

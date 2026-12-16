@@ -23,7 +23,7 @@ anyhow = { workspace = true }
 base64 = { workspace = true }
 clap = { version = "4.5.31", features = ["derive"] }
 hex = { workspace = true }
-ml-dsa = { workspace = true }
+ml-dsa = { workspace = true, features = ["zeroize"] }
 serde_json = { workspace = true }
 sha2 = "0.10.9"
 solana-account = { workspace = true }
@@ -49,6 +49,7 @@ x1-mldsa-identity = { workspace = true }
 x1-mldsa-pq = { workspace = true }
 x1-mldsa-program = { workspace = true }
 x1-mldsa-rekey-program = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

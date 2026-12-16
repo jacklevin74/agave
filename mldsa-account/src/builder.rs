@@ -37,6 +37,14 @@ pub struct MlDsaAccountKeypair {
     public_key: Vec<u8>,
 }
 
+impl Drop for MlDsaAccountKeypair {
+    fn drop(&mut self) {
+        // External audit: the seed does not outlive the key (the signing
+        // key zeroizes itself: ml-dsa `zeroize` feature).
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+
 /// Default parameter set of the tooling: ML-DSA-87. ML-DSA-44 is an explicit
 /// option.
 ///
