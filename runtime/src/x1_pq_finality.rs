@@ -126,6 +126,12 @@ pub fn check_halt_marker(ledger_path: &Path) -> Result<(), String> {
 /// one interval plus a few seconds, so honest rooting never meets the cap.
 pub const MAX_ROOT_INTERVALS_PAST_PQ_FINAL: u64 = 8;
 
+/// X1 (PR4 first-slot SafeToNotar): how many committed parent links
+/// [`PqFinalityStatus::admits_by_ancestry`] follows to reach a held bank or
+/// the certified slot (eight leader windows). Past that the block stays
+/// held until more of its chain is replayed.
+pub const MAX_ANCESTRY_STEPS: usize = 32;
+
 /// How far below the root the finalized bank's account state is kept
 /// readable: three checkpoint intervals (`pq_checkpoint::CHECKPOINT_INTERVAL`,
 /// 900 slots), so one missed certification does not lose it. Accounts
@@ -558,6 +564,72 @@ impl PqFinalityStatus {
             .is_some_and(|bank| self.admits_block(&bank))
     }
 
+    /// X1 (PR4 first-slot SafeToNotar): [`Self::admits`], deciding from the
+    /// block's ancestry when this node does not hold its bank (the block was
+    /// not replayed: not received, or another version of the slot is held).
+    ///
+    /// `parent_of(slot, block_id)` must return the parent (slot, block id)
+    /// that the block commits to (its full blockstore copy whose double
+    /// merkle root is `block_id`: the parent is a leaf of that root), or
+    /// `None` if it is not known. The walk follows those links from the
+    /// block down to the certified slot or to the first block whose bank
+    /// this node holds, and then applies [`Self::admits_block`]'s rule: it
+    /// gives the answer `admits_block` would give on the block's bank once
+    /// replayed (whose ancestry is that chain). Undecided (a link missing,
+    /// more than [`MAX_ANCESTRY_STEPS`] steps) is not admitted.
+    pub fn admits_by_ancestry(
+        &self,
+        slot: Slot,
+        block_id: &[u8; 32],
+        mut parent_of: impl FnMut(Slot, &[u8; 32]) -> Option<(Slot, [u8; 32])>,
+    ) -> bool {
+        if !self.is_consensus_bound() {
+            return true;
+        }
+        let Some((certified_slot, certified_id)) = self.certified_checkpoint() else {
+            return true;
+        };
+        let held = |slot: Slot, block_id: &[u8; 32]| {
+            self.lookup_bank(slot)
+                .filter(|bank| bank.block_id().is_some_and(|id| id.as_bytes() == block_id))
+        };
+        if slot < certified_slot {
+            // `admits_block` below the certified slot needs only the id.
+            if let Some(bank) = held(slot, block_id) {
+                return self.admits_block(&bank);
+            }
+            return match self.lookup_bank(certified_slot).filter(|certified| {
+                certified
+                    .block_id()
+                    .is_some_and(|id| *id.as_bytes() == certified_id)
+            }) {
+                Some(certified) => descends_from(&certified, slot, block_id),
+                None => true,
+            };
+        }
+        let (mut slot, mut block_id) = (slot, *block_id);
+        for _ in 0..=MAX_ANCESTRY_STEPS {
+            if slot == certified_slot {
+                return block_id == certified_id;
+            }
+            if slot < certified_slot {
+                // The chain skips the certified slot.
+                return false;
+            }
+            if let Some(bank) = held(slot, &block_id) {
+                return self.admits_block(&bank);
+            }
+            let Some((parent_slot, parent_id)) = parent_of(slot, &block_id) else {
+                return false;
+            };
+            if parent_slot >= slot {
+                return false;
+            }
+            (slot, block_id) = (parent_slot, parent_id);
+        }
+        false
+    }
+
     /// SIGAUDIT GD1: whether Votor may root `bank`: always without the
     /// binding; with it, not while halted, not past [`Self::root_limit`],
     /// and only on the newest certified checkpoint's chain.
@@ -614,6 +686,7 @@ mod tests {
         crate::{bank::SlotLeader, genesis_utils::create_genesis_config},
         solana_account::AccountSharedData,
         solana_pubkey::Pubkey,
+        std::collections::HashMap,
     };
 
     /// SIGAUDIT GD1: the consensus binding. Off, everything is allowed; on,
@@ -712,6 +785,123 @@ mod tests {
         // `admits` needs the block's bank once a checkpoint is certified.
         assert!(!pq.admits(2, &[0xb2; 32]));
         assert!(PqFinalityStatus::default().admits(2, &[0xb2; 32]));
+    }
+
+    /// PR4 first-slot SafeToNotar: admission of a block whose bank is not
+    /// held, from the parent links it commits to. It matches `admits` when
+    /// the bank is held, and otherwise what `admits_block` would answer on
+    /// the bank once replayed; anything undecided is refused.
+    #[test]
+    fn admits_by_ancestry() {
+        use agave_votor_messages::consensus_message::BlockId;
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        let insert = |parent_slot: Slot, slot: Slot, id: u8| {
+            let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+            let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+            bank.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [id; 32],
+            ))));
+            bank_forks.write().unwrap().insert(bank);
+        };
+        // Held: 0 -> 1 -> 2 (0xa2). Block 2' (0xb2, child of 1) is held in
+        // another bank forks below, as the other version of slot 2.
+        insert(0, 1, 1);
+        insert(1, 2, 0xa2);
+        // Committed parent links of blocks this node has no bank for.
+        let links: HashMap<(Slot, [u8; 32]), (Slot, [u8; 32])> = [
+            // 3 -> 2 (held, certified)
+            ((3, [0x13; 32]), (2, [0xa2; 32])),
+            // 5 -> 4 -> 2
+            ((5, [0x15; 32]), (4, [0x14; 32])),
+            ((4, [0x14; 32]), (2, [0xa2; 32])),
+            // 4' -> 1: skips the certified slot 2
+            ((4, [0x24; 32]), (1, [1; 32])),
+            // 3' -> 2', another version of the certified slot
+            ((3, [0x23; 32]), (2, [0xb2; 32])),
+            // 6 -> 6: not a lower slot
+            ((6, [0x16; 32]), (6, [0x16; 32])),
+        ]
+        .into_iter()
+        .collect();
+        let parent_of = |slot: Slot, id: &[u8; 32]| links.get(&(slot, *id)).copied();
+
+        // Binding off, or no certificate: everything, as `admits`.
+        let pq = PqFinalityStatus::default();
+        pq.set_bank_forks(&bank_forks);
+        assert!(pq.admits_by_ancestry(4, &[0x24; 32], parent_of));
+        assert!(pq.start_consensus(1, 4));
+        assert!(pq.admits_by_ancestry(4, &[0x24; 32], parent_of));
+        assert!(pq.admits_by_ancestry(9, &[9; 32], |_, _| None));
+
+        pq.record_certified(2, [0xa2; 32]);
+        // A held bank: the same answer as `admits`, no link needed.
+        for (slot, id) in [(1, [1; 32]), (2, [0xa2; 32])] {
+            assert!(pq.admits(slot, &id));
+            assert!(pq.admits_by_ancestry(slot, &id, |_, _| None));
+        }
+        // Not held: decided from the committed chain.
+        assert!(!pq.admits(3, &[0x13; 32]));
+        assert!(pq.admits_by_ancestry(3, &[0x13; 32], parent_of));
+        assert!(pq.admits_by_ancestry(5, &[0x15; 32], parent_of));
+        assert!(!pq.admits_by_ancestry(4, &[0x24; 32], parent_of));
+        assert!(!pq.admits_by_ancestry(3, &[0x23; 32], parent_of));
+        assert!(!pq.admits_by_ancestry(6, &[0x16; 32], parent_of));
+        // A missing link is undecided.
+        assert!(!pq.admits_by_ancestry(3, &[0x33; 32], parent_of));
+        assert!(!pq.admits_by_ancestry(5, &[0x15; 32], |slot, id| {
+            (slot == 5)
+                .then_some((4, [0x14; 32]))
+                .filter(|_| *id == [0x15; 32])
+        }));
+        // At the certified slot only the certified block id.
+        assert!(!pq.admits_by_ancestry(2, &[0xc2; 32], parent_of));
+        // Below the certified slot: on the held certified block's chain.
+        assert!(pq.admits_by_ancestry(1, &[1; 32], |_, _| None));
+        assert!(!pq.admits_by_ancestry(1, &[0x71; 32], |_, _| None));
+
+        // Through a held bank off the certified chain: 3' -> 2' (held).
+        let other_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        {
+            let bank0 = other_forks.read().unwrap().root_bank();
+            let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+            bank1.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [1; 32],
+            ))));
+            let bank1 = other_forks
+                .write()
+                .unwrap()
+                .insert(bank1)
+                .clone_without_scheduler();
+            let b2 = Bank::new_from_parent(bank1, SlotLeader::default(), 2);
+            b2.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [0xb2; 32],
+            ))));
+            other_forks.write().unwrap().insert(b2);
+        }
+        pq.set_bank_forks(&other_forks);
+        assert!(!pq.admits_by_ancestry(3, &[0x23; 32], parent_of));
+        // The certified block is not held there: below it, admitted (as
+        // `admits_block`).
+        assert!(pq.admits_by_ancestry(1, &[0x71; 32], |_, _| None));
+        pq.set_bank_forks(&bank_forks);
+
+        // The walk is bounded: MAX_ANCESTRY_STEPS links reach slot 2, one
+        // more is undecided.
+        let chain = |slot: Slot, id: &[u8; 32]| {
+            (slot > 2 && *id == [slot as u8; 32]).then(|| {
+                let parent = slot - 1;
+                let parent_id = if parent == 2 {
+                    [0xa2; 32]
+                } else {
+                    [parent as u8; 32]
+                };
+                (parent, parent_id)
+            })
+        };
+        let top = 2 + MAX_ANCESTRY_STEPS as Slot;
+        assert!(pq.admits_by_ancestry(top, &[top as u8; 32], chain));
+        assert!(!pq.admits_by_ancestry(top + 1, &[(top + 1) as u8; 32], chain));
     }
 
     /// Review 3 M1: the finalized bank below the root reads the account
