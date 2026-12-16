@@ -228,9 +228,14 @@ pub(crate) fn x1_committed_parent(
 /// block nor one built on it.
 ///
 /// Best effort, as "dead" does not always mean "replay rejected this block":
-/// * the refusal is lost once replay switches to another version of the
-///   slot (the rejected block moves to the alternate column and the dead
-///   flag is cleared), or if that switch lands between the two reads here;
+/// * the refusal is lost once replay clears the dead flag: when it switches
+///   to another version of the slot (the rejected block moves to the
+///   alternate column), and also for the same block when a ParentReady names
+///   it or a descendant (the cluster certified that chain; the block is
+///   admitted until replay rejects it again), or if a switch lands between
+///   the two reads here. The race also works the other way: the version just
+///   switched in can be refused once on the old version's dead flag; it
+///   stays held and the next retry tick admits it;
 /// * insertion also marks a slot dead for a conflicting shred while it is
 ///   not full; if the slot then fills with the block, it is refused although
 ///   replay never saw it (as before the ancestry walk), until its

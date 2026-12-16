@@ -653,12 +653,12 @@ rule change.
   past the last signed one are dropped by every gated node. Other stale roots are still dropped (`num_sign_stale`).
 * **Catching up** (Review 16 S9). Signatures travel on turbine only; they are not stored and not served by repair. A
   node that missed a slot's signatures (it was down or lagging) holds that slot's repaired shreds and drops them past
-  the deadline; the slot opens only when block-id repair fetches the certified block (`FetchBlock` calls
-  `stop_filtering`; so does a pending SafeToNotar `FetchBlock`), one parent at a time. Recovery therefore rests
-  entirely on block-id repair. This was reasoned through, **not run**: no restart or lagging-node test with the gate
-  on exists yet. Held shreds of such slots also count against `MAX_HELD_SHREDS`, whose eviction drops the highest
-  slots (the tip) first. Not done: dropping at once, and skipping eager repair for, slots below the tip that have no
-  signature anchor.
+  the deadline; the slot opens only when block-id repair fetches a block of it with `FetchBlock` (the certified block,
+  a pending intrawindow SafeToNotar block, or the parent of either; `FetchBlock` calls `stop_filtering`), one parent
+  at a time. Recovery therefore rests entirely on block-id repair. This was reasoned through, **not run**: no restart
+  or lagging-node test with the gate on exists yet. Held shreds of such slots also count against `MAX_HELD_SHREDS`,
+  whose eviction drops the highest slots (the tip) first. Not done: dropping at once, and skipping eager repair for,
+  slots below the tip that have no signature anchor.
 
 **Not done: the trailing set in the signed root.** The slot signature covers the entry FEC sets, not the trailing
 set that carries the record (it cannot: the record holds the signature). Replay checks that the trailing set holds

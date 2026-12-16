@@ -374,17 +374,20 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       `SafeToNotar` can name before any shred arrives, and (b) another version of the slot held here (replay switches
       versions only on ParentReady). The vote is cast without replaying the block, as upstream does, once the block's
       ancestry is known. The notarize vote (`try_notar`) still needs the replayed bank.
-    * **A block replay rejected is refused, best effort** (first-slot reviews r1 S1, r2 S1-S2; `x1_rejected`). A block
-      on the walk, held bank or not, whose slot replay marked dead while its original-column copy has that block id (an
+    * block replay rejected is refused, best effort** (first-slot reviews r1 S1, r2 S1-S2; `x1_rejected`). A block on
+      the walk, held bank or not, whose slot replay marked dead while its original-column copy has that block id (an
       invalid or missing ML-DSA slot signature before the bank's block id is set, or a bank hash mismatch after it,
       whose bank stays held) stops the walk: neither it nor a block built on it is admitted, until the dead flag is
       cleared. The certified block itself is admitted by its id. "Dead" does not always mean "replay rejected this
-      block", so this is best effort: (1) the refusal is lost once replay switches to another version of the slot (the
-      rejected block moves to the alternate column and the flag is cleared), or if that switch lands between the two
-      reads; (2) insertion also marks a slot dead for a conflicting shred while it is not full, and if the slot then
-      fills with the block it is refused although replay never saw it (as before this follow-up), until its certificate
-      or the root (the ML-DSA shred guard avoids this for anchored leaders); (3) a block that is full but not yet
-      replayed is admitted: the refusal applies only once replay has marked it dead. Upstream votes without such checks.
+      block", so this is best effort: (1) the refusal is lost once replay clears the flag: when it switches to another
+      version of the slot (the rejected block moves to the alternate column), when a ParentReady names the same block or
+      a descendant (the cluster certified that chain; the block is admitted until replay rejects it again), or when a
+      switch lands between the two reads, which can also refuse the version just switched in once (it stays held and the
+      next retry tick admits it); (2) insertion also marks a slot dead for a conflicting shred while it is not full, and
+      if the slot then fills with the block it is refused although replay never saw it (as before this follow-up), until
+      its certificate or the root (the ML-DSA shred guard avoids this for anchored leaders); (3) a block that is full
+      but not yet replayed is admitted: the refusal applies only once replay has marked it dead. Upstream votes without
+      such checks.
     * **Fetching a held block** (same follow-up). A held block that the check does not admit is requested from block-id
       repair with `RepairEvent::FetchHeldBlock`, at its SafeToNotar and again at every `Standstill` (review S2: a
       request that could not be sent is forgotten by the service, which drops repeats of one in flight). If the block is
