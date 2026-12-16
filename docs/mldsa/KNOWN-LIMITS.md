@@ -99,14 +99,17 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   * **If the attacker anchors the account**, its key becomes the identity's only on-chain key, and the validator's
     own key is no longer accepted for its identity: its FEC sets are dropped under `require_mldsa_fec_signatures`
     (its broadcast signs only with the committee key, and every node holds an anchored leader's unsigned sets until
-    the deadline, then drops them, repaired ones too), its Votor and TPU connections are refused (it cannot attest
+    the deadline, then drops them, repaired ones too), its Votor connections are refused and its TPU connections
+    lose their stake priority, or are refused by clients under `enable_mldsa_server_attestation` (it cannot attest
     with the attacker's key), and the attacker's key votes PQ checkpoints with the identity's **whole** stake, the
     validator's included (the committee credits an identity with the sum of its vote accounts' stake). Since the
     attacker's account needs only a little more stake than the validator's, a little over 30 % of real stake can
     control 60 % of the checkpoint committee, and a little over 10 % can supply the 20 % needed for two conflicting
-    checkpoint certificates.
-  * **If it does not anchor the account** (possible without `require_mldsa_identity_anchor`), the identity has **no**
-    on-chain anchor: the binding cache then follows the gossip rules (first binding pinned), and everything else that
+    checkpoint certificates (with the node keys of validators holding the rest).
+  * **If it does not anchor the account**, or ends its record after the snapshot (without
+    `require_mldsa_identity_anchor` it need never anchor it; under the gate it anchors the account for the snapshot,
+    then ends that record by closing the account, or by changing its node identity and anchoring it for the new
+    one), the identity has **no** on-chain anchor: the binding cache then follows the gossip rules (first binding pinned), and everything else that
     asks for the anchored key no longer does so for this identity: FEC signatures, QUIC attestation and TPU identity
     pins, repair sessions, and the ContactInfo / SnapshotHashes attestations. Ed25519 alone is accepted there. The
     identity's whole stake (the attacker's and the validator's) leaves the keyed stake of the checkpoint committee and
@@ -115,7 +118,8 @@ lost-key and anchor-first lockouts are kept as they are (decided).
     the validator's own account still counts as anchored.
   * Replay still checks the validator's slots against its own account's anchor, but under the FEC gate its blocks
     normally do not reach replay. The validator is therefore protected **in replay only**. It costs the attacker
-    that stake for at least an epoch, and the node key. Whether to accept this or change the identity-keyed rule is
+    that stake for at least an epoch, and the node key (for the 30 % and 10 % figures above, the node keys of
+    validators holding the rest). Whether to accept this or change the identity-keyed rule is
     part of the pending owner decision ([`DECISIONS.md`](DECISIONS.md), top row; not built).
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise
