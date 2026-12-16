@@ -165,7 +165,8 @@ each FEC set before its shreds are retransmitted or inserted.
   signer threads (`turbine/src/broadcast_stage/x1_fec_signer.rs`, `solX1FecSign`) sign each one with the node's anchored ML-DSA
   identity key (`x1_mldsa_pq::fec_signature::FecSetSignature`, context `x1-mldsa-fec-root-v1`, over version, genesis
   hash, slot, FEC set index, merkle root and leader), off the broadcast thread. It uses the committee the Votor
-  checkpoint service publishes (`MlDsaFecRoots::set_committee`, the root's epoch and the next, every 5 s) to pick
+  checkpoint service publishes (`MlDsaFecRoots::set_committee`, the root's epoch and the next, every 5 s and at
+  once after a rebuild changed one, doc 01 §6) to pick
   the key the cluster anchors. A slot without a committee or key, or with the gate off on the root bank, is
   skipped and counted (`num_sign_skipped`); a root more than one slot behind the working bank is dropped
   (`num_sign_stale`), and a failed send is counted (`num_sign_send_failed`).
@@ -496,10 +497,18 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    arrive. Garbage for the honest root itself (visible in its shreds) demotes it after 4 failures: it is then
    verified after the other classes. A flood in its class or a class above it still delays it, and once 2,048 are
    queued with none of a worse class may refuse it, or evict it for another set's newcomer of its class (review r2
-   SF1: that needs the whole queue in its class or above). Its set then waits as if the signature were lost
-   (released past the slot's expected end, liveness only).
-6. **Original-column repair.** Shreds repaired into the original column are filtered, not held: a forged set
-   repaired before its signature arrives is inserted.
+   SF1: that needs the whole queue in its class or above). Its set then waits as if the signature were lost.
+   Without `require_mldsa_fec_signatures` it is released unchecked past the slot's expected end: liveness only,
+   one set. **Under `require_mldsa_fec_signatures` (§8) it is dropped, not released** (`num_dropped_required`), and
+   ordinary repair alone does not bring it back: a later verified set of the slot decides it through the chained
+   roots (its repaired shreds then pass), or block-id repair (`FetchBlock`) fetches a certified block. A flood that
+   gets the signature of a slot's last set (or every signature of the slot) refused at a node keeps that node from
+   completing the slot; if the nodes it reaches hold more than about 40 % of stake, the rest cannot certify the
+   slot and it is lost, and a flood kept up across leaders stops finalization. So under that gate this item costs
+   whole slots, not only delay. Not addressed yet; open before the gate is activated (artifact review 3EZYr2, T4).
+6. **Original-column repair.** Without `require_mldsa_fec_signatures`, shreds repaired into the original column
+   are filtered, not held: a forged set repaired before its signature arrives is inserted. Under that gate a
+   required leader's repaired shreds are held like turbine shreds (§8).
 7. **Released slots.** A slot released by block-id repair (review 3 M2) or by the leader's own equivocation is not
    filtered. Block-id repair into the alternate column fetches the certified block by its id. At a node more than
    1,024 slots behind, a released slot can lose its entry and come back filtered when it gets room again, and
@@ -670,9 +679,12 @@ rule change.
   key is known here** (gap-status fix, after the MF-2 review note: deciding on "key known" let a leader through on
   Ed25519 alone while its gossip binding was kept from this node). Until the binding arrives (and the cached committee
   is rebuilt) its sets cannot be verified, so they wait and are dropped at the deadline (fail closed, as MF-2 for
-  QUIC, Votor and repair). Repair does **not** bring them back: the signatures travel on turbine only and were
-  discarded, so the repaired original-column shreds are held and dropped again. Only a `FetchBlock` opens such a slot
-  (see "Catching up" below and doc 01). Its sets never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never
+  QUIC, Votor and repair). For a slot none of whose signatures verified, repair does **not** bring them back: the
+  signatures travel on turbine only and were discarded, so the repaired original-column shreds are held and dropped
+  again, and only a `FetchBlock` opens such a slot (see "Catching up" below and doc 01). If the key reaches the
+  committee while the leader is still sending the slot, a later set's signature verifies and vouches for the earlier
+  sets through the chained roots (below), and repair then brings those back (PR 4 combined review r2 N2). Its sets
+  never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never
   demoted.
 * **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
   (`num_dropped_required`), not released. A lost signature is recovered by the next set's verified shreds (its
@@ -695,7 +707,9 @@ rule change.
   certificate starts block-id repair. The same holds for a leader whose loaded ML-DSA key differs from its anchor, so
   rotate keys well away from the node's leader slots (`solana leader-schedule`): rotate the anchor on chain
   (`mldsa-cli identity-anchor --new-key`), then load the new key into the running node at once (`agave-validator
-  authorized-voter set-mldsa-identity <new key file>`). Leader slots between the two steps are lost.
+  authorized-voter set-mldsa-identity <new key file>`). Leader slots between the two steps are lost, and so can be
+  those of the next 30 s or so: other nodes pick up a replaced key only when their committee is rebuilt (every 30 s
+  while it is fully keyed, doc 01 §6).
 * **The signer under the gate** (Review 16 S10). A slot's last root goes to a queue of its own
   (`LAST_SIGN_QUEUE_SIZE`) that the signer takes first, and under the gate it is signed even when the signer is behind
   (`num_sign_stale_last_kept`): a signed last set vouches for every earlier set through the chained roots, while sets

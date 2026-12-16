@@ -195,7 +195,15 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
    * The **committee** of a checkpoint's epoch (`build_committee`) holds, for each node identity, its stake
      (`EpochStakes::node_id_to_vote_accounts`, all of it counted in the total) and the ML-DSA key from the gossip
      identity cache when the on-chain anchor commits to it. This node's own key is added from its keys against its own
-     anchor. The committee is rebuilt every 30 s.
+     anchor. A built committee is reused for 30 s (`COMMITTEE_REFRESH`), or for 5 s only while an anchored, staked
+     member has no key in it (`COMMITTEE_REFRESH_UNKEYED`, `Committee::num_unkeyed`: its gossip binding may have
+     arrived since); some such members stay unkeyed for good (gossip drops the bindings of identities below its
+     minimum stake), so this is a rate limit, not a rebuild on every iteration. The committees published to the shred
+     path (gap 6 step 2, doc 06) go out every 5 s (`COMMITTEE_PUBLISH_INTERVAL`), and at the next loop iteration
+     after a rebuild that changed one (PR 4 combined review S1). A binding that arrives therefore reaches the shred
+     path after about 5 s, at most about 10 s (it was about 35 s before). The 5 s rule covers a missing key only: a
+     member's replaced key (a rotation) is picked up at the 30 s rebuild of a fully keyed committee, so that leader's
+     new signatures can fail for up to about 30 s (PR 4 combined review r2 N3; doc 06 §8 "Rollout").
 6. **PQ finality.** A checkpoint is **PQ-final** once a certificate certifies it **and** it is this node's own rooted
    checkpoint of the interval. `PqFinalityStatus::pq_finalized_slot` then advances, with an `x1-pq-finality` datapoint
    and a log line. A certificate that arrives before the node roots the block waits for it.
@@ -414,8 +422,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       (PR4 combined review S2): an anchored leader whose key is not yet in this node's committee (its gossip binding
       arrived late, or after the cached committee was built). Its FEC signatures cannot be verified and are discarded,
       and signatures travel on turbine only, so its original-column shreds, turbine and repaired alike, are held and
-      dropped at the deadline: repair does not bring them back. The original column never completes, so
-      `FetchHeldBlock` waits (`KeepPending`) and, never releasing the filter, cannot help. A held first-slot block of
+      dropped at the deadline: for a slot none of whose signatures verified, repair does not bring them back and the
+      original column never completes, so `FetchHeldBlock` waits (`KeepPending`) and, never releasing the filter,
+      cannot help. (If the key reaches the committee while the leader is still sending the slot, a later set's
+      signature verifies and vouches for the earlier sets through the chained roots, and repair then brings those
+      back: PR 4 combined review r2 N2.) A held first-slot block of
       such a leader stays held until a `FetchBlock` for its slot (a certificate, a pending intrawindow SafeToNotar
       block, or a child's parent fetch) or until the root passes it. Starting block-id repair for a held block after a delay is a possible follow-up (Fable first-slot
       review S4).
