@@ -57,8 +57,10 @@ struct X1SnapshotHold {
     reported_no_archive: Option<Slot>,
     /// Review 15 nit 10 (c): the advertised full slot whose archive the
     /// last listing did not show. It is withdrawn only if the next listing
-    /// (at least a second later) does not show it either, so one empty or
-    /// partial listing does not withdraw a good hash.
+    /// does not show it either, so one empty or partial listing does not
+    /// withdraw a good hash. (Review r1 N8: two listings, not a time span:
+    /// the next one may come milliseconds later, when a new snapshot is
+    /// pushed, so a gap longer than that is not covered.)
     missing_full: Option<Slot>,
 }
 

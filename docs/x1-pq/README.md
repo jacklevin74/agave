@@ -188,7 +188,9 @@ opt-in gate stays pending until every prerequisite was active **before** that bo
 its prerequisites or in the same epoch as one of them (e.g. the re-key sunset requested with
 `enable_mldsa_account_rekey` activates one epoch later, so registration is open for at least an epoch). Gates shared
 with X1 v4.1 are not covered (their history must replay unchanged). Activation at genesis is not affected
-(`solana-genesis` checks the table itself).
+(`solana-genesis` checks the table itself). The rule has no gate of its own (review r1 N11): on a cluster running an
+earlier build of this work, upgrade every node before creating the feature account of a gate whose prerequisites are
+not all active, or nodes of the two builds disagree at that boundary.
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
 epoch boundary, after checking its precondition.

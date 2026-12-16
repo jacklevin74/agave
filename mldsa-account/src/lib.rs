@@ -131,6 +131,25 @@ pub const SIGNING_CONTEXT: &[u8] = b"x1-mldsa-account-v1";
 /// [`SIGNING_CONTEXT`]: a re-key signature is never a transaction signature
 /// and a transaction signature never a re-key authorization.
 pub const REKEY_CONTEXT: &[u8] = b"x1-mldsa-rekey-v1";
+// The precompile and the syscall refuse this context.
+const _: () = assert!(
+    SIGNING_CONTEXT.len() == x1_mldsa_program::RESERVED_CONTEXTS[0].len()
+        && const_eq(SIGNING_CONTEXT, x1_mldsa_program::RESERVED_CONTEXTS[0])
+);
+const fn const_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
 /// Domain of the re-key program's proof of possession (the program's
 /// `REGISTER_DOMAIN`).
 pub const REKEY_REGISTER_DOMAIN: &[u8] = b"x1-mldsa-rekey-register-v1";
@@ -156,24 +175,7 @@ pub fn is_rekey_message(message: &[u8]) -> bool {
     }
     false
 }
-// The precompile and the syscall refuse this context.
-const _: () = assert!(
-    SIGNING_CONTEXT.len() == x1_mldsa_program::RESERVED_CONTEXTS[0].len()
-        && const_eq(SIGNING_CONTEXT, x1_mldsa_program::RESERVED_CONTEXTS[0])
-);
-const fn const_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i = i.saturating_add(1);
-    }
-    true
-}
+
 /// Parameter-set byte for ML-DSA-44 (same naming as the ML-DSA precompile).
 pub const PARAMETER_SET_MLDSA_44: u8 = 44;
 /// Parameter-set byte for ML-DSA-87 (same naming as the ML-DSA precompile).

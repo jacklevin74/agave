@@ -2277,10 +2277,6 @@ mod tests {
         unstaked_flood_does_not_keep_a_staked_binding_out(false);
     }
 
-    /// MF-2 review S5: the staked nodes count as changed only when their
-    /// contents change, not at every new root (each bank builds its own
-    /// `Arc` of them), so missing bindings are not applied again, and a
-    /// refused one not warned about, on every pass.
     /// Review R2-M3 readiness: the shares of anchored stake with and
     /// without a known key.
     #[test]
@@ -2318,6 +2314,10 @@ mod tests {
         assert_eq!(readiness_bps(&Committee::new(0)), (0, 0));
     }
 
+    /// MF-2 review S5: the staked nodes count as changed only when their
+    /// contents change, not at every new root (each bank builds its own
+    /// `Arc` of them), so missing bindings are not applied again, and a
+    /// refused one not warned about, on every pass.
     #[test]
     fn staked_nodes_are_compared_by_value() {
         let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));

@@ -208,7 +208,9 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
   line `X1 readiness: ...` when the unkeyed share changes by 1% or more, or to or from zero. **Activation rule:**
   activate `enable_mldsa_peer_attestation` only when `readiness_unkeyed_stake_bps` is 0 (or a known, small set of
   validators being fixed) on the nodes that carry most of the stake, and in any case far below 4,000 (finalization
-  needs 60% of the stake: more than 40% refused on Votor halts it, as in review M2 above). The measure is per node
+  needs 60% of the stake: more than 40% refused on Votor halts it, as in review M2 above), **and** when
+  `readiness_keyed_stake_bps` is at the anchored share expected on chain (review r1 N9: the unkeyed share is also 0
+  when no anchors are loaded, with the anchor gate off or on a node that just started). The measure is per node
   (what that node would refuse); it changes no decision. Test: `readiness_shares_of_anchored_stake`.
 * Server (TPU, TPU-forward, TPU-vote, Votor): an anchored client whose key is unknown here is read as before (the
   stream is consumed, so it is not taken for a transaction) and refused as `key unknown`, whether it sent an

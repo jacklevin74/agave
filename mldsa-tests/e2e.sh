@@ -22,8 +22,10 @@ fi
 RUNS=${*:-"on mldsa87-off tx8k-off accts-off fee-off all-off none tx-v1-only register-on register-mldsa87-off identity-on identity-off anchor-on anchor-nokey anchor-off"}
 OUT="$X1_MLDSA_OUT/e2e"
 EXPLORER="$X1_MLDSA_OUT/explorer"
+TEMP_LEDGER_ROOT=
 if [ -z "$X1_MLDSA_LEDGER_ROOT" ]; then
   X1_MLDSA_LEDGER_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/x1-mldsa-tests-ledgers.XXXXXX")
+  TEMP_LEDGER_ROOT=$X1_MLDSA_LEDGER_ROOT
 fi
 : "${X1_MLDSA_KEYS_DIR:=$X1_MLDSA_LEDGER_ROOT/keys}"
 mkdir -p "$OUT" "$EXPLORER" "$X1_MLDSA_LEDGER_ROOT"
@@ -48,7 +50,13 @@ stop_validator() {
   fi
   PID=
 }
-cleanup() { stop_validator; rm -rf "$X1_MLDSA_KEYS_DIR"; }
+# Review r1 N10: a temporary ledger root (it holds validator keypairs) goes
+# with the keys; a caller's X1_MLDSA_LEDGER_ROOT is kept.
+cleanup() {
+  stop_validator
+  rm -rf "$X1_MLDSA_KEYS_DIR"
+  if [ -n "$TEMP_LEDGER_ROOT" ]; then rm -rf "$TEMP_LEDGER_ROOT"; fi
+}
 trap cleanup EXIT
 
 start_validator() { # run-label [validator args]
