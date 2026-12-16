@@ -616,9 +616,12 @@ rule change.
 
 * **"Signs" is decided by the anchor.** Without the gate a leader is held to signing only after this node verified
   one of its signatures (and is demoted after an unsigned slot), so the first slots after a restart, or a leader
-  that stops signing, pass on Ed25519 alone. With it, every leader in the slot's committee (anchored and staked:
-  `FecIngestContext::leader_required`) is held from its first shred. Its sets never get the hold-off after
-  `MAX_TIMEOUTS_PER_SLOT`, and it is never demoted.
+  that stops signing, pass on Ed25519 alone. With it, every leader anchored on chain and staked in the slot's epoch
+  (`FecIngestContext::leader_required`, `Committee::is_anchored`) is held from its first shred, **whether or not its
+  key is known here** (gap-status fix, after the MF-2 review note: deciding on "key known" let a leader through on
+  Ed25519 alone while its gossip binding was kept from this node). Until the binding arrives its sets cannot be
+  verified, so they wait and are dropped at the deadline, and repair brings them back after (fail closed, as MF-2 for
+  QUIC, Votor and repair). Its sets never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never demoted.
 * **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
   (`num_dropped_required`), not released. A lost signature is recovered by the next set's verified shreds (its
   chained root decides the set) and repair. A slot without any signature is recovered only through the certified
