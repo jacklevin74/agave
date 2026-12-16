@@ -240,7 +240,8 @@ struct SlotHold {
     /// Failed ML-DSA verifications per (FEC set index, root) (external
     /// audit M7, R2-M5); `None`: the roots past
     /// [`MAX_INVALID_ROOTS_PER_SET`] of the set, together (review r1 SF1).
-    invalid: HashMap<(u32, Option<[u8; 32]>), u32>,
+    /// Ordered, so a set's entries are a range (review r2 N1).
+    invalid: BTreeMap<(u32, Option<[u8; 32]>), u32>,
     /// The slot was untracked (no room) while this node had state for it
     /// (review 12 S1): a signature for it may have been skipped, so at a
     /// held set's deadline, with no recorded signature, the slot gets the
@@ -782,33 +783,37 @@ impl FecSignatureIngest {
     }
 
     /// What a full queue gives up for a newcomer `entry` of FEC set `set`
-    /// (external audit M7, R2-M5; review r1 MF1), if anything. A set with
-    /// [`MAX_PENDING_PER_SET`] or more queued gives up only its own worst,
-    /// and only for a better newcomer of its own. Otherwise the set with the
-    /// most queued, past [`MAX_PENDING_PER_SET`], gives up its worst if that
-    /// is of no better class than the newcomer (one set's junk cannot keep
-    /// other sets' signatures out); else the queue's worst, if it ranks below
-    /// the newcomer (review 6 S1: the lowest class first).
+    /// (external audit M7, R2-M5; review r1 MF1, review r2 SF1), if
+    /// anything. First the queue's worst, if of a worse class than the
+    /// newcomer (review 6 S1: the lowest class first). Otherwise, within the
+    /// newcomer's class: a set with [`MAX_PENDING_PER_SET`] or more queued
+    /// gives up only its own worst, and only for a better newcomer of its
+    /// own; else the set with the most queued, past [`MAX_PENDING_PER_SET`],
+    /// gives up its worst (one set's junk cannot keep other sets' signatures
+    /// out). Else the newcomer is refused.
     fn eviction_victim(&self, set: (Slot, u32), entry: PendingEntry) -> Option<PendingEntry> {
+        // The newcomer's sequence number is the newest, so an entry ranks
+        // below it only if of a worse class.
+        if let Some(worst) = self
+            .pending
+            .last_key_value()
+            .map(|(last, _)| *last)
+            .filter(|last| last.0 > entry.0)
+        {
+            return Some(worst);
+        }
         let own = self.pending_per_set.get(&set);
         if own.is_some_and(|entries| entries.len() >= MAX_PENDING_PER_SET) {
             return own
                 .and_then(|entries| entries.last().copied())
                 .filter(|worst| *worst > entry);
         }
-        let crowded = self
-            .pending_set_sizes
+        self.pending_set_sizes
             .last()
             .filter(|(size, _)| *size > MAX_PENDING_PER_SET)
             .and_then(|(_, crowded)| self.pending_per_set.get(crowded))
             .and_then(|entries| entries.last().copied())
-            .filter(|worst| worst.0 >= entry.0);
-        crowded.or_else(|| {
-            self.pending
-                .last_key_value()
-                .map(|(last, _)| *last)
-                .filter(|last| *last > entry)
-        })
+            .filter(|worst| worst.0 >= entry.0)
     }
 
     fn queue_candidate(&mut self, candidate: Candidate) {
@@ -816,9 +821,10 @@ impl FecSignatureIngest {
         // A set past its failure cap is verified last, not refused for its
         // failures (review 5 M1): the verification budget and the queue
         // bound the work. Nothing is refused while the queue has room
-        // (review r1 MF1); a full queue gives up a crowded set's worst, or
-        // its own lowest class, those of sets without held shreds first
-        // (review 6 S1), or refuses the newcomer.
+        // (review r1 MF1); a full queue gives up its lowest class, those of
+        // sets without held shreds first (review 6 S1), or within the
+        // newcomer's class a crowded set's worst (review r2 SF1), or refuses
+        // the newcomer.
         let entry = (self.priority(slot, fec_set_index, &root), self.pending_seq);
         self.pending_seq = self.pending_seq.wrapping_add(1);
         if self.pending.len() >= MAX_PENDING_VERIFICATIONS {
@@ -937,8 +943,10 @@ impl FecSignatureIngest {
                         let counted_alone = held_root
                             || invalid.contains_key(&(fec_set_index, Some(root)))
                             || invalid
-                                .keys()
-                                .filter(|(index, root)| *index == fec_set_index && root.is_some())
+                                .range(
+                                    (fec_set_index, Some([0; 32]))
+                                        ..=(fec_set_index, Some([u8::MAX; 32])),
+                                )
                                 .count()
                                 < MAX_INVALID_ROOTS_PER_SET;
                         let key = (fec_set_index, counted_alone.then_some(root));
@@ -4395,6 +4403,82 @@ mod tests {
         while ingest.next_pending().is_some() {}
         assert!(ingest.pending_per_set.is_empty());
         assert!(ingest.pending_set_sizes.is_empty());
+    }
+
+    /// Review r2 SF1: a full queue gives up a worse class before any
+    /// per-set rule: (A) a newcomer of a set with `MAX_PENDING_PER_SET`
+    /// queued is not refused while a worse class is queued, and (B) a
+    /// crowded set's latest signature is not evicted for another set's
+    /// newcomer while a worse class is queued.
+    #[test]
+    fn full_queue_gives_up_a_worse_class_first() {
+        let leader = Leader::new();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let pubkey = leader.identity.pubkey();
+        let base = candidate(&impostor, pubkey, 64, 0);
+        let fake = |slot: Slot, fec_set_index: u32, n: u32| {
+            let mut root = [0; 32];
+            root[..4].copy_from_slice(&n.to_le_bytes());
+            Candidate {
+                key: (slot, fec_set_index, root, base.key.3, TREE_DATA),
+                packets: base.packets.clone(),
+                signature: base.signature.clone(),
+            }
+        };
+        let fill = |class_0_in_set_0: usize| {
+            let mut ingest = FecSignatureIngest::default();
+            let class_1 = MAX_PENDING_VERIFICATIONS - class_0_in_set_0;
+            for n in 0..class_1 as u32 {
+                // Set 64 is not the next expected set (0): class 1.
+                ingest.queue_candidate(fake(SLOT, 64, n));
+            }
+            for n in 0..class_0_in_set_0 as u32 {
+                ingest.queue_candidate(fake(SLOT, 0, n));
+            }
+            assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
+            assert_eq!(ingest.take_stats().num_signatures_refused, 0);
+            ingest
+        };
+        // A: 8 class 0 entries of set 0, then the leader's (class 0).
+        let mut ingest = fill(MAX_PENDING_PER_SET);
+        let leaders = fake(SLOT, 0, 1_000);
+        let leaders_root = leaders.key.2;
+        ingest.queue_candidate(leaders);
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 0)].len(),
+            MAX_PENDING_PER_SET + 1
+        );
+        assert!(ingest.pending.values().any(|c| c.key.2 == leaders_root));
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 64)].len(),
+            MAX_PENDING_VERIFICATIONS - MAX_PENDING_PER_SET - 1
+        );
+        // B: then a class 0 newcomer of another slot's set 0: set 0 of SLOT
+        // (the most crowded) keeps its latest, the leader's.
+        ingest.queue_candidate(fake(SLOT + 1, 0, 0));
+        assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
+        assert!(ingest.pending.values().any(|c| c.key.2 == leaders_root));
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 0)].len(),
+            MAX_PENDING_PER_SET + 1
+        );
+        assert_eq!(ingest.pending_per_set[&(SLOT + 1, 0)].len(), 1);
+        assert_eq!(ingest.take_stats().num_signatures_refused, 2);
+        // With no worse class queued, the per-set rules apply: set 0 of
+        // SLOT (9 queued) gives up its worst for another set's newcomer.
+        let mut ingest = fill(MAX_PENDING_VERIFICATIONS);
+        ingest.queue_candidate(fake(SLOT + 1, 0, 0));
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 0)].len(),
+            MAX_PENDING_VERIFICATIONS - 1
+        );
+        // ... and a newcomer of that set is refused.
+        ingest.queue_candidate(fake(SLOT, 0, 99_999));
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 0)].len(),
+            MAX_PENDING_VERIFICATIONS - 1
+        );
+        assert_eq!(ingest.take_stats().num_signatures_refused, 2);
     }
 
     /// External audit M7, R2-M5: a queued signature's class is taken again

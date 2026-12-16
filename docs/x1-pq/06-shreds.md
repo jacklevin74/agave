@@ -291,21 +291,23 @@ each FEC set before its shreds are retransmitted or inserted.
     however many signatures one FEC set has queued (gap-status review r1 MF1: a refusal there let junk queued just
     ahead of the leader's signature keep it out, as review 5 M1 had excluded). Signatures for a FEC set with held
     shreds of their root, or for the next set the leader is expected to sign, come first. A full queue gives up
-    (`MAX_PENDING_PER_SET`, M7 / R2-M5): for a newcomer of a set with 8 or more queued, only that set's own worst, if
-    the newcomer ranks better; otherwise the worst of the set with the most queued, if that set has more than 8 and
-    its worst is of no better class (so one set's junk cannot keep other sets' signatures out); otherwise its
-    lowest-priority entry, if the newcomer ranks better; else the newcomer is refused. At most 32 verifications run
-    per call of the sigverify loop, as one batch on a pool of 2 threads of their own (L11). The sigverify coordinator
-    still waits for the batch (`ThreadPool::install`), so this about halves the time it spends on them rather than
-    taking them off it (gap-status review r1 SF6: L11 / item 18 reduced, not closed). After 4 ML-DSA
+    first its lowest-priority entry, if of a worse class than the newcomer (review 6 S1; gap-status review r2 SF1:
+    before any per-set rule). Otherwise, within the newcomer's class (`MAX_PENDING_PER_SET`, M7 / R2-M5): for a
+    newcomer of a set with 8 or more queued, only that set's own worst, if the newcomer ranks better; otherwise the
+    worst of the set with the most queued, if that set has more than 8 (so one set's junk cannot keep other sets'
+    signatures out); else the newcomer is refused (test `full_queue_gives_up_a_worse_class_first`). At most 32
+    verifications run per call of the sigverify loop, as one batch on a pool of 2 threads of their own (L11). The
+    sigverify coordinator still waits for the batch (`ThreadPool::install`), so this about halves the time it spends
+    on them rather than taking them off it (gap-status review r1 SF6: L11 / item 18 reduced, not closed). After 4 ML-DSA
     verifications that ran and failed for a FEC set **and root**, that root's signatures go to the lowest classes,
     verified last but not refused for those failures (anyone can send well-formed garbage, so refusing would let them
     block the leader's signature, review 5 M1): class 2 if the set has held shreds of that root, else class 3.
     Failures for one root do not demote another root of the set; up to 8 roots per set are counted on their own
     (`MAX_INVALID_ROOTS_PER_SET`, review r1 SF1; roots with held shreds always), failures of further roots share
-    one count, so fresh roots cannot grow the counts. A signature's class is taken again when it
-    leaves the queue (failures since it was queued move it down, M7 / R2-M5). A full queue still evicts its
-    lowest-class newest entry, or refuses a newcomer of the lowest class (review 6 S1). A verified signature resets
+    one count, so fresh roots cannot grow the counts. Once that shared count has 4 failures, a further root of the
+    set without held shreds (the honest one included, if its shreds are not held yet) starts in class 3: delayed,
+    not refused while the queue has room (gap-status review r2 N2). A signature's class is taken again when it
+    leaves the queue (failures since it was queued move it down, M7 / R2-M5). A verified signature resets
     the set's counts. A missing committee or unknown slot leader (this node is behind) is not counted as a failure.
     Each signature is verified **once** against the anchored key of the slot's leader in the root bank's schedule.
     The second tree's copy (same chunk hashes) is not verified again; other bytes for the same root are verified,
@@ -472,11 +474,14 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    for held sets and the next expected set go first, then the rest, then roots past 4 failures. A flood that
    outruns the budget (about 32,000 signatures, 96,000 packets, a second at ML-DSA-44) in the first class delays
    honest signatures there. Junk queued for the honest signature's own set only delays it while the queue has room
-   (nothing is refused then, review r1 MF1). Failures are counted per root, so garbage naming the leader for a
-   forged root does not demote the honest root's signature, but garbage for the honest root itself (visible in its
-   shreds) does after 4 failures: it is then verified after the other classes. A flood in a class above it still
-   delays it, and once 2,048 are queued may refuse it. Its set then waits as if the signature were lost (released
-   past the slot's expected end, liveness only).
+   (nothing is refused then, review r1 MF1). Failures are counted per root, so garbage naming the leader for up to
+   8 forged roots does not demote the honest root's signature; past 8 forged roots, 4 more failures demote any
+   further root of the set whose shreds are not held (review r2 N2), the honest one included until its shreds
+   arrive. Garbage for the honest root itself (visible in its shreds) demotes it after 4 failures: it is then
+   verified after the other classes. A flood in its class or a class above it still delays it, and once 2,048 are
+   queued with none of a worse class may refuse it, or evict it for another set's newcomer of its class (review r2
+   SF1: that needs the whole queue in its class or above). Its set then waits as if the signature were lost
+   (released past the slot's expected end, liveness only).
 6. **Original-column repair.** Shreds repaired into the original column are filtered, not held: a forged set
    repaired before its signature arrives is inserted.
 7. **Released slots.** A slot released by block-id repair (review 3 M2) or by the leader's own equivocation is not
