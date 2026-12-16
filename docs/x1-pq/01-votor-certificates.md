@@ -345,25 +345,40 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       (`try_notar`) and notarize-fallback (Review 15 S4). Its window times out to Skip as for any block not voted on.
       Rooting re-checks it, so a pending block admitted before the certificate arrived is never rooted off the
       certified chain.
-    * **SafeToNotar is held, not dropped** (PR4 stall fix). The check needs the block's bank with that block id.
-      The consensus pool emits `SafeToNotar` once per block, and for a block inside a leader window as soon as the
-      block is full in the blockstore, often a few ms before replay freezes the bank. A refused `SafeToNotar` was
-      dropped for good, since the node had already voted skip. With one node of three out, that left a split slot
-      (notarize vs skip, 1/3 each) with neither certificate (a 108 s stall in a local test, a permanent one with the
-      node killed). The block is now held (`LocalContext::x1_deferred_safe_to_notar`). Its notarize-fallback vote
-      is cast when the block's replay completes (`VotorEvent::Block`), or on the next `Timeout` or `Standstill`
-      (an ML-DSA leader binding mismatch freezes the bank without a Block event), if the check admits it then.
-      A block off the certified chain is still never voted on. The vote also needs this node's own vote in the slot
-      and no notarize vote for that block (set-identity reconciles the held set against the restored history).
-      Held blocks are dropped at the root; while voting is halted they stay held.
-    * **Limits of the hold** (not fixed, follow-ups). A held block that is never replayed is never voted on. (a) The
-      node holds another version of the slot: replay switches versions only on ParentReady, which needs the
-      certificate this vote would complete (e.g. an equivocating leader with 41 % notarize b, 21 % notarize b',
-      the rest crashed or silent: upstream certifies b with 62 %, here the b' voters wait for more votes). (b) The
-      first slot of a leader window: `SafeToNotar` can fire before any shred of the block arrives, and nothing
-      fetches it then; it is voted on only if turbine, eager repair or a child's orphan repair delivers it. Upstream
-      votes notarize-fallback without the block in both cases. A possible direction is to decide admission from the
-      block's parent (its slot meta names it) instead of from a held bank.
+    * **SafeToNotar is held, not dropped** (PR4 stall fix). The consensus pool emits `SafeToNotar` once per block,
+      and for a block inside a leader window as soon as the block is full in the blockstore, often a few ms before
+      replay freezes the bank. A refused `SafeToNotar` was dropped for good, since the node had already voted skip.
+      With one node of three out, that left a split slot (notarize vs skip, 1/3 each) with neither certificate (a
+      108 s stall in a local test, a permanent one with the node killed). A refused block is now held
+      (`LocalContext::x1_deferred_safe_to_notar`), as is an admitted one that arrives while voting is halted. Its
+      notarize-fallback vote is cast at the first `Block`, `Timeout` or `Standstill` event, or event-loop retry tick
+      (`X1_HELD_RETRY_INTERVAL`, 100 ms), at which the check admits it. The tick also covers a bank that an ML-DSA
+      leader binding mismatch freezes without a Block event. A block off the certified chain is still never voted on.
+      The vote also needs this node's own vote in the slot and no notarize or finalize vote for that block (or slot);
+      set-identity reconciles the held set against the restored history. Held blocks are dropped at the root; while
+      voting is halted they stay held.
+    * **Admission from the committed ancestry** (PR4 first-slot follow-up, Fable stall review S2). For the
+      notarize-fallback vote the check does not need the block's own bank
+      (`PqFinalityStatus::admits_by_ancestry`, `VotingContext::x1_admits_by_ancestry`). When the bank is not held,
+      it reads the block's parent from the block's full blockstore copy (either column) whose double merkle root is
+      the block id (`Blockstore::get_slot_meta_for_block_id`). The root's last leaf hashes (parent slot, parent block
+      id), so that parent is fixed by the voted-on block id. It walks those links (at most `MAX_ANCESTRY_STEPS` = 32)
+      to the certified slot (admitted only if it is the certified block) or to the first block whose bank is held
+      (then `admits_block` on that bank). A chain that skips the certified slot, or that cannot be followed, is not
+      admitted. The answer is the one `admits_block` would give on the block's bank once replayed. This closes the
+      two limits of the hold: (a) the first slot of a leader window, which `SafeToNotar` can name before any shred
+      arrives, and (b) another version of the slot held here (replay switches versions only on ParentReady). The
+      vote is cast without replaying the block, as upstream does, once the block's ancestry is known. The notarize
+      vote (`try_notar`) still needs the replayed bank.
+    * **Fetching a held block** (same follow-up). A held block that is not full in the blockstore is requested from
+      block-id repair with `RepairEvent::FetchHeldBlock`. It is handled like `FetchBlock`, except that it never
+      releases ML-DSA FEC root filtering for the slot (the block is not certified), and the parent fetch it leads to
+      is a held-block fetch too (`held_requested_blocks`). Block-id repair stores another version in the alternate
+      column, which the FEC filter never applies to; its shreds are checked against the requested block id. A
+      `FetchBlock` for such a block (it got certified) requests its metadata again, so its parent is then fetched as
+      certified, and releases the filter as before (review 3 M2). Remaining limit: a block of which no shred reaches
+      this node waits for turbine or eager repair to fill or kill the slot, like any `FetchBlock`. Upstream votes
+      without the block; X1 cannot check its ancestry without it.
     * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
       (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
       Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
@@ -451,7 +466,16 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   at the Block event, not off the certified chain; fails without the Block-side retry),
   `test_x1_held_safe_to_notar_retried_without_block_event` (Timeout and Standstill retry, kept while halted),
   `test_x1_held_safe_to_notar_after_set_identity` (no panic and no notarize + notarize-fallback pair after
-  set-identity) and `test_x1_deferred_safe_to_notar_pruned_at_root`;
+  set-identity) and `test_x1_deferred_safe_to_notar_pruned_at_root`. PR4 first-slot follow-up:
+  `x1_pq_finality::tests::admits_by_ancestry` (the walk: links, held banks, the certified slot, the step bound);
+  `event_handler::tests::test_x1_first_slot_safe_to_notar_not_received` (on and off the certified chain: held,
+  fetched with `FetchHeldBlock`, voted on from the committed parent once the block is full, without replay),
+  `test_x1_other_version_safe_to_notar` (another version replayed and notarized; the held block, stored in the
+  alternate column, is voted on with no switch), `test_x1_held_safe_to_notar_admitted_when_parent_replays`,
+  `test_x1_admitted_safe_to_notar_held_while_halted`, `test_x1_held_safe_to_notar_finalized_before_replay` and
+  `test_x1_try_notar_fallback_reports_sent_votes_only`; `block_id_repair_service::tests::
+  test_x1_fetch_held_block_keeps_fec_root_filter`, `test_x1_fetch_held_block_repairs_and_upgrades` and
+  `test_x1_repair_event_order`;
   `pq_checkpoint::tests::catch_up_is_rate_limited` (catch-up continues under the binding; votes kept ~16 h);
   `pq_checkpoint::tests::boot_checkpoint_against_the_rooted_chain` (M8).
 * `agave-votor` `pq_checkpoint::tests::activation_needs_anchor_gate_and_keyed_stake` (M5 and GD1): checkpoints off
