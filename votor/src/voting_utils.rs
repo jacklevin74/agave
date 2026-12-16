@@ -202,15 +202,28 @@ impl VotingContext {
 /// `block_id`. The root's last leaf hashes that parent, so the link is fixed
 /// by the block id. `None` if no full copy with that root is held, the parent
 /// block id is not set (a block without a header), or on a blockstore error.
+///
+/// Also `None` (fable r1 S1) if that copy is in the original column and
+/// replay marked the slot dead: replay rejected this very block (for example
+/// an invalid or missing ML-DSA slot signature), so neither it nor a block
+/// built on it is admitted from its ancestry. A block that is simply not
+/// replayed (not received, or held in the alternate column) is not affected.
 pub(crate) fn x1_committed_parent(
     blockstore: &solana_ledger::blockstore::Blockstore,
     slot: Slot,
     block_id: &[u8; 32],
 ) -> Option<(Slot, [u8; 32])> {
-    let (slot_meta, _location) = blockstore
+    let (slot_meta, location) = blockstore
         .get_slot_meta_for_block_id(slot, solana_hash::Hash::new_from_array(*block_id))
         .ok()
         .flatten()?;
+    if matches!(
+        location,
+        solana_ledger::blockstore_meta::BlockLocation::Original
+    ) && blockstore.is_dead(slot)
+    {
+        return None;
+    }
     let parent_slot = slot_meta.parent_slot?;
     (slot_meta.parent_block_id != solana_hash::Hash::default())
         .then(|| (parent_slot, slot_meta.parent_block_id.to_bytes()))

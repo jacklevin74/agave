@@ -186,28 +186,18 @@ impl EventHandler {
             let mut x1_held_retried_at = Instant::now();
 
             while !exit.load(Ordering::Relaxed) {
-                // X1: retry held SafeToNotar blocks every
-                // X1_HELD_RETRY_INTERVAL while any is held.
-                Self::x1_maybe_retry_held(
+                let mut receive_event_time = Measure::start("receive_event");
+                // X1: runs the held SafeToNotar retry tick first.
+                let Some(event) = Self::x1_receive_event(
                     &ctx,
                     &mut vctx,
                     &mut local_context,
                     &mut x1_held_retried_at,
-                )?;
-                let idle = if local_context.x1_deferred_safe_to_notar.is_empty() {
-                    Duration::from_secs(1)
-                } else {
-                    X1_HELD_RETRY_INTERVAL
+                    &event_receiver,
+                )?
+                else {
+                    continue;
                 };
-                let mut receive_event_time = Measure::start("receive_event");
-                let event = select! {
-                    recv(event_receiver) -> msg => {
-                        msg
-                    },
-                    default(idle) => continue
-                };
-                let event = event
-                    .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver"))?;
                 receive_event_time.stop();
                 local_context.stats.receive_event_time_us = local_context
                     .stats
@@ -500,30 +490,8 @@ impl EventHandler {
                         local_context.my_pubkey
                     );
                     local_context.x1_deferred_safe_to_notar.insert(block);
-                    // A block this node does not have (the first slot of a
-                    // window, or another version of the slot): fetch it by
-                    // id, without releasing ML-DSA FEC root filtering, so
-                    // that its committed parent can be checked.
-                    if !admitted
-                        && ctx
-                            .blockstore
-                            .get_slot_meta_for_block_id(block.slot, block.block_id.to_hash())
-                            .ok()
-                            .flatten()
-                            .is_none()
-                    {
-                        info!(
-                            "{}: X1 PQ finality: held SafeToNotar {block:?} is not in the \
-                             blockstore, fetching it",
-                            local_context.my_pubkey
-                        );
-                        blocking_send(
-                            &local_context.my_pubkey,
-                            &ctx.repair_event_sender,
-                            RepairEvent::FetchHeldBlock { block },
-                            "repair_event_sender",
-                        )
-                        .map_err(EventLoopError::ChannelDisconnected)?;
+                    if !admitted {
+                        Self::x1_fetch_held(ctx, local_context, block)?;
                     }
                     return Ok(votes);
                 }
@@ -659,6 +627,18 @@ impl EventHandler {
                 // X1: a held SafeToNotar block whose bank froze without a
                 // Block event (Review S1).
                 Self::retry_deferred_safe_to_notar(ctx, local_context, vctx, &mut votes)?;
+                // X1 (fable r1 S2): fetch the blocks still not admitted again;
+                // block-id repair forgets a block whose request could not be
+                // sent, and drops a repeat of one it is fetching.
+                let not_admitted: Vec<Block> = local_context
+                    .x1_deferred_safe_to_notar
+                    .iter()
+                    .filter(|block| !vctx.x1_admits_by_ancestry(block, &ctx.blockstore))
+                    .copied()
+                    .collect();
+                for block in not_admitted {
+                    Self::x1_fetch_held(ctx, local_context, block)?;
+                }
             }
 
             // Operator called set identity make sure that our keypair is updated for voting
@@ -1092,6 +1072,55 @@ impl EventHandler {
             .map_err(EventLoopError::ChannelDisconnected)?;
         }
         Ok(())
+    }
+
+    /// X1: the next votor event, or `None` after an idle timeout. First runs
+    /// the held SafeToNotar retry tick ([`Self::x1_maybe_retry_held`]); while
+    /// blocks are held it waits at most [`X1_HELD_RETRY_INTERVAL`], so the
+    /// tick runs at that period on an idle channel.
+    fn x1_receive_event(
+        ctx: &SharedContext,
+        vctx: &mut VotingContext,
+        local_context: &mut LocalContext,
+        retried_at: &mut Instant,
+        event_receiver: &VotorEventReceiver,
+    ) -> Result<Option<VotorEvent>, EventLoopError> {
+        Self::x1_maybe_retry_held(ctx, vctx, local_context, retried_at)?;
+        let idle = if local_context.x1_deferred_safe_to_notar.is_empty() {
+            Duration::from_secs(1)
+        } else {
+            X1_HELD_RETRY_INTERVAL
+        };
+        select! {
+            recv(event_receiver) -> msg => msg
+                .map(Some)
+                .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver")),
+            default(idle) => Ok(None),
+        }
+    }
+
+    /// X1 (PR4 first-slot): a held SafeToNotar block that the check does not
+    /// admit (not received, another version of the slot held, or full with
+    /// an ancestor missing): fetch it by id, without releasing ML-DSA FEC
+    /// root filtering. Block-id repair queues its parent when the block is
+    /// already full, and drops a repeat of a block it is fetching.
+    fn x1_fetch_held(
+        ctx: &SharedContext,
+        local_context: &LocalContext,
+        block: Block,
+    ) -> Result<(), EventLoopError> {
+        info!(
+            "{}: X1 PQ finality: held SafeToNotar {block:?} not admitted, fetching it and its \
+             chain (FetchHeldBlock)",
+            local_context.my_pubkey
+        );
+        blocking_send(
+            &local_context.my_pubkey,
+            &ctx.repair_event_sender,
+            RepairEvent::FetchHeldBlock { block },
+            "repair_event_sender",
+        )
+        .map_err(EventLoopError::ChannelDisconnected)
     }
 
     fn try_skip_window(
@@ -3663,7 +3692,8 @@ mod tests {
             x1_repair_events(&test_context),
             vec![RepairEvent::FetchHeldBlock { block: block_4 }]
         );
-        // Nothing to decide from while the block is missing.
+        // Nothing to decide from while the block is missing. Standstill
+        // fetches it again (fable r1 S2).
         x1_retry_tick(&mut test_context);
         test_context.send_standstill_event(0);
         assert!(
@@ -3671,6 +3701,10 @@ mod tests {
                 .voting_context
                 .vote_history
                 .voted_notar_fallback(4, block_4.block_id)
+        );
+        assert_eq!(
+            x1_repair_events(&test_context),
+            vec![RepairEvent::FetchHeldBlock { block: block_4 }]
         );
 
         // The block arrives (turbine or repair), and is never replayed.
@@ -3696,12 +3730,20 @@ mod tests {
                 .contains(&block_4),
             !on_chain
         );
-        // No repeat, and no other repair request.
+        // No repeat. Standstill fetches a block still held again (its
+        // chain, off the certified one here), and nothing once voted on.
         test_context.bls_ops.clear();
         x1_retry_tick(&mut test_context);
         test_context.send_standstill_event(0);
         assert!(!x1_notar_fallback_sent(&test_context, block_4));
-        assert!(x1_repair_events(&test_context).is_empty());
+        assert_eq!(
+            x1_repair_events(&test_context),
+            if on_chain {
+                vec![]
+            } else {
+                vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+            }
+        );
     }
 
     /// X1 PR4 first-slot (Fable r1 S2, case b): this node replayed and
@@ -3817,8 +3859,12 @@ mod tests {
                 .x1_deferred_safe_to_notar
                 .contains(&block_4)
         );
-        // Full: no fetch.
-        assert!(x1_repair_events(&test_context).is_empty());
+        // Full, but its parent is missing: fetched (fable r1 S2), so that
+        // block-id repair queues the parent.
+        assert_eq!(
+            x1_repair_events(&test_context),
+            vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+        );
         // Block 3 arrives: the walk 4 -> 3 -> 1 admits block 4.
         blockstore.insert_shreds(shreds_3, true).unwrap();
         x1_retry_tick(&mut test_context);
@@ -3847,6 +3893,120 @@ mod tests {
                 .x1_deferred_safe_to_notar
                 .is_empty()
         );
+    }
+
+    /// X1 PR4 first-slot (fable r1 S1): a block whose local copy replay
+    /// marked dead (an invalid or missing ML-DSA slot signature, for
+    /// example) is not admitted from its ancestry, nor is a block built on
+    /// it. Once the dead flag is cleared (another version switched in, or
+    /// the parent repaired) the walk admits it again.
+    #[test]
+    fn test_x1_dead_block_not_admitted_from_ancestry() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1);
+        // Blocks 4 (child of 1) and 5 (child of 4), full in the original
+        // column; replay marked slot 4 dead.
+        let (shreds_4, block_4) = x1_full_block(4, block_1);
+        let (shreds_5, block_5) = x1_full_block(5, block_4);
+        let blockstore = test_context.shared_context.blockstore.clone();
+        blockstore.insert_shreds(shreds_4, true).unwrap();
+        blockstore.insert_shreds(shreds_5, true).unwrap();
+        let admits = |test_context: &EventHandlerTestContext, block: &Block| {
+            test_context
+                .voting_context
+                .x1_admits_by_ancestry(block, &test_context.shared_context.blockstore)
+        };
+        assert!(admits(&test_context, &block_4));
+        assert!(admits(&test_context, &block_5));
+        blockstore.set_dead_slot(4).unwrap();
+        assert!(!admits(&test_context, &block_4));
+        assert!(!admits(&test_context, &block_5));
+
+        test_context.send_safe_to_notar_event(block_4);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_4)
+        );
+        x1_retry_tick(&mut test_context);
+        assert!(!x1_notar_fallback_sent(&test_context, block_4));
+
+        blockstore.remove_dead_slot(4).unwrap();
+        x1_retry_tick(&mut test_context);
+        assert!(x1_notar_fallback_sent(&test_context, block_4));
+        assert!(admits(&test_context, &block_5));
+    }
+
+    /// X1 PR4 first-slot (fable r1 S3): the event loop's receive runs the
+    /// held-block retry tick, and while blocks are held it waits at most
+    /// X1_HELD_RETRY_INTERVAL, so a held block is voted on within about one
+    /// interval on an idle channel.
+    #[test]
+    fn test_x1_receive_event_runs_the_retry_tick() {
+        let mut test_context = setup();
+        let (event_sender, event_receiver) = bounded(16);
+        // Slot 2 skipped on timeout; block 2 held, admissible (no binding).
+        test_context.send_timeout_event(2);
+        let block_2 = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        test_context
+            .local_context
+            .x1_deferred_safe_to_notar
+            .insert(block_2);
+        let mut retried_at = Instant::now();
+        let mut receive = |test_context: &mut EventHandlerTestContext| {
+            EventHandler::x1_receive_event(
+                &test_context.shared_context,
+                &mut test_context.voting_context,
+                &mut test_context.local_context,
+                &mut retried_at,
+                &event_receiver,
+            )
+            .unwrap()
+        };
+        // Not due yet: no vote; the idle wait is one retry interval.
+        let started = Instant::now();
+        assert!(receive(&mut test_context).is_none());
+        let waited = started.elapsed();
+        assert!(waited >= X1_HELD_RETRY_INTERVAL, "{waited:?}");
+        assert!(waited < Duration::from_millis(900), "{waited:?}");
+        test_context
+            .bls_ops
+            .extend(test_context.bls_receiver.try_iter());
+        assert!(!x1_notar_fallback_sent(&test_context, block_2));
+        // Due now: the tick casts the vote, then an event is returned.
+        event_sender.send(VotorEvent::Timeout(3)).unwrap();
+        assert!(matches!(
+            receive(&mut test_context),
+            Some(VotorEvent::Timeout(3))
+        ));
+        test_context
+            .bls_ops
+            .extend(test_context.bls_receiver.try_iter());
+        assert!(x1_notar_fallback_sent(&test_context, block_2));
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+        drop(event_sender);
     }
 
     /// X1 PR4 (Fable r2 nit 2): a SafeToNotar the check admits but that
