@@ -88,38 +88,94 @@ struct PublishedAttestation {
     pushed_at: Instant,
 }
 
-/// The identity anchors in `vote_accounts`: node identity -> its anchored
-/// key, from the vote account anchored first for it (the same pin replay
-/// uses: smallest anchored slot, then vote account address; see
-/// `solana_ledger::blockstore_processor::leader_identity_anchors`). A record
-/// counts only while it is active (made for the vote account's current node
-/// identity, not retired).
-pub fn onchain_anchors(vote_accounts: &VoteAccountsHashMap) -> HashMap<Pubkey, Vec<AnchoredKey>> {
-    let mut pinned: HashMap<Pubkey, ((u64, Pubkey), AnchoredKey)> = HashMap::new();
+/// The identity anchors in `vote_accounts` (the root bank's vote accounts):
+/// node identity -> its anchored key, from the vote account that holds the
+/// identity's stake (artifact T1/T2; the identity-keyed counterpart of the
+/// pin replay uses, `solana_ledger::blockstore_processor::leader_identity_anchors`,
+/// which reads the vote account the leader schedule keyed the slot by).
+///
+/// For each node identity, of the vote accounts that speak for it (its
+/// current node identity is the identity; with `with_retired`, i.e. under
+/// `require_mldsa_identity_anchor`, also one whose retired record was made
+/// for it) and hold stake, the one with the most stake: first by its stake
+/// in `epoch_stakes[0]` (the root bank's epoch), then in `epoch_stakes[1]`
+/// (the next epoch, whose leader schedule is already fixed); an equal stake
+/// is decided for the anchored account, then the earliest anchored slot,
+/// then the smallest vote account address. The identity has an anchor here
+/// only if that account holds a record for it (active, or with
+/// `with_retired` retired,
+/// [`solana_ledger::blockstore_processor::pinned_anchor_record`]).
+///
+/// A vote account without stake in either epoch never counts: creating one
+/// needs only the node identity's signature, so a thief of the node identity
+/// key alone could create and anchor one with its own ML-DSA key. A more
+/// staked but unanchored account leaves the identity without an on-chain
+/// anchor here (gossip bindings then apply) rather than let a less staked
+/// anchored one speak for it.
+pub fn onchain_anchors(
+    vote_accounts: &VoteAccountsHashMap,
+    epoch_stakes: [Option<&VoteAccountsHashMap>; 2],
+    with_retired: bool,
+) -> HashMap<Pubkey, Vec<AnchoredKey>> {
+    use solana_ledger::blockstore_processor::pinned_anchor_record;
+    // (stakes in the two epochs, anchored, Reverse(anchored slot),
+    // Reverse(vote account)): the largest wins.
+    type Order = ([u64; 2], bool, std::cmp::Reverse<(u64, Pubkey)>);
+    let mut best: HashMap<Pubkey, (Order, Option<AnchoredKey>)> = HashMap::new();
+    let mut offer =
+        |node: Pubkey, vote_account: Pubkey, stakes: [u64; 2], record: Option<AnchorRecord>| {
+            let order = (
+                stakes,
+                record.is_some(),
+                std::cmp::Reverse((
+                    record
+                        .as_ref()
+                        .map_or(u64::MAX, |record| record.anchored_slot),
+                    vote_account,
+                )),
+            );
+            let key = record.map(|record| AnchoredKey {
+                vote_account,
+                level: record.level,
+                commitment: record.commitment,
+            });
+            match best.get(&node) {
+                Some((current, _)) if *current >= order => (),
+                _ => {
+                    best.insert(node, (order, key));
+                }
+            }
+        };
     for (vote_account, (_stake, account)) in vote_accounts {
+        let stakes = epoch_stakes.map(|epoch| {
+            epoch
+                .and_then(|epoch| epoch.get(vote_account))
+                .map_or(0, |(stake, _)| *stake)
+        });
+        if stakes == [0, 0] {
+            continue;
+        }
         let data = account.account().data();
         let Some(node) = vote_account_node_identity(data) else {
             continue;
         };
-        let Some(record) = AnchorRecord::for_identity(data, &node) else {
-            continue;
-        };
-        let order = (record.anchored_slot, *vote_account);
-        let key = AnchoredKey {
-            vote_account: *vote_account,
-            level: record.level,
-            commitment: record.commitment,
-        };
-        match pinned.get(&node) {
-            Some((first, _)) if *first <= order => (),
-            _ => {
-                pinned.insert(node, (order, key));
-            }
+        offer(
+            node,
+            *vote_account,
+            stakes,
+            pinned_anchor_record(data, &node, with_retired),
+        );
+        // Under the gate, a retired record also speaks for the identity it
+        // was made for (the old identity's scheduled slots, review S2).
+        if with_retired
+            && let Some(record) = AnchorRecord::from_vote_account_data(data)
+                .filter(|record| record.retired && record.node_identity != node)
+        {
+            offer(record.node_identity, *vote_account, stakes, Some(record));
         }
     }
-    pinned
-        .into_iter()
-        .map(|(node, (_, key))| (node, vec![key]))
+    best.into_iter()
+        .filter_map(|(node, (_, key))| Some((node, vec![key?])))
         .collect()
 }
 
@@ -1270,7 +1326,17 @@ impl MlDsaIdentityService {
                             .feature_set
                             .is_active(&feature_set::enable_mldsa_identity_anchor::id())
                         {
-                            onchain_anchors(&root_bank.vote_accounts())
+                            onchain_anchors(
+                                &root_bank.vote_accounts(),
+                                [
+                                    root_bank.epoch_vote_accounts(root_bank.epoch()),
+                                    root_bank
+                                        .epoch_vote_accounts(root_bank.epoch().saturating_add(1)),
+                                ],
+                                root_bank
+                                    .feature_set
+                                    .is_active(&feature_set::require_mldsa_identity_anchor::id()),
+                            )
                         } else {
                             HashMap::new()
                         };
@@ -2624,5 +2690,220 @@ mod tests {
             now + MAX_CRDS_ATTESTATION_FUTURE_MS + 1,
             now
         ));
+    }
+
+    /// Artifact T1/T2: [`onchain_anchors`] fixtures. A V4 vote account
+    /// naming `node`, with `record` written where the vote program keeps it.
+    fn anchor_vote_account(
+        node: &Pubkey,
+        vote: &Pubkey,
+        record: Option<AnchorRecord>,
+    ) -> solana_vote::vote_account::VoteAccount {
+        use solana_account::WritableAccount;
+        let mut account = solana_vote_program::vote_state::create_v4_account_with_authorized(
+            node,
+            vote,
+            [0; solana_bls_signatures::pubkey::BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            vote,
+            0,
+            vote,
+            0,
+            node,
+            1_000_000_000,
+        );
+        if let Some(record) = record {
+            account.data_as_mut_slice()[x1_mldsa_program::identity_anchor::RECORD_OFFSET..]
+                .copy_from_slice(&record.encode());
+        }
+        solana_vote::vote_account::VoteAccount::try_from(account).unwrap()
+    }
+
+    fn anchor_record(node: &Pubkey, seed: u8, anchored_slot: u64) -> AnchorRecord {
+        AnchorRecord {
+            level: 44,
+            retired: false,
+            sequence: 1,
+            anchored_slot,
+            node_identity: *node,
+            commitment: [seed; 32],
+        }
+    }
+
+    fn anchored_key(vote: &Pubkey, record: &AnchorRecord) -> AnchoredKey {
+        AnchoredKey {
+            vote_account: *vote,
+            level: record.level,
+            commitment: record.commitment,
+        }
+    }
+
+    /// The root bank's vote accounts and the two epochs' stakes:
+    /// `(vote, account, stake this epoch, stake next epoch)`.
+    fn anchor_maps(
+        accounts: &[(Pubkey, solana_vote::vote_account::VoteAccount, u64, u64)],
+    ) -> [VoteAccountsHashMap; 3] {
+        let map = |stake: &dyn Fn(u64, u64) -> u64| {
+            accounts
+                .iter()
+                .map(|(vote, account, now, next)| (*vote, (stake(*now, *next), account.clone())))
+                .collect::<VoteAccountsHashMap>()
+        };
+        [map(&|_, _| 0), map(&|now, _| now), map(&|_, next| next)]
+    }
+
+    /// Artifact T1: the identity-keyed rule picks the staked account. A
+    /// second, unstaked vote account naming the identity and anchored FIRST
+    /// with another key (what a thief of the node identity key alone can
+    /// do) never speaks for the identity: not over the staked account's
+    /// anchor, and not while the staked account is unanchored either. Of
+    /// two staked accounts the one with the most stake (this epoch, then
+    /// next) wins; equal stake goes to the anchored one, then the earliest
+    /// anchored.
+    #[test]
+    fn onchain_anchors_pick_the_staked_vote_account() {
+        let node = Pubkey::new_unique();
+        let (staked, thief, more) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let staked_record = anchor_record(&node, 1, 5);
+        let thief_record = anchor_record(&node, 66, 1);
+        let more_record = anchor_record(&node, 2, 9);
+        let anchors =
+            |accounts: &[(Pubkey, solana_vote::vote_account::VoteAccount, u64, u64)]| {
+                let [current, now, next] = anchor_maps(accounts);
+                onchain_anchors(&current, [Some(&now), Some(&next)], false)
+            };
+        let thief_account = (
+            thief,
+            anchor_vote_account(&node, &thief, Some(thief_record)),
+            0,
+            0,
+        );
+        // The staked account anchored later than the thief's: still it.
+        assert_eq!(
+            anchors(&[
+                (
+                    staked,
+                    anchor_vote_account(&node, &staked, Some(staked_record)),
+                    100,
+                    100
+                ),
+                thief_account.clone(),
+            ]),
+            HashMap::from([(node, vec![anchored_key(&staked, &staked_record)])])
+        );
+        // The staked account not anchored yet: no on-chain anchor at all.
+        assert_eq!(
+            anchors(&[
+                (staked, anchor_vote_account(&node, &staked, None), 100, 100),
+                thief_account.clone(),
+            ]),
+            HashMap::new()
+        );
+        // Only the thief's unstaked account: nothing either.
+        assert_eq!(
+            anchors(std::slice::from_ref(&thief_account)),
+            HashMap::new()
+        );
+        // Stake in the next epoch only (a validator that just joined) counts.
+        assert_eq!(
+            anchors(&[
+                (
+                    staked,
+                    anchor_vote_account(&node, &staked, Some(staked_record)),
+                    0,
+                    100
+                ),
+                thief_account.clone(),
+            ]),
+            HashMap::from([(node, vec![anchored_key(&staked, &staked_record)])])
+        );
+        // Two staked accounts: the most stake wins, anchored later or not.
+        assert_eq!(
+            anchors(&[
+                (
+                    staked,
+                    anchor_vote_account(&node, &staked, Some(staked_record)),
+                    100,
+                    100
+                ),
+                (
+                    more,
+                    anchor_vote_account(&node, &more, Some(more_record)),
+                    200,
+                    0
+                ),
+            ]),
+            HashMap::from([(node, vec![anchored_key(&more, &more_record)])])
+        );
+        // Equal stake: the anchored account, then the earliest anchored.
+        assert_eq!(
+            anchors(&[
+                (staked, anchor_vote_account(&node, &staked, None), 100, 100),
+                (
+                    more,
+                    anchor_vote_account(&node, &more, Some(more_record)),
+                    100,
+                    100
+                ),
+            ]),
+            HashMap::from([(node, vec![anchored_key(&more, &more_record)])])
+        );
+        assert_eq!(
+            anchors(&[
+                (
+                    staked,
+                    anchor_vote_account(&node, &staked, Some(staked_record)),
+                    100,
+                    100
+                ),
+                (
+                    more,
+                    anchor_vote_account(&node, &more, Some(more_record)),
+                    100,
+                    100
+                ),
+            ]),
+            HashMap::from([(node, vec![anchored_key(&staked, &staked_record)])])
+        );
+    }
+
+    /// Artifact T2 on the identity-keyed side: the staked account's record
+    /// is retired (node identity changed to `new`) and a thief anchors an
+    /// unstaked account for the old identity LATER. Under
+    /// `require_mldsa_identity_anchor` the old identity keeps the retired
+    /// record's key (as replay does for its scheduled slots); without the
+    /// gate it has no on-chain anchor. The thief's key never counts; `new`
+    /// has no anchor until it is anchored for itself.
+    #[test]
+    fn onchain_anchors_later_anchor_does_not_take_over_a_retired_record() {
+        let (old, new) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (staked, thief) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let retired = anchor_record(&old, 1, 5).retire();
+        let thief_record = anchor_record(&old, 66, 9);
+        let [current, now, next] = anchor_maps(&[
+            (
+                staked,
+                anchor_vote_account(&new, &staked, Some(retired)),
+                100,
+                100,
+            ),
+            (
+                thief,
+                anchor_vote_account(&old, &thief, Some(thief_record)),
+                0,
+                0,
+            ),
+        ]);
+        assert_eq!(
+            onchain_anchors(&current, [Some(&now), Some(&next)], true),
+            HashMap::from([(old, vec![anchored_key(&staked, &retired)])])
+        );
+        assert_eq!(
+            onchain_anchors(&current, [Some(&now), Some(&next)], false),
+            HashMap::new()
+        );
     }
 }

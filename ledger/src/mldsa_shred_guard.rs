@@ -9,8 +9,10 @@
 //! leader's Ed25519 signature, so a quantum attacker who forges it kills any
 //! slot with one shred.
 //!
-//! Under the gate, for a slot whose leader has an active ML-DSA identity
-//! anchor on the root bank, [`MlDsaShredGuard::keeps_alive`] is true and
+//! Under the gate, for a slot whose leader is anchored on the root bank (the
+//! vote account the leader schedule keyed the slot by holds an ML-DSA
+//! identity anchor for the leader, [`anchored_vote_accounts`]),
+//! [`MlDsaShredGuard::keeps_alive`] is true and
 //! insertion does not mark the slot dead: the first shreds stay, the
 //! duplicate proof is still stored (and gossiped where upstream does), and
 //! replay decides. Replay verifies the ML-DSA slot signature of the version
@@ -67,32 +69,38 @@ pub fn is_active(bank: &Bank) -> bool {
         .is_active(&agave_feature_set::enable_mldsa_shred_equivocation_proofs::id())
 }
 
-/// The node identities with an active ML-DSA identity anchor on `bank`.
-pub fn anchored_identities(bank: &Bank) -> HashMap<Pubkey, Pubkey> {
-    let mut anchored: HashMap<Pubkey, (u64, Pubkey)> = HashMap::new();
-    for (address, (_, account)) in bank.vote_accounts().iter() {
-        let node = account.node_pubkey();
-        let Some(record) = AnchorRecord::for_identity(account.account().data(), node) else {
-            continue;
-        };
-        // The earliest anchored account, as replay picks it
-        // (`blockstore_processor::leader_identity_anchors`).
-        let candidate = (record.anchored_slot, *address);
-        anchored
-            .entry(*node)
-            .and_modify(|current| *current = (*current).min(candidate))
-            .or_insert(candidate);
-    }
-    anchored
-        .into_iter()
-        .map(|(node, (_, vote))| (node, vote))
+/// The vote accounts on `bank` that anchor their slots, with the node
+/// identity they anchor: the identity of an active record (the account's
+/// node identity), or, under `require_mldsa_identity_anchor`, the identity a
+/// retired record was made for. A slot is anchored when the vote account
+/// the leader schedule keyed it by is here for the slot's leader, the pin
+/// replay uses (`blockstore_processor::leader_identity_anchors`; artifact
+/// T1/T2: an anchor on another vote account of the same node identity does
+/// not count).
+pub fn anchored_vote_accounts(bank: &Bank) -> HashMap<Pubkey, Pubkey> {
+    let with_retired = bank
+        .feature_set
+        .is_active(&agave_feature_set::require_mldsa_identity_anchor::id());
+    bank.vote_accounts()
+        .iter()
+        .filter_map(|(address, (_, account))| {
+            let data = account.account().data();
+            let node = account.node_pubkey();
+            if AnchorRecord::for_identity(data, node).is_some() {
+                return Some((*address, *node));
+            }
+            AnchorRecord::from_vote_account_data(data)
+                .filter(|record| with_retired && record.retired)
+                .map(|record| (*address, record.node_identity))
+        })
         .collect()
 }
 
 struct GuardContext {
     root_bank: Arc<Bank>,
     leader_schedule: Arc<LeaderScheduleCache>,
-    /// Anchored node identity → its vote account.
+    /// Anchored vote account → the node identity it anchors
+    /// ([`anchored_vote_accounts`]).
     anchored: HashMap<Pubkey, Pubkey>,
     /// SIGAUDIT GD6: `require_mldsa_fec_signatures` is active.
     required: bool,
@@ -138,7 +146,7 @@ impl MlDsaShredGuard {
         let context = is_active(root_bank).then(|| GuardContext {
             root_bank: root_bank.clone(),
             leader_schedule: leader_schedule.clone(),
-            anchored: anchored_identities(root_bank),
+            anchored: anchored_vote_accounts(root_bank),
             required,
         });
         *self.context.write().unwrap() = context;
@@ -211,7 +219,7 @@ impl MlDsaShredGuard {
         let leader_anchored = context
             .leader_schedule
             .slot_leader_at(slot, Some(&context.root_bank))
-            .is_some_and(|leader| context.anchored.contains_key(&leader.id));
+            .is_some_and(|leader| context.anchored.get(&leader.vote_address) == Some(&leader.id));
         let keep = duplicate_decision(true, leader_anchored, self.has_proof(slot))
             == DuplicateDecision::KeepAsSuspect;
         if keep {
@@ -344,6 +352,12 @@ mod tests {
     }
 
     fn fixture_with(gate: bool, anchored: bool, required: bool) -> Fixture {
+        fixture_full(gate, anchored, required, false)
+    }
+
+    /// With `thief`: a second, unstaked vote account naming the leader,
+    /// anchored with another key (artifact T1).
+    fn fixture_full(gate: bool, anchored: bool, required: bool, thief: bool) -> Fixture {
         let leader = Pubkey::new_unique();
         let GenesisConfigInfo {
             mut genesis_config,
@@ -354,6 +368,31 @@ mod tests {
         let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[7; 32]).unwrap();
         if anchored {
             anchor_genesis_vote_account(&mut genesis_config, &vote, 44, key.public_key()).unwrap();
+        }
+        if thief {
+            let thief_vote = Pubkey::new_unique();
+            genesis_config.add_account(
+                thief_vote,
+                solana_vote_program::vote_state::create_v4_account_with_authorized(
+                    &leader,
+                    &thief_vote,
+                    [0; solana_bls_signatures::pubkey::BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                    &thief_vote,
+                    0,
+                    &thief_vote,
+                    0,
+                    &leader,
+                    1_000_000_000,
+                ),
+            );
+            let thief_key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[66; 32]).unwrap();
+            anchor_genesis_vote_account(
+                &mut genesis_config,
+                &thief_vote,
+                44,
+                thief_key.public_key(),
+            )
+            .unwrap();
         }
         if gate {
             activate_feature(
@@ -420,7 +459,7 @@ mod tests {
         assert!(!guard.keeps_alive(5), "nothing before the first root");
         guard.set_root(&f.bank, &f.cache);
         assert_eq!(
-            anchored_identities(&f.bank).contains_key(&f.leader),
+            anchored_vote_accounts(&f.bank).get(&f.vote) == Some(&f.leader),
             anchored
         );
         assert_eq!(guard.keeps_alive(5), keep);
@@ -429,6 +468,24 @@ mod tests {
         assert_eq!(guard.num_kept_alive(), u64::from(keep));
         assert_eq!(guard.is_suspect(5), keep);
         assert!(!guard.is_suspect(0));
+    }
+
+    /// Artifact T1: an anchor on a second, unstaked vote account naming the
+    /// leader does not make the leader's slots anchored (the slots are keyed
+    /// by the staked account); with the staked account anchored too, they
+    /// are.
+    #[test_case(false ; "only the second account anchored")]
+    #[test_case(true ; "staked account anchored too")]
+    fn keeps_alive_only_for_the_slots_vote_account(staked_anchored: bool) {
+        let f = fixture_full(true, staked_anchored, false, true);
+        let anchored = anchored_vote_accounts(&f.bank);
+        assert_eq!(
+            anchored.values().filter(|node| **node == f.leader).count(),
+            1 + usize::from(staked_anchored)
+        );
+        let guard = MlDsaShredGuard::default();
+        guard.set_root(&f.bank, &f.cache);
+        assert_eq!(guard.keeps_alive(5), staked_anchored);
     }
 
     #[test]

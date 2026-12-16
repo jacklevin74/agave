@@ -11,8 +11,13 @@
 //! * the vote account's authorized withdrawer signs the instruction too
 //!   (instruction account 2 in the client builders; checked like every
 //!   withdrawer authorization of the vote program): the hot node identity
-//!   key alone can never anchor a key, and so can never take identity
-//!   changes and the close away from the withdrawer;
+//!   key alone can never anchor a key on an existing vote account, and so
+//!   can never take identity changes and the close away from its
+//!   withdrawer. (On a vote account it creates itself, which needs only the
+//!   node identity's signature, the creator chooses the withdrawer; such an
+//!   account holds none of the validator's stake and is never consulted for
+//!   the validator's slots: see `leader_identity_anchors` in the ledger
+//!   crate, artifact T1/T2.)
 //! * the transaction has an ML-DSA precompile instruction, self-contained
 //!   and single-signature, with context `x1-mldsa-identity-anchor-v1` over
 //!   the expected message, at the expected level, by:
@@ -29,9 +34,11 @@
 //!   record cannot overwrite it.
 //!
 //! The record of a set carries the slot of the set (the *anchored slot*); a
-//! rotation keeps it. With the vote account address it decides which of the
-//! vote accounts anchored for one node identity is the leader's primary one
-//! (the earliest; see `leader_identity_anchors` in the ledger crate).
+//! rotation keeps it, and it is part of the signed messages (one life of the
+//! account). Which vote account's record speaks for a leader is decided by
+//! the leader schedule, not by the record: the vote account the slot is
+//! keyed by (see `leader_identity_anchors` in the ledger crate; artifact
+//! T1/T2 replaced the earlier "earliest anchored account" rule).
 //!
 //! While the vote account holds an active record (one for its current node
 //! identity), the instructions that would end it need the anchored key too

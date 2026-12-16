@@ -597,8 +597,9 @@ pub fn select_slot_signing_key<'a>(
 /// replay recomputes it from the slot's own data shreds ([`signed_slot_root`]:
 /// the FEC sets form one chain ending with the trailing set that holds only
 /// the record); it is never the trailing set's own claim. `anchors` are the
-/// leader's identity anchors (on-chain, identical on every node; the pinned
-/// primary vote account, `leader_identity_anchors` in `blockstore_processor`).
+/// leader's identity anchors (on-chain, identical on every node; the record
+/// of the vote account the leader schedule keyed the slot by,
+/// `leader_identity_anchors` in `blockstore_processor`).
 ///
 /// * no record and no anchor: accepted (leaders without an anchor are not
 ///   required to sign in this phase);

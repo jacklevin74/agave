@@ -3969,7 +3969,7 @@ impl ReplayStage {
                 .is_active(&agave_feature_set::enforce_mldsa_identity_binding::id())
                 && blockstore_processor::mldsa_slot_signatures_active(bank),
             Self::leader_is_me(leader, my_pubkey),
-            || !blockstore_processor::leader_identity_anchors(bank, leader).is_empty(),
+            || !blockstore_processor::leader_identity_anchors(bank, bank.leader()).is_empty(),
             cache.as_deref(),
             leader,
             signer.as_ref().map(|(level, key)| (*level, key.as_slice())),
