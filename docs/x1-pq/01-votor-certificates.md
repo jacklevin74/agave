@@ -426,13 +426,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       the block's slot is released by a `FetchBlock`. Upstream votes without the block; X1 cannot check its ancestry
       without it. Under `require_mldsa_fec_signatures` (doc 06 §8) one case of this limit is certain, not occasional
       (PR4 combined review S2): an anchored leader whose key is not yet in this node's committee (its gossip binding
-      arrived late, or after the cached committee was built). Its FEC signatures cannot be verified and are discarded,
-      and signatures travel on turbine only, so its original-column shreds, turbine and repaired alike, are held and
-      dropped at the deadline: for a slot none of whose signatures verified, repair does not bring them back and the
-      original column never completes, so `FetchHeldBlock` waits (`KeepPending`) and, never releasing the filter,
-      cannot help. (If the key reaches the committee while the leader is still sending the slot, a later set's
-      signature verifies and vouches for the earlier sets through the chained roots, and repair then brings those
-      back: PR 4 combined review r2 N2.) A held first-slot block of
+      arrived late, or after the cached committee was built). Its FEC signatures cannot be verified until the key
+      arrives; they are parked meanwhile (artifact T4, doc 06 §8), and its original-column shreds, turbine and
+      repaired alike, are held and dropped at the deadline. Once the key arrives the parked signatures are verified
+      and repair brings the sets back. A signature that never reached this node is not repaired (signatures travel on
+      turbine only); unless a later set's verified signature vouches for its set through the chained roots, that set
+      does not come back, and for a slot none of whose signatures verified here the original column never completes,
+      so `FetchHeldBlock` waits (`KeepPending`) and, never releasing the filter, cannot help. A held first-slot block of
       such a leader stays held until a `FetchBlock` for its slot (a certificate, a pending intrawindow SafeToNotar
       block, or a child's parent fetch) or until the root passes it. Starting block-id repair for a held block after a
       delay is a possible follow-up (first-slot review S4).

@@ -116,9 +116,12 @@ identity_bench -- 1000`). Signing uses RustCrypto `ml-dsa`, deterministic. Verif
 * **Hot swap** (`set-identity`): the binding names the identity. When the node identity changes, the service publishes
   a new binding for the new identity with the same ML-DSA key. An operator who moves a staked identity to a standby
   machine moves the ML-DSA key file with it. Once `enable_mldsa_slot_signatures` and `enable_mldsa_identity_anchor` are
-  both active, `set-identity` refuses an identity with an anchor that no configured ML-DSA key opens (the anchor replay
-  checks: its pinned vote account's, or under `require_mldsa_identity_anchor` a retired record made for it): the
-  cluster would reject every slot the node leads. Give the key with the switch (`--mldsa-identity`,
+  both active, `set-identity` refuses an identity with an anchor that no configured ML-DSA key opens. It checks every
+  anchor that speaks for the identity: the identity-keyed one (its most staked vote account's, section 4), the record
+  of each vote account staked for it in the current or next epoch's stake snapshot (replay checks each slot against
+  the account the leader schedule keyed it by, section 6a), and the record of the vote account the node is configured
+  with; each active, or under `require_mldsa_identity_anchor` the retired record made for the identity. Without the
+  key the cluster would reject every slot the node leads for that account. Give the key with the switch (`--mldsa-identity`,
   optionally `--mldsa-identity-next`; checked like `set-mldsa-identity`, then loaded together with the identity), load
   it first, or switch anyway with `--skip-mldsa-identity-check`.
 
@@ -432,7 +435,7 @@ validator and changed rarely.
 4. Rotate: load both keys, then send the rotation. To load them, either restart the validator with
    `--mldsa-identity old.json --mldsa-identity-next new.json`, or, without a restart, run
    `agave-validator --ledger <LEDGER> authorized-voter set-mldsa-identity old.json --next new.json` (refused unless a
-   key opens the vote account's anchor). Either way the keys must be loaded **before** the on-chain rotation lands.
+   key opens the identity's anchor: its most staked vote account's, else the configured vote account's). Either way the keys must be loaded **before** the on-chain rotation lands.
    Then send `mldsa-cli identity-anchor ... --withdrawer <withdrawer-keypair.json> --key old.json --new-key new.json`.
    The rotation applies from the next block on the fork that carries it, and the leader signs every slot with
    whichever of the two keys is anchored for it (section 6a), so the rotation can land at any time. Once the rotation
@@ -459,8 +462,9 @@ withdrawer is an ML-DSA account (KNOWN-LIMITS).
 anchored key. Three things are unprotected for a while afterwards:
 
 * **The old identity's remaining slots.** It keeps the leader slots of the current and the next epoch (the schedule
-  was computed before), but no vote account names it any more, so it has no anchor and those slots need no slot
-  signature: an Ed25519 forger of the old identity can produce them. Keep the old keys until two epoch boundaries
+  was computed before), but no vote account names it any more, so without `require_mldsa_identity_anchor` it has no
+  anchor and those slots need no slot signature: an Ed25519 forger of the old identity can produce them. Under the
+  gate the slots keyed by the changed vote account keep its retired record and need the old key (section 6a). Keep the old keys until two epoch boundaries
   have passed if the old identity's machine keeps producing those slots.
 * **The new identity until its own set lands.** The change retires the record; the new identity is unanchored until
   it sets its own anchor (op 0, sequence continues) in a later transaction, and its slots in between need no

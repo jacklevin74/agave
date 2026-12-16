@@ -355,7 +355,9 @@ each FEC set before its shreds are retransmitted or inserted.
     them: see the stale timeout below.
   * Past that end, a set the leader provably **reached** (at most one set past its highest verified set) goes on
     unchecked after `HOLD_TIMEOUT` = 100 ms: its signature and every later one were lost. Such a timeout counts
-    toward `MAX_TIMEOUTS_PER_SLOT` = 3, after which the slot is no longer held.
+    toward `MAX_TIMEOUTS_PER_SLOT` = 3, after which the slot is no longer held. Under
+    `require_mldsa_fec_signatures` (§8) such a set waits `REQUIRED_HOLD_TIMEOUT` = 1 s instead, for a signer that
+    lags, and is then dropped, not released (artifact T5).
   * Any other set (beyond what the leader signed) goes on after `UNREACHED_TIMEOUT` = 1 s if its slot or a later
     slot has a verified signature (the cluster is past it; `num_hold_expired`), else after `STALE_TIMEOUT` = 10 s
     (`num_hold_stale`): the projection may be early, so the next verified signature of any leader re-anchors it
@@ -364,7 +366,8 @@ each FEC set before its shreds are retransmitted or inserted.
     slot of a signing leader therefore neither ends holding nor demotes it.
   * Caps: at most 4 roots and 64 shreds per root per held FEC set, 8,192 held shreds per slot and 32,768 in all.
     Over a cap shreds are **dropped**, latest slot first, never passed unchecked (`num_hold_full`); honest ones
-    come back through repair. A fifth root for a FEC set is dropped even if it is the honest one: see exposure
+    come back through repair. Under `require_mldsa_fec_signatures` repaired shreds have a cap of their own (§8,
+    "Repair shreds"), and the turbine caps count turbine shreds only. A fifth root for a FEC set is dropped even if it is the honest one: see exposure
     item 3.
   * A leader that signs two roots for one FEC set, a signed root that contradicts a pinned chained root, or a
     signature past its own last set stops the filtering for that slot (its own equivocation); step 1 and replay
@@ -480,7 +483,7 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
      the same cut for less: two forged variants of a shred id sent to its root exhaust the retransmit deduper
      (`MAX_DUPLICATE_COUNT` = 2), 128 packets per set. What the cap adds is that the hit node does not insert its
      own copy either; it repairs it (original-column repair is not held, except under
-     `require_mldsa_fec_signatures`, §8, where repaired shreds are held too and count against the same caps).
+     `require_mldsa_fec_signatures`, §8, where repaired shreds are held too, against caps of their own).
 
    This costs liveness, not safety, and needs no code change. Signing before sending would not remove it: the
    signature reaches everyone but the roots of its two (or four) trees by relay, while the set's shreds go from the
@@ -508,8 +511,14 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    repair (`FetchBlock`) fetches a certified block. A flood that gets the signature of a slot's last set (or every
    signature of the slot) refused at a node keeps that node from completing the slot; if the nodes it reaches hold
    more than about 40 % of stake, the rest cannot certify the slot and it is lost, and a flood kept up across
-   leaders stops finalization. So under that gate this item costs whole slots, not only delay. Not addressed yet;
-   open before the gate is activated (artifact review 3EZYr2, T4).
+   leaders stops finalization. **Under that gate a refused signature is now parked, not lost** (artifact T4): a
+   signature the full queue refuses or evicts goes to a bounded parked store (`MAX_PARKED` = 1,024 in all,
+   `MAX_PARKED_PER_ROOT` = 4 per root, `MAX_PARKED_PER_HELD_ROOT` = 32 for a root whose shreds are or were held;
+   past a root's bound a newcomer replaces a random entry, so junk sent first does not keep the leader's out). It
+   is queued again when shreds of its root are held (and then moves up to their class) or when the queue is half
+   empty. What remains: many times 32 junk signatures for one held root make it likely, not certain, that the
+   leader's copies are sampled out, and then the set is lost as above. Only signature repair (not built) or a later
+   set's chained root closes that.
 6. **Original-column repair.** Without `require_mldsa_fec_signatures`, shreds repaired into the original column
    are filtered, not held: a forged set repaired before its signature arrives is inserted. Under that gate a
    required leader's repaired shreds are held like turbine shreds (§8).
@@ -683,11 +692,12 @@ rule change.
   key is known here** (gap-status fix, after the MF-2 review note: deciding on "key known" let a leader through on
   Ed25519 alone while its gossip binding was kept from this node). Until the binding arrives (and the cached committee
   is rebuilt) its sets cannot be verified, so they wait and are dropped at the deadline (fail closed, as MF-2 for
-  QUIC, Votor and repair). For a slot none of whose signatures verified, repair does **not** bring them back: the
-  signatures travel on turbine only and were discarded, so the repaired original-column shreds are held and dropped
-  again, and only a `FetchBlock` opens such a slot (see "Catching up" below and doc 01). If the key reaches the
-  committee while the leader is still sending the slot, a later set's signature verifies and vouches for the earlier
-  sets through the chained roots (below), and repair then brings those back (PR 4 combined review r2 N2). Its sets
+  QUIC, Votor and repair). Its signatures received meanwhile are **parked, not discarded** (artifact T4; the key is
+  looked for every `KEY_RECHECK_INTERVAL` = 200 ms) and verified once the key is known: within the hold the sets go
+  on; after it they have been dropped, but the recorded roots let ordinary repair pass them. A signature that never
+  reached this node is not repaired (signatures travel on turbine only): such a set comes back through repair only
+  if a later set's verified signature vouches for it through the chained roots (below); for a slot none of whose
+  signatures verified here, only a `FetchBlock` opens it (see "Catching up" below and doc 01). Its sets
   never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never
   demoted.
 * **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
@@ -698,7 +708,11 @@ rule change.
   of reviews 10-14 are unchanged and come first.
 * **Repair shreds.** Repaired shreds of the original column of such a leader are held like turbine shreds
   (`num_held_repaired`). They keep their location (`poll_located`, `drain_located`), so they still go to the original
-  column once their set is verified. Without the gate they are filtered (dropped if contradicted), not held, as
+  column once their set is verified. They have caps of their own (artifact T6): `MAX_HELD_REPAIRED_SHREDS` = 16,384,
+  outside the turbine caps, so a turbine backlog does not keep a slot's repair out and repair of a lower slot does
+  not evict held tip sets; over it the repaired shreds of the highest held slot above the incoming one go, else the
+  incoming one is dropped (`num_x1_fec_hold_full_repaired`). A copy of a shred the set already holds is not held
+  twice (`num_x1_fec_hold_duplicates`). Without the gate they are filtered (dropped if contradicted), not held, as
   before.
 * **Parent-marker dead mark.** `mark_invalid_parent_info_dead` (a malformed or conflicting block header or
   `UpdateParent` marker) no longer marks an anchored leader's slot dead without an ML-DSA equivocation proof
@@ -718,13 +732,17 @@ rule change.
   (`LAST_SIGN_QUEUE_SIZE`) that the signer takes first, and under the gate it is signed even when the signer is behind
   (`num_sign_stale_last_kept`): a signed last set vouches for every earlier set through the chained roots, while sets
   past the last signed one are dropped by every gated node. Other stale roots are still dropped (`num_sign_stale`).
+  A signer at least `SIGN_BACKLOG_LAG` = 8 roots behind takes up to `MAX_SIGN_BACKLOG` = 256 at once and signs only
+  the latest root of each slot in it plus every last-in-slot root (`num_sign_coalesced`): the earlier sets are decided
+  through the chained roots (artifact T5). Receivers wait `REQUIRED_HOLD_TIMEOUT` = 1 s past the slot's expected end
+  for a reached set before they drop it.
 * **Catching up** (Review 16 S9). Signatures travel on turbine only; they are not stored and not served by repair. A
   node that missed a slot's signatures (it was down or lagging) holds that slot's repaired shreds and drops them past
   the deadline; the slot opens only when block-id repair fetches a block of it with `FetchBlock` (the certified block,
   a pending intrawindow SafeToNotar block, or the parent of either; `FetchBlock` calls `stop_filtering`), one parent
   at a time. Recovery therefore rests entirely on block-id repair. This was reasoned through, **not run**: no restart
-  or lagging-node test with the gate on exists yet. Held shreds of such slots also count against `MAX_HELD_SHREDS`,
-  whose eviction drops the highest slots (the tip) first. Not done: dropping at once, and skipping eager repair for,
+  or lagging-node test with the gate on exists yet. Held repaired shreds of such slots count against
+  `MAX_HELD_REPAIRED_SHREDS` (above), not against the turbine caps of the tip. Not done: dropping at once, and skipping eager repair for,
   slots below the tip that have no signature anchor.
 
 **Not done: the trailing set in the signed root.** The slot signature covers the entry FEC sets, not the trailing
@@ -753,8 +771,14 @@ Tests:
   * Without the gate, a forged set (turbine and repair) passes at once.
   * With it, forged turbine and repaired sets, and the honest repaired set 0, are held before any signature.
   * Set 0's signature releases its repaired shreds with `Some(BlockLocation::Original)`.
-  * Set 1's signature drops both forged copies.
+  * Set 1's signature drops the forged set (its repaired copy is a duplicate, held once).
   * An unsigned set 2 is dropped past its deadline, not released.
+* Artifact T4-T6 (`x1_fec_ingest::tests`): `keyless_signature_is_verified_once_the_key_arrives`,
+  `held_root_moves_its_queued_signature_up`, `refused_signature_is_queued_again_when_its_shreds_are_held`,
+  `parked_signatures_are_bounded`, `junk_for_a_held_root_does_not_keep_the_leaders_signature_out`,
+  `parked_root_stays_protected_after_its_hold_ends`, `required_reached_set_waits_for_a_lagging_signer`,
+  `required_repaired_shreds_have_their_own_caps`, `repaired_cap_evicts_the_highest_slot_first`,
+  `full_turbine_hold_keeps_held_repair`; `x1_fec_signer::tests::lagging_signer_signs_the_latest_root_of_each_slot`.
 * `solana-ledger` `mldsa_shred_guard::tests::parent_marker_dead_mark_guard`: kept alive only with both gates and an
   anchored leader; `MlDsaFecRoots::is_required` follows the gate.
 * Review 16: the same ingest test also checks that a context requiring the leader holds nothing while the roots do

@@ -318,7 +318,8 @@ validator runs this release (§10).
 **Known limits.**
 
 * **Identity-change gap.** After a node identity change, the old identity's remaining leader slots (current and
-  next epoch) and the new identity's slots until its own set lands need no signature. Change and set do not fit
+  next epoch; without `require_mldsa_identity_anchor`, under which the changed account's retired record still anchors
+  them) and the new identity's slots until its own set lands need no signature. Change and set do not fit
   one transaction with a separate withdrawer: 15,236 bytes at -87 and 8,262 bytes at -44, both over 8,192 (at -44
   with the new identity also the withdrawer it is 8,166 bytes and fits). Send the set right after the change and
   keep the old keys two epochs. Decided: the gap stays documented; no combined instruction.

@@ -137,14 +137,21 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   `--mldsa-identity` before anchoring. Before a rotation is sent, the node must hold the next key: either at start
   (`--mldsa-identity-next`) or loaded at run time, without a restart, with `agave-validator authorized-voter
   set-mldsa-identity <key file> --next <next key file>` (admin RPC `setMldsaIdentity`; refused unless a key opens
-  the vote account's active anchor). A key loaded at run time applies to the running process only: update the flags
-  too.
+  the identity's anchor: the record of its most staked vote account, else of the vote account the node is configured
+  with; active, or under `require_mldsa_identity_anchor` retired). A key loaded at run time applies to the running
+  process only: update the flags too. With `enable_mldsa_slot_signatures` and `enable_mldsa_identity_anchor` active,
+  `set-identity` refuses to switch to an anchored identity unless the configured keys open every anchor that speaks
+  for it (each vote account staked for it in the current or next epoch, its most staked account, the configured
+  account); the key can be given with the switch (`--mldsa-identity`), and `--skip-mldsa-identity-check` switches
+  anyway. `setMldsaIdentity` checks only one anchor: with several staked vote accounts anchored with different keys,
+  load a key for each (at most two).
 * **A vote account's withdrawer** can no longer change the node identity of an anchored vote account or close it
   without the anchored key (decision of 2026-12-08). It can still withdraw down to the rent-exempt minimum and
   change the identity of an account that was never anchored; protecting the lamports with ML-DSA is the
   native-account path, unchanged here.
 * **Identity change gap.** After a node identity change (with the anchored key): the old identity's remaining leader
-  slots (current and next epoch) are unprotected, since no vote account names it any more; the new identity is
+  slots (current and next epoch) are unprotected, since no vote account names it any more (without
+  `require_mldsa_identity_anchor`; under it the changed account's retired record still anchors them); the new identity is
   unanchored until its own set lands; and change + set do not fit in one 8 KB transaction (two self-contained
   precompile signatures, about 7.4 KB each at ML-DSA-87; built and measured: 15,236 B at -87, 8,262 B at -44 with a
   separate withdrawer, both over 8,192; at -44 with the new identity also the withdrawer it is 8,166 B and fits).
