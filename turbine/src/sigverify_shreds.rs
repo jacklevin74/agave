@@ -442,8 +442,9 @@ fn run_shred_sigverify(
         let x1_stats = x1_ingest.ingest.take_stats();
         stats.num_x1_fec_root_conflicts += x1_stats.num_dropped;
         stats.x1_fec.accumulate(&x1_stats);
-    } else if x1_ingest.ingest.num_held() > 0 {
-        // The gate went off: let everything held go.
+    } else if x1_ingest.ingest.has_work() {
+        // The gate went off: let everything held go, and drop what waits
+        // (review r1 N3: parked signatures too, or the loop keeps waking).
         extracted.extend(x1_ingest.ingest.drain_located());
     }
 

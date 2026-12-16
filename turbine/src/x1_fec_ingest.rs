@@ -85,21 +85,27 @@
 //!
 //! * a signature that cannot be verified for lack of the leader's key (no
 //!   committee or leader known yet, or an anchored leader whose binding has
-//!   not arrived) is not counted as a failure: it is parked, and queued
-//!   again once the key is known ([`KEY_RECHECK_INTERVAL`]);
+//!   not arrived) is not counted as a failure: it is parked when it
+//!   arrives, without a place in the queue or the verification budget, and
+//!   queued again once the key is known ([`KEY_RECHECK_INTERVAL`]). One
+//!   naming a leader that is not anchored fails, as before: that leader
+//!   never gets a key;
 //! * a signature refused or evicted by a full queue is parked too, and
 //!   queued again when shreds of its root are held or the queue has room;
 //! * when shreds of a new root of a FEC set are held, the signatures of
 //!   that root already queued move up to the class they now have (a root
 //!   that took the shared failure count before its shreds came, review T7);
-//! * parked signatures are bounded ([`MAX_PARKED`], [`MAX_PARKED_PER_ROOT`]):
-//!   those of roots without held shreds go first, and all go at the root;
+//! * parked signatures are bounded ([`MAX_PARKED`]; per root
+//!   [`MAX_PARKED_PER_ROOT`], or [`MAX_PARKED_PER_HELD_ROOT`] with held
+//!   shreds, a random sample past it): the largest root without held shreds
+//!   gives up its oldest first, and all go at the root;
 //! * a set the leader reached waits [`REQUIRED_HOLD_TIMEOUT`], not
 //!   [`HOLD_TIMEOUT`], past the slot's end for a lagging signer;
 //! * repaired shreds are held within caps of their own
-//!   ([`MAX_HELD_REPAIRED_SHREDS`]), so a turbine backlog does not keep the
-//!   repair of a slot out, nor repair evict the tip; a copy of a shred the
-//!   set already holds is not held twice;
+//!   ([`MAX_HELD_REPAIRED_SHREDS`], lowest slots kept), so a turbine backlog
+//!   does not keep the repair of a slot out, nor repair evict the tip, and
+//!   each cap evicts only its own kind; a copy of a shred the set already
+//!   holds is not held twice;
 //! * a relayed signature whose packets the retransmit queue refused may be
 //!   relayed again ([`FecSignatureIngest::unrelay`]).
 //!
@@ -189,9 +195,11 @@ pub const MAX_HELD_SHREDS: usize = 32_768;
 pub const MAX_HELD_SHREDS_PER_SLOT: usize = 8_192;
 /// SIGAUDIT GD6 (artifact T6): repaired shreds held at most, outside
 /// [`MAX_HELD_SHREDS`] and [`MAX_HELD_SHREDS_PER_SLOT`] (which then count
-/// turbine shreds only). Over it a repaired shred is dropped (repair asks
-/// again); it never evicts held turbine shreds.
-pub const MAX_HELD_REPAIRED_SHREDS: usize = 8_192;
+/// turbine shreds only); two large slots. Over it the repaired shreds of
+/// the highest slot above the incoming one go (a node catching up needs
+/// the lowest first), else the incoming one is dropped (repair asks again);
+/// it never evicts held turbine shreds (review r1 S6).
+pub const MAX_HELD_REPAIRED_SHREDS: usize = 16_384;
 /// Distinct merkle roots held per FEC set at most (over it, dropped).
 pub const MAX_HELD_ROOTS_PER_SET: usize = 4;
 /// A FEC set's data and coding shreds.
@@ -226,13 +234,20 @@ pub const MAX_PENDING_PER_SET: usize = 8;
 pub const MAX_INVALID_ROOTS_PER_SET: usize = 8;
 /// SIGAUDIT GD6 (artifact T4): signatures parked at most (refused by a full
 /// queue, or not verifiable yet for lack of the leader's key). Over it the
-/// oldest of a root without held shreds goes; a newcomer without held
-/// shreds is refused rather than evict one with.
+/// root without held shreds with the most parked gives up its oldest (ties:
+/// the root parked first, review r1 S1); a newcomer without held shreds is
+/// refused rather than evict one of a root with.
 pub const MAX_PARKED: usize = 1_024;
-/// Parked signatures per (slot, FEC set, root) at most: the first ones are
-/// kept, later ones refused (the leader's comes first for a root nobody
-/// knew before it).
+/// Parked signatures per (slot, FEC set, root) without held shreds at most.
+/// Over it a newcomer replaces a random entry of that root with the
+/// probability that keeps every arrival equally likely to stay (reservoir
+/// sampling, review r1 S1): the root is readable in the set's shreds, which
+/// normally come before the signature, so junk for it can come first.
 pub const MAX_PARKED_PER_ROOT: usize = 4;
+/// The same for a root with held shreds (one call's verification budget):
+/// junk for the root of a held set must outnumber this many times over to
+/// make the leader's signature unlikely to stay (review r1 S1).
+pub const MAX_PARKED_PER_HELD_ROOT: usize = MAX_VERIFICATIONS_PER_CALL;
 /// How often parked signatures waiting for the leader's key look for it.
 pub const KEY_RECHECK_INTERVAL: Duration = Duration::from_millis(200);
 /// A leader that signed one of its slots is held to signing its slots up to
@@ -277,9 +292,31 @@ struct Candidate {
 /// A queue entry's place: (priority class, arrival).
 type PendingEntry = (u8, u64);
 
-/// A parked signature's place: (whether shreds of its root are held,
-/// arrival). The first in order is evicted first (artifact T4).
+/// A parked signature's place: (whether shreds of its root were held when
+/// it was parked, arrival). The last in order is queued again first
+/// (artifact T4).
 type ParkedEntry = (bool, u64);
+
+/// (slot, FEC set index, root) of parked signatures.
+type ParkedId = (Slot, u32, [u8; 32]);
+
+/// The parked signatures of one root (review r1 S1).
+#[derive(Default)]
+struct ParkedRoot {
+    entries: Vec<ParkedEntry>,
+    /// Signatures for the root offered to the store while it had entries
+    /// (the reservoir's count).
+    arrivals: u64,
+}
+
+impl ParkedRoot {
+    /// Its place in [`FecSignatureIngest::parked_sizes`]: the most entries
+    /// last, then the oldest.
+    fn size_key(&self, id: ParkedId) -> Option<(usize, std::cmp::Reverse<u64>, ParkedId)> {
+        let oldest = self.entries.iter().map(|entry| entry.1).min()?;
+        Some((self.entries.len(), std::cmp::Reverse(oldest), id))
+    }
+}
 
 /// SIGAUDIT GD6 (artifact T4): a signature put aside, and why.
 struct Parked {
@@ -450,6 +487,32 @@ fn decode_signature(packets: &[Bytes]) -> Option<FecSetSignature> {
     shred_path::assemble(first, &chunks)
 }
 
+/// (index, coding, root) of a held shred: what makes a copy a duplicate
+/// (SIGAUDIT GD6, artifact T6).
+fn held_id(payload: &[u8], root: Hash) -> (u32, bool, Hash) {
+    (
+        shred::layout::get_index(payload).unwrap_or(u32::MAX),
+        matches!(
+            shred::layout::get_shred_type(payload),
+            Ok(shred::ShredType::Code)
+        ),
+        root,
+    )
+}
+
+/// SIGAUDIT GD6 (artifact T4, review r1 S2): whether a signature naming
+/// `leader`, for a slot whose leader is `slot_leader` and committee
+/// `committee` here, waits for a key: the slot's leader or committee is not
+/// known yet, or `leader` is anchored in it without a key (its binding has
+/// not arrived). A leader that is not anchored never gets a key (its signer
+/// sends nothing), so signatures naming it are junk and fail as before.
+fn awaits_key(slot_leader: Option<Pubkey>, committee: Option<&Committee>, leader: &Pubkey) -> bool {
+    slot_leader.is_none()
+        || committee.is_none_or(|committee| {
+            committee.get(leader).is_none() && committee.is_anchored(leader)
+        })
+}
+
 /// `anchor`'s slot plus the slots elapsed since at `duration`.
 fn project_slot((slot, seen): (Slot, Instant), now: Instant, duration: Duration) -> Slot {
     let elapsed = now.saturating_duration_since(seen).as_nanos();
@@ -500,7 +563,9 @@ pub struct FecSignatureIngest {
     /// SIGAUDIT GD6 (artifact T4): parked signatures, see [`Parked`].
     parked: BTreeMap<ParkedEntry, Parked>,
     /// The entries of `parked` per (slot, FEC set index, root).
-    parked_index: HashMap<(Slot, u32, [u8; 32]), Vec<ParkedEntry>>,
+    parked_index: HashMap<ParkedId, ParkedRoot>,
+    /// [`ParkedRoot::size_key`] of every root in `parked_index`.
+    parked_sizes: BTreeSet<(usize, std::cmp::Reverse<u64>, ParkedId)>,
     /// Of `parked`, those waiting for the leader's key.
     num_parked_keyless: usize,
     parked_seq: u64,
@@ -571,6 +636,7 @@ impl Default for FecSignatureIngest {
             num_held_repaired: 0,
             parked: BTreeMap::new(),
             parked_index: HashMap::new(),
+            parked_sizes: BTreeSet::new(),
             num_parked_keyless: 0,
             parked_seq: 0,
             last_key_check: None,
@@ -609,6 +675,8 @@ impl FecSignatureIngest {
         self.required = fec_roots.is_required();
         let lead_limit = self.lead_limit(now);
         let mut relay = Vec::new();
+        // The committee per slot, looked up once per call (GD6 only).
+        let mut committees: HashMap<Slot, Option<Arc<Committee>>> = HashMap::new();
         for bytes in packets {
             self.stats.num_packets += 1;
             // External audit L11: the cheap checks read the header only;
@@ -679,18 +747,33 @@ impl FecSignatureIngest {
                 self.stats.num_signatures_invalid += 1;
                 continue;
             };
-            if context
-                .leader(slot)
-                .is_some_and(|leader| leader != signature.leader)
-            {
+            let slot_leader = context.leader(slot);
+            if slot_leader.is_some_and(|leader| leader != signature.leader) {
                 self.stats.num_signatures_invalid += 1;
                 continue;
             }
-            self.queue_candidate(Candidate {
+            let candidate = Candidate {
                 key,
                 packets,
                 signature,
-            });
+            };
+            // SIGAUDIT GD6 (artifact T4, review r1 S3): no key to verify it
+            // against yet: parked at once, so it takes no place in the queue
+            // nor in the verification budget.
+            if self.required {
+                let committee = committees
+                    .entry(slot)
+                    .or_insert_with(|| slot_leader.and_then(|_| context.committee(slot)));
+                if awaits_key(
+                    slot_leader,
+                    committee.as_deref(),
+                    &candidate.signature.leader,
+                ) {
+                    self.park(candidate, true);
+                    continue;
+                }
+            }
+            self.queue_candidate(candidate);
         }
         if self.required {
             self.recheck_keyless(context, now);
@@ -992,33 +1075,66 @@ impl FecSignatureIngest {
             .is_some_and(|held| held.roots.contains(&Hash::new_from_array(*root)))
     }
 
-    /// SIGAUDIT GD6 (artifact T4): put `candidate` aside (see [`Parked`]),
-    /// within [`MAX_PARKED_PER_ROOT`] and [`MAX_PARKED`]: over the latter
-    /// the first in order goes (a root without held shreds, oldest first),
-    /// unless only roots with held shreds are parked and the newcomer's
-    /// are not: then it is refused.
+    /// SIGAUDIT GD6 (artifact T4): put `candidate` aside (see [`Parked`]).
+    /// Per root at most [`MAX_PARKED_PER_ROOT`], or
+    /// [`MAX_PARKED_PER_HELD_ROOT`] for a root with held shreds; over it the
+    /// newcomer replaces a random entry of the root with probability
+    /// cap / arrivals (reservoir sampling), so junk sent first or after
+    /// cannot keep the leader's out (review r1 S1). In all at most
+    /// [`MAX_PARKED`]: over it the root without held shreds with the most
+    /// entries (ties: the oldest) gives up its oldest; if every root has held
+    /// shreds, so does the largest of them for a newcomer whose root has
+    /// held shreds too, and any other newcomer is refused.
     fn park(&mut self, candidate: Candidate, keyless: bool) {
+        use rand::Rng;
         let (slot, fec_set_index, root, ..) = candidate.key;
         let id = (slot, fec_set_index, root);
-        if self
+        let protected = self.held_root(slot, fec_set_index, &root);
+        let cap = if protected {
+            MAX_PARKED_PER_HELD_ROOT
+        } else {
+            MAX_PARKED_PER_ROOT
+        };
+        let (len, arrivals) = self
             .parked_index
             .get(&id)
-            .is_some_and(|entries| entries.len() >= MAX_PARKED_PER_ROOT)
-        {
+            .map_or((0, 0), |parked| (parked.entries.len(), parked.arrivals));
+        let arrivals = arrivals.saturating_add(1);
+        if len >= cap {
+            let mut rng = rand::rng();
             self.stats.num_parked_dropped += 1;
-            return;
-        }
-        let protected = self.held_root(slot, fec_set_index, &root);
-        if self.parked.len() >= MAX_PARKED {
-            let Some(victim) = self.parked.first_key_value().map(|(entry, _)| *entry) else {
-                return;
-            };
-            if victim.0 && !protected {
-                self.stats.num_parked_dropped += 1;
+            if rng.random_range(0..arrivals) >= cap as u64 {
+                if let Some(parked) = self.parked_index.get_mut(&id) {
+                    parked.arrivals = arrivals;
+                }
                 return;
             }
+            let victim = self.parked_index[&id].entries[rng.random_range(0..len)];
             self.unpark(&victim);
+        } else if self.parked.len() >= MAX_PARKED {
+            let victim_root = self
+                .parked_sizes
+                .iter()
+                .rev()
+                .map(|(.., id)| *id)
+                .find(|(slot, index, root)| !self.held_root(*slot, *index, root))
+                .or_else(|| {
+                    protected
+                        .then(|| self.parked_sizes.last().map(|(.., id)| *id))
+                        .flatten()
+                });
             self.stats.num_parked_dropped += 1;
+            let Some(victim) = victim_root.and_then(|victim_root| {
+                self.parked_index
+                    .get(&victim_root)?
+                    .entries
+                    .iter()
+                    .min_by_key(|entry| entry.1)
+                    .copied()
+            }) else {
+                return;
+            };
+            self.unpark(&victim);
         }
         if keyless {
             self.stats.num_signatures_parked_keyless += 1;
@@ -1028,15 +1144,23 @@ impl FecSignatureIngest {
         let entry = (protected, self.parked_seq);
         self.parked_seq = self.parked_seq.wrapping_add(1);
         self.insert_parked(entry, Parked { candidate, keyless });
+        if let Some(parked) = self.parked_index.get_mut(&id) {
+            parked.arrivals = parked.arrivals.max(arrivals);
+        }
         self.stats.max_parked = self.stats.max_parked.max(self.parked.len());
     }
 
     fn insert_parked(&mut self, entry: ParkedEntry, parked: Parked) {
         let (slot, fec_set_index, root, ..) = parked.candidate.key;
-        self.parked_index
-            .entry((slot, fec_set_index, root))
-            .or_default()
-            .push(entry);
+        let id = (slot, fec_set_index, root);
+        let parked_root = self.parked_index.entry(id).or_default();
+        if let Some(key) = parked_root.size_key(id) {
+            self.parked_sizes.remove(&key);
+        }
+        parked_root.entries.push(entry);
+        if let Some(key) = parked_root.size_key(id) {
+            self.parked_sizes.insert(key);
+        }
         if parked.keyless {
             self.num_parked_keyless += 1;
         }
@@ -1047,10 +1171,18 @@ impl FecSignatureIngest {
         let parked = self.parked.remove(entry)?;
         let (slot, fec_set_index, root, ..) = parked.candidate.key;
         let id = (slot, fec_set_index, root);
-        if let Some(entries) = self.parked_index.get_mut(&id) {
-            entries.retain(|other| other != entry);
-            if entries.is_empty() {
-                self.parked_index.remove(&id);
+        if let Some(parked_root) = self.parked_index.get_mut(&id) {
+            if let Some(key) = parked_root.size_key(id) {
+                self.parked_sizes.remove(&key);
+            }
+            parked_root.entries.retain(|other| other != entry);
+            match parked_root.size_key(id) {
+                Some(key) => {
+                    self.parked_sizes.insert(key);
+                }
+                None => {
+                    self.parked_index.remove(&id);
+                }
             }
         }
         if parked.keyless {
@@ -1090,10 +1222,11 @@ impl FecSignatureIngest {
                 self.stats.num_signatures_promoted += 1;
             }
         }
-        let parked = self
+        let id = (slot, fec_set_index, root);
+        let (parked, arrivals) = self
             .parked_index
-            .get(&(slot, fec_set_index, root))
-            .cloned()
+            .get(&id)
+            .map(|parked| (parked.entries.clone(), parked.arrivals))
             .unwrap_or_default();
         for entry in parked {
             let Some(parked) = self.unpark(&entry) else {
@@ -1105,6 +1238,9 @@ impl FecSignatureIngest {
                 self.stats.num_signatures_promoted += 1;
                 self.queue_candidate(parked.candidate);
             }
+        }
+        if let Some(parked) = self.parked_index.get_mut(&id) {
+            parked.arrivals = parked.arrivals.max(arrivals);
         }
     }
 
@@ -1127,13 +1263,14 @@ impl FecSignatureIngest {
             .filter(|parked| parked.keyless)
             .map(|parked| parked.candidate.key.0)
             .collect();
+        // Ready: the slot's leader and committee are known, and the leader
+        // has a key or is not anchored (its signatures then fail, as junk).
         let keyed: HashSet<Slot> = slots
             .into_iter()
             .filter(|slot| {
                 context.leader(*slot).is_some_and(|leader| {
-                    context
-                        .committee(*slot)
-                        .is_some_and(|committee| committee.get(&leader).is_some())
+                    let committee = context.committee(*slot);
+                    !awaits_key(Some(leader), committee.as_deref(), &leader)
                 })
             })
             .collect();
@@ -1232,14 +1369,25 @@ impl FecSignatureIngest {
                 // on the committee this node has, which changes.
                 if self.verified.contains(&id) {
                     self.relay(candidate, &mut relay);
-                } else if batch_ids.insert(id) {
-                    // The leader may have become known since it was queued.
-                    let leader = context.leader(slot);
-                    if leader.is_some_and(|leader| leader != candidate.signature.leader) {
-                        self.stats.num_signatures_invalid += 1;
-                        continue;
-                    }
-                    let committee = leader.and_then(|_| context.committee(slot));
+                    continue;
+                }
+                // The leader may have become known since it was queued.
+                let leader = context.leader(slot);
+                if leader.is_some_and(|leader| leader != candidate.signature.leader) {
+                    self.stats.num_signatures_invalid += 1;
+                    continue;
+                }
+                let committee = leader.and_then(|_| context.committee(slot));
+                // SIGAUDIT GD6 (review r1 S3): one without a key (it was
+                // queued before the key went, or by a full-queue refill) is
+                // parked, and does not count toward the budget.
+                if self.required
+                    && awaits_key(leader, committee.as_deref(), &candidate.signature.leader)
+                {
+                    self.park(candidate, true);
+                    continue;
+                }
+                if batch_ids.insert(id) {
                     batch.push((candidate, committee));
                 } else {
                     deferred.push(candidate);
@@ -1250,17 +1398,13 @@ impl FecSignatureIngest {
             }
             verifications = verifications.saturating_add(batch.len());
             let genesis_hash = context.genesis_hash();
-            let required = self.required;
-            // None: no key to verify against. Under GD6 that includes an
-            // anchored leader without a key in the committee (artifact T4:
-            // its binding has not arrived; not the signature's fault), which
-            // is otherwise a failure.
+            // None: no committee to verify against (under GD6 such a
+            // signature was parked above). A leader without a key in it
+            // fails: under GD6 only one that is not anchored gets here, and
+            // it never gets a key (review r1 S2).
             let verify = |(candidate, committee): &(Candidate, Option<Arc<Committee>>)| {
                 committee
                     .as_ref()
-                    .filter(|committee| {
-                        !required || committee.get(&candidate.signature.leader).is_some()
-                    })
                     .map(|committee| candidate.signature.verify(&genesis_hash, committee).is_ok())
             };
             // External audit L11: in parallel on the pool when one is set
@@ -1700,9 +1844,6 @@ impl FecSignatureIngest {
                     {
                         ready.push((shred, location));
                     } else {
-                        if repaired {
-                            self.stats.num_held_repaired += 1;
-                        }
                         self.hold(check, (shred, location), now);
                     }
                 }
@@ -1719,16 +1860,13 @@ impl FecSignatureIngest {
     fn hold(&mut self, check: ShredCheck, shred: HeldShred, now: Instant) {
         let key = (check.slot, check.fec_set_index);
         let repaired = shred.1.is_some();
-        let id = (
-            shred::layout::get_index(shred.0.as_ref()).unwrap_or(u32::MAX),
-            matches!(
-                shred::layout::get_shred_type(shred.0.as_ref()),
-                Ok(shred::ShredType::Code)
-            ),
-            check.root,
-        );
+        let id = held_id(shred.0.as_ref(), check.root);
         if let Some(held) = self.held.get_mut(&key) {
             if self.required && held.ids.contains(&id) {
+                // A turbine copy makes the held repaired one a turbine
+                // shred without checking the turbine caps: they can be
+                // exceeded by at most `MAX_HELD_REPAIRED_SHREDS` (accepted,
+                // review r1 N2).
                 if !repaired
                     && let Some(copy) = held.shreds.iter_mut().find(|(payload, location)| {
                         location.is_some() && payload.as_ref() == shred.0.as_ref()
@@ -1752,10 +1890,18 @@ impl FecSignatureIngest {
             }
         }
         if repaired {
-            // Only held under GD6 (`admit`).
-            if self.num_held_repaired >= MAX_HELD_REPAIRED_SHREDS {
-                self.stats.num_hold_full_repaired += 1;
-                return;
+            // Only held under GD6 (`admit`). Lower slots first (review r1
+            // S6): the repaired shreds of the highest held slot above this
+            // one go.
+            while self.num_held_repaired >= MAX_HELD_REPAIRED_SHREDS {
+                let Some(last) = self.last_held_with(true) else {
+                    break;
+                };
+                if last.0 <= check.slot {
+                    self.stats.num_hold_full_repaired += 1;
+                    return;
+                }
+                self.stats.num_hold_full_repaired += self.take_kind(last, true).len();
             }
         } else {
             if self.slots.get(&check.slot).is_some_and(|state| {
@@ -1765,15 +1911,17 @@ impl FecSignatureIngest {
                 return;
             }
             while self.num_held.saturating_sub(self.num_held_repaired) >= MAX_HELD_SHREDS {
-                // Earlier slots first: drop the latest slot's last held set.
-                let Some(last) = self.held.last_key_value().map(|(key, _)| *key) else {
+                // Earlier slots first: drop the turbine shreds of the latest
+                // held set that has any (its repaired ones stay, review r1
+                // S5; without GD6 every held shred is a turbine one).
+                let Some(last) = self.last_held_with(false) else {
                     break;
                 };
                 if last.0 <= check.slot {
                     self.stats.num_hold_full += 1;
                     return;
                 }
-                self.stats.num_hold_full += self.take_held(last).len();
+                self.stats.num_hold_full += self.take_kind(last, false).len();
             }
         }
         let held = self.held.entry(key).or_insert_with(|| HeldSet {
@@ -1794,6 +1942,8 @@ impl FecSignatureIngest {
         if repaired {
             self.num_held_repaired += 1;
             state.held_repaired += 1;
+            // Counted once held (review r1 N1).
+            self.stats.num_held_repaired += 1;
         }
         self.stats.num_held += 1;
         self.stats.max_held_shreds = self.stats.max_held_shreds.max(self.num_held);
@@ -1968,6 +2118,50 @@ impl FecSignatureIngest {
         ready
     }
 
+    /// The latest held set with a repaired (`repaired`) or a turbine shred.
+    fn last_held_with(&self, repaired: bool) -> Option<(Slot, u32)> {
+        self.held
+            .iter()
+            .rev()
+            .find(|(_, held)| {
+                held.shreds
+                    .iter()
+                    .any(|(_, location)| location.is_some() == repaired)
+            })
+            .map(|(key, _)| *key)
+    }
+
+    /// Takes the repaired (`repaired`) or the turbine shreds of held set
+    /// `key` (review r1 S5, S6); the set goes once it holds nothing.
+    fn take_kind(&mut self, key: (Slot, u32), repaired: bool) -> Vec<HeldShred> {
+        let Some(held) = self.held.get_mut(&key) else {
+            return Vec::new();
+        };
+        let (taken, kept): (Vec<HeldShred>, Vec<HeldShred>) = std::mem::take(&mut held.shreds)
+            .into_iter()
+            .partition(|(_, location)| location.is_some() == repaired);
+        held.shreds = kept;
+        for (payload, _) in &taken {
+            if let Some(check) = shred_check(payload.as_ref()) {
+                held.ids.remove(&held_id(payload.as_ref(), check.root));
+            }
+        }
+        if held.shreds.is_empty() {
+            self.held.remove(&key);
+        }
+        self.num_held = self.num_held.saturating_sub(taken.len());
+        if repaired {
+            self.num_held_repaired = self.num_held_repaired.saturating_sub(taken.len());
+        }
+        if let Some(state) = self.slots.get_mut(&key.0) {
+            state.held_shreds = state.held_shreds.saturating_sub(taken.len());
+            if repaired {
+                state.held_repaired = state.held_repaired.saturating_sub(taken.len());
+            }
+        }
+        taken
+    }
+
     fn take_held(&mut self, key: (Slot, u32)) -> Vec<HeldShred> {
         let Some(held) = self.held.remove(&key) else {
             return Vec::new();
@@ -2006,6 +2200,7 @@ impl FecSignatureIngest {
         self.reassembly_order.clear();
         self.parked.clear();
         self.parked_index.clear();
+        self.parked_sizes.clear();
         self.num_parked_keyless = 0;
         self.num_held = 0;
         self.num_held_repaired = 0;
@@ -2137,6 +2332,7 @@ impl FecSignatureIngest {
         self.parked
             .retain(|_, parked| parked.candidate.key.0 > root);
         self.parked_index.retain(|(slot, ..), _| *slot > root);
+        self.parked_sizes.retain(|(.., (slot, _, _))| *slot > root);
         self.num_parked_keyless = self.parked.values().filter(|p| p.keyless).count();
     }
 
@@ -2569,7 +2765,8 @@ mod tests {
         let stats = ingest.take_stats();
         assert_eq!(stats.num_dropped, forged.len());
         assert_eq!(stats.num_dropped_required, sets[2].len());
-        assert_eq!(stats.num_held_repaired, forged.len() + sets[0].len());
+        // Review r1 N1: counted once held (the forged copies were duplicates).
+        assert_eq!(stats.num_held_repaired, sets[0].len());
         assert_eq!(stats.num_hold_timeouts + stats.num_hold_expired, 0);
     }
 
@@ -5087,16 +5284,19 @@ mod tests {
         let packets = leader.signature(set);
         packets
             .chunks(packets.len() / 2)
-            .map(|packets| {
-                let (slot, fec_set_index, root, tree) = shred_path::peek(&packets[0]).unwrap();
-                let digest = shred_path::parse(&packets[0]).unwrap().digest;
-                Candidate {
-                    key: (slot, fec_set_index, root, digest, tree),
-                    packets: packets.to_vec(),
-                    signature: decode_signature(packets).unwrap(),
-                }
-            })
+            .map(candidate_of)
             .collect()
+    }
+
+    /// The queue candidate of one signature's packets in one tree.
+    fn candidate_of(packets: &[Bytes]) -> Candidate {
+        let (slot, fec_set_index, root, tree) = shred_path::peek(&packets[0]).unwrap();
+        let digest = shred_path::parse(&packets[0]).unwrap().digest;
+        Candidate {
+            key: (slot, fec_set_index, root, digest, tree),
+            packets: packets.to_vec(),
+            signature: decode_signature(packets).unwrap(),
+        }
     }
 
     /// Queue entries only: `base`'s bytes under the key of FEC set
@@ -5111,12 +5311,31 @@ mod tests {
         }
     }
 
-    /// SIGAUDIT GD6: a leader that must sign, with or without its key here
-    /// (an anchored leader whose binding has not arrived yet: its committee
-    /// has no key for it).
+    /// A committee in which `leader` is anchored and staked but has no key
+    /// (its binding has not arrived: review r1 S2).
+    fn anchored_unkeyed(leader: &Leader) -> Committee {
+        let id = leader.identity.pubkey();
+        let vote = Pubkey::new_unique();
+        let mut cache = x1_mldsa_identity::MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([(
+            id,
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: leader.key.level().as_u8(),
+                commitment: anchor::anchor_commitment(&leader.key, &id, &vote),
+            }],
+        )]));
+        let committee = Committee::from_identity_cache([(id, 100)], &cache);
+        assert!(committee.is_anchored(&id) && committee.get(&id).is_none());
+        committee
+    }
+
+    /// SIGAUDIT GD6: a leader that must sign, with its key here from slot
+    /// `keyed_from` on, and before it anchored without a key (its binding
+    /// has not arrived yet) or, `unanchored`, not anchored at all.
     struct KeylessContext<'a> {
         leader: &'a Leader,
-        keyed: std::cell::Cell<bool>,
+        keyed_from: std::cell::Cell<Slot>,
         unkeyed: Arc<Committee>,
     }
 
@@ -5124,7 +5343,15 @@ mod tests {
         fn new(leader: &'a Leader) -> Self {
             Self {
                 leader,
-                keyed: std::cell::Cell::new(false),
+                keyed_from: std::cell::Cell::new(Slot::MAX),
+                unkeyed: Arc::new(anchored_unkeyed(leader)),
+            }
+        }
+
+        fn unanchored(leader: &'a Leader) -> Self {
+            Self {
+                leader,
+                keyed_from: std::cell::Cell::new(Slot::MAX),
                 unkeyed: Arc::new(Committee::new(100)),
             }
         }
@@ -5134,8 +5361,8 @@ mod tests {
         fn leader(&self, _: Slot) -> Option<Pubkey> {
             Some(self.leader.identity.pubkey())
         }
-        fn committee(&self, _: Slot) -> Option<Arc<Committee>> {
-            Some(if self.keyed.get() {
+        fn committee(&self, slot: Slot) -> Option<Arc<Committee>> {
+            Some(if slot >= self.keyed_from.get() {
                 self.leader.committee.clone()
             } else {
                 self.unkeyed.clone()
@@ -5179,8 +5406,24 @@ mod tests {
         assert_eq!(stats.num_signatures_parked_keyless, 0);
         assert_eq!(ingest.num_parked(), 0);
 
+        // Review r1 S2: under GD6, a leader that is not anchored never gets
+        // a key: a signature naming it fails, as before, and is not parked.
         let roots = active_roots();
         roots.set_required(true);
+        let unanchored = KeylessContext::unanchored(&leader);
+        let mut ingest = FecSignatureIngest::default();
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &unanchored,
+            &roots,
+            t0,
+        );
+        let stats = ingest.take_stats();
+        assert!(stats.num_signatures_invalid > 0);
+        assert_eq!(stats.num_signatures_parked_keyless, 0);
+        assert_eq!(ingest.num_parked(), 0);
+
         let mut ingest = FecSignatureIngest::default();
         assert!(
             ingest
@@ -5215,7 +5458,7 @@ mod tests {
         assert_eq!(ingest.num_held(), sets[0].len());
         // The key arrives (the committee is rebuilt with the binding): not
         // looked for again before the interval, then verified.
-        context.keyed.set(true);
+        context.keyed_from.set(0);
         let soon = t0 + KEY_RECHECK_INTERVAL / 2;
         assert!(ingest.on_packets([], &context, &roots, soon).is_empty());
         assert_eq!(ingest.num_parked(), 2);
@@ -5235,6 +5478,215 @@ mod tests {
         assert_eq!(ingest.num_held(), 0);
         assert!(!ingest.has_work());
         assert_eq!(ingest.take_stats().num_signatures_promoted, 2);
+    }
+
+    /// Review r1 S1: junk for the root of a held set (readable in its shreds)
+    /// sent before the leader's signature, while the key is missing here,
+    /// does not keep it out of the parked store (a root with held shreds
+    /// keeps `MAX_PARKED_PER_HELD_ROOT`); once the key arrives the root is
+    /// verified. Past that bound the root keeps a random sample of that
+    /// size.
+    #[test]
+    fn junk_for_a_held_root_does_not_keep_the_leaders_signature_out() {
+        let leader = Leader::new();
+        let (sets, _) = make_slot(&leader.identity, 2, 0);
+        let context = KeylessContext::new(&leader);
+        let roots = active_roots();
+        roots.set_required(true);
+        let pubkey = leader.identity.pubkey();
+        let root = sets[0][0].merkle_root().unwrap().to_bytes();
+        let junk_for = |variants: std::ops::Range<u16>| -> Vec<Bytes> {
+            variants
+                .flat_map(|v| junk(pubkey, SLOT, 0, root, v))
+                .collect()
+        };
+        let t0 = Instant::now();
+        let mut ingest = FecSignatureIngest::default();
+        assert!(
+            ingest
+                .admit(payloads(&sets[0]), &context, &roots, t0)
+                .is_empty()
+        );
+        ingest.on_packets(junk_for(0..8), &context, &roots, t0);
+        ingest.on_packets(leader.signature(&sets[0]), &context, &roots, t0);
+        assert!(ingest.pending.is_empty());
+        assert_eq!(ingest.parked_index[&(SLOT, 0, root)].entries.len(), 10);
+        // The key arrives: the junk fails, the leader's verifies.
+        context.keyed_from.set(0);
+        let later = t0 + KEY_RECHECK_INTERVAL;
+        let mut relayed = ingest.on_packets([], &context, &roots, later).len();
+        while !ingest.pending.is_empty() {
+            relayed += ingest.on_packets([], &context, &roots, later).len();
+        }
+        assert_eq!(relayed, 6);
+        assert_eq!(
+            roots.verified_root(SLOT, 0),
+            Some(Hash::new_from_array(root))
+        );
+        assert_eq!(ingest.poll(&context, &roots, later).len(), sets[0].len());
+        assert_eq!(ingest.take_stats().num_signatures_invalid, 8);
+
+        // Over the bound: a sample of `MAX_PARKED_PER_HELD_ROOT` stays.
+        let roots = active_roots();
+        roots.set_required(true);
+        let context = KeylessContext::new(&leader);
+        let mut ingest = FecSignatureIngest::default();
+        ingest.admit(payloads(&sets[0]), &context, &roots, t0);
+        let extra = 8;
+        ingest.on_packets(
+            junk_for(0..(MAX_PARKED_PER_HELD_ROOT + extra) as u16),
+            &context,
+            &roots,
+            t0,
+        );
+        let parked = &ingest.parked_index[&(SLOT, 0, root)];
+        assert_eq!(parked.entries.len(), MAX_PARKED_PER_HELD_ROOT);
+        assert_eq!(parked.arrivals, (MAX_PARKED_PER_HELD_ROOT + extra) as u64);
+        assert_eq!(ingest.num_parked(), MAX_PARKED_PER_HELD_ROOT);
+        assert_eq!(ingest.take_stats().num_parked_dropped, extra);
+    }
+
+    /// Review r1 S3 (GD6): a signature without a key here is parked when it
+    /// arrives (no place in the queue), and one already queued is parked
+    /// without taking a place in the verification budget: 40 of them queued
+    /// ahead of the leader's signature for a keyed slot do not delay it.
+    #[test]
+    fn keyless_signatures_take_no_verification_budget() {
+        let leader = Leader::new();
+        let context = KeylessContext::new(&leader);
+        context.keyed_from.set(SLOT + 1);
+        let roots = active_roots();
+        roots.set_required(true);
+        let pubkey = leader.identity.pubkey();
+        let t0 = Instant::now();
+        let mut ingest = FecSignatureIngest::default();
+        let junk_packets: Vec<Bytes> = (0..40u16)
+            .flat_map(|v| junk(pubkey, SLOT, 0, [v as u8; 32], v))
+            .collect();
+        ingest.on_packets(junk_packets.clone(), &context, &roots, t0);
+        assert!(ingest.pending.is_empty());
+        assert_eq!(ingest.num_parked(), 40);
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_signatures_parked_keyless, 40);
+        assert_eq!(stats.num_signatures_invalid, 0);
+        // Queued directly (as before the key went), then the leader's
+        // signature for the next slot, which is keyed.
+        let mut ingest = FecSignatureIngest {
+            required: true,
+            ..Default::default()
+        };
+        for packets in junk_packets.chunks(junk_packets.len() / 40) {
+            ingest.queue_candidate(candidate_of(packets));
+        }
+        let (next, _) = make_slot_at(SLOT + 1, &leader.identity, 1, 0, 9_999);
+        for candidate in honest_candidates(&leader, &next[0]) {
+            ingest.queue_candidate(candidate);
+        }
+        let relayed = ingest.on_packets([], &context, &roots, t0);
+        assert_eq!(relayed.len(), 6);
+        assert_eq!(
+            roots.verified_root(SLOT + 1, 0),
+            next[0][0].merkle_root().ok()
+        );
+        assert_eq!(ingest.num_parked(), 40);
+        assert!(ingest.pending.is_empty());
+        assert_eq!(ingest.take_stats().num_signatures_invalid, 0);
+    }
+
+    /// Review r1 S5 (GD6): a full turbine hold evicts the turbine shreds of
+    /// the latest set that has any; repaired shreds held for a later slot
+    /// stay.
+    #[test]
+    fn full_turbine_hold_keeps_held_repair() {
+        let leader = Leader::new();
+        let context = RequiredContext(&leader);
+        let roots = active_roots();
+        roots.set_required(true);
+        let set_at = |slot| {
+            make_slot_at(slot, &leader.identity, 1, 0, 7_000)
+                .0
+                .remove(0)
+        };
+        let repaired = |shreds: &[Shred]| -> Vec<(shred::Payload, Option<BlockLocation>)> {
+            shreds
+                .iter()
+                .map(|s| (s.payload().clone(), Some(BlockLocation::Original)))
+                .collect()
+        };
+        let (low, mid, high) = (set_at(SLOT + 1), set_at(SLOT + 2), set_at(SLOT + 3));
+        let t0 = Instant::now();
+        let mut ingest = FecSignatureIngest::default();
+        ingest.admit(payloads(&mid), &context, &roots, t0);
+        ingest.admit(repaired(&high), &context, &roots, t0);
+        assert_eq!(ingest.num_held(), mid.len() + high.len());
+        // The turbine hold is full (the rest of it stands in a counter).
+        let pad = MAX_HELD_SHREDS - mid.len();
+        ingest.num_held += pad;
+        ingest.take_stats();
+        assert!(
+            ingest
+                .admit(payloads(&low), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(ingest.held.contains_key(&(SLOT + 1, 0)));
+        assert!(!ingest.held.contains_key(&(SLOT + 2, 0)));
+        assert_eq!(ingest.held[&(SLOT + 3, 0)].shreds.len(), high.len());
+        assert_eq!(ingest.num_held_repaired, high.len());
+        assert_eq!(ingest.take_stats().num_hold_full, mid.len());
+        ingest.num_held -= pad;
+        assert_eq!(ingest.num_held(), low.len() + high.len());
+    }
+
+    /// Review r1 S6 (GD6): at the repaired cap the repaired shreds of the
+    /// highest slot above the incoming one go; a repaired shred for a slot
+    /// above every held one is dropped.
+    #[test]
+    fn repaired_cap_evicts_the_highest_slot_first() {
+        let leader = Leader::new();
+        let context = RequiredContext(&leader);
+        let roots = active_roots();
+        roots.set_required(true);
+        let set_at = |slot| {
+            make_slot_at(slot, &leader.identity, 1, 0, 7_000)
+                .0
+                .remove(0)
+        };
+        let repaired = |shreds: &[Shred]| -> Vec<(shred::Payload, Option<BlockLocation>)> {
+            shreds
+                .iter()
+                .map(|s| (s.payload().clone(), Some(BlockLocation::Original)))
+                .collect()
+        };
+        let (low, mid, high) = (set_at(SLOT + 1), set_at(SLOT + 2), set_at(SLOT + 3));
+        let t0 = Instant::now();
+        let mut ingest = FecSignatureIngest::default();
+        ingest.admit(repaired(&mid), &context, &roots, t0);
+        // The repaired hold is full (the rest of it stands in counters).
+        let pad = MAX_HELD_REPAIRED_SHREDS - mid.len();
+        ingest.num_held += pad;
+        ingest.num_held_repaired += pad;
+        ingest.take_stats();
+        assert!(
+            ingest
+                .admit(repaired(&low), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(ingest.held.contains_key(&(SLOT + 1, 0)));
+        assert!(!ingest.held.contains_key(&(SLOT + 2, 0)));
+        assert_eq!(ingest.take_stats().num_hold_full_repaired, mid.len());
+        assert!(
+            ingest
+                .admit(repaired(&high), &context, &roots, t0)
+                .is_empty()
+        );
+        assert!(!ingest.held.contains_key(&(SLOT + 3, 0)));
+        assert_eq!(ingest.take_stats().num_hold_full_repaired, high.len());
+        ingest.num_held -= pad;
+        ingest.num_held_repaired -= pad;
+        assert_eq!(
+            (ingest.num_held(), ingest.num_held_repaired),
+            (low.len(), low.len())
+        );
     }
 
     /// Artifact T4, review T7 (GD6): a signature for a root that took the
@@ -5368,10 +5820,10 @@ mod tests {
         assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS / 2);
     }
 
-    /// Artifact T4 (GD6): the parked store is bounded per root (the first
-    /// kept) and in all (a root without held shreds evicted first; a
-    /// newcomer without held shreds never evicts one with), and pruned at
-    /// the root.
+    /// Artifact T4 (GD6): the parked store is bounded per root and in all
+    /// (the largest root without held shreds gives up its oldest first;
+    /// review r1 S1), a newcomer without held shreds never evicts one of a
+    /// root with, and it is pruned at the root.
     #[test]
     fn parked_signatures_are_bounded() {
         let leader = Leader::new();
@@ -5390,7 +5842,7 @@ mod tests {
         }
         assert_eq!(ingest.num_parked(), MAX_PARKED_PER_ROOT);
         assert_eq!(ingest.take_stats().num_parked_dropped, 2);
-        // In all: the oldest go.
+        // In all: the largest root (7) goes first.
         for n in 0..MAX_PARKED as u32 {
             ingest.park(fake_of(&base, 128, n), true);
         }
@@ -5413,17 +5865,31 @@ mod tests {
         }
         assert_eq!(ingest.num_parked(), MAX_PARKED);
         assert!(ingest.parked_index.contains_key(&(SLOT, 32, root)));
-        // Full of roots with held shreds (marked so directly): a newcomer
-        // without is refused, one with evicts the oldest.
+        // Full of roots with held shreds (32 roots of set 192, held
+        // directly, 32 entries each): a newcomer without is refused, one
+        // with takes the oldest entry of the largest (the oldest of the tie).
         let mut full = FecSignatureIngest {
             required: true,
             ..Default::default()
         };
+        let held_roots: Vec<[u8; 32]> = (0..32u32).map(|n| fake_of(&base, 192, n).key.2).collect();
+        full.held.insert(
+            (SLOT, 192),
+            HeldSet {
+                first_arrival: t0,
+                roots: held_roots
+                    .iter()
+                    .map(|r| Hash::new_from_array(*r))
+                    .collect(),
+                shreds: Vec::new(),
+                ids: HashSet::new(),
+            },
+        );
         for n in 0..MAX_PARKED as u32 {
             full.insert_parked(
                 (true, u64::from(n)),
                 Parked {
-                    candidate: fake_of(&base, 192, n),
+                    candidate: fake_of(&base, 192, n % 32),
                     keyless: true,
                 },
             );
@@ -5441,15 +5907,21 @@ mod tests {
         full.park(honest_candidates(&leader, &sets[1]).remove(0), true);
         assert_eq!(full.num_parked(), MAX_PARKED);
         assert!(full.parked_index.contains_key(&(SLOT, 32, root)));
+        assert_eq!(
+            full.parked_index[&(SLOT, 192, held_roots[0])].entries.len(),
+            31
+        );
         assert!(
-            !full
-                .parked_index
-                .contains_key(&(SLOT, 192, fake_of(&base, 192, 0).key.2))
+            !full.parked_index[&(SLOT, 192, held_roots[0])]
+                .entries
+                .iter()
+                .any(|entry| entry.1 == 0)
         );
         // Pruned at the root.
         ingest.prune(SLOT);
         assert_eq!(ingest.num_parked(), 0);
         assert!(ingest.parked_index.is_empty());
+        assert!(ingest.parked_sizes.is_empty());
         assert_eq!(ingest.num_parked_keyless, 0);
         assert!(!ingest.has_work());
     }

@@ -669,6 +669,15 @@ impl MlDsaFecRoots {
         }
     }
 
+    /// Own roots waiting to be signed (both queues): review r1 S4, whether
+    /// the signer is behind.
+    pub fn num_own_queued(&self) -> usize {
+        self.sign_queue
+            .1
+            .len()
+            .saturating_add(self.last_sign_queue.1.len())
+    }
+
     /// The signer's end of [`Self::queue_own`].
     pub fn sign_receiver(&self) -> Receiver<OwnFecRoot> {
         self.sign_queue.1.clone()
