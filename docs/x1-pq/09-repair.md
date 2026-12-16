@@ -39,7 +39,7 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
     reset the session and make its spent tokens valid again.
   * A new grant from the same requester replaces its session.
 * Request *i* carries `t_i = H^(n−i)(s)` (32 B) instead of a signature. The server checks
-  `H^(i − last)(t_i) = t_last`, allowing a gap of up to 64 for lost requests, then stores `t_i`. That is one SHA-256
+  `H^(i − last)(t_i) = t_last`, allowing `i − last` up to 64 (63 lost requests), then stores `t_i`. That is one SHA-256
   per request: no KEM and no shared secret.
 * External audit L6 (a): a request that arrives after a later one (requests go out over more than one socket) is
   still served: a token up to 63 behind the newest checks as `H^(last − i)(t_last) = t_i`, and a 64-bit spent mask
@@ -90,7 +90,7 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 `ancestor_repair_request_bytes`). With an anchored key, one session per server:
 * 1,024 requests (external audit L6: 256 left catch-up bursts waiting on new grants), renewed 30 s before its
   5-minute expiry, whichever comes first. Half the server's 10-minute cap, which leaves room for clock skew.
-  Review r1 SF3: not longer, because more than 64 consecutive lost requests to one server (or its restart) leave the
+  Review r1 SF3: not longer, because 64 or more consecutive lost requests to one server (or its restart) leave the
   rest of the session refused, the requester served as unstaked, until the next grant; the requester gets no signal
   of it (test `lost_run_past_the_gap_ends_the_session`). 4,096 would have made that up to 16 times longer.
 * The chain is hashed once up front, keeping every 64th value (512 B for 1,024); the 64 tokens after a kept value are

@@ -24,7 +24,10 @@ OUT="$X1_MLDSA_OUT/e2e"
 EXPLORER="$X1_MLDSA_OUT/explorer"
 TEMP_LEDGER_ROOT=
 if [ -z "$X1_MLDSA_LEDGER_ROOT" ]; then
-  X1_MLDSA_LEDGER_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/x1-mldsa-tests-ledgers.XXXXXX")
+  X1_MLDSA_LEDGER_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/x1-mldsa-tests-ledgers.XXXXXX") \
+    || { echo "mktemp failed" >&2; exit 2; }
+  # Review r2 N4: never an empty root (it would make the keys dir /keys).
+  [ -n "$X1_MLDSA_LEDGER_ROOT" ] || { echo "empty ledger root" >&2; exit 2; }
   TEMP_LEDGER_ROOT=$X1_MLDSA_LEDGER_ROOT
 fi
 : "${X1_MLDSA_KEYS_DIR:=$X1_MLDSA_LEDGER_ROOT/keys}"

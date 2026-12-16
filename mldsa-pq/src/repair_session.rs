@@ -519,8 +519,8 @@ pub fn unwrap_request(packet: &[u8]) -> Option<(u32, [u8; 32], &[u8])> {
 /// Requests per requester session: a new grant (one ML-DSA signature, three
 /// packets at ML-DSA-44) every 1,024 requests to one server (external audit
 /// L6: 256 left catch-up bursts waiting on grants), or when the session
-/// expires, whichever comes first. Review r1 SF3: not longer, since more
-/// than [`MAX_TOKEN_GAP`] consecutive lost requests (or a server restart)
+/// expires, whichever comes first. Review r1 SF3: not longer, since
+/// [`MAX_TOKEN_GAP`] or more consecutive lost requests (or a server restart)
 /// leave the rest of the session refused, served as unstaked, until the
 /// next grant.
 pub const REQUESTER_SESSION_LENGTH: u32 = 1_024;
@@ -2271,10 +2271,11 @@ mod tests {
         assert_eq!(session.check(index, &token, 1), Err(SessionError::BadToken));
     }
 
-    /// Review r1 SF3: more than `MAX_TOKEN_GAP` consecutive lost requests
+    /// Review r1 SF3: `MAX_TOKEN_GAP` or more consecutive lost requests
     /// leave the rest of the session refused (the requester is then served
     /// as unstaked) until its next grant, so a session lasts at most
     /// `REQUESTER_SESSION_LENGTH` requests; a new session is accepted.
+    /// Review r2 N3: 63 lost requests are not.
     #[test]
     fn lost_run_past_the_gap_ends_the_session() {
         let (committee, keys) = make_committee(Level::MlDsa44, &[10, 5, 5]);
@@ -2285,7 +2286,14 @@ mod tests {
         let mut session = ServerSession::accept(&grant, &GENESIS, &server, 0, &committee).unwrap();
         let (index, token) = chain.next_token().unwrap();
         session.check(index, &token, 1).unwrap();
-        for _ in 0..=MAX_TOKEN_GAP {
+        // 63 lost: the next is accepted.
+        for _ in 1..MAX_TOKEN_GAP {
+            chain.next_token().unwrap();
+        }
+        let (index, token) = chain.next_token().unwrap();
+        session.check(index, &token, 1).unwrap();
+        // 64 lost: the rest of the session is refused.
+        for _ in 0..MAX_TOKEN_GAP {
             chain.next_token().unwrap();
         }
         while let Some((index, token)) = chain.next_token() {
