@@ -840,12 +840,15 @@ impl FecIngestContext for X1IngestContext<'_> {
 /// binding has not arrived is held too (fail closed, as MF-2 does for QUIC,
 /// Votor and repair): its sets cannot be verified until the binding
 /// arrives (and the cached committee is rebuilt), so they wait and are
-/// dropped at the deadline. Repair does not bring them back: signatures
-/// travel on turbine only, and the ones received were discarded, so the
-/// repaired original-column shreds are held and dropped again. Only a
-/// block-id repair `FetchBlock` (which calls `stop_filtering`) opens such a
-/// slot. Deciding on "key known" let a leader through on Ed25519 alone
-/// whenever its binding was kept from this node.
+/// dropped at the deadline. For a slot none of whose signatures verified,
+/// repair does not bring them back: signatures travel on turbine only, and
+/// the ones received were discarded, so the repaired original-column shreds
+/// are held and dropped again; only a block-id repair `FetchBlock` (which
+/// calls `stop_filtering`) opens such a slot. If the key arrives while the
+/// leader is still sending the slot, a later set's verified signature
+/// vouches for the earlier sets through the chained roots, and repair then
+/// brings those back. Deciding on "key known" let a leader through on
+/// Ed25519 alone whenever its binding was kept from this node.
 fn x1_fec_leader_required(
     required: bool,
     leader: Option<Pubkey>,
