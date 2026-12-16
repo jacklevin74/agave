@@ -193,6 +193,11 @@ impl MlDsaShredGuard {
                     self.fec_roots.take_num_sign_stale_last_kept(),
                     i64
                 ),
+                (
+                    "num_sign_coalesced",
+                    self.fec_roots.take_num_sign_coalesced(),
+                    i64
+                ),
                 ("num_sign_send_failed", sign_send_failed, i64),
             );
         }
