@@ -291,7 +291,11 @@ pub struct ServerSession {
 pub const MAX_TOKEN_GAP: u32 = 64;
 /// How far behind the newest spent token a token may still be spent once
 /// (external audit L6 (a)): requests sent over more than one socket arrive
-/// out of order; each token is still spent at most once.
+/// out of order; each token is still spent at most once. Review r1 SF7:
+/// earlier tokens are hashes of later ones, so whoever sees token `i` can
+/// spend the unspent ones of the 63 before it (lost or still in flight),
+/// each once, at the requester's stake priority; repair data is verified
+/// on its own, so this buys at most 63 requests per token seen.
 pub const MAX_TOKEN_REORDER: u32 = 63;
 
 impl ServerSession {
@@ -513,10 +517,13 @@ pub fn unwrap_request(packet: &[u8]) -> Option<(u32, [u8; 32], &[u8])> {
 }
 
 /// Requests per requester session: a new grant (one ML-DSA signature, three
-/// packets at ML-DSA-44) every 4,096 requests to one server (external audit
+/// packets at ML-DSA-44) every 1,024 requests to one server (external audit
 /// L6: 256 left catch-up bursts waiting on grants), or when the session
-/// expires, whichever comes first.
-pub const REQUESTER_SESSION_LENGTH: u32 = 4_096;
+/// expires, whichever comes first. Review r1 SF3: not longer, since more
+/// than [`MAX_TOKEN_GAP`] consecutive lost requests (or a server restart)
+/// leave the rest of the session refused, served as unstaked, until the
+/// next grant.
+pub const REQUESTER_SESSION_LENGTH: u32 = 1_024;
 /// Lifetime of a requester session (half the server's cap, leaving room
 /// for clock skew).
 pub const REQUESTER_SESSION_LIFETIME_MS: u64 = MAX_SESSION_LIFETIME_MS / 2;
@@ -813,6 +820,11 @@ impl GrantBudget {
         }
     }
 
+    /// Whether [`Self::take`] would succeed now.
+    fn has_room(&self, now_ms: u64) -> bool {
+        now_ms / 1_000 != self.second || self.used < self.limit
+    }
+
     fn take(&mut self, now_ms: u64) -> bool {
         let second = now_ms / 1_000;
         if second != self.second {
@@ -1107,6 +1119,10 @@ impl ServerSessions {
                 (filled <= MAX_VALIDATED_OUTBOX_PACKETS
                     && self.take_validated_ping(requester, source, now_ms))
                     || (filled <= MAX_GENERAL_OUTBOX_PACKETS
+                        // Review r1 N3: the global budget first, so only
+                        // addresses actually pinged enter the per-address
+                        // shares (at most the budget's pings a second).
+                        && self.ping_budget.0.has_room(now_ms)
                         && self.general_ping_shares.take(
                             source.ip(),
                             MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND,
@@ -2253,6 +2269,33 @@ mod tests {
         let (index, token) = tokens[64];
         assert_eq!(tokens[128].0 - index, 64);
         assert_eq!(session.check(index, &token, 1), Err(SessionError::BadToken));
+    }
+
+    /// Review r1 SF3: more than `MAX_TOKEN_GAP` consecutive lost requests
+    /// leave the rest of the session refused (the requester is then served
+    /// as unstaked) until its next grant, so a session lasts at most
+    /// `REQUESTER_SESSION_LENGTH` requests; a new session is accepted.
+    #[test]
+    fn lost_run_past_the_gap_ends_the_session() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[10, 5, 5]);
+        let (requester, key) = &keys[0];
+        let server = keys[1].0;
+        let mut chain = SessionChain::new([9; 32], REQUESTER_SESSION_LENGTH);
+        let grant = SessionGrant::sign(key, &GENESIS, *requester, server, &chain, 1_000);
+        let mut session = ServerSession::accept(&grant, &GENESIS, &server, 0, &committee).unwrap();
+        let (index, token) = chain.next_token().unwrap();
+        session.check(index, &token, 1).unwrap();
+        for _ in 0..=MAX_TOKEN_GAP {
+            chain.next_token().unwrap();
+        }
+        while let Some((index, token)) = chain.next_token() {
+            assert_eq!(session.check(index, &token, 1), Err(SessionError::BadToken));
+        }
+        let mut chain = SessionChain::new([10; 32], REQUESTER_SESSION_LENGTH);
+        let grant = SessionGrant::sign(key, &GENESIS, *requester, server, &chain, 1_000);
+        let mut session = ServerSession::accept(&grant, &GENESIS, &server, 0, &committee).unwrap();
+        let (index, token) = chain.next_token().unwrap();
+        session.check(index, &token, 1).unwrap();
     }
 
     /// Review S3: a replayed grant cannot reset a session (its spent tokens

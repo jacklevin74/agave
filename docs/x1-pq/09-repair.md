@@ -49,7 +49,11 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
   * only the grant signer can produce the next token;
   * a token seen on the wire is spent;
   * a stolen in-flight token buys one request, which carries no data integrity anyway (shreds are verified
-    separately).
+    separately);
+  * (gap-status review r1 SF7) since L6 (a), earlier tokens being hashes of later ones, whoever sees token *i* can
+    also spend the not yet spent tokens among the 63 before it (lost, or still in flight), each once: at most 63
+    requests at the requester's stake priority per token seen, and nothing else (repair data is verified on its
+    own). Before L6 (a) a delivered token made every earlier one useless.
 * **Ping/pong:** the pong is replaced by the token of index 0 for an existing session. New peers still use Ed25519
   ping/pong, which only grants unstaked treatment.
 * **Policy (gate active):** stake-weighted serving uses the stake of the session's *anchored* requester. Ed25519-only
@@ -84,9 +88,12 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 
 **Requester** (`ServeRepair::x1_wrap_request`, in `map_repair_request`, `map_block_id_repair_request` and
 `ancestor_repair_request_bytes`). With an anchored key, one session per server:
-* 4,096 requests (external audit L6: 256 left catch-up bursts waiting on new grants), renewed 30 s before its
+* 1,024 requests (external audit L6: 256 left catch-up bursts waiting on new grants), renewed 30 s before its
   5-minute expiry, whichever comes first. Half the server's 10-minute cap, which leaves room for clock skew.
-* The chain is hashed once up front, keeping every 64th value (2 KiB for 4,096); the 64 tokens after a kept value are
+  Review r1 SF3: not longer, because more than 64 consecutive lost requests to one server (or its restart) leave the
+  rest of the session refused, the requester served as unstaked, until the next grant; the requester gets no signal
+  of it (test `lost_run_past_the_gap_ends_the_session`). 4,096 would have made that up to 16 times longer.
+* The chain is hashed once up front, keeping every 64th value (512 B for 1,024); the 64 tokens after a kept value are
   hashed again when the first of them is used, so a token costs about two hashes.
 * External audit L6 (c): admin repair requests (`repair_shred_from_peer`) go through the same sessions
   (`x1_wrap_repair_request`; test `test_admin_repair_request_uses_mldsa_session`).
@@ -239,6 +246,10 @@ unverified. The cost is bounded, not avoided; nothing else depends on it.
 be spoofed and the ping sent to a third party. Pings from the general budget go to one IP address at most
 `MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND` (2) times a second per server, whatever requester the grants name (test
 `grant_pings_per_address_are_capped`); validated and cookie pings go only to addresses that proved a round trip.
+The global budget is checked first, so only addresses actually pinged are counted (review r1 N3). Review r1 N4: two
+grants a second with a requester's spoofed source address use up that address's general pings for the second; the
+requester still gets its ping through the cookie path (its cookie proves the round trip), so this delays it by at most
+the cookie exchange.
 
 **Liveness.** A server without an anchored key sends no ML-DSA ping; the requester's Ed25519 pong (the server pings a
 new requester at its first request, as upstream) lets its grants in, including the resend at request 32. Until a

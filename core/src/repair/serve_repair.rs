@@ -701,11 +701,6 @@ pub(crate) fn x1_send_cookie(
     }
 }
 
-/// X1 Review 20 nit 4, Review 21 nit 2: the grant socket is bound to the
-/// address the node's repair sockets are bound to (the first bind address:
-/// `Node` binds them at startup, before any multihoming switch, and never
-/// rebinds them), so a cookie leaves from the IP its Ed25519 pong left from
-/// (with `--bind-address` on a non-default interface too).
 /// X1 gap 9: `request` to `recipient` behind the next token of this node's
 /// session with it, sending the session grant (and kept cookies) to the
 /// recipient's repair address from the grant socket when needed; unchanged
@@ -748,6 +743,11 @@ pub(crate) fn x1_wrap_repair_request(
     wrapped.packet
 }
 
+/// X1 Review 20 nit 4, Review 21 nit 2: the grant socket is bound to the
+/// address the node's repair sockets are bound to (the first bind address:
+/// `Node` binds them at startup, before any multihoming switch, and never
+/// rebinds them), so a cookie leaves from the IP its Ed25519 pong left from
+/// (with `--bind-address` on a non-default interface too).
 pub(crate) fn x1_bind_grant_socket(
     cluster_info: &ClusterInfo,
 ) -> impl FnOnce() -> std::io::Result<UdpSocket> + '_ {

@@ -1224,8 +1224,8 @@ impl RepairService {
         let packet_buf =
             ServeRepair::repair_proto_to_bytes(&request_proto, &identity_keypair).unwrap();
         // External audit L6 (c): behind an ML-DSA session token, as the repair
-        // service's own requests (servers drop bare requests once
-        // `require_mldsa_repair_sessions` is active).
+        // service's own requests (servers serve bare requests as unstaked
+        // while `enable_mldsa_repair_sessions` is active).
         let packet_buf = match mldsa_repair_sessions {
             Some(sessions) => x1_wrap_repair_request(sessions, &cluster_info, &pubkey, packet_buf),
             None => packet_buf,
