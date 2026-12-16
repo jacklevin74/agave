@@ -66,9 +66,9 @@ the anchored key.
   its key. Forging works only before `require_mldsa_identity_anchor`: under that gate the withdrawer of a set must be
   an off-curve (ML-DSA account) signer, so the attacker must hold its ML-DSA key. Gap 4
   makes anchoring mandatory, but it does not close this race for accounts that join later (doc 04, §4). A vote
-  account an attacker creates itself for the identity (it chooses the withdrawer) is not a way in: only the vote
-  account that holds the validator's stake counts (artifact T1/T2, [`IDENTITY-KEYS.md`](../mldsa/IDENTITY-KEYS.md)
-  §6a "The pin").
+  account an attacker creates itself for the identity (it chooses the withdrawer) is not a way in for the validator's
+  slots: only the vote account that holds the validator's stake counts for them (artifact T1/T2,
+  [`IDENTITY-KEYS.md`](../mldsa/IDENTITY-KEYS.md) §6a "The pin").
 * **The window after `UpdateValidatorIdentity`.** The anchored key authorizes the change (`OP_CHANGE_IDENTITY`), but
   the change then retires the record. Until the next `OP_SET` the account is Ed25519-only again: no anchored key is
   needed for authority changes. Anchor the new identity (`OP_SET`) immediately after the change.

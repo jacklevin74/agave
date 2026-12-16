@@ -118,8 +118,8 @@ past a checkpoint without that 20 % of real, ML-DSA-keyed equivocating stake. **
 the owner's decision):** the committee credits an identity with the sum of its vote accounts' stake and takes its key
 from the identity's most staked vote account. An attacker who holds or forges a validator's node key and points an
 anchored vote account with a little more stake than the validator's at that identity votes with both stakes, so a
-little over 10 % of real stake can supply the 20 % ([`KNOWN-LIMITS.md`](../mldsa/KNOWN-LIMITS.md), "Moving stake
-moves the pin").
+little over 10 % of real stake can supply the 20 % (with the node keys of validators holding the rest;
+[`KNOWN-LIMITS.md`](../mldsa/KNOWN-LIMITS.md), "Moving stake moves the pin").
 
 **What a quantum attacker can still do.**
 
