@@ -55,6 +55,9 @@ pub struct Committee {
     /// MF-2: identities with an on-chain anchor whose anchored key this
     /// committee does not hold (never members).
     unkeyed: HashSet<Pubkey>,
+    /// Review R2-M3 readiness: this epoch's stake of the `unkeyed`
+    /// identities staked in this epoch.
+    unkeyed_stakes: HashMap<Pubkey, u64>,
     /// MF-2 review M2: the anchored keys of identities staked in another
     /// epoch the Votor transport admits (the previous or the next one),
     /// whose binding opens their anchor. Not members: they count in no
@@ -70,6 +73,7 @@ impl Committee {
             members: HashMap::new(),
             total_stake,
             unkeyed: HashSet::new(),
+            unkeyed_stakes: HashMap::new(),
             others: HashMap::new(),
         }
     }
@@ -94,6 +98,7 @@ impl Committee {
             return Err(CommitteeError::Duplicate);
         }
         self.unkeyed.remove(&identity);
+        self.unkeyed_stakes.remove(&identity);
         self.others.remove(&identity);
         self.members.insert(
             identity,
@@ -158,6 +163,7 @@ impl Committee {
                 // anchored validator stays unkeyed, doc 08 §5.1.)
                 if stake > 0 && committee.get(&identity).is_none() {
                     committee.unkeyed.insert(identity);
+                    committee.unkeyed_stakes.insert(identity, stake);
                 }
                 continue;
             };
@@ -190,6 +196,16 @@ impl Committee {
     /// some never publish a binding or gossip does not keep it).
     pub fn num_unkeyed(&self) -> usize {
         self.unkeyed.len()
+    }
+
+    /// Review R2-M3 readiness: the stake of this epoch's anchored
+    /// identities whose key is not known here. Their Votor votes and TPU
+    /// votes are refused (MF-2) until their binding arrives; an anchored
+    /// validator that runs without `--mldsa-identity` never publishes one.
+    pub fn unkeyed_stake(&self) -> u64 {
+        self.unkeyed_stakes
+            .values()
+            .fold(0u64, |acc, stake| acc.saturating_add(*stake))
     }
 
     /// MF-2 review M1, M2: the anchored key `identity`'s peer attestations
@@ -508,6 +524,9 @@ pub(crate) mod tests {
         assert!(!committee.is_anchored(&unanchored));
         assert_eq!(committee.num_unkeyed(), 2);
         assert_eq!(committee.keyed_stake(), 10);
+        // Review R2-M3 readiness: the stake whose votes MF-2 refuses.
+        assert_eq!(committee.unkeyed_stake(), 20);
+        assert_eq!(committee.total_stake(), 40);
     }
 
     /// MF-2 review M1, M2 and S2: identities anchored and staked only in
