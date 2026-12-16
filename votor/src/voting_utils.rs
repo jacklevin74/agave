@@ -162,6 +162,29 @@ impl VotingContext {
             .is_none_or(|status| status.admits(block.slot, block.block_id.as_bytes()))
     }
 
+    /// X1 (PR4 first-slot SafeToNotar): [`Self::x1_admits`] for the
+    /// notarize-fallback vote, deciding from the block's committed ancestry
+    /// when its bank is not held (`PqFinalityStatus::admits_by_ancestry`).
+    /// A block's parent is read from its full copy in `blockstore` (either
+    /// column) whose double merkle root is the block id: the parent is a
+    /// leaf of that root, so it is the parent the voted-on block id commits
+    /// to. A block not full there, or without a parent block id, leaves the
+    /// chain undecided (not admitted).
+    pub(crate) fn x1_admits_by_ancestry(
+        &self,
+        block: &agave_votor_messages::consensus_message::Block,
+        blockstore: &solana_ledger::blockstore::Blockstore,
+    ) -> bool {
+        self.x1_pq_finality.as_ref().is_none_or(|status| {
+            status.admits_by_ancestry_rejecting(
+                block.slot,
+                block.block_id.as_bytes(),
+                |slot, block_id| x1_committed_parent(blockstore, slot, block_id),
+                |slot, block_id| x1_rejected(blockstore, slot, block_id),
+            )
+        })
+    }
+
     /// SIGAUDIT GD1: whether `bank` may be rooted (not while halted, not past
     /// the cap, only on the newest certified checkpoint's chain). `lookup`
     /// finds a bank by slot (the caller holds the bank forks lock).
@@ -174,6 +197,65 @@ impl VotingContext {
             .as_ref()
             .is_none_or(|status| status.root_allowed_with(bank, lookup))
     }
+}
+
+/// X1 (PR4 first-slot SafeToNotar): the parent (slot, block id) that the
+/// block (`slot`, `block_id`) commits to: from the slot meta of its full copy
+/// in `blockstore` (original or alternate column) whose double merkle root is
+/// `block_id`. The root's last leaf hashes that parent, so the link is fixed
+/// by the block id. `None` if no full copy with that root is held, the parent
+/// block id is not set (a block without a header), or on a blockstore error.
+pub(crate) fn x1_committed_parent(
+    blockstore: &solana_ledger::blockstore::Blockstore,
+    slot: Slot,
+    block_id: &[u8; 32],
+) -> Option<(Slot, [u8; 32])> {
+    let (slot_meta, _location) = blockstore
+        .get_slot_meta_for_block_id(slot, solana_hash::Hash::new_from_array(*block_id))
+        .ok()
+        .flatten()?;
+    let parent_slot = slot_meta.parent_slot?;
+    (slot_meta.parent_block_id != solana_hash::Hash::default())
+        .then(|| (parent_slot, slot_meta.parent_block_id.to_bytes()))
+}
+
+/// X1 (PR4 first-slot, fable r1 S1 and r2 S1-S2): whether this node's
+/// replay rejected the block (`slot`, `block_id`): the slot is marked dead
+/// and its original-column copy (the one replay works on) has that double
+/// merkle root. Covers a rejection before the bank's block id is set (an
+/// invalid or missing ML-DSA slot signature) and after it (a bank hash
+/// mismatch, whose bank stays held). The ancestry walk admits neither such a
+/// block nor one built on it.
+///
+/// Best effort, as "dead" does not always mean "replay rejected this block":
+/// * the refusal is lost once replay clears the dead flag: when it switches
+///   to another version of the slot (the rejected block moves to the
+///   alternate column), and also for the same block when a ParentReady names
+///   it or a descendant (the cluster certified that chain; the block is
+///   admitted until replay rejects it again), or if a switch lands between
+///   the two reads here. The race also works the other way: the version just
+///   switched in can be refused once on the old version's dead flag; it
+///   stays held and the next retry tick admits it;
+/// * insertion also marks a slot dead for a conflicting shred while it is
+///   not full; if the slot then fills with the block, it is refused although
+///   replay never saw it (as before the ancestry walk), until its
+///   certificate or the root;
+/// * a block that is full but not yet replayed is admitted: the refusal
+///   applies only once replay has marked it dead.
+pub(crate) fn x1_rejected(
+    blockstore: &solana_ledger::blockstore::Blockstore,
+    slot: Slot,
+    block_id: &[u8; 32],
+) -> bool {
+    blockstore.is_dead(slot)
+        && blockstore
+            .get_double_merkle_root(
+                slot,
+                solana_ledger::blockstore_meta::BlockLocation::Original,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|root| root.to_bytes() == *block_id)
 }
 
 /// X1 (gap 3 of `docs/x1-pq`): the key under which a BLS keypair loaded

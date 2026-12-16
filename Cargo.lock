@@ -594,6 +594,7 @@ dependencies = [
  "smallvec",
  "solana-bls-signatures",
  "solana-clock",
+ "solana-entry",
  "solana-epoch-schedule",
  "solana-frozen-abi",
  "solana-frozen-abi-macro",

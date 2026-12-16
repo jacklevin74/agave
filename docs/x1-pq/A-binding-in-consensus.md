@@ -27,10 +27,14 @@ gossip binding:
   hand the block to votor (`VotorEvent::Block`).
 * Votor treats the slot like a block it never received:
   * it votes skip on timeout;
-  * it can still vote notarize-fallback when the pool shows `SafeToNotar`.
+  * it can still vote notarize-fallback when the pool shows `SafeToNotar`. If that `SafeToNotar` came before the
+    freeze, the block is held, and the vote follows within one retry tick of votor's event loop
+    (`X1_HELD_RETRY_INTERVAL`, 100 ms) or at the next Block, Timeout or Standstill event (doc 01, "SafeToNotar is
+    held").
 * If the cluster finalizes the block anyway, votor roots it, or the first finalized descendant it voted on, which
   roots it as an ancestor. Rooting needs a vote on the slot (skip counts) and the frozen bank with the certified block
-  id; the bank exists, because nothing marked it dead. The node therefore follows the chain and never stalls.
+  id; the bank exists, because nothing marked it dead. The node therefore follows the chain: a mismatch does not
+  stall it beyond that retry delay.
 * The leader's later slots in the same window carry the same signer, so they are withheld too. A child of a withheld
   block cannot be notarized by this node before the parent is certified anyway (votor's parent rule).
 * Once a withheld slot is rooted (`Blockstore::is_root`), the pin is proven wrong: the leader changed its key without
@@ -47,7 +51,8 @@ Gossip bindings are **local state**, so two nodes can decide differently about t
 * a node that pinned a forged binding by trust on first use withholds its notarize vote from honest slots.
 
 Because a mismatch only withholds one vote and never kills a bank, disagreement between nodes costs at most
-notarization weight for the affected leader's blocks. It is never a safety problem and never a stall.
+notarization weight for the affected leader's blocks, and delays a notarize-fallback vote by at most one retry tick
+(100 ms). It is never a safety problem and never a stall by itself.
 
 * **Split-binding attack** (review M3): a staked, unanchored leader gossips binding A to some nodes and binding B to
   the others, then signs with B.

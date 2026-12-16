@@ -42,9 +42,14 @@
 //! (review 3 M2): a leader can sign root A for a FEC set, send that
 //! signature to chosen validators only, and broadcast block B. So the
 //! filter stops for a slot as soon as the block-id repair service is asked
-//! for a certified block of that slot the node does not hold
+//! with `FetchBlock` for a block of that slot the node does not hold
 //! ([`MlDsaFecRoots::stop_filtering`]), and it never applies to shreds that
 //! block-id repair fetches into the alternate column (shred sigverify).
+//! `FetchBlock` is sent for a certified block, but also (pre-existing, PR4
+//! first-slot review r2 S3) for a pending intrawindow SafeToNotar block and
+//! for the parent of either, so the filter can stop before a block of the
+//! slot is certified. A held SafeToNotar block's `FetchHeldBlock` never
+//! stops it.
 //!
 //! The leader's own node queues the roots it broadcasts for signing
 //! ([`MlDsaFecRoots::queue_own`]): every data FEC set's (phase 4; the
@@ -337,9 +342,11 @@ impl MlDsaFecRoots {
         Some(slots.entry(slot).or_default())
     }
 
-    /// Stop filtering `slot` (review 3 M2): a certified block of that slot is
-    /// wanted that this node does not hold, so a verified root must not keep
-    /// its shreds out. Returns whether filtering stopped now.
+    /// Stop filtering `slot` (review 3 M2): a block of that slot is wanted
+    /// with `FetchBlock` (certified, a pending intrawindow SafeToNotar block,
+    /// or the parent of either) that this node does not hold, so a verified
+    /// root must not keep its shreds out. Returns whether filtering stopped
+    /// now.
     pub fn stop_filtering(&self, slot: Slot) -> bool {
         if !self.tracks(slot) {
             return false;

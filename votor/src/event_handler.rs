@@ -54,6 +54,13 @@ use {
 
 mod stats;
 
+/// X1 (PR4 first-slot SafeToNotar): how often the event loop retries held
+/// `SafeToNotar` blocks while any is held. Covers what no event signals: a
+/// held block that becomes full in the blockstore (its committed parent can
+/// then be checked), and a bank frozen without a `Block` event (an ML-DSA
+/// leader binding mismatch withholds it).
+const X1_HELD_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Banks that have completed replay, but are yet to be voted on
 /// in the form of (block, parent block)
 pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block)>>;
@@ -100,14 +107,15 @@ struct LocalContext {
     /// reconciliation.
     pub(crate) standstill_slot: Option<Slot>,
     /// X1 (SIGAUDIT GD1, Review 15 S4): blocks whose `SafeToNotar` arrived
-    /// while the certified-chain check could not admit them, typically
-    /// because their bank was not frozen yet. The consensus pool emits
-    /// `SafeToNotar` once per block, and for a block inside a leader window
-    /// as soon as the block is full in the blockstore, which can be before
-    /// replay has frozen its bank. The notarize-fallback vote is cast when
-    /// the block's replay completes, or on the next Timeout or Standstill,
-    /// if the check admits it then. Pruned at each root and reconciled on
-    /// set-identity.
+    /// while the certified-chain check could not admit them, or while voting
+    /// was halted. The consensus pool emits `SafeToNotar` once per block. The
+    /// check decides from the block's bank or, when that is not held, from
+    /// the parent chain the block commits to (its full blockstore copy):
+    /// a first-slot block may not be received yet, or this node may hold
+    /// another version of the slot. The notarize-fallback vote is cast on the
+    /// next `Block`, `Timeout` or `Standstill` event or retry tick
+    /// ([`X1_HELD_RETRY_INTERVAL`]) at which the check admits it. Pruned at
+    /// each root and reconciled on set-identity.
     pub(crate) x1_deferred_safe_to_notar: BTreeSet<Block>,
 }
 
@@ -175,17 +183,21 @@ impl EventHandler {
                 return Err(EventLoopError::SetIdentityError(e));
             }
             Self::send_vote_history_to_consensus_pool(&local_context.my_pubkey, &mut vctx)?;
+            let mut x1_held_retried_at = Instant::now();
 
             while !exit.load(Ordering::Relaxed) {
                 let mut receive_event_time = Measure::start("receive_event");
-                let event = select! {
-                    recv(event_receiver) -> msg => {
-                        msg
-                    },
-                    default(Duration::from_secs(1))  => continue
+                // X1: runs the held SafeToNotar retry tick first.
+                let Some(event) = Self::x1_receive_event(
+                    &ctx,
+                    &mut vctx,
+                    &mut local_context,
+                    &mut x1_held_retried_at,
+                    &event_receiver,
+                )?
+                else {
+                    continue;
                 };
-                let event = event
-                    .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver"))?;
                 receive_event_time.stop();
                 local_context.stats.receive_event_time_us = local_context
                     .stats
@@ -347,21 +359,10 @@ impl EventHandler {
                         .or_default()
                         .push((block, parent_block));
                 }
-                // X1: a SafeToNotar for this block that the certified-chain
-                // check could not admit before its bank was frozen.
-                // Kept while not admitted or while voting is halted, for the
-                // Timeout and Standstill retries.
-                if x1_admitted
-                    && !vctx.x1_voting_halted()
-                    && local_context.x1_deferred_safe_to_notar.remove(&block)
-                    && Self::try_notar_fallback(&local_context.my_pubkey, block, vctx, &mut votes)?
-                {
-                    info!(
-                        "{}: X1 PQ finality: block {block:?} replayed after its SafeToNotar, cast \
-                         the deferred notarize-fallback vote",
-                        local_context.my_pubkey
-                    );
-                }
+                // X1: held SafeToNotar blocks, this one or one whose chain
+                // runs through it (its replay may decide their admission).
+                // Kept while not admitted or while voting is halted.
+                Self::retry_deferred_safe_to_notar(ctx, local_context, vctx, &mut votes)?;
                 Self::check_rootable_blocks_and_bank_hash_mismatches(
                     &local_context.my_pubkey,
                     ctx,
@@ -441,7 +442,7 @@ impl EventHandler {
                 info!("{}: Timeout {slot}", local_context.my_pubkey);
                 // X1: a held SafeToNotar block whose bank froze without a
                 // Block event (Review S1).
-                Self::retry_deferred_safe_to_notar(local_context, vctx, &mut votes)?;
+                Self::retry_deferred_safe_to_notar(ctx, local_context, vctx, &mut votes)?;
                 if vctx.vote_history.voted(slot) {
                     return Ok(votes);
                 }
@@ -471,21 +472,27 @@ impl EventHandler {
                 {
                     return Ok(votes);
                 }
-                // SIGAUDIT GD1, Review 15 S4: not off the certified chain.
-                if !vctx.x1_admits(&block) {
-                    // The check needs the block's frozen bank, which replay
-                    // may not have produced yet: this event is not emitted
-                    // again, so keep it and vote when the block's replay
-                    // completes (and is admitted then). Dropping it can
-                    // leave a slot with neither certificate when no other
-                    // node can supply the missing vote. Also retried on
-                    // Timeout and Standstill; pruned at each new root.
+                // SIGAUDIT GD1, Review 15 S4: not off the certified chain,
+                // decided from the block's bank or, when this node does not
+                // hold it, from the parent chain the block commits to.
+                let admitted = vctx.x1_admits_by_ancestry(&block, &ctx.blockstore);
+                if !admitted || vctx.x1_voting_halted() {
+                    // This event is not emitted again: keep it, and vote once
+                    // the check admits it (and voting is not halted).
+                    // Dropping it can leave a slot with neither certificate
+                    // when no other node can supply the missing vote.
+                    // Retried on Block, Timeout and Standstill events and
+                    // every X1_HELD_RETRY_INTERVAL; pruned at each new root.
                     info!(
-                        "{}: X1 PQ finality: SafeToNotar {block:?} not admitted yet (bank not \
-                         held or off the certified chain), deferring the notarize-fallback vote",
+                        "{}: X1 PQ finality: SafeToNotar {block:?} not admitted yet (block or its \
+                         chain not held, off the certified chain, or voting halted), deferring \
+                         the notarize-fallback vote",
                         local_context.my_pubkey
                     );
                     local_context.x1_deferred_safe_to_notar.insert(block);
+                    if !admitted {
+                        Self::x1_fetch_held(ctx, local_context, block)?;
+                    }
                     return Ok(votes);
                 }
                 Self::try_notar_fallback(&local_context.my_pubkey, block, vctx, &mut votes)?;
@@ -619,7 +626,19 @@ impl EventHandler {
                 )?;
                 // X1: a held SafeToNotar block whose bank froze without a
                 // Block event (Review S1).
-                Self::retry_deferred_safe_to_notar(local_context, vctx, &mut votes)?;
+                Self::retry_deferred_safe_to_notar(ctx, local_context, vctx, &mut votes)?;
+                // X1 (fable r1 S2): fetch the blocks still not admitted again;
+                // block-id repair forgets a block whose request could not be
+                // sent, and drops a repeat of one it is fetching.
+                let not_admitted: Vec<Block> = local_context
+                    .x1_deferred_safe_to_notar
+                    .iter()
+                    .filter(|block| !vctx.x1_admits_by_ancestry(block, &ctx.blockstore))
+                    .copied()
+                    .collect();
+                for block in not_admitted {
+                    Self::x1_fetch_held(ctx, local_context, block)?;
+                }
             }
 
             // Operator called set identity make sure that our keypair is updated for voting
@@ -961,7 +980,9 @@ impl EventHandler {
     /// it voted notarize for this very block (the pair is invalid to
     /// peers), it voted to finalize the slot or it already voted
     /// notarize-fallback for the block. The caller has checked the X1
-    /// certified-chain admission. Returns whether the vote was recorded.
+    /// certified-chain admission. Returns whether a vote message was
+    /// produced (a hot spare or non-voting node records the vote in its
+    /// history, as upstream, but sends nothing).
     fn try_notar_fallback(
         my_pubkey: &Pubkey,
         block: Block,
@@ -979,22 +1000,22 @@ impl EventHandler {
             return Ok(false);
         }
         info!("{my_pubkey}: Voting notarize-fallback for {block:?}");
-        if let Some(bls_op) =
+        let Some(bls_op) =
             insert_vote_and_create_bls_message(Vote::new_notarization_fallback_vote(block), vctx)?
-        {
-            votes.push(bls_op);
-        }
-        Ok(vctx
-            .vote_history
-            .voted_notar_fallback(block.slot, block.block_id))
+        else {
+            return Ok(false);
+        };
+        votes.push(bls_op);
+        Ok(true)
     }
 
-    /// X1 (Review S1): retry the held SafeToNotar blocks the certified-chain
-    /// check admits now. Replay can freeze a bank without a Block event
-    /// (an ML-DSA leader binding mismatch), so the Block-side retry alone
-    /// can miss a held block. Kept while voting is halted; dropped at or
-    /// below the root and once voted on or declined.
+    /// X1 (Review S1, PR4 first-slot): retry the held SafeToNotar blocks the
+    /// certified-chain check admits now, from the block's bank or its
+    /// committed parent chain ([`VotingContext::x1_admits_by_ancestry`]).
+    /// Kept while voting is halted; dropped at or below the root and once
+    /// voted on or declined.
     fn retry_deferred_safe_to_notar(
+        ctx: &SharedContext,
         local_context: &mut LocalContext,
         vctx: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
@@ -1008,7 +1029,7 @@ impl EventHandler {
             if block.slot <= root {
                 continue;
             }
-            if !vctx.x1_admits(&block) {
+            if !vctx.x1_admits_by_ancestry(&block, &ctx.blockstore) {
                 local_context.x1_deferred_safe_to_notar.insert(block);
                 continue;
             }
@@ -1021,6 +1042,85 @@ impl EventHandler {
             }
         }
         Ok(())
+    }
+
+    /// X1: [`Self::retry_deferred_safe_to_notar`] from the event loop, at most
+    /// every [`X1_HELD_RETRY_INTERVAL`] while blocks are held; the votes are
+    /// sent at once.
+    fn x1_maybe_retry_held(
+        ctx: &SharedContext,
+        vctx: &mut VotingContext,
+        local_context: &mut LocalContext,
+        retried_at: &mut Instant,
+    ) -> Result<(), EventLoopError> {
+        if local_context.x1_deferred_safe_to_notar.is_empty()
+            || retried_at.elapsed() < X1_HELD_RETRY_INTERVAL
+        {
+            return Ok(());
+        }
+        *retried_at = Instant::now();
+        let mut votes = vec![];
+        Self::retry_deferred_safe_to_notar(ctx, local_context, vctx, &mut votes)?;
+        for vote in votes {
+            local_context.stats.incr_vote(&vote);
+            nonblocking_send(
+                &local_context.my_pubkey,
+                &vctx.bls_sender,
+                vote,
+                "bls_sender",
+            )
+            .map_err(EventLoopError::ChannelDisconnected)?;
+        }
+        Ok(())
+    }
+
+    /// X1: the next votor event, or `None` after an idle timeout. First runs
+    /// the held SafeToNotar retry tick ([`Self::x1_maybe_retry_held`]); while
+    /// blocks are held it waits at most [`X1_HELD_RETRY_INTERVAL`], so the
+    /// tick runs at that period on an idle channel.
+    fn x1_receive_event(
+        ctx: &SharedContext,
+        vctx: &mut VotingContext,
+        local_context: &mut LocalContext,
+        retried_at: &mut Instant,
+        event_receiver: &VotorEventReceiver,
+    ) -> Result<Option<VotorEvent>, EventLoopError> {
+        Self::x1_maybe_retry_held(ctx, vctx, local_context, retried_at)?;
+        let idle = if local_context.x1_deferred_safe_to_notar.is_empty() {
+            Duration::from_secs(1)
+        } else {
+            X1_HELD_RETRY_INTERVAL
+        };
+        select! {
+            recv(event_receiver) -> msg => msg
+                .map(Some)
+                .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver")),
+            default(idle) => Ok(None),
+        }
+    }
+
+    /// X1 (PR4 first-slot): a held SafeToNotar block that the check does not
+    /// admit (not received, another version of the slot held, or full with
+    /// an ancestor missing): fetch it by id, without releasing ML-DSA FEC
+    /// root filtering. Block-id repair queues its parent when the block is
+    /// already full, and drops a repeat of a block it is fetching.
+    fn x1_fetch_held(
+        ctx: &SharedContext,
+        local_context: &LocalContext,
+        block: Block,
+    ) -> Result<(), EventLoopError> {
+        info!(
+            "{}: X1 PQ finality: held SafeToNotar {block:?} not admitted, fetching it and its \
+             chain (FetchHeldBlock)",
+            local_context.my_pubkey
+        );
+        blocking_send(
+            &local_context.my_pubkey,
+            &ctx.repair_event_sender,
+            RepairEvent::FetchHeldBlock { block },
+            "repair_event_sender",
+        )
+        .map_err(EventLoopError::ChannelDisconnected)
     }
 
     fn try_skip_window(
@@ -2442,11 +2542,20 @@ mod tests {
         test_context: &mut EventHandlerTestContext,
         certified: [u8; 32],
     ) -> Arc<solana_runtime::x1_pq_finality::PqFinalityStatus> {
+        x1_bind_at(test_context, 1, certified)
+    }
+
+    /// [`x1_bind`] with the certified checkpoint at `slot`.
+    fn x1_bind_at(
+        test_context: &mut EventHandlerTestContext,
+        slot: Slot,
+        certified: [u8; 32],
+    ) -> Arc<solana_runtime::x1_pq_finality::PqFinalityStatus> {
         let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
         status.set_bank_forks(&test_context.bank_forks);
         test_context.voting_context.x1_pq_finality = Some(status.clone());
         assert!(status.start_consensus(0, 4));
-        status.record_certified(1, certified);
+        status.record_certified(slot, certified);
         status
     }
 
@@ -2547,7 +2656,16 @@ mod tests {
             slot: 1,
             block_id: BlockId::new_unique(),
         };
-        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        if slot == 2 {
+            x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        } else {
+            // The certified checkpoint is genesis (block id set here), so
+            // that block 1 (not in the blockstore, bank not held yet)
+            // cannot be decided before its replay. Certifying block 1
+            // itself would admit it by its id alone, with no hold.
+            root_bank.set_block_id(Some(BlockId::default()));
+            x1_bind_at(&mut test_context, 0, [0; 32]);
+        }
         let held = if slot == 2 {
             let bank1 = x1_insert_bank(&test_context, root_bank.clone(), block_1);
             test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
@@ -3368,5 +3486,743 @@ mod tests {
             false,
         );
         assert!(test_context.local_context.standstill_slot.is_none());
+    }
+
+    /// X1 PR4 first-slot: the shreds of a full block at `slot` whose block
+    /// header names `parent` (a header FEC set, then a footer), and the
+    /// block (its id is the double merkle root the blockstore computes).
+    fn x1_full_block(slot: Slot, parent: Block) -> (Vec<solana_ledger::shred::Shred>, Block) {
+        use {
+            solana_entry::block_component::{
+                BlockComponent, BlockFooterV1, BlockHeaderV1, VersionedBlockMarker,
+            },
+            solana_ledger::{
+                blockstore_meta::BlockLocation,
+                get_tmp_ledger_path_auto_delete,
+                shred::{DATA_SHREDS_PER_FEC_BLOCK, ProcessShredsStats, Shredder},
+            },
+        };
+        let keypair = Keypair::new();
+        let shredder = Shredder::new(slot, parent.slot, 0, 0).unwrap();
+        let mut stats = ProcessShredsStats::default();
+        let header = BlockComponent::new_block_marker(VersionedBlockMarker::from_block_header(
+            BlockHeaderV1 {
+                parent_slot: parent.slot,
+                parent_block_id: parent.block_id,
+            },
+        ));
+        let mut shreds = shredder.make_merkle_shreds_from_component(
+            &keypair,
+            &header,
+            false,
+            Hash::new_unique(),
+            0,
+            0,
+            &mut stats,
+        );
+        let next = DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let footer = BlockComponent::new_block_marker(VersionedBlockMarker::from_block_footer(
+            BlockFooterV1 {
+                bank_hash: Hash::new_unique(),
+                block_producer_time_nanos: 0,
+                block_user_agent: vec![],
+                block_final_cert: None,
+                skip_reward_cert: None,
+                notar_reward_cert: None,
+            },
+        ));
+        shreds.extend(shredder.make_merkle_shreds_from_component(
+            &keypair,
+            &footer,
+            true,
+            Hash::new_unique(),
+            next,
+            next,
+            &mut stats,
+        ));
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let scratch = Blockstore::open(ledger_path.path()).unwrap();
+        scratch.insert_shreds(shreds.clone(), true).unwrap();
+        let block_id = scratch
+            .get_double_merkle_root(slot, BlockLocation::Original)
+            .unwrap()
+            .expect("full block");
+        (
+            shreds,
+            Block {
+                slot,
+                block_id: BlockId::from(block_id),
+            },
+        )
+    }
+
+    /// X1 PR4 first-slot: stores `block` (its `shreds`) in the alternate
+    /// column, as block-id repair does for another version of a slot.
+    fn x1_insert_alternate(
+        test_context: &EventHandlerTestContext,
+        shreds: &[solana_ledger::shred::Shred],
+        block: Block,
+    ) {
+        use {
+            solana_ledger::{
+                blockstore_meta::BlockLocation,
+                blockstore_metrics::BlockstoreInsertionMetrics,
+                shred::filter::{ShredRecoveryContext, new_dummy_retransmit_sender},
+            },
+            std::borrow::Cow,
+        };
+        let blockstore = &test_context.shared_context.blockstore;
+        let location = BlockLocation::Alternate {
+            block_id: block.block_id.to_hash(),
+        };
+        let mut recovery = ShredRecoveryContext::new(
+            new_dummy_retransmit_sender(),
+            test_context.bank_forks.read().unwrap().root_bank(),
+            shreds[0].version(),
+        );
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        // Block-id repair fetches data shreds only.
+        let data: Vec<_> = shreds
+            .iter()
+            .filter(|shred| shred.is_data())
+            .map(|shred| (Cow::Borrowed(shred), true, location, None))
+            .collect();
+        blockstore
+            .insert_shreds_at_location_handle_duplicate(
+                data,
+                true,
+                &mut recovery,
+                &mut pinnable_slice,
+                &mut write_batch,
+                &|_| {},
+                &mut BlockstoreInsertionMetrics::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            blockstore
+                .get_slot_meta_for_block_id(block.slot, block.block_id.to_hash())
+                .unwrap()
+                .unwrap()
+                .1,
+            location
+        );
+    }
+
+    /// X1 PR4 first-slot: the held-block retry tick of the event loop, due
+    /// now. Its votes go to the BLS channel.
+    fn x1_retry_tick(test_context: &mut EventHandlerTestContext) {
+        let mut retried_at = Instant::now().checked_sub(X1_HELD_RETRY_INTERVAL).unwrap();
+        EventHandler::x1_maybe_retry_held(
+            &test_context.shared_context,
+            &mut test_context.voting_context,
+            &mut test_context.local_context,
+            &mut retried_at,
+        )
+        .unwrap();
+        test_context
+            .bls_ops
+            .extend(test_context.bls_receiver.try_iter());
+    }
+
+    /// Whether a notarize-fallback vote for `block` was sent.
+    fn x1_notar_fallback_sent(test_context: &EventHandlerTestContext, block: Block) -> bool {
+        let vote = Vote::new_notarization_fallback_vote(block);
+        test_context
+            .bls_ops
+            .iter()
+            .any(|op| matches!(op, BLSOp::PushVote { vote: message } if message.vote == vote))
+    }
+
+    /// The repair events votor sent.
+    fn x1_repair_events(test_context: &EventHandlerTestContext) -> Vec<RepairEvent> {
+        test_context.repair_event_receiver.try_iter().collect()
+    }
+
+    /// X1 PR4 first-slot (Fable r1 S2, case a): SafeToNotar for the first
+    /// slot of a window whose block this node has not received. The block is
+    /// held and fetched by id without releasing FEC filtering. Once it is
+    /// full in the blockstore, the retry tick decides from the parent the
+    /// block commits to, and casts the notarize-fallback vote without the
+    /// block ever being replayed. Off the certified chain it stays held.
+    #[test_case::test_case(true ; "on the certified chain")]
+    #[test_case::test_case(false ; "off the certified chain")]
+    fn test_x1_first_slot_safe_to_notar_not_received(on_chain: bool) {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        let certified = if on_chain {
+            *block_1.block_id.as_bytes()
+        } else {
+            [0xee; 32]
+        };
+        x1_bind(&mut test_context, certified);
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1);
+        assert_eq!(
+            test_context.voting_context.vote_history.voted_notar(1),
+            on_chain.then_some(block_1.block_id)
+        );
+        x1_repair_events(&test_context);
+
+        // Block 4 (first slot of the window 4-7), child of block 1: not
+        // received. Its SafeToNotar skips the window and holds it.
+        let (shreds, block_4) = x1_full_block(4, block_1);
+        test_context.send_safe_to_notar_event(block_4);
+        for slot in 4..=7 {
+            assert!(test_context.voting_context.vote_history.skipped(slot));
+        }
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_4)
+        );
+        assert!(!x1_notar_fallback_sent(&test_context, block_4));
+        assert_eq!(
+            x1_repair_events(&test_context),
+            vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+        );
+        // Nothing to decide from while the block is missing. Standstill
+        // fetches it again (fable r1 S2).
+        x1_retry_tick(&mut test_context);
+        test_context.send_standstill_event(0);
+        assert!(
+            !test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(4, block_4.block_id)
+        );
+        assert_eq!(
+            x1_repair_events(&test_context),
+            vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+        );
+
+        // The block arrives (turbine or repair), and is never replayed.
+        test_context
+            .shared_context
+            .blockstore
+            .insert_shreds(shreds, true)
+            .unwrap();
+        x1_retry_tick(&mut test_context);
+        assert!(test_context.bank_forks.read().unwrap().get(4).is_none());
+        assert_eq!(
+            test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(4, block_4.block_id),
+            on_chain
+        );
+        assert_eq!(x1_notar_fallback_sent(&test_context, block_4), on_chain);
+        assert_eq!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_4),
+            !on_chain
+        );
+        // No repeat. Standstill fetches a block still held again (its
+        // chain, off the certified one here), and nothing once voted on.
+        test_context.bls_ops.clear();
+        x1_retry_tick(&mut test_context);
+        test_context.send_standstill_event(0);
+        assert!(!x1_notar_fallback_sent(&test_context, block_4));
+        assert_eq!(
+            x1_repair_events(&test_context),
+            if on_chain {
+                vec![]
+            } else {
+                vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+            }
+        );
+    }
+
+    /// X1 PR4 first-slot (Fable r1 S2, case b): this node replayed and
+    /// notarized another version b' of the slot. SafeToNotar(b) is held and b
+    /// is fetched by id; once block-id repair has stored b in the alternate
+    /// column, the vote is cast from b's committed parent, with no version
+    /// switch. b' stays the replayed bank.
+    #[test]
+    fn test_x1_other_version_safe_to_notar() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1.clone());
+        // b' (slot 4, child of 1) is received, replayed and notarized.
+        let (other_shreds, other_4) = x1_full_block(4, block_1);
+        test_context
+            .shared_context
+            .blockstore
+            .insert_shreds(other_shreds, true)
+            .unwrap();
+        test_context.send_parent_ready_event(4, block_1);
+        let bank4 = x1_insert_bank(&test_context, bank1, other_4);
+        test_context.send_block_event(4, bank4);
+        assert_eq!(
+            test_context.voting_context.vote_history.voted_notar(4),
+            Some(other_4.block_id)
+        );
+        x1_repair_events(&test_context);
+
+        // SafeToNotar for b (also a child of 1): the bank held for slot 4
+        // is b', so the bank-based check cannot admit b.
+        let (shreds, block_4) = x1_full_block(4, block_1);
+        assert_ne!(block_4, other_4);
+        assert!(!test_context.voting_context.x1_admits(&block_4));
+        test_context.send_safe_to_notar_event(block_4);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_4)
+        );
+        assert_eq!(
+            x1_repair_events(&test_context),
+            vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+        );
+        x1_retry_tick(&mut test_context);
+        assert!(!x1_notar_fallback_sent(&test_context, block_4));
+
+        // Block-id repair stores b in the alternate column.
+        x1_insert_alternate(&test_context, &shreds, block_4);
+        x1_retry_tick(&mut test_context);
+        assert!(x1_notar_fallback_sent(&test_context, block_4));
+        assert!(
+            test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(4, block_4.block_id)
+        );
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+        assert_eq!(
+            test_context.bank_forks.read().unwrap().block_id(4),
+            Some(other_4.block_id)
+        );
+    }
+
+    /// X1 PR4 first-slot: a held block whose parent this node has not
+    /// replayed yet (both full in the blockstore) is voted on at the
+    /// parent's Block event, which retries every held block.
+    #[test]
+    fn test_x1_held_safe_to_notar_admitted_when_parent_replays() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1.clone());
+        // Block 3 (child of 1), and block 4 (child of 3) are full; neither
+        // is replayed. The chain 4 -> 3 -> 1 reaches the certified block.
+        let (shreds_3, block_3) = x1_full_block(3, block_1);
+        let (shreds_4, block_4) = x1_full_block(4, block_3);
+        let blockstore = test_context.shared_context.blockstore.clone();
+        blockstore.insert_shreds(shreds_4, true).unwrap();
+        test_context.send_timeout_event(2);
+        test_context.send_safe_to_notar_event(block_4);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_4)
+        );
+        // Full, but its parent is missing: fetched (fable r1 S2), so that
+        // block-id repair queues the parent.
+        assert_eq!(
+            x1_repair_events(&test_context),
+            vec![RepairEvent::FetchHeldBlock { block: block_4 }]
+        );
+        // Block 3 arrives: the walk 4 -> 3 -> 1 admits block 4.
+        blockstore.insert_shreds(shreds_3, true).unwrap();
+        x1_retry_tick(&mut test_context);
+        assert!(x1_notar_fallback_sent(&test_context, block_4));
+        test_context.bls_ops.clear();
+
+        // Same with the parent's Block event, for a block whose parent is
+        // not in the blockstore but replayed.
+        let block_8_parent = Block {
+            slot: 7,
+            block_id: BlockId::new_unique(),
+        };
+        let (shreds_8, block_8) = x1_full_block(8, block_8_parent);
+        blockstore.insert_shreds(shreds_8, true).unwrap();
+        test_context.send_timeout_event(8);
+        test_context.send_safe_to_notar_event(block_8);
+        x1_retry_tick(&mut test_context);
+        assert!(!x1_notar_fallback_sent(&test_context, block_8));
+        let bank3 = x1_insert_bank(&test_context, bank1, block_3);
+        let bank7 = x1_insert_bank(&test_context, bank3, block_8_parent);
+        test_context.send_block_event(7, bank7);
+        assert!(x1_notar_fallback_sent(&test_context, block_8));
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+    }
+
+    /// X1 PR4 first-slot (fable r1 S1): a block whose local copy replay
+    /// marked dead (an invalid or missing ML-DSA slot signature, for
+    /// example) is not admitted from its ancestry, nor is a block built on
+    /// it. Once the dead flag is cleared (another version switched in, or
+    /// the parent repaired) the walk admits it again.
+    #[test]
+    fn test_x1_dead_block_not_admitted_from_ancestry() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1);
+        // Blocks 4 (child of 1) and 5 (child of 4), full in the original
+        // column; replay marked slot 4 dead.
+        let (shreds_4, block_4) = x1_full_block(4, block_1);
+        let (shreds_5, block_5) = x1_full_block(5, block_4);
+        let blockstore = test_context.shared_context.blockstore.clone();
+        blockstore.insert_shreds(shreds_4, true).unwrap();
+        blockstore.insert_shreds(shreds_5, true).unwrap();
+        let admits = |test_context: &EventHandlerTestContext, block: &Block| {
+            test_context
+                .voting_context
+                .x1_admits_by_ancestry(block, &test_context.shared_context.blockstore)
+        };
+        assert!(admits(&test_context, &block_4));
+        assert!(admits(&test_context, &block_5));
+        blockstore.set_dead_slot(4).unwrap();
+        assert!(!admits(&test_context, &block_4));
+        assert!(!admits(&test_context, &block_5));
+
+        test_context.send_safe_to_notar_event(block_4);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_4)
+        );
+        x1_retry_tick(&mut test_context);
+        assert!(!x1_notar_fallback_sent(&test_context, block_4));
+
+        blockstore.remove_dead_slot(4).unwrap();
+        x1_retry_tick(&mut test_context);
+        assert!(x1_notar_fallback_sent(&test_context, block_4));
+        assert!(admits(&test_context, &block_5));
+    }
+
+    /// X1 PR4 first-slot (fable r2 S1): replay set the block id and froze
+    /// the bank, then marked the slot dead (a bank hash mismatch): the bank
+    /// stays held. Neither the block nor its child (no bank) is admitted
+    /// from its ancestry while the slot is dead.
+    #[test]
+    fn test_x1_rejected_held_bank_not_admitted_from_ancestry() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        let (shreds_4, block_4) = x1_full_block(4, block_1);
+        let (shreds_5, block_5) = x1_full_block(5, block_4);
+        let blockstore = test_context.shared_context.blockstore.clone();
+        blockstore.insert_shreds(shreds_4, true).unwrap();
+        blockstore.insert_shreds(shreds_5, true).unwrap();
+        x1_insert_bank(&test_context, bank1, block_4);
+        let admits = |block: &Block| {
+            test_context
+                .voting_context
+                .x1_admits_by_ancestry(block, &test_context.shared_context.blockstore)
+        };
+        assert!(admits(&block_4));
+        assert!(admits(&block_5));
+        // Another version of slot 4, in the alternate column.
+        let (other_shreds, other_4) = x1_full_block(4, block_1);
+        x1_insert_alternate(&test_context, &other_shreds, other_4);
+        blockstore.set_dead_slot(4).unwrap();
+        assert!(test_context.voting_context.x1_admits(&block_4));
+        assert!(!admits(&block_4));
+        assert!(!admits(&block_5));
+        // The dead flag is for the original column's block only.
+        assert!(admits(&other_4));
+        blockstore.remove_dead_slot(4).unwrap();
+        assert!(admits(&block_4));
+        assert!(admits(&block_5));
+    }
+
+    /// X1 PR4 first-slot (fable r1 S3): the event loop's receive runs the
+    /// held-block retry tick, and while blocks are held it waits at most
+    /// X1_HELD_RETRY_INTERVAL, so a held block is voted on within about one
+    /// interval on an idle channel.
+    #[test]
+    fn test_x1_receive_event_runs_the_retry_tick() {
+        let mut test_context = setup();
+        let (event_sender, event_receiver) = bounded(16);
+        // Slot 2 skipped on timeout; block 2 held, admissible (no binding).
+        test_context.send_timeout_event(2);
+        let block_2 = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        test_context
+            .local_context
+            .x1_deferred_safe_to_notar
+            .insert(block_2);
+        let mut retried_at = Instant::now();
+        let mut receive = |test_context: &mut EventHandlerTestContext| {
+            EventHandler::x1_receive_event(
+                &test_context.shared_context,
+                &mut test_context.voting_context,
+                &mut test_context.local_context,
+                &mut retried_at,
+                &event_receiver,
+            )
+            .unwrap()
+        };
+        // Not due yet: no vote; the idle wait is one retry interval.
+        let started = Instant::now();
+        assert!(receive(&mut test_context).is_none());
+        let waited = started.elapsed();
+        assert!(waited >= X1_HELD_RETRY_INTERVAL, "{waited:?}");
+        assert!(waited < Duration::from_millis(900), "{waited:?}");
+        test_context
+            .bls_ops
+            .extend(test_context.bls_receiver.try_iter());
+        assert!(!x1_notar_fallback_sent(&test_context, block_2));
+        // Due now: the tick casts the vote, then an event is returned.
+        event_sender.send(VotorEvent::Timeout(3)).unwrap();
+        assert!(matches!(
+            receive(&mut test_context),
+            Some(VotorEvent::Timeout(3))
+        ));
+        test_context
+            .bls_ops
+            .extend(test_context.bls_receiver.try_iter());
+        assert!(x1_notar_fallback_sent(&test_context, block_2));
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+        drop(event_sender);
+    }
+
+    /// X1 PR4 (Fable r2 nit 2): a SafeToNotar the check admits but that
+    /// arrives while voting is halted is held, not dropped, and voted on
+    /// once voting is allowed again.
+    #[test]
+    fn test_x1_admitted_safe_to_notar_held_while_halted() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        let status = x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1.clone());
+        // Slot 2 skipped on timeout; block 2's bank is held (admitted).
+        test_context.send_timeout_event(2);
+        assert!(test_context.voting_context.vote_history.skipped(2));
+        let block_2 = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        x1_insert_bank(&test_context, bank1, block_2);
+        assert!(test_context.voting_context.x1_admits(&block_2));
+        status.halt();
+        test_context.send_safe_to_notar_event(block_2);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_2)
+        );
+        assert!(!x1_notar_fallback_sent(&test_context, block_2));
+        // Admitted, so nothing to fetch.
+        assert!(x1_repair_events(&test_context).is_empty());
+        x1_retry_tick(&mut test_context);
+        assert!(!x1_notar_fallback_sent(&test_context, block_2));
+        // The binding is turned off: voting is allowed again.
+        status.stop_consensus();
+        x1_retry_tick(&mut test_context);
+        assert!(x1_notar_fallback_sent(&test_context, block_2));
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+    }
+
+    /// X1 PR4 (Fable r1 nit 5, r2 nit 4): a held block whose slot gets this
+    /// node's finalize vote before the block can be admitted is declined
+    /// and dropped: no notarize-fallback vote after a finalize vote.
+    #[test]
+    fn test_x1_held_safe_to_notar_finalized_before_replay() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.send_block_event(1, bank1.clone());
+        // b' at slot 2 replayed and notarized.
+        let other_2 = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        let bank2 = x1_insert_bank(&test_context, bank1, other_2);
+        test_context.send_block_event(2, bank2);
+        assert_eq!(
+            test_context.voting_context.vote_history.voted_notar(2),
+            Some(other_2.block_id)
+        );
+        // SafeToNotar(b) for slot 2, not received: held.
+        let (shreds, block_2) = x1_full_block(2, block_1);
+        test_context.send_safe_to_notar_event(block_2);
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .contains(&block_2)
+        );
+        // b' is notarized: this node votes to finalize slot 2.
+        test_context.send_block_notarized_event(other_2);
+        assert!(test_context.voting_context.vote_history.its_over(2));
+        // b becomes admissible: declined (finalize voted) and dropped.
+        test_context
+            .shared_context
+            .blockstore
+            .insert_shreds(shreds, true)
+            .unwrap();
+        assert!(
+            test_context
+                .voting_context
+                .x1_admits_by_ancestry(&block_2, &test_context.shared_context.blockstore)
+        );
+        x1_retry_tick(&mut test_context);
+        assert!(!x1_notar_fallback_sent(&test_context, block_2));
+        assert!(
+            !test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(2, block_2.block_id)
+        );
+        assert!(
+            test_context
+                .local_context
+                .x1_deferred_safe_to_notar
+                .is_empty()
+        );
+    }
+
+    /// X1 PR4 (Fable r2 nit 3): `try_notar_fallback` reports a vote only
+    /// when a vote message was produced. Before the wait-to-vote slot the
+    /// vote is recorded in vote history (as upstream) but nothing is sent.
+    #[test]
+    fn test_x1_try_notar_fallback_reports_sent_votes_only() {
+        let mut test_context = setup();
+        test_context.send_timeout_event(2);
+        assert!(test_context.voting_context.vote_history.skipped(2));
+        let block_2 = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        test_context.voting_context.wait_to_vote_slot = Some(1_000);
+        let mut votes = vec![];
+        assert!(
+            !EventHandler::try_notar_fallback(
+                &test_context.local_context.my_pubkey,
+                block_2,
+                &mut test_context.voting_context,
+                &mut votes,
+            )
+            .unwrap()
+        );
+        assert!(votes.is_empty());
+        assert!(
+            test_context
+                .voting_context
+                .vote_history
+                .voted_notar_fallback(2, block_2.block_id)
+        );
+        test_context.voting_context.wait_to_vote_slot = None;
+        let block_2b = Block {
+            slot: 2,
+            block_id: BlockId::new_unique(),
+        };
+        assert!(
+            EventHandler::try_notar_fallback(
+                &test_context.local_context.my_pubkey,
+                block_2b,
+                &mut test_context.voting_context,
+                &mut votes,
+            )
+            .unwrap()
+        );
+        assert_eq!(votes.len(), 1);
     }
 }

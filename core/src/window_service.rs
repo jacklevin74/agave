@@ -178,6 +178,14 @@ where
             ws_metrics.num_repairs.fetch_add(1, Ordering::Relaxed);
         }
         let shred = Shred::new_from_serialized_shred(shred).ok()?;
+        // X1 test hook (`x1-test-hooks` feature only, PR4 first-slot): the
+        // first slot of each leader window arrives only through repair.
+        if !repair
+            && x1_mldsa_pq::test_hooks::drop_turbine_first_slot()
+            && solana_runtime::leader_schedule_utils::leader_slot_index(shred.slot()) == 0
+        {
+            return None;
+        }
         // Compute the Merkle root here while in the thread pool so the serial insertion
         // path can reuse it.
         let merkle_root = shred.merkle_root().ok();
