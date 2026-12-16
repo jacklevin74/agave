@@ -173,10 +173,14 @@ pub const MAX_VERIFICATIONS_PER_CALL: usize = 32;
 /// R2-M5): bytes that do not decode or name another leader are dropped
 /// before the queue and cost no verify. Reset when one of the set verifies.
 pub const MAX_INVALID_PER_SET: u32 = 4;
-/// Reassembled signatures of one FEC set waiting for verification at most
-/// (external audit M7, R2-M5): a full set keeps its best-ranked ones, as the
-/// whole queue does, so one set's junk cannot fill the queue.
+/// Queued signatures of one FEC set past which, once the queue is full, the
+/// set gives up its worst first (external audit M7, R2-M5; review r1 MF1:
+/// never a refusal while the queue has room, so junk queued ahead of the
+/// leader's signature only delays it, review 5 M1).
 pub const MAX_PENDING_PER_SET: usize = 8;
+/// Roots per FEC set whose failures are counted on their own (review r1
+/// SF1); failures of further roots without held shreds share one count.
+pub const MAX_INVALID_ROOTS_PER_SET: usize = 8;
 /// A leader that signed one of its slots is held to signing its slots up to
 /// this many slots later.
 pub const SIGNING_LEADER_MEMORY_SLOTS: Slot = 100_000;
@@ -234,8 +238,9 @@ struct SlotHold {
     /// SIGAUDIT GD6: whether the leader must sign, looked up once.
     required: Option<bool>,
     /// Failed ML-DSA verifications per (FEC set index, root) (external
-    /// audit M7, R2-M5).
-    invalid: HashMap<(u32, [u8; 32]), u32>,
+    /// audit M7, R2-M5); `None`: the roots past
+    /// [`MAX_INVALID_ROOTS_PER_SET`] of the set, together (review r1 SF1).
+    invalid: HashMap<(u32, Option<[u8; 32]>), u32>,
     /// The slot was untracked (no room) while this node had state for it
     /// (review 12 S1): a signature for it may have been skipped, so at a
     /// held set's deadline, with no recorded signature, the slot gets the
@@ -366,9 +371,12 @@ pub struct FecSignatureIngest {
     /// The entries of `pending` per (slot, FEC set index), for
     /// [`MAX_PENDING_PER_SET`].
     pending_per_set: HashMap<(Slot, u32), BTreeSet<PendingEntry>>,
+    /// (number of queued signatures, set) of every set in `pending_per_set`.
+    pending_set_sizes: BTreeSet<(usize, (Slot, u32))>,
     pending_seq: u64,
-    /// External audit L11: where the ML-DSA verifications of a call run
-    /// (off the shred sigverify coordinator thread); inline without one.
+    /// External audit L11: where the ML-DSA verifications of a call run in
+    /// parallel (the caller waits for them: review r1 SF6); inline without
+    /// one.
     verify_pool: Option<Arc<rayon::ThreadPool>>,
     /// Signatures already verified: (slot, FEC set index, root, digest of
     /// the signature's chunks). The second tree's copy of a signature
@@ -430,6 +438,7 @@ impl Default for FecSignatureIngest {
             slot_reassemblies: BTreeMap::new(),
             pending: BTreeMap::new(),
             pending_per_set: HashMap::new(),
+            pending_set_sizes: BTreeSet::new(),
             pending_seq: 0,
             verify_pool: None,
             verified: HashSet::new(),
@@ -723,7 +732,18 @@ impl FecSignatureIngest {
             .and_then(|state| state.highest_signed)
             .map_or(0, |highest| highest.saturating_add(SET));
         let invalid = state
-            .and_then(|state| state.invalid.get(&(fec_set_index, *root)))
+            .and_then(|state| {
+                state
+                    .invalid
+                    .get(&(fec_set_index, Some(*root)))
+                    .or_else(|| {
+                        // Review r1 SF1: a root not counted on its own takes
+                        // the shared count, unless its shreds are held.
+                        (!held_root)
+                            .then(|| state.invalid.get(&(fec_set_index, None)))
+                            .flatten()
+                    })
+            })
             .copied()
             .unwrap_or_default();
         if invalid >= MAX_INVALID_PER_SET {
@@ -734,11 +754,13 @@ impl FecSignatureIngest {
     }
 
     fn insert_pending(&mut self, entry: PendingEntry, candidate: Candidate) {
-        let (slot, fec_set_index, ..) = candidate.key;
-        self.pending_per_set
-            .entry((slot, fec_set_index))
-            .or_default()
-            .insert(entry);
+        let set = (candidate.key.0, candidate.key.1);
+        let entries = self.pending_per_set.entry(set).or_default();
+        let before = entries.len();
+        entries.insert(entry);
+        let after = entries.len();
+        self.pending_set_sizes.remove(&(before, set));
+        self.pending_set_sizes.insert((after, set));
         self.pending.insert(entry, candidate);
     }
 
@@ -746,48 +768,65 @@ impl FecSignatureIngest {
         let candidate = self.pending.remove(entry)?;
         let set = (candidate.key.0, candidate.key.1);
         if let Some(entries) = self.pending_per_set.get_mut(&set) {
+            let before = entries.len();
             entries.remove(entry);
-            if entries.is_empty() {
+            let after = entries.len();
+            self.pending_set_sizes.remove(&(before, set));
+            if after == 0 {
                 self.pending_per_set.remove(&set);
+            } else {
+                self.pending_set_sizes.insert((after, set));
             }
         }
         Some(candidate)
+    }
+
+    /// What a full queue gives up for a newcomer `entry` of FEC set `set`
+    /// (external audit M7, R2-M5; review r1 MF1), if anything. A set with
+    /// [`MAX_PENDING_PER_SET`] or more queued gives up only its own worst,
+    /// and only for a better newcomer of its own. Otherwise the set with the
+    /// most queued, past [`MAX_PENDING_PER_SET`], gives up its worst if that
+    /// is of no better class than the newcomer (one set's junk cannot keep
+    /// other sets' signatures out); else the queue's worst, if it ranks below
+    /// the newcomer (review 6 S1: the lowest class first).
+    fn eviction_victim(&self, set: (Slot, u32), entry: PendingEntry) -> Option<PendingEntry> {
+        let own = self.pending_per_set.get(&set);
+        if own.is_some_and(|entries| entries.len() >= MAX_PENDING_PER_SET) {
+            return own
+                .and_then(|entries| entries.last().copied())
+                .filter(|worst| *worst > entry);
+        }
+        let crowded = self
+            .pending_set_sizes
+            .last()
+            .filter(|(size, _)| *size > MAX_PENDING_PER_SET)
+            .and_then(|(_, crowded)| self.pending_per_set.get(crowded))
+            .and_then(|entries| entries.last().copied())
+            .filter(|worst| worst.0 >= entry.0);
+        crowded.or_else(|| {
+            self.pending
+                .last_key_value()
+                .map(|(last, _)| *last)
+                .filter(|last| *last > entry)
+        })
     }
 
     fn queue_candidate(&mut self, candidate: Candidate) {
         let (slot, fec_set_index, root, _, _) = candidate.key;
         // A set past its failure cap is verified last, not refused for its
         // failures (review 5 M1): the verification budget and the queue
-        // bound the work; a full queue still evicts or refuses the lowest
-        // class, those of sets without held shreds first (review 6 S1).
+        // bound the work. Nothing is refused while the queue has room
+        // (review r1 MF1); a full queue gives up a crowded set's worst, or
+        // its own lowest class, those of sets without held shreds first
+        // (review 6 S1), or refuses the newcomer.
         let entry = (self.priority(slot, fec_set_index, &root), self.pending_seq);
         self.pending_seq = self.pending_seq.wrapping_add(1);
-        // External audit M7, R2-M5: the same rule within one FEC set.
-        let worst_of_set = self
-            .pending_per_set
-            .get(&(slot, fec_set_index))
-            .filter(|entries| entries.len() >= MAX_PENDING_PER_SET)
-            .and_then(|entries| entries.last().copied());
-        if let Some(worst) = worst_of_set {
-            if worst > entry {
-                self.remove_pending(&worst);
-            } else {
+        if self.pending.len() >= MAX_PENDING_VERIFICATIONS {
+            let Some(victim) = self.eviction_victim((slot, fec_set_index), entry) else {
                 self.stats.num_signatures_refused += 1;
                 return;
-            }
-            self.stats.num_signatures_refused += 1;
-        }
-        if self.pending.len() >= MAX_PENDING_VERIFICATIONS {
-            match self.pending.last_key_value() {
-                Some((last, _)) if *last > entry => {
-                    let last = *last;
-                    self.remove_pending(&last);
-                }
-                _ => {
-                    self.stats.num_signatures_refused += 1;
-                    return;
-                }
-            }
+            };
+            self.remove_pending(&victim);
             self.stats.num_signatures_refused += 1;
         }
         self.insert_pending(entry, candidate);
@@ -870,8 +909,8 @@ impl FecSignatureIngest {
                     .as_ref()
                     .map(|committee| candidate.signature.verify(&genesis_hash, committee).is_ok())
             };
-            // External audit L11: off the coordinator thread when a pool is
-            // set.
+            // External audit L11: in parallel on the pool when one is set
+            // (this thread waits for the batch).
             let results: Vec<Option<bool>> = match &self.verify_pool {
                 Some(pool) if batch.len() > 1 => {
                     use rayon::prelude::*;
@@ -887,13 +926,23 @@ impl FecSignatureIngest {
                     None => self.stats.num_signatures_refused += 1,
                     Some(false) => {
                         self.stats.num_signatures_invalid += 1;
-                        *self
-                            .slots
-                            .entry(slot)
-                            .or_default()
-                            .invalid
-                            .entry((fec_set_index, root))
-                            .or_default() += 1;
+                        let held_root = self
+                            .held
+                            .get(&(slot, fec_set_index))
+                            .is_some_and(|held| held.roots.contains(&Hash::new_from_array(root)));
+                        let invalid = &mut self.slots.entry(slot).or_default().invalid;
+                        // Review r1 SF1: a set's roots are counted on their
+                        // own up to a bound (held roots always), the rest
+                        // together, so fresh roots cannot grow the map.
+                        let counted_alone = held_root
+                            || invalid.contains_key(&(fec_set_index, Some(root)))
+                            || invalid
+                                .keys()
+                                .filter(|(index, root)| *index == fec_set_index && root.is_some())
+                                .count()
+                                < MAX_INVALID_ROOTS_PER_SET;
+                        let key = (fec_set_index, counted_alone.then_some(root));
+                        *invalid.entry(key).or_default() += 1;
                     }
                     Some(true) => match self.on_verified(&candidate, fec_roots, now) {
                         Outcome::Relay => self.relay(candidate, &mut relay),
@@ -1521,6 +1570,7 @@ impl FecSignatureIngest {
     pub fn drain_located(&mut self) -> Vec<HeldShred> {
         self.pending.clear();
         self.pending_per_set.clear();
+        self.pending_set_sizes.clear();
         self.reassemblies.clear();
         self.slot_reassemblies.clear();
         self.reassembly_order.clear();
@@ -1617,6 +1667,7 @@ impl FecSignatureIngest {
         self.anchors = self.anchors.split_off(&root.saturating_add(1));
         self.pending.retain(|_, candidate| candidate.key.0 > root);
         self.pending_per_set.retain(|(slot, _), _| *slot > root);
+        self.pending_set_sizes.retain(|(_, (slot, _))| *slot > root);
     }
 
     pub fn take_stats(&mut self) -> FecIngestStats {
@@ -2639,11 +2690,42 @@ mod tests {
             .collect()
     }
 
-    /// Review 5 M1: four (or any number of) garbage signatures for a FEC
-    /// set never keep the leader's signature for it from being verified:
-    /// past the failure cap the set's signatures are verified last, not
-    /// refused, and the held set is released in the call that verifies its
-    /// signature. The same with garbage for every FEC set index of the slot
+    /// Junk signature packets naming `leader`, for any slot, FEC set and
+    /// root: they decode and name the right leader, so they reach the queue
+    /// and cost a verification that fails (review r1 SF2). `variant` makes
+    /// the bytes distinct (a new digest). What anyone can send.
+    fn junk(
+        leader: Pubkey,
+        slot: Slot,
+        fec_set_index: u32,
+        root: [u8; 32],
+        variant: u16,
+    ) -> Vec<Bytes> {
+        static BASE: std::sync::OnceLock<FecSetSignature> = std::sync::OnceLock::new();
+        let base = BASE.get_or_init(|| {
+            let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+            FecSetSignature::sign(&impostor, &GENESIS, SLOT, 0, [0; 32], Pubkey::new_unique())
+        });
+        let mut signature = base.clone();
+        signature.slot = slot;
+        signature.fec_set_index = fec_set_index;
+        signature.merkle_root = root;
+        signature.leader = leader;
+        signature.signature[..2].copy_from_slice(&variant.to_le_bytes());
+        shred_path::packets(&signature, TREE_DATA)
+            .into_iter()
+            .map(Bytes::from)
+            .collect()
+    }
+
+    /// Review 5 M1, review r1 MF1 and SF2: junk signatures naming the
+    /// leader, more than `MAX_PENDING_PER_SET` and `MAX_INVALID_PER_SET` of
+    /// them for a held FEC set (its real root and others) and for the next
+    /// expected set, sent in the same call just before the leader's
+    /// signature, never keep it from being verified: nothing is refused while
+    /// the queue has room, past the failure cap a root's signatures are
+    /// verified last, and the held set is released once its signature
+    /// verifies. The same with junk for every FEC set index of the next slot
     /// sent before any signature of it.
     #[test]
     fn garbage_signatures_never_block_the_leaders() {
@@ -2651,6 +2733,7 @@ mod tests {
         let context = Context(&leader);
         let roots = active_roots();
         let mut ingest = FecSignatureIngest::default();
+        let pubkey = leader.identity.pubkey();
         let (sets, _) = make_slot(&leader.identity, 3, 0);
         let t0 = Instant::now();
         deliver_at(
@@ -2666,31 +2749,41 @@ mod tests {
                 .admit(payloads(&sets[1]), &context, &roots, t0)
                 .is_empty()
         );
-        let garbage_for_set_1: Vec<Bytes> = (0..4u8).flat_map(|v| garbage(SLOT, 32, v)).collect();
-        assert!(deliver_at(&mut ingest, garbage_for_set_1, &context, &roots, t0) == 0);
-        assert_eq!(ingest.take_stats().num_signatures_invalid, 4);
-        assert_eq!(
-            deliver_at(
-                &mut ingest,
-                leader.signature(&sets[1]),
-                &context,
-                &roots,
-                t0
-            ),
-            6
-        );
+        ingest.take_stats();
+        // Set 1 is held (class 0) and the next expected (class 0): twelve
+        // junk signatures for its real root, twelve for other roots, then
+        // the leader's signature, in one call.
+        let real_root = sets[1][0].merkle_root().unwrap().to_bytes();
+        let n = MAX_PENDING_PER_SET as u16 + 4;
+        let mut packets: Vec<Bytes> = (0..n)
+            .flat_map(|v| junk(pubkey, SLOT, 32, real_root, v))
+            .collect();
+        packets.extend((0..n).flat_map(|v| junk(pubkey, SLOT, 32, [v as u8 + 1; 32], v)));
+        packets.extend(leader.signature(&sets[1]));
+        assert_eq!(deliver_at(&mut ingest, packets, &context, &roots, t0), 6);
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_signatures_invalid, 2 * usize::from(n));
+        assert_eq!(stats.num_signatures_refused, 0);
+        assert_eq!(roots.verified_root(SLOT, 32), sets[1][0].merkle_root().ok());
         assert_eq!(ingest.poll(&context, &roots, t0).len(), sets[1].len());
         assert_eq!(ingest.num_held(), 0);
 
-        // Garbage for every FEC set index of the next slot, four each,
-        // before any signature of it.
+        // Junk for every FEC set index of the next slot, four each, before
+        // any signature of it; twelve more for its first set's real root.
         let (next, _) = make_slot_at(SLOT + 1, &leader.identity, 3, 0, 9_999);
         for index in (0..MAX_DATA_SHREDS_PER_SLOT as u32).step_by(SET as usize) {
-            let packets: Vec<Bytes> = (0..4u8).flat_map(|v| garbage(SLOT + 1, index, v)).collect();
+            let packets: Vec<Bytes> = (0..4u16)
+                .flat_map(|v| junk(pubkey, SLOT + 1, index, [v as u8 + 1; 32], v))
+                .collect();
             deliver_at(&mut ingest, packets, &context, &roots, t0);
         }
+        let first_root = next[0][0].merkle_root().unwrap().to_bytes();
+        let packets: Vec<Bytes> = (0..n)
+            .flat_map(|v| junk(pubkey, SLOT + 1, 0, first_root, v))
+            .collect();
+        deliver_at(&mut ingest, packets, &context, &roots, t0);
         let stats = ingest.take_stats();
-        assert_eq!(stats.num_signatures_invalid, 4 * 1_024);
+        assert_eq!(stats.num_signatures_invalid, 4 * 1_024 + usize::from(n));
         assert_eq!(stats.num_signatures_refused, 0);
         for set in &next {
             assert!(ingest.admit(payloads(set), &context, &roots, t0).is_empty());
@@ -4187,11 +4280,11 @@ mod tests {
         let t0 = Instant::now();
         // Garbage that does not decode for its header, and impostor
         // signatures naming another leader: dropped, nothing counted.
-        let mut junk: Vec<Bytes> = (0..6u8).flat_map(|v| garbage(SLOT, 32, v)).collect();
+        let mut dropped: Vec<Bytes> = (0..6u8).flat_map(|v| garbage(SLOT, 32, v)).collect();
         for root in 0..6u8 {
-            junk.extend(candidate(&impostor, Pubkey::new_unique(), 32, root).packets);
+            dropped.extend(candidate(&impostor, Pubkey::new_unique(), 32, root).packets);
         }
-        assert_eq!(deliver_at(&mut ingest, junk, &context, &roots, t0), 0);
+        assert_eq!(deliver_at(&mut ingest, dropped, &context, &roots, t0), 0);
         let stats = ingest.take_stats();
         assert_eq!(stats.num_signatures_invalid, 12);
         assert_eq!(stats.num_signatures_verified, 0);
@@ -4205,75 +4298,103 @@ mod tests {
         assert_eq!(ingest.priority(SLOT, 32, &[1; 32]), 1);
         // Impostor signatures naming the right leader: verified, failed,
         // counted for their root only.
-        let real: Vec<Bytes> = (0..MAX_INVALID_PER_SET as u8)
-            .flat_map(|i| {
-                let mut c = candidate(&impostor, leader.identity.pubkey(), 32, 1);
-                // Distinct bytes (another digest) per copy: a new chunk.
-                c.packets = shred_path::packets(
-                    &FecSetSignature::sign(
-                        &impostor,
-                        &GENESIS,
-                        SLOT,
-                        32,
-                        [1; 32],
-                        leader.identity.pubkey(),
-                    ),
-                    [TREE_DATA, TREE_CODE, TREE_DATA_NEXT, TREE_CODE_NEXT][usize::from(i)],
-                )
-                .into_iter()
-                .map(Bytes::from)
-                .collect();
-                c.packets
-            })
+        // Distinct bytes per signature (another digest each), so each is
+        // verified (review r1 SF2).
+        let pubkey = leader.identity.pubkey();
+        let real: Vec<Bytes> = (0..MAX_INVALID_PER_SET as u16)
+            .flat_map(|v| junk(pubkey, SLOT, 32, [1; 32], v))
             .collect();
         assert_eq!(deliver_at(&mut ingest, real, &context, &roots, t0), 0);
-        assert!(ingest.take_stats().num_signatures_invalid >= 1);
-        let failures = ingest.slots[&SLOT].invalid.get(&(32, [1; 32])).copied();
-        assert!(failures.is_some_and(|n| n >= 1));
-        assert_eq!(ingest.slots[&SLOT].invalid.get(&(32, [2; 32])), None);
+        assert_eq!(
+            ingest.take_stats().num_signatures_invalid,
+            MAX_INVALID_PER_SET as usize
+        );
+        assert_eq!(
+            ingest.slots[&SLOT].invalid.get(&(32, Some([1; 32]))),
+            Some(&MAX_INVALID_PER_SET)
+        );
+        // Root 1 is demoted (no held shreds: class 3), root 2 is not.
+        assert_eq!(ingest.priority(SLOT, 32, &[1; 32]), 3);
+        assert_eq!(ingest.slots[&SLOT].invalid.get(&(32, Some([2; 32]))), None);
         assert_eq!(ingest.priority(SLOT, 32, &[2; 32]), 1);
+        // Review r1 SF1: past `MAX_INVALID_ROOTS_PER_SET` roots of a set,
+        // failures of further roots share one count.
+        let extra = 4u16;
+        let fresh: Vec<Bytes> = (0..MAX_INVALID_ROOTS_PER_SET as u16 + extra)
+            .flat_map(|v| junk(pubkey, SLOT, 64, [v as u8 + 100; 32], v))
+            .collect();
+        assert_eq!(deliver_at(&mut ingest, fresh, &context, &roots, t0), 0);
+        let state = &ingest.slots[&SLOT];
+        assert_eq!(
+            state
+                .invalid
+                .keys()
+                .filter(|(index, root)| *index == 64 && root.is_some())
+                .count(),
+            MAX_INVALID_ROOTS_PER_SET
+        );
+        assert_eq!(state.invalid.get(&(64, None)), Some(&u32::from(extra)));
     }
 
-    /// External audit M7, R2-M5: a FEC set holds at most
-    /// `MAX_PENDING_PER_SET` queued signatures; a newcomer that ranks better
-    /// than the set's worst takes its place, one that does not is refused;
-    /// other sets are unaffected.
+    /// Review r1 MF1 (external audit M7, R2-M5): while the queue has room
+    /// nothing is refused, however many one FEC set has queued. A full queue
+    /// gives up the worst of a set holding more than `MAX_PENDING_PER_SET`
+    /// for another set's newcomer of no worse class; a set at the bound
+    /// grows only by giving up its own worst, for a better newcomer.
     #[test]
-    fn queued_signatures_are_capped_per_set() {
+    fn per_set_bound_applies_only_to_a_full_queue() {
         let leader = Leader::new();
         let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
         let mut ingest = FecSignatureIngest::default();
         let pubkey = leader.identity.pubkey();
-        // Set 64 is not the next expected set (0): class 1.
-        for root in 0..(MAX_PENDING_PER_SET as u8 + 3) {
-            ingest.queue_candidate(candidate(&impostor, pubkey, 64, root));
+        let base = candidate(&impostor, pubkey, 64, 0);
+        // Queue entries only (no verification): the same bytes under
+        // another key.
+        let fake = |fec_set_index: u32, n: u32| {
+            let mut root = [0; 32];
+            root[..4].copy_from_slice(&n.to_le_bytes());
+            Candidate {
+                key: (SLOT, fec_set_index, root, base.key.3, TREE_DATA),
+                packets: base.packets.clone(),
+                signature: base.signature.clone(),
+            }
+        };
+        // Set 64 is not the next expected set (0): class 1. All queued.
+        for n in 0..MAX_PENDING_PER_SET as u32 + 4 {
+            ingest.queue_candidate(fake(64, n));
         }
-        assert_eq!(ingest.pending.len(), MAX_PENDING_PER_SET);
+        assert_eq!(ingest.pending.len(), MAX_PENDING_PER_SET + 4);
+        assert_eq!(ingest.take_stats().num_signatures_refused, 0);
+        // Fill the queue with set 64.
+        for n in MAX_PENDING_PER_SET as u32 + 4..MAX_PENDING_VERIFICATIONS as u32 {
+            ingest.queue_candidate(fake(64, n));
+        }
+        assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
+        // Another set's newcomer of the same class takes set 64's worst.
+        ingest.queue_candidate(fake(96, 0));
+        assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
+        assert_eq!(ingest.pending_per_set[&(SLOT, 96)].len(), 1);
         assert_eq!(
             ingest.pending_per_set[&(SLOT, 64)].len(),
-            MAX_PENDING_PER_SET
+            MAX_PENDING_VERIFICATIONS - 1
         );
-        assert_eq!(ingest.take_stats().num_signatures_refused, 3);
-        // Set 0 (the next expected one, class 0) still gets in, and a class
-        // 0 newcomer for set 64 evicts the set's worst.
-        ingest.queue_candidate(candidate(&impostor, pubkey, 0, 1));
-        assert_eq!(ingest.pending.len(), MAX_PENDING_PER_SET + 1);
-        ingest.slots.entry(SLOT).or_default().highest_signed = Some(32);
-        ingest.queue_candidate(candidate(&impostor, pubkey, 64, 200));
+        // A newcomer of set 64 itself (no better than its worst): refused.
+        ingest.queue_candidate(fake(64, 99_999));
         assert_eq!(
             ingest.pending_per_set[&(SLOT, 64)].len(),
-            MAX_PENDING_PER_SET
+            MAX_PENDING_VERIFICATIONS - 1
         );
+        // The next expected set (class 0) gets in too.
+        ingest.queue_candidate(fake(0, 0));
+        assert_eq!(ingest.pending_per_set[&(SLOT, 0)].len(), 1);
         assert_eq!(ingest.pending.first_key_value().unwrap().0.0, 0);
-        assert!(
-            ingest
-                .pending
-                .values()
-                .any(|c| c.key.1 == 64 && c.key.2 == [200; 32])
-        );
-        // The index follows removals.
+        assert_eq!(ingest.take_stats().num_signatures_refused, 3);
+        // The indexes follow removals.
+        let sizes: usize = ingest.pending_set_sizes.iter().map(|(n, _)| n).sum();
+        assert_eq!(sizes, ingest.pending.len());
         while ingest.next_pending().is_some() {}
         assert!(ingest.pending_per_set.is_empty());
+        assert!(ingest.pending_set_sizes.is_empty());
     }
 
     /// External audit M7, R2-M5: a queued signature's class is taken again
@@ -4293,7 +4414,7 @@ mod tests {
             .entry(SLOT)
             .or_default()
             .invalid
-            .insert((0, [1; 32]), MAX_INVALID_PER_SET);
+            .insert((0, Some([1; 32])), MAX_INVALID_PER_SET);
         let first = ingest.next_pending().unwrap();
         assert_eq!((first.key.1, first.key.2), (64, [2; 32]));
         let second = ingest.next_pending().unwrap();

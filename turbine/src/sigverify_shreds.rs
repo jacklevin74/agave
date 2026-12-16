@@ -292,8 +292,10 @@ pub fn spawn_shred_sigverify(
             last_root: None,
         };
         // External audit L11: the FEC set signatures' ML-DSA verifications
-        // run on a small pool of their own, not on this coordinator thread
-        // (it also drives the Ed25519 workers and the hold deadlines).
+        // of a call run in parallel on a small pool of their own. This
+        // coordinator thread (it also drives the Ed25519 workers and the hold
+        // deadlines) waits for the batch, so its time on them is about
+        // halved, not removed (review r1 SF6).
         match rayon::ThreadPoolBuilder::new()
             .num_threads(X1_FEC_VERIFY_THREADS)
             .thread_name(|i| format!("solX1FecVrfy{i:02}"))
@@ -732,11 +734,11 @@ impl ShredSigVerifyStats {
     }
 }
 
-/// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
-/// what it looks leaders and committees up in.
 /// External audit L11: threads of the FEC set signature verify pool.
 const X1_FEC_VERIFY_THREADS: usize = 2;
 
+/// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
+/// what it looks leaders and committees up in.
 struct X1Ingest {
     ingest: FecSignatureIngest,
     bank_forks: Arc<RwLock<BankForks>>,
