@@ -106,7 +106,7 @@ The choice is `ConfirmationProgress::mldsa_slot_root_per_fec_set`. It defaults t
 | 4 | **The dev gate keys are rotated at activation**, before any public cluster, not in this PR. | Key custody belongs to activation. |
 | 5 | **A withdrawer-authorized lost-key reset is deferred** until withdrawers can be ML-DSA accounts. | With an Ed25519 withdrawer, a reset would let an Ed25519 forger move the anchor. |
 
-Earlier Dec 8 decisions, all built: durable anchor yes; trailing signature FEC set; anchored keys effective one block after the change; the primary vote account pinned to the first anchored one; identity change or close of an anchored account needs the anchored key; a set or rotation also needs the withdrawer. Votes: wait for a post-quantum Alpenglow certificate (decided, not built).
+Earlier Dec 8 decisions, all built: durable anchor yes; trailing signature FEC set; anchored keys effective one block after the change; the primary vote account pinned to the first anchored one (replaced 2026-12-16 by the pin to the slot's vote account, artifact T1/T2, owner sign-off pending); identity change or close of an anchored account needs the anchored key; a set or rotation also needs the withdrawer. Votes: wait for a post-quantum Alpenglow certificate (decided, not built).
 
 ## 5. Where to look (by review priority)
 

@@ -333,8 +333,9 @@ validator runs this release (§10).
 * **Costs** (release build): signing 866 µs per own slot at the leader, one 62 µs verify per slot at every node.
   Replay of a full-size signed slot (32,096 data shreds) adds 16-22 ms for the second read of its shreds and the
   chain walk with one merkle proof per FEC set (a warm read; start-up replay and a node's own slots use one proof
-  per shred, 55-63 ms). Finding the leader's anchor scans the parent bank's vote accounts: 0.18-0.36 ms at 10,000
-  vote accounts, 2.3-3.9 ms at 100,000.
+  per shred, 55-63 ms). Finding the leader's anchor is one map lookup of the slot's vote account in the parent bank
+  (artifact T1/T2; the earlier scan of every vote account cost 0.18-0.36 ms at 10,000 vote accounts, 2.3-3.9 ms at
+  100,000).
 * **Test clusters** that activated the anchor gate on an earlier build of this PR must be reset: record and
   message versions changed under the same gate ids.
 

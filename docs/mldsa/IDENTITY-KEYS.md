@@ -212,12 +212,16 @@ Once `enable_mldsa_identity_anchor` is active, the identity service loads the an
 accounts each time the root moves and they changed (`MlDsaIdentityCache::set_onchain_anchors`; one SHA-256 per
 anchored account, only when a record's magic matches). It applies the identity-keyed counterpart of replay's pin
 (section 6a, "The pin"; `onchain_anchors` in `core/src/mldsa_identity_service.rs`): one anchor per identity, from
-the vote account that holds the identity's stake. Of the vote accounts that name the identity (and, under
-`require_mldsa_identity_anchor`, those whose retired record was made for it) and hold stake in the root bank's epoch
-or the next, the one with the most stake (this epoch first, then the next; equal stake: the anchored account, then
-the earliest anchored, then the smaller address). Its record (active, or retired under that gate) is the identity's
-anchor; if that account has no record, the identity has no on-chain anchor. A vote account without stake never
-counts, so an account a thief of the node identity key creates and anchors itself is never consulted:
+the vote account that holds the identity's stake. An account's stake in an epoch counts for the node identity that
+epoch's stake snapshot names for it (as in the leader schedule and the committee stakes), never for the identity the
+account names now (Fable review r1 S1). Of the vote accounts staked for the identity in the root bank's epoch, the
+next or the previous (the previous so that validators Votor still admits just after a boundary must still attest,
+review MF-2 M1; Fable review r1 M1), the one with the most stake wins (the root's epoch first, then the next, then
+the previous; equal stake: the anchored account, then the earliest anchored, then the smaller address). Its record
+in the root bank, read as replay reads it (active, or under `require_mldsa_identity_anchor` the retired record made
+for the identity), is the identity's anchor; if that account has no record, the identity has no on-chain anchor. A
+vote account staked for the identity in none of the three epochs never counts, so an account a thief of the node
+identity key creates and anchors itself is never consulted:
 
 * an identity **with** an anchor accepts only a gossip binding whose key is an anchored key (same level, and the
   anchor commitment recomputed from the binding's public key matches). That binding replaces whatever was pinned (the
@@ -420,11 +424,16 @@ validator and changed rarely.
    genesis hash over RPC). `mldsa-cli identity-anchor-show --vote-account <VOTE>` prints the record. `<VOTE>` is the
    vote account that holds the validator's stake: each slot is checked against the anchor of the vote account the
    leader schedule keyed it by (section 6a). A validator with several staked vote accounts anchors each of them.
-4. Rotate: restart the validator with both keys, `--mldsa-identity old.json --mldsa-identity-next new.json`, then
-   `mldsa-cli identity-anchor ... --withdrawer <withdrawer-keypair.json> --key old.json --new-key new.json`. The rotation applies from the next block on the
-   fork that carries it, and the leader signs every slot with whichever of the two keys is anchored for it (section
-   6a), so the rotation can land at any time. Once the rotation is rooted, restart with `--mldsa-identity new.json`
-   alone. Keep `old.json` until then: a fork without the rotation still asks for it.
+4. Rotate: load both keys, then send the rotation. To load them, either restart the validator with
+   `--mldsa-identity old.json --mldsa-identity-next new.json`, or, without a restart, run
+   `agave-validator --ledger <LEDGER> authorized-voter set-mldsa-identity old.json --next new.json` (refused unless a
+   key opens the vote account's anchor). Either way the keys must be loaded **before** the on-chain rotation lands.
+   Then send `mldsa-cli identity-anchor ... --withdrawer <withdrawer-keypair.json> --key old.json --new-key new.json`.
+   The rotation applies from the next block on the fork that carries it, and the leader signs every slot with
+   whichever of the two keys is anchored for it (section 6a), so the rotation can land at any time. Once the rotation
+   is rooted, switch to `new.json` alone (`set-mldsa-identity new.json`, and `--mldsa-identity new.json` for the next
+   restart; the run-time command applies only to the running instance). Keep `old.json` until then: a fork without
+   the rotation still asks for it.
 5. Change the node identity or close the vote account: `mldsa-cli identity-change` / `vote-close` with `--key` set to
    the anchored key ("Ending an anchor", above).
 
@@ -670,10 +679,8 @@ unchanged.
   `agave-ledger-tool verify` and the node's own slots keep the per-shred walk (the "was" column), where the cost
   does not hold up the cluster (R9, fail closed). Reading only one shred per FEC set would also cut that, but it would make
   the verdict depend on which shreds of a set a node happens to hold (a leader can send stray coding shreds that
-  only some nodes receive), so it is not done. The vote-account scan is linear in the number of vote accounts
-  (about 25 µs per 1,000) and is kept: creating a vote account needs its node identity's signature and the
-  rent-exempt balance (about 0.027 SOL at the default rent, refundable), so 100k accounts lock about 2,700 SOL to add
-  about 3 ms per slot; a per-identity index would remove it if the count ever grows that far.
+  only some nodes receive), so it is not done. The vote-account scan measured above (linear, about 25 µs per 1,000
+  vote accounts) is gone since artifact T1/T2: the pin lookup reads only the slot's vote account, one map lookup.
 * tests: section 13.
 
 ## 6a. Anchor activation: one block after the change, on the same fork (BUILT, decided 2026-12-08)
@@ -729,7 +736,7 @@ rule an account the thief creates holds none of the leader's stake, earns none o
 | `L` runs several staked vote accounts | each account's slots need that account's anchor: anchor every staked account |
 | the pinned account rotates its key | still pinned, the new key applies from the next block (tested) |
 | the pinned account changes its node identity | needs the anchored key (decision 7); the record is retired. Under `require_mldsa_identity_anchor` the retired record still anchors the old identity's scheduled slots; without the gate they are unanchored. No other account takes over (tested) |
-| the pinned account is closed (full withdraw) | needs the anchored key (decision 7); its remaining slots are unanchored. No other account takes over (tested) |
+| the pinned account is closed (full withdraw) | needs the anchored key (decision 7); its remaining slots are unanchored (and refused under `require_mldsa_identity_anchor`). No other account takes over (tested) |
 | a fork abandons the anchor | each fork reads its own parent state (tested) |
 | restart from a snapshot | the records are account data and the slot leader is recomputed from the epoch stakes, so a bank rebuilt from a snapshot gives the same pin (tested with a snapshot archive round trip) |
 
@@ -945,7 +952,8 @@ cases).
   existing record is refused, and identity changes and closes of an anchored account need the anchored key
   (decision 7). A vote account the forger creates for the leader's identity is never consulted: the pin is the
   vote account the leader schedule keyed the slot by (section 6a). An **unanchored** leader can be locked out by a
-  forger who also forges the withdrawer of the leader's own vote account and anchors it first (section 6a). Forged gossip values remain possible:
+  forger who also forges the withdrawer of the leader's own vote account and anchors it first (section 6a); under
+  `require_mldsa_identity_anchor` that withdrawer is an ML-DSA account, which a forger of Ed25519 cannot sign for. Forged gossip values remain possible:
   eclipse attempts and fake gossip votes (gossip votes are hints, while fork choice counts votes in blocks). Forged
   votes in blocks remain possible until the post-quantum Alpenglow certificate (section 8). Leaders without an anchor
   remain forgeable: that is the incentive to anchor.

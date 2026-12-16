@@ -53,7 +53,8 @@ What is built and what is phased, with reasons and numbers: [`IDENTITY-KEYS.md`]
 decisions of Dec 8: durable anchor yes (built), trailing signature FEC set (built), votes wait for a post-quantum
 Alpenglow certificate (decided, not built); later on Dec 8: slot-signature bandwidth kept as is (decided), anchored
 keys effective one block after the change (built, section 6a); at 2:08 PM: the primary vote account is pinned to the
-first anchored one (built, section 6a) and an anchored account's identity change or close needs the anchored key
+first anchored one (built, section 6a; replaced 2026-12-16 by the pin to the slot's vote account, artifact T1/T2,
+owner sign-off pending) and an anchored account's identity change or close needs the anchored key
 (built, section 5). Round R8: a set or rotation also needs the vote account's authorized withdrawer (built); the
 lost-key and anchor-first lockouts are kept as they are (decided).
 
@@ -79,22 +80,31 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   misused, can no longer do it: it lacks the withdrawer of the validator's account, and a vote account it creates
   itself (where it chooses the withdrawer) holds none of the validator's stake and is never consulted. Before that
   fix the first anchored account of any stake was the pin, and such an account could lock the validator out. An
-  Ed25519 forger forges the withdrawer too and still can: against the quantum threat, anchoring early is the
-  protection ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
-* **Moving stake moves the pin, one epoch later** (artifact T1/T2). A vote account that gains stake earns slots in a
-  later epoch, and those slots need that account's own anchor. Someone who delegates more stake to a vote account
-  naming the validator's identity than the validator has, and anchors it, becomes that identity's on-chain key for
-  gossip, FEC signatures, QUIC attestation and repair sessions (the identity-keyed rule takes the most staked
-  account). It costs that stake. The validator's own slots stay checked against its own account's anchor.
+  Ed25519 forger forges an Ed25519 withdrawer too and still can, but only before `require_mldsa_identity_anchor` is
+  active: under that gate a set needs an off-curve (ML-DSA account) withdrawer signing at top level, so the attacker
+  must hold its ML-DSA key. Against the quantum threat, anchoring early is the protection
+  ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
+* **Moving stake moves the pin, in a later epoch** (artifact T1/T2). A vote account that gains stake earns slots once
+  that stake has activated and entered an epoch's stake snapshot, and those slots need that account's own anchor.
+  The identity-keyed rule (gossip, FEC signatures, QUIC attestation, repair sessions) counts an account's stake for
+  the node identity that epoch's snapshot names for it (Fable review r1 S1), so pointing a staked account at an
+  identity changes nothing there until a snapshot names it so. From then on the most staked account wins: someone
+  who holds the identity's node key (or forges it), points a vote account with more stake than the validator's at
+  the identity and waits for a snapshot becomes that identity's on-chain key if it also anchors the account; without
+  `require_mldsa_identity_anchor` it does not even need to anchor it, since the most staked account without a
+  record leaves the identity with **no** on-chain anchor (its gossip, FEC and QUIC checks then fall back to the
+  gossip binding rules). It costs that stake for at least an epoch. The validator's own slots stay checked against
+  its own account's anchor.
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise
   trust-on-first-use.
 * **Anchor activation is one block** (section 6a): a set or rotation applies from the next block on the same fork,
   and a rotation revokes the old key at once. A leader that rotates must run with both keys
   (`--mldsa-identity-next`) or it loses its slots from that block on.
-* **Primary vote account: the first anchored one (DECIDED 2026-12-08, built).** Stake does not move it. A successor
-  becomes primary only after the pinned account's anchor is ended with its anchored key (identity change or close).
-  The race for the very first anchor of an identity is decided by block order and, within a block, by address.
+* **The anchor is pinned to the slot's vote account** (artifact T1/T2, 2026-12-16, owner sign-off pending; it replaced
+  "the first anchored one" of 2026-12-08). Every staked vote account needs its own anchor: a slot keyed by an
+  unanchored account is unanchored (refused under `require_mldsa_identity_anchor`). After an identity change or close
+  of that account no other account takes its slots over.
 * **A lost anchored key cannot be recovered on its vote account** (decision of 2026-12-08: identity change and close
   need the anchored key; DECIDED R8: kept). No rotation, identity change or close is possible, and the leader's slots on it stay dead.
   Recovery: a new node identity and vote account, anchored with a new key, stake redelegated (slots from the first
@@ -129,9 +139,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 * **The vote-state size guard is not behind the gate.** `set_vote_account_state` refuses a state that would reach the
   record of an account holding one (keyed on the record magic at the tail). With the gate off no record can be
   written, and no real instruction grows a V4 state past 2,341 B, so gate-off behaviour is unchanged in practice.
-* **Replay costs per slot (review F-4, measured in a release build).** The pin lookup scans every vote
-  account of the parent bank: 0.18-0.36 ms at 10k vote accounts, 2.3-3.9 ms at 100k (kept; creating vote accounts
-  costs rent). A signed slot's data shreds are read a second time and its FEC-set chain is walked: on a full-size
+* **Replay costs per slot (review F-4, measured in a release build).** The pin lookup is one map lookup of the
+  slot's vote account since artifact T1/T2 (it used to scan every vote account of the parent bank: 0.18-0.36 ms at
+  10k vote accounts, 2.3-3.9 ms at 100k). A signed slot's data shreds are read a second time and its FEC-set chain is walked: on a full-size
   block (32,096 data shreds) 55-63 ms with one merkle proof per shred, 16-22 ms with one proof per FEC set; the
   rest is the second read, measured warm (right after the shreds were written, as in replay; a cold read was not
   measured). Live replay of another leader's slot uses one proof per FEC set, relying on the blockstore's rule that

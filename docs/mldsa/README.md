@@ -168,7 +168,7 @@ never rooted, the known start-up flake). Rust unit tests at the same code: **3,6
 re-runs (29 crates): the 4-thread run and its 1-thread re-run exited 101 on `ENOMEM` snapshot tests (8, then 1),
 which passed at 1 thread or alone (accepted). Replay cost, release build (R8): a full-size signed slot adds 16-22 ms
 in live replay (second shred read and chain walk, one proof per FEC set; 55-63 ms with one proof per shred at
-start-up), the pin lookup 0.18-0.36 ms at 10k vote accounts. The `solana-unified-scheduler-pool` tests
+start-up), the pin lookup 0.18-0.36 ms at 10k vote accounts (a scan, replaced by one map lookup by artifact T1/T2). The `solana-unified-scheduler-pool` tests
 have a known upstream hang (also at `9dab8a22b5`), handled by a watchdog and one re-run. JS **29/29** and differential AWS-LC vs RustCrypto on x86_64 (dispatched 11 + 7, portable 7)
 at `80f2ecdf2e`, unchanged since. Clippy with the repository flags is clean; `cargo sort`, lockfiles,
 `ci/nits.sh`, crate order and dev-context checks pass. Details and how to rerun: [`TESTING.md`](TESTING.md).

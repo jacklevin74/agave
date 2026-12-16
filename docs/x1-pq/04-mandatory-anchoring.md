@@ -166,10 +166,12 @@ anchors itself:
   Until the T1/T2 fix replay took the earliest anchor among all vote accounts naming the identity, so a thief of the
   node identity key alone (no forgery needed: creating a vote account needs only the node identity's signature, and
   the creator chooses the withdrawer) could anchor its own key first. What remains is the validator's own account
-  before it is anchored: whoever holds or forges its withdrawer and the node identity can anchor it first. Anchoring
-  before activation closes this for genesis validators. A validator that joins later is exposed from the time its
-  vote account exists until it is anchored, to an attacker who holds or forges its withdrawer. Create and anchor the
-  vote account before its keys are on an online machine. Already-anchored identities are safe.
+  before it is anchored: whoever holds its node identity and its withdrawer can anchor it first. Forging an Ed25519
+  withdrawer works only before this gate is active; under the gate a set needs an off-curve (ML-DSA account)
+  withdrawer signing at top level (rule 2), so the attacker must hold its ML-DSA key. Anchoring before activation
+  closes this for genesis validators. A validator that joins later is exposed from the time its vote account exists
+  until it is anchored, to an attacker who holds its withdrawer key (or, before the gate, forges an Ed25519 one).
+  Create and anchor the vote account before its keys are on an online machine. Already-anchored identities are safe.
 * **Identity change:** the old identity's remaining slots need a node still running it with the same ML-DSA key (§3).
 * **A cluster restart** with `ledger-tool create-snapshot --bootstrap-validator` rebuilds every vote account. Since
   SIGAUDIT NC7 a kept validator (the same node identity at the same vote address) keeps its BLS key and its anchor
