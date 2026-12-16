@@ -114,14 +114,16 @@ M4). Therefore, with `require_mldsa_feature_governance` active, a pending accoun
 (it never activates) does not count; and the operator can allow an id after checking that it is not and will not be
 activated on the cluster (`--x1-allow-unimplemented-v41-feature ID`, repeatable; logged as a warning).
 
-**MF5, open: an owner decision (NEXT-REVIEW D1).** Checked on 2026-12-14: four of the 12 v4.1-only gates are
-**active** on X1 mainnet and testnet (`vote_min_stake_1_xnt`, `enable_transaction_loading_failure_fees`,
-`enable_native_mint_wrap_account`, `committed_update`), so this binary refuses to start there. The flag is **not** the
-answer on those chains: `vote_min_stake_1_xnt` is a v4.1 consensus rule (fee-exempt vote admission) this version does
-not have, so until the Alpenglow genesis certificate (after which no vote is exempt) bank hashes can differ. The other
-three look built in or one-off, but that is not proven. This version is fit for a new cluster; the existing chain needs
-the rule ported (or shown unnecessary on the chosen upgrade path) first. The flag is only for an id that has an account
-but is not and will not be active (Review 15 M4: a pending account anyone can create).
+**MF5, closed: not ported, the target is a new cluster (owner decision, NEXT-REVIEW D1).** This version is meant for
+a **new** cluster, not for the existing X1 mainnet or testnet; `vote_min_stake_1_xnt` is not ported. Checked on
+2026-12-14: four of the 12 v4.1-only gates are **active** on X1 mainnet and testnet (`vote_min_stake_1_xnt`,
+`enable_transaction_loading_failure_fees`, `enable_native_mint_wrap_account`, `committed_update`), so this binary
+refuses to start there. The flag is **not** the answer on those chains: `vote_min_stake_1_xnt` is a v4.1 consensus rule
+(fee-exempt vote admission) this version does not have, so until the Alpenglow genesis certificate (after which no
+vote is exempt) bank hashes can differ. The other three look built in or one-off, but that is not proven. Running this
+version on an existing chain would need the rule ported (or shown unnecessary on the chosen upgrade path) first. The
+flag is only for an id that has an account but is not and will not be active (Review 15 M4: a pending account anyone
+can create).
 
 **Operator tooling (SIGAUDIT NC6, phase 16).** Every authorization the gates demand has a command:
 
