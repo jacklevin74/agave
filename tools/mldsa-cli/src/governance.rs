@@ -151,12 +151,10 @@ pub fn activation_instructions(
 }
 
 /// Whether `feature_id` is a governance-derived gate
-/// (`X1_GOVERNANCE_FEATURES`), the only ids that need no approval
-/// (`solana_runtime::x1_feature_governance::is_governance_feature`).
+/// (`X1_GOVERNANCE_FEATURES`), the only ids that need no approval: the
+/// same check as the runtime (`agave_feature_set::is_x1_governance_feature`).
 pub fn is_governance_feature(feature_id: &Pubkey) -> bool {
-    agave_feature_set::X1_GOVERNANCE_FEATURES
-        .iter()
-        .any(|(_, id)| id == feature_id)
+    agave_feature_set::is_x1_governance_feature(feature_id)
 }
 
 /// The approval instructions of `feature_id` given the approval address's

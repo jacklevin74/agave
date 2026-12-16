@@ -6837,10 +6837,11 @@ fn test_x1_unimplemented_v41_features() {
 
 /// X1 SIGAUDIT NC1: with `require_mldsa_feature_governance` active a
 /// pending feature account at an id outside `X1_GOVERNANCE_FEATURES`
-/// activates only with the governance approval account; without the gate as before. A reissued
-/// (governance-derived, off-curve) id activates its original X1 gate, with
-/// or without the governance gate. Artifact T12: an upstream off-curve id
-/// is not governance-derived and needs the approval too.
+/// activates only with the governance approval account; without the gate
+/// as before. A reissued (governance-derived, off-curve) id activates its
+/// original X1 gate, with or without the governance gate. Artifact T12: an
+/// upstream off-curve id is not governance-derived and needs the approval
+/// too.
 #[test_case(true ; "governance active")]
 #[test_case(false ; "governance inactive")]
 fn test_x1_feature_governance(governance: bool) {

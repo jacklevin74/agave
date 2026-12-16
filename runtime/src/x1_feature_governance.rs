@@ -6,16 +6,17 @@
 //!   activates only if the governance key approved it ([`approved`]). The
 //!   approval is an account at [`approval_address`], a
 //!   `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>", feature id)`
-//!   address that is off-curve, so
-//!   only a transaction signed by the governance ML-DSA key (the base) can
-//!   create it, and its owner is the feature id (the owner the address is
-//!   derived with). Nothing is verified at the epoch boundary: the account's
-//!   existence is the proof, checked once when it was created. The
-//!   governance-derived ids (`X1_GOVERNANCE_FEATURES`) need no approval:
-//!   only the governance key can create them. Being off-curve is not enough
-//!   (artifact T12): some upstream ids are off-curve too (seed or program
-//!   addresses, whose authority may be classical), and they need an
-//!   approval like any other id.
+//!   address that is off-curve, so only a transaction signed by the
+//!   governance ML-DSA key (the base) can create it, and its owner is the
+//!   feature id (the owner the address is derived with). Nothing is
+//!   verified at the epoch boundary: the account's existence is the proof,
+//!   checked once when it was created. The governance-derived ids
+//!   (`X1_GOVERNANCE_FEATURES`) need no approval: only the governance key
+//!   can create them. Being off-curve is not enough (artifact T12): some
+//!   upstream ids are off-curve too, and they need an approval like any
+//!   other id. How they were derived is not known (some are placeholder
+//!   names); if from a seed or program address, the authority behind them
+//!   may be classical.
 //! * **Reissued ids** (`agave_feature_set::X1_REISSUED_FEATURES`): an X1
 //!   opt-in gate is active once its original or its reissued id is; the
 //!   original is activated with the reissued one (same slot, same
@@ -101,9 +102,7 @@ pub fn approval_instruction(
 /// (`agave_feature_set::X1_GOVERNANCE_FEATURES`): its feature account can
 /// only be created by the governance key.
 pub fn is_governance_feature(feature_id: &Pubkey) -> bool {
-    agave_feature_set::X1_GOVERNANCE_FEATURES
-        .iter()
-        .any(|(_, id)| id == feature_id)
+    agave_feature_set::is_x1_governance_feature(feature_id)
 }
 
 /// Whether a pending feature account at `feature_id` may activate under
@@ -243,12 +242,15 @@ mod tests {
                 "{name}"
             );
         }
-        // 21 declared ids at the time of review T12 (20 from upstream
-        // v4.5.0): before this fix they activated without an approval.
+        // The loop above already shows that each of them needs an approval.
+        // The count (21 at the time of review T12, 20 from upstream v4.5.0;
+        // before this fix they activated without an approval) only flags a
+        // change in the set of off-curve ids, so it gets a look.
         assert_eq!(
             off_curve, 21,
-            "a declared id became off-curve or stopped being: it needs an approval unless it is \
-             in X1_GOVERNANCE_FEATURES"
+            "the number of off-curve declared ids outside X1_GOVERNANCE_FEATURES changed; each \
+             still needs an approval (checked above). If the change comes from an upstream merge, \
+             update the count; if it is a new X1 gate, give it a governance-derived id instead"
         );
     }
 

@@ -62,10 +62,11 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   only an ML-DSA signature can act for. **Phase 16:** `GOVERNANCE` is `3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL`,
   the address of an ML-DSA-44 key generated for this branch; every governance-derived id below was re-derived for it.
   **The key file is held on the build box (outside the repository) and must move to offline or HSM custody before any
-  real activation.** On a chain with `require_mldsa_feature_governance` active, whoever holds this one key decides
-  which features activate: they can activate every governance-derived gate (one epoch at a time, as
-  `X1_GATE_PREREQUISITES` allow) and approve the pending activation of any other feature, upstream or X1. One
-  governance transaction is enough, and an approval cannot be revoked. If the key is lost, nothing more can be
+  real activation.** Whoever holds this one key can activate every governance-derived gate on any chain running this
+  code, `require_mldsa_feature_governance` included (one epoch at a time, as `X1_GATE_PREREQUISITES` allow; the
+  governance transactions need `enable_mldsa_accounts` and `enable_tx_v1_8k`). Once that gate is active they also
+  decide every other activation: nothing else activates unless they approve it, upstream or X1. One governance
+  transaction is enough, and an approval cannot be revoked. If the key is lost on such a chain, nothing more can be
   activated there. The address is a compile-time constant with no on-chain way to change it, and every
   governance-derived id is derived from it, so **the key can be replaced only before a chain uses it**: for a
   `--activate-x1-pq-features` genesis, which activates the governance gate at slot 0, that means before genesis. On a
@@ -74,12 +75,12 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   (`cargo test -p solana-runtime --lib print_governance_feature_ids -- --ignored` with
   `X1_GOVERNANCE_ADDRESS=<address>`, or `mldsa-cli governance ids --address <address>`; both need the address only).
   `GOVERNANCE_IS_PLACEHOLDER` (Review 15 S1) is now false; `solana-genesis --activate-x1-pq-features` refuses to run
-  while it is true, and the ignored test
-  `governance_address_is_set` checks it before a release. The governance transactions are built with `mldsa-cli
-  governance activate` (a governance-derived gate) and `mldsa-cli governance approve` (any other feature id; it
-  refuses unless the feature account exists and is pending). Each is about 4.1 KB (ML-DSA-44 auth entry plus
-  `create_account_with_seed`), over the 4096-byte v1 limit, so `enable_tx_v1_8k` is a prerequisite of
-  `require_mldsa_feature_governance` (`X1_GATE_PREREQUISITES`) and must be active before any governance transaction.
+  while it is true, and the ignored test `governance_address_is_set` checks it before a release. The governance
+  transactions are built with `mldsa-cli governance activate` (a governance-derived gate) and `mldsa-cli governance
+  approve` (any other feature id; it refuses unless the feature account exists and is pending). Each is about 4.1 KB
+  (ML-DSA-44 auth entry plus `create_account_with_seed`), over the 4096-byte v1 limit, so `enable_tx_v1_8k` is a
+  prerequisite of `require_mldsa_feature_governance` (`X1_GATE_PREREQUISITES`) and must be active before any
+  governance transaction.
 * **New and reissued ids.** The gates added for the signature audit (`require_mldsa_feature_governance`,
   `enable_mldsa_checkpoint_consensus`, `require_mldsa_transaction_signers`) and a reissued id of every earlier X1
   opt-in gate (`agave_feature_set::x1_reissued`, pairs in `X1_REISSUED_FEATURES`) are `create_with_seed(GOVERNANCE,
@@ -90,9 +91,10 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
 * **Approval** (`require_mldsa_feature_governance`, opt-in). Once active, a pending feature account at any id outside
   `X1_GOVERNANCE_FEATURES` (every upstream gate, the original X1 ids) activates only if the governance key approved
   it. Being off-curve does not exempt an id (artifact T12): 21 other declared ids are off-curve too, 20 of them from
-  upstream, seed or program addresses whose authority may be classical. The approval is an account owned by the
-  feature id at its approval address, the first off-curve `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>",
-  feature id)` (`approval_instruction`). Otherwise it stays pending. A squatter who funds the approval address first
+  upstream. How they were derived is not known (some are placeholder names); if from a seed or program address, the
+  authority behind them may be classical. The approval is an account owned by the feature id at its approval
+  address, the first off-curve `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>", feature id)`
+  (`approval_instruction`). Otherwise it stays pending. A squatter who funds the approval address first
   makes a system account, which does not count. `create_account_with_seed` fails on such a pre-funded address, so
   `mldsa-cli governance activate / approve` read the target first (Review 16 M3): absent, they create it; a system
   account without data, they top it up to rent exemption and `allocate_with_seed` it (which also assigns it); already

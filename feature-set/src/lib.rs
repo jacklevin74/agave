@@ -311,6 +311,16 @@ pub const X1_PHASE16_FEATURES: &[Pubkey] = &[
     require_mldsa_wfsm_attestation::ID,
 ];
 
+/// X1 SIGAUDIT NC1: whether `id` is in [`X1_GOVERNANCE_FEATURES`], the only
+/// ids `require_mldsa_feature_governance` lets activate without an approval
+/// (artifact T12: being off-curve is not enough). Used by the runtime
+/// (`solana_runtime::x1_feature_governance::approved`) and `mldsa-cli`.
+pub fn is_x1_governance_feature(id: &Pubkey) -> bool {
+    X1_GOVERNANCE_FEATURES
+        .iter()
+        .any(|(_, governance_id)| governance_id == id)
+}
+
 /// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
 /// address (name, id): the gates added for the signature audit and later
 /// phases, and the reissued ids. The id of `name` is the first off-curve
@@ -2568,13 +2578,15 @@ pub mod x1_feature_governance {
     //! **Key** (phase 16): the native ML-DSA-44 address of the X1 governance
     //! key generated for this branch. Only the address is in the repository;
     //! the key file is held on the build box and must move to offline or HSM
-    //! custody before any real activation. Whoever holds it decides which
-    //! features activate on a chain with `require_mldsa_feature_governance`
-    //! active. Every governance-derived id is derived from this address, so
-    //! the key can be replaced only before a chain uses it (for a PQ
-    //! genesis: before genesis): set the new address here and re-derive the
-    //! ids (`cargo test -p solana-runtime --lib print_governance_feature_ids
-    //! -- --ignored` with `X1_GOVERNANCE_ADDRESS` set).
+    //! custody before any real activation. Whoever holds it can activate
+    //! every governance-derived gate on any chain running this code,
+    //! `require_mldsa_feature_governance` included; once that gate is active
+    //! they also decide every other activation. Every governance-derived id
+    //! is derived from this address, so the key can be replaced only before
+    //! a chain uses it (for a PQ genesis: before genesis): set the new
+    //! address here and re-derive the ids (`cargo test -p solana-runtime
+    //! --lib print_governance_feature_ids -- --ignored` with
+    //! `X1_GOVERNANCE_ADDRESS` set).
     solana_pubkey::declare_id!("3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL");
 
     /// The governance key's native ML-DSA address.
@@ -4127,7 +4139,8 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             require_mldsa_feature_governance::id(),
-            "X1: pending on-curve feature activations need the ML-DSA governance approval (opt-in)",
+            "X1: pending feature activations outside X1_GOVERNANCE_FEATURES need the ML-DSA \
+             governance approval (opt-in)",
         ),
         (
             enable_mldsa_checkpoint_consensus::id(),
