@@ -69,4 +69,4 @@ cargo clippy --no-deps --all-targets "${pkg_args[@]}" \
   --features "$(IFS=,; echo "${features[*]}")" \
   --message-format=json-diagnostic-rendered-ansi > "$out" || status=$?
 
-python3 "$here/x1-ci-clippy-report.py" "$out" "$status" "${lenient[@]}"
+python3 "$here/x1-ci-clippy-report.py" "$out" "$status" ${lenient[@]+"${lenient[@]}"}

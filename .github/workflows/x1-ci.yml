@@ -75,8 +75,8 @@ jobs:
           key: clippy
           save-if: ${{ github.event_name != 'pull_request' }}
 
-      # Warnings are denied per crate: the script lists the crates whose
-      # pre-existing lints are only reported (as annotations).
+      # Warnings are denied in every linted crate; the script's lenient list
+      # (empty now) would name crates whose lints are only reported.
       - name: cargo clippy
         run: .github/scripts/x1-ci-clippy.sh
 
@@ -115,13 +115,11 @@ jobs:
               cargo test -p solana-gossip --lib -- mldsa
 
           # ML-DSA slot signatures / FEC roots / anchors in replay and the
-          # blockstore. The snapshot-restart test is skipped: it archives a
-          # snapshot through io_uring, which needs more locked memory than
-          # the runner's default memlock limit (ENOMEM).
+          # blockstore.
           - name: solana-ledger-x1
             timeout: 180
             run: |
-              cargo test -p solana-ledger --features agave-unstable-api,dev-context-only-utils --lib -- mldsa x1 --skip test_x1_anchor_same_after_restart_from_snapshot
+              cargo test -p solana-ledger --features agave-unstable-api,dev-context-only-utils --lib -- mldsa x1
 
           # Whole lib suite: broadcast / retransmit, incl. the ML-DSA FEC
           # ingest and shred sigverify tests. One case is skipped: it is

@@ -4312,6 +4312,11 @@ pub mod tests {
                 full_snapshot_archives_dir: dirs[0].path().to_path_buf(),
                 incremental_snapshot_archives_dir: dirs[1].path().to_path_buf(),
                 bank_snapshots_dir: dirs[2].path().to_path_buf(),
+                // As the runtime snapshot tests: registered io_uring
+                // buffers need more locked memory than the default memlock
+                // limit allows.
+                use_direct_io: false,
+                use_registered_io_uring_buffers: false,
                 ..SnapshotConfig::default()
             };
             let archive =
