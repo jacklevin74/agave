@@ -792,12 +792,16 @@ impl BlockIdRepairService {
                     }));
                 }
 
-                // X1 gap 6 step 2 (review 3 M2): a certified block of this
-                // slot is wanted that we do not hold. The FEC root filter
-                // must not keep its shreds out, even against a root the
-                // leader signed (a leader can sign one block's root to some
-                // validators and broadcast another block). Not for a block
-                // wanted only for a held SafeToNotar (not certified).
+                // X1 gap 6 step 2 (review 3 M2): a block of this slot is
+                // wanted with `FetchBlock` that we do not hold. The FEC root
+                // filter must not keep its shreds out, even against a root
+                // the leader signed (a leader can sign one block's root to
+                // some validators and broadcast another block). `FetchBlock`
+                // is sent for a certified block, but also (pre-existing,
+                // first-slot review r2 S3) for a pending intrawindow
+                // SafeToNotar block by the consensus pool, and for the
+                // parent of either: not only certified blocks release the
+                // filter. Never for `FetchHeldBlock` (a held SafeToNotar).
                 if !held
                     && blockstore
                         .mldsa_shred_guard()
@@ -806,7 +810,7 @@ impl BlockIdRepairService {
                 {
                     info!(
                         "{my_pubkey}: FetchBlock: slot {} released from ML-DSA FEC root filtering \
-                         for certified block_id={:?}",
+                         for block_id={:?} (certified, pending SafeToNotar, or a parent of one)",
                         block.slot, block.block_id
                     );
                 }

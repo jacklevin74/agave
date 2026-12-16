@@ -334,12 +334,18 @@ each FEC set before its shreds are retransmitted or inserted.
     then apply.
   * Turning the gate off releases everything held.
 * **The certified block always gets through (review 3 M2, kept).** The block-id repair service calls
-  `MlDsaFecRoots::stop_filtering(slot)` as soon as it is asked for a certified block of a slot the node does not
-  hold (`RepairEvent::FetchBlock`). From then on nothing of that slot is dropped or held, and what was held goes on
-  at once. Shreds that block-id repair fetches into the alternate column (`BlockLocation::Alternate`) are never held
-  or filtered. Repaired shreds of the original column are filtered, never held. So the filter only acts before the
-  cluster has certified a block for the slot. This guards against the phase 3 attack where a leader signs root A,
-  sends that signature to chosen nodes, and broadcasts block B.
+  `MlDsaFecRoots::stop_filtering(slot)` as soon as it is asked with `RepairEvent::FetchBlock` for a block of a slot
+  the node does not hold. From then on nothing of that slot is dropped or held, and what was held goes on at once.
+  Shreds that block-id repair fetches into the alternate column (`BlockLocation::Alternate`) are never held or
+  filtered. Repaired shreds of the original column are filtered, never held. This guards against the phase 3 attack
+  where a leader signs root A, sends that signature to chosen nodes, and broadcasts block B. **`FetchBlock` is not
+  only for certified blocks** (PR4 first-slot review r2 S3; pre-existing, unchanged): Votor sends it on a certificate,
+  and the consensus pool also sends it for every pending intrawindow SafeToNotar block (at least 20 % notarize stake),
+  whose parent block-id repair then fetches as a `FetchBlock` too. So the filter can stop before the cluster has
+  certified a block for the slot; under `require_mldsa_fec_signatures` (below), about 20 % notarize stake for a block
+  of a leader that does not sign can open that slot on a node that voted skip. `RepairEvent::FetchHeldBlock` (a held
+  SafeToNotar block that the certified-chain check does not admit) never releases it. Narrowing the release is a
+  follow-up.
 * **Requires the Votor checkpoint service.** Committees are published only by the PQ checkpoint service
   (`--mldsa-identity` and the anchored identity cache). A node without them publishes no committee: as a leader it
   signs nothing, and as a receiver it verifies nothing and holds nothing (every leader is unsigned to it).
@@ -621,8 +627,9 @@ rule change.
   `MAX_TIMEOUTS_PER_SLOT`, and it is never demoted.
 * **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
   (`num_dropped_required`), not released. A lost signature is recovered by the next set's verified shreds (its
-  chained root decides the set) and repair. A slot without any signature is recovered only through the certified
-  block (block-id repair into the alternate column, which is never filtered, as before). The untracked-slot rules
+  chained root decides the set) and repair. A slot without any signature is recovered only through block-id repair
+  of a `FetchBlock` block (certified, or a pending intrawindow SafeToNotar block: see review 3 M2 above) into the
+  alternate column, which is never filtered, as before. The untracked-slot rules
   of reviews 10-14 are unchanged and come first.
 * **Repair shreds.** Repaired shreds of the original column of such a leader are held like turbine shreds
   (`num_held_repaired`). They keep their location (`poll_located`, `drain_located`), so they still go to the original
@@ -647,10 +654,11 @@ rule change.
 * **Catching up** (Review 16 S9). Signatures travel on turbine only; they are not stored and not served by repair. A
   node that missed a slot's signatures (it was down or lagging) holds that slot's repaired shreds and drops them past
   the deadline; the slot opens only when block-id repair fetches the certified block (`FetchBlock` calls
-  `stop_filtering`), one parent at a time. Recovery therefore rests entirely on block-id repair. This was reasoned
-  through, **not run**: no restart or lagging-node test with the gate on exists yet. Held shreds of such slots also
-  count against `MAX_HELD_SHREDS`, whose eviction drops the highest slots (the tip) first. Not done: dropping at once,
-  and skipping eager repair for, slots below the tip that have no signature anchor.
+  `stop_filtering`; so does a pending SafeToNotar `FetchBlock`), one parent at a time. Recovery therefore rests
+  entirely on block-id repair. This was reasoned through, **not run**: no restart or lagging-node test with the gate
+  on exists yet. Held shreds of such slots also count against `MAX_HELD_SHREDS`, whose eviction drops the highest
+  slots (the tip) first. Not done: dropping at once, and skipping eager repair for, slots below the tip that have no
+  signature anchor.
 
 **Not done: the trailing set in the signed root.** The slot signature covers the entry FEC sets, not the trailing
 set that carries the record (it cannot: the record holds the signature). Replay checks that the trailing set holds

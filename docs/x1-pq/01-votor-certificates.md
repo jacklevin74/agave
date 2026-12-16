@@ -362,37 +362,50 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       voting is halted they stay held.
     * **Admission from the committed ancestry** (PR4 first-slot follow-up, Fable stall review S2). For the
       notarize-fallback vote the check does not need the block's own bank
-      (`PqFinalityStatus::admits_by_ancestry`, `VotingContext::x1_admits_by_ancestry`). When the bank is not held,
-      it reads the block's parent from the block's full blockstore copy (either column) whose double merkle root is
-      the block id (`Blockstore::get_slot_meta_for_block_id`). The root's last leaf hashes (parent slot, parent block
-      id), so that parent is fixed by the voted-on block id. It walks those links (at most `MAX_ANCESTRY_STEPS` = 32)
-      to the certified slot (admitted only if it is the certified block) or to the first block whose bank is held
-      (then `admits_block` on that bank). A chain that skips the certified slot, or that cannot be followed, is not
-      admitted. The whole walk uses the one certified checkpoint it read first, so a certificate recorded meanwhile
-      is never applied to an ancestor alone (Fable first-slot review M1). A copy in the original column of a slot
-      that replay marked dead (it rejected that very block, for example for an invalid or missing ML-DSA slot
-      signature) is not followed: neither that block nor one built on it is admitted from its ancestry, until the
-      dead flag is cleared (review S1). The answer is the one `admits_block` would give on the block's bank once
-      replayed. This closes the
-      two limits of the hold: (a) the first slot of a leader window, which `SafeToNotar` can name before any shred
-      arrives, and (b) another version of the slot held here (replay switches versions only on ParentReady). The
-      vote is cast without replaying the block, as upstream does, once the block's ancestry is known. The notarize
-      vote (`try_notar`) still needs the replayed bank.
-    * **Fetching a held block** (same follow-up). A held block that the check does not admit is requested from
-      block-id repair with `RepairEvent::FetchHeldBlock`, at its SafeToNotar and again at every `Standstill`
-      (review S2: a request that could not be sent is forgotten by the service, which drops repeats of one in
-      flight). If the block is already full there, the service queues its parent, so a missing ancestor is fetched. It is handled like `FetchBlock`, except that it never
-      releases ML-DSA FEC root filtering for the slot (the block is not certified), and the parent fetch it leads to
-      is a held-block fetch too (`held_requested_blocks`). Block-id repair stores another version in the alternate
+      (`PqFinalityStatus::admits_by_ancestry_rejecting`, `VotingContext::x1_admits_by_ancestry`). When the bank is not
+      held, it reads the block's parent from the block's full blockstore copy (either column) whose double merkle root
+      is the block id (`Blockstore::get_slot_meta_for_block_id`). The root's last leaf hashes (parent slot, parent block
+      id), so that parent is fixed by the voted-on block id. It walks those links (at most `MAX_ANCESTRY_STEPS` = 32) to
+      the certified slot (admitted only if it is the certified block) or to the first block whose bank is held (then
+      `admits_block` on that bank). A chain that skips the certified slot, or that cannot be followed, is not admitted.
+      The whole walk uses the one certified checkpoint it read first, so a certificate recorded meanwhile is never
+      applied to an ancestor alone (Fable first-slot review M1). The answer is the one `admits_block` would give on the
+      block's bank once replayed. This closes the two limits of the hold: (a) the first slot of a leader window, which
+      `SafeToNotar` can name before any shred arrives, and (b) another version of the slot held here (replay switches
+      versions only on ParentReady). The vote is cast without replaying the block, as upstream does, once the block's
+      ancestry is known. The notarize vote (`try_notar`) still needs the replayed bank.
+    * **A block replay rejected is refused, best effort** (first-slot reviews r1 S1, r2 S1-S2; `x1_rejected`). A block
+      on the walk, held bank or not, whose slot replay marked dead while its original-column copy has that block id (an
+      invalid or missing ML-DSA slot signature before the bank's block id is set, or a bank hash mismatch after it,
+      whose bank stays held) stops the walk: neither it nor a block built on it is admitted, until the dead flag is
+      cleared. The certified block itself is admitted by its id. "Dead" does not always mean "replay rejected this
+      block", so this is best effort: (1) the refusal is lost once replay switches to another version of the slot (the
+      rejected block moves to the alternate column and the flag is cleared), or if that switch lands between the two
+      reads; (2) insertion also marks a slot dead for a conflicting shred while it is not full, and if the slot then
+      fills with the block it is refused although replay never saw it (as before this follow-up), until its certificate
+      or the root (the ML-DSA shred guard avoids this for anchored leaders); (3) a block that is full but not yet
+      replayed is admitted: the refusal applies only once replay has marked it dead. Upstream votes without such checks.
+    * **Fetching a held block** (same follow-up). A held block that the check does not admit is requested from block-id
+      repair with `RepairEvent::FetchHeldBlock`, at its SafeToNotar and again at every `Standstill` (review S2: a
+      request that could not be sent is forgotten by the service, which drops repeats of one in flight). If the block is
+      already full there, the service queues its parent, so a missing ancestor is fetched. It is handled like
+      `FetchBlock`, except that it never releases ML-DSA FEC root filtering for the slot, and the parent fetch it leads
+      to is a held-block fetch too (`held_requested_blocks`). Block-id repair stores another version in the alternate
       column, which the FEC filter never applies to; its shreds are checked against the requested block id. A
-      `FetchBlock` for such a block (it got certified) requests its metadata again, so its parent is then fetched as
-      certified, and releases the filter as before (review 3 M2). Remaining limit: block-id repair starts only once
-      the slot's original column is full (another version) or dead. A block of which no shred reaches this node, or
-      a slot that stays partly filled (for example because the FEC root filter keeps the block's shreds out: the
-      leader signed another root, and that version never completes), waits until turbine or eager repair fills or
-      kills the slot, the root passes it, or the block is certified (`FetchBlock` releases the filter). Upstream
-      votes without the block; X1 cannot check its ancestry without it. Starting block-id repair for a held block
-      after a delay is a possible follow-up (Fable first-slot review S4).
+      `FetchBlock` for such a block requests its metadata again, so its parent is then fetched as a `FetchBlock`, and
+      releases the filter (review 3 M2). **`FetchBlock` does not mean certified** (first-slot review r2 S3,
+      pre-existing, unchanged): besides certificates (`BlockNotarized`, `BlockNotarFallback`, `Finalized`), the
+      consensus pool sends it for every pending intrawindow SafeToNotar block (`process_pending_safe_to_notar`), and
+      block-id repair then fetches that block's parent as a `FetchBlock` too. Each releases the slot's FEC filter, so in
+      practice a held block's slot is often released by a child's pending fetch (63 of 87 held blocks on node2 in the f4
+      cluster run). That release needs at least 20 % notarize stake for the block (or forged BLS votes). Narrowing it is
+      a follow-up, together with the limit below. Remaining limit: block-id repair starts only once the slot's original
+      column is full (another version) or dead. A block of which no shred reaches this node, or a slot that stays partly
+      filled (for example because the FEC root filter keeps the block's shreds out: the leader signed another root, and
+      that version never completes), waits until turbine or eager repair fills or kills the slot, the root passes it, or
+      the block's slot is released by a `FetchBlock`. Upstream votes without the block; X1 cannot check its ancestry
+      without it. Starting block-id repair for a held block after a delay is a possible follow-up (Fable first-slot
+      review S4).
     * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
       (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
       Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
@@ -482,13 +495,15 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   `test_x1_held_safe_to_notar_after_set_identity` (no panic and no notarize + notarize-fallback pair after
   set-identity) and `test_x1_deferred_safe_to_notar_pruned_at_root`. PR4 first-slot follow-up:
   `x1_pq_finality::tests::admits_by_ancestry` (the walk: links, held banks, the certified slot, the step bound) and
-  `admits_by_ancestry_with_a_certificate_recorded_during_the_walk` (one checkpoint per walk);
+  `admits_by_ancestry_with_a_certificate_recorded_during_the_walk` (one checkpoint per walk) and
+  `admits_by_ancestry_refuses_a_rejected_block`;
   `event_handler::tests::test_x1_first_slot_safe_to_notar_not_received` (on and off the certified chain: held,
   fetched with `FetchHeldBlock`, voted on from the committed parent once the block is full, without replay),
   `test_x1_other_version_safe_to_notar` (another version replayed and notarized; the held block, stored in the
   alternate column, is voted on with no switch), `test_x1_held_safe_to_notar_admitted_when_parent_replays`,
-  `test_x1_admitted_safe_to_notar_held_while_halted`, `test_x1_held_safe_to_notar_finalized_before_replay` and
-  `test_x1_try_notar_fallback_reports_sent_votes_only`, `test_x1_dead_block_not_admitted_from_ancestry` and
+  `test_x1_admitted_safe_to_notar_held_while_halted`, `test_x1_held_safe_to_notar_finalized_before_replay`,
+  `test_x1_try_notar_fallback_reports_sent_votes_only`, `test_x1_dead_block_not_admitted_from_ancestry`,
+  `test_x1_rejected_held_bank_not_admitted_from_ancestry` and
   `test_x1_receive_event_runs_the_retry_tick` (the event loop's receive runs the tick and waits at most 100 ms
   while blocks are held); `block_id_repair_service::tests::test_x1_fetch_held_block_keeps_fec_root_filter`,
   `test_x1_fetch_held_block_repairs_and_upgrades`, `test_x1_fetch_held_block_of_a_full_block_queues_a_held_parent`
