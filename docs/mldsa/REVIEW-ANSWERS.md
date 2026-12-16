@@ -22,7 +22,7 @@ followed by my answer and pointers to where the details are. Points I still have
 | 12 | Justification and economics of 8 KB transactions and the block byte limit? | 8 KB behind its own late gate, budget counts v1 bytes only; economic changes not decided | Decision; open items [Jack to confirm] |
 | 13 | Protocol contexts usable through general signing APIs? | `x1-mldsa-account-v1` reserved in precompile, syscall, Rust and JS SDKs, wallet API; vault part n/a | Done in #71 |
 | 14 | Open vault design items? | Vault removed entirely | Removed (n/a) |
-| 15 | Post-quantum plan for validator-level signatures? | Decided: validator identity keys move to ML-DSA. Built in #71: binding in gossip, the on-chain anchor in the vote account (both signatures), and the trailing slot-signature FEC set enforced in replay for anchored leaders (primary vote account pinned to the first anchored one; identity change needs the anchored key). Votes: decided to wait for a post-quantum Alpenglow certificate. Gossip signing and the Alpenglow block path are phased | Decisions; built in #71 |
+| 15 | Post-quantum plan for validator-level signatures? | Decided: validator identity keys move to ML-DSA. Built in #71: binding in gossip, the on-chain anchor in the vote account (both signatures), and the trailing slot-signature FEC set enforced in replay for anchored leaders (primary vote account pinned to the first anchored one, since 2026-12-16 to the vote account that holds the slot's stake, artifact T1/T2; identity change needs the anchored key). Votes: decided to wait for a post-quantum Alpenglow certificate. Gossip signing and the Alpenglow block path are phased | Decisions; built in #71 |
 | 16 | Smaller PRs, tools elsewhere, leftover agent notes? | One PR by decision; vault gone; no agent notes left in the tree | Decision; separate repo [Jack to confirm] |
 
 ## 1. Anza's design and the key registry
@@ -227,7 +227,9 @@ validator's gossip, its shreds as leader and its votes. The design, with measure
   deterministic (a fixed design decision of #71); key loss and the forger
   lock-out of unanchored validators are documented as limits.
 * **Second independent review** (round R8, F-1 to F-6): a set or rotation needs the vote account's authorized
-  withdrawer too, so the hot node identity key alone cannot anchor a key; the anchor messages carry the stored
+  withdrawer too, so the hot node identity key alone cannot anchor a key on an existing vote account (on one it
+  creates, it is the withdrawer; that case is closed by pinning the anchor to the slot's vote account, artifact
+  T1/T2, 2026-12-16); the anchor messages carry the stored
   record's anchored slot (message version 3), so a rotation, identity change or close authorized in an earlier life
   of a re-created vote account is refused; the vote-state size guard is enforced in release builds; the per-slot replay costs (vote-account scan,
   second read and chain walk of a signed slot's shreds) are measured in a release build
@@ -253,7 +255,8 @@ validator's gossip, its shreds as leader and its votes. The design, with measure
   voter works on chain through v1 today, but fork choice does not see those votes.
 
 The owner decisions (anchor: yes; transport: trailing signature FEC set; votes: wait; bandwidth kept; activation one
-block after the change; pin to the first anchored vote account; identity change needs the anchored key; set and
+block after the change; pin to the first anchored vote account, replaced on 2026-12-16 by the pin to the slot's
+vote account (artifact T1/T2, owner sign-off pending); identity change needs the anchored key; set and
 rotate need the withdrawer; lockouts kept) are
 recorded in
 [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) and [`DECISIONS.md`](DECISIONS.md).

@@ -250,12 +250,15 @@ Pin, identity change and the independent review of the identity work (R7, [`IDEN
 * `solana-ledger` `shred::mldsa_slot_root::tests::signed_slot_root_walks_the_chain`: the recomputed root over one,
   three and multi-FEC-set batches, in any shred order; broken middle link, another block's trailing set, no FEC set
   0, and a trailing set after an entry set that does not end a data range: refused.
-* `solana-ledger` `x1_anchor_lookup`, 8 tests, rewritten for the pin (the leader has two vote accounts from genesis,
-  1,000 and 5,000 SOL): first anchored account pinned (the larger, unanchored one ignored; anchoring it later does
-  not move the pin), same-slot tie on address, rotation keeps the pin, signed identity change and close hand over
-  to the next anchored account, pointing back does not revive, no snapshot floor, the same pin after a restart from
-  a snapshot archive (genesis hash restored too); delay boundary, rotation in the leader's own slot and diverging
-  forks as before.
+* `solana-ledger` `x1_anchor_lookup`, 9 tests, rewritten for the pin to the slot's vote account (artifact T1/T2;
+  the leader has two vote accounts from genesis, 1,000 and 5,000 SOL): each slot takes the anchor of the vote account
+  it is keyed by only; an unstaked account created and anchored first by a thief of the node key does not speak for
+  the leader (the leader's signature passes, the thief's is refused); rotation keeps the pin; after a signed
+  identity change, pointing back or a close no other account takes over (gate off: unanchored; under
+  `require_mldsa_identity_anchor`: the retired record, also after a thief's later anchor); no snapshot floor, the
+  same pin after a restart from a snapshot archive (genesis hash restored too); delay boundary, rotation in the
+  leader's own slot and diverging forks as before. Core `mldsa_identity_service::tests::onchain_anchors_*`: the
+  identity-keyed rule takes the most staked account and never an unstaked one.
 * `solana-runtime` `test_mldsa_identity_anchor_set_rotate_and_rejections` (extended) and the new
   `test_mldsa_identity_change_gate_off_unchanged`: a set signed for another cluster refused; the anchored slot kept
   by a rotation; `UpdateValidatorIdentity` without the ML-DSA instruction, with the rotated-away key, for another

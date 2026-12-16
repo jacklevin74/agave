@@ -280,9 +280,12 @@ replay, start-up replay and `agave-ledger-tool verify` alike. Leaders without an
 * **One block.** The key a slot must be signed with is read from the slot's **parent bank**. A set or rotation in
   block *a* applies to every block built on *a*; *a* itself and other forks use the state before it. The verdict
   depends only on the fork, so every honest node reaches the same one, also after a restart from a snapshot.
-* **The pin.** Of the vote accounts that name the leader and hold an active record, the one anchored **first**
-  (smallest anchored slot, then address) speaks for the leader. Stake is not an input, so moving stake to another
-  vote account, or anchoring a further one (for example by a forger), never switches the key.
+* **The pin.** Only the vote account the leader schedule keyed the slot by, the one that holds the leader's stake,
+  speaks for the leader. Its active record (under `require_mldsa_identity_anchor` also its retired record for the
+  leader) is the slot's anchor. A vote account someone else creates for the leader's identity, anchored before or
+  after, earns none of its slots and is never consulted. Gossip and the other identity-keyed users take the
+  identity's most staked vote account (artifact T1/T2; this replaced "the first anchored account" of 2026-12-08,
+  owner sign-off pending).
 * **Rotation without a window.** During a rotation the leader runs with both keys (`--mldsa-identity-next`) and
   signs each slot with whichever is anchored for it.
 
@@ -306,9 +309,10 @@ validator runs this release (§10).
   vote account stay dead. Recovery is a new node identity and vote account. Back up the key. A
   withdrawer-authorized reset is deferred until withdrawers can be ML-DSA accounts.
 * **Anchor first.** Whoever first anchors a key for an unanchored vote account decides the key. Because a set
-  needs the authorized withdrawer, a thief of the validator's hot node identity key alone can no longer do it; an
-  attacker who can forge Ed25519 forges the withdrawer too. Anchoring **early**, while Ed25519 holds, is the
-  protection.
+  needs the authorized withdrawer, a thief of the validator's hot node identity key alone cannot do it on the
+  validator's vote account. A vote account the thief creates itself (choosing the withdrawer) does not count, since
+  only the account that holds the validator's stake is consulted (§8.4). An attacker who can forge Ed25519 forges the
+  withdrawer too. Anchoring **early**, while Ed25519 holds, is the protection.
 
 **Known limits.**
 

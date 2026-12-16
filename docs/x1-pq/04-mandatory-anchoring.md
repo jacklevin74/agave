@@ -119,14 +119,15 @@ anchors itself:
 * `UpdateValidatorIdentity`, authorized by the anchored key (`OP_CHANGE_IDENTITY`), retires the record. Afterwards no
   vote account has the old identity with an active anchor, but the old identity keeps scheduled slots for the rest of
   the epoch and, as the schedule is fixed one epoch ahead, possibly the next.
-* **Rule** (`blockstore_processor::leader_identity_anchors`, under this gate only): when no vote account holds an
-  active anchor for the leader, the earliest *retired* record made for the leader anchors its slots
-  (`AnchorRecord::retired_for_identity`).
+* **Rule** (`blockstore_processor::leader_identity_anchors`, under this gate only): when the vote account the leader
+  schedule keyed the slot by holds no active anchor for the leader, its *retired* record made for the leader anchors
+  the slot (`AnchorRecord::retired_for_identity`). Records on other vote accounts never count (artifact T1/T2).
   * The retired record keeps its key, level and commitment. The commitment binds that key to the old identity and the
     vote account, so only the holder of the same ML-DSA key can produce those slots. The broadcast signer picks it up
     through the same lookup.
   * The old identity's slots stay producible until the schedule turns over, instead of being dead.
-  * An active record for the identity always takes precedence, as before.
+  * An active record on the same account takes precedence. A record another vote account holds for the old identity,
+    active or retired, never takes these slots (artifact T2).
   * Without this gate the leader stays unanchored after the change, as before.
 * **Bounded by the schedule:** the old identity has slots only while stake still points to it. A retired record never
   gives anyone else a slot: an attacker can only produce slots for which it holds the anchored ML-DSA key.
@@ -143,22 +144,32 @@ anchors itself:
     the schedule turns over;
   * for a hot-standby failover, keep the identity: move the same identity and ML-DSA key files to the standby. This
     is the only change without a gap in vote weight.
-* Not covered: the gossip binding and gap 6/7/8/9 consumers treat the old identity as unanchored once its record is
-  retired (they use active records only). That is acceptable for an identity on its way out.
-* Test: ledger `test_x1_identity_change_keeps_scheduled_slots_under_the_gate`:
+* Identity-keyed users follow the same rule under this gate: the identity service's on-chain anchors
+  (`onchain_anchors`; gossip binding and gaps 7, 8, 9) and the shred guard of gap 6 (`anchored_vote_accounts`) count
+  a retired record for the identity it was made for, on the identity's most staked vote account (gap 6: on the
+  slot's vote account).
+* Tests: ledger `test_x1_identity_change_keeps_scheduled_slots_under_the_gate`:
   * with the gate, the retired record anchors the old identity and `check_leader_anchored` passes;
   * without the gate, the old identity is unanchored;
-  * an active record for the identity takes precedence.
+  * an active record on another vote account anchors only the slots keyed by that account.
+  Ledger `test_x1_anchor_later_anchor_does_not_take_over_a_retired_pin` and core
+  `onchain_anchors_later_anchor_does_not_take_over_a_retired_record` (a thief's later, unstaked anchor for the old
+  identity never takes over).
 
 ## 4. Residual risks
 
 * **Before activation, the anchor-first race is still open** for accounts whose withdrawer is Ed25519. Operators
   should move to an ML-DSA withdrawer and anchor early.
-* **Identities that are not anchored yet (SIGAUDIT GD4).** Replay takes the earliest anchor among all vote accounts
-  naming a node identity. A forger of a not-yet-anchored identity's Ed25519 key can create a vote account for it
-  with its own ML-DSA withdrawer and anchor its own key first; rules 3 to 5 do not stop that. The README
-  precondition (every staked validator anchors before activation) is what closes it. Already-anchored identities are
-  safe.
+* **Identities that are not anchored yet (SIGAUDIT GD4; artifact T1/T2).** Replay reads the anchor of the vote
+  account the leader schedule keyed the slot by, the one that holds the leader's stake, and the identity-keyed users
+  take the identity's most staked account. A vote account someone else creates for the identity is never consulted.
+  Until the T1/T2 fix replay took the earliest anchor among all vote accounts naming the identity, so a thief of the
+  node identity key alone (no forgery needed: creating a vote account needs only the node identity's signature, and
+  the creator chooses the withdrawer) could anchor its own key first. What remains is the validator's own account
+  before it is anchored: whoever holds or forges its withdrawer and the node identity can anchor it first. Anchoring
+  before activation closes this for genesis validators. A validator that joins later is exposed from the time its
+  vote account exists until it is anchored, to an attacker who holds or forges its withdrawer. Create and anchor the
+  vote account before its keys are on an online machine. Already-anchored identities are safe.
 * **Identity change:** the old identity's remaining slots need a node still running it with the same ML-DSA key (§3).
 * **A cluster restart** with `ledger-tool create-snapshot --bootstrap-validator` rebuilds every vote account. Since
   SIGAUDIT NC7 a kept validator (the same node identity at the same vote address) keeps its BLS key and its anchor

@@ -73,9 +73,19 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 * **Anchor-first lockout (DECIDED R8: kept).** Whoever first anchors a key for an unanchored vote account decides
   the key; if that is not the validator, its slots are dead from the next block, with no recovery but a new identity
   and vote account. Since R8 a set needs the node identity **and the authorized withdrawer** (plus the new key's
-  proof of possession), so the hot node identity key alone, stolen or misused, can no longer do it. An Ed25519
-  forger forges both and still can: against the quantum threat, anchoring early is the protection
-  ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
+  proof of possession). Since artifact T1/T2 (2026-12-16, owner sign-off pending) only the vote account that holds
+  the validator's stake counts: a slot's anchor is read from the vote account the leader schedule keyed it by, and
+  identity-keyed users take the identity's most staked account. So the hot node identity key alone, stolen or
+  misused, can no longer do it: it lacks the withdrawer of the validator's account, and a vote account it creates
+  itself (where it chooses the withdrawer) holds none of the validator's stake and is never consulted. Before that
+  fix the first anchored account of any stake was the pin, and such an account could lock the validator out. An
+  Ed25519 forger forges the withdrawer too and still can: against the quantum threat, anchoring early is the
+  protection ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
+* **Moving stake moves the pin, one epoch later** (artifact T1/T2). A vote account that gains stake earns slots in a
+  later epoch, and those slots need that account's own anchor. Someone who delegates more stake to a vote account
+  naming the validator's identity than the validator has, and anchors it, becomes that identity's on-chain key for
+  gossip, FEC signatures, QUIC attestation and repair sessions (the identity-keyed rule takes the most staked
+  account). It costs that stake. The validator's own slots stay checked against its own account's anchor.
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise
   trust-on-first-use.

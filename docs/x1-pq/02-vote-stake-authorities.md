@@ -61,8 +61,12 @@ the audit is closed differently: under this gate the withdrawer of an anchored a
 the anchored key.
 
 **What remains.**
-* An account that was **not** anchored when the attacker arrived is still open. Gap 4 makes anchoring mandatory and
-  closes the anchor-first race for new accounts.
+* An account that was **not** anchored when the attacker arrived is still open to an attacker who holds or forges its
+  withdrawer (a set needs the node identity and the withdrawer): whoever anchors it first decides its key. Gap 4
+  makes anchoring mandatory, but it does not close this race for accounts that join later (doc 04, §4). A vote
+  account an attacker creates itself for the identity (it chooses the withdrawer) is not a way in: only the vote
+  account that holds the validator's stake counts (artifact T1/T2, [`IDENTITY-KEYS.md`](../mldsa/IDENTITY-KEYS.md)
+  §6a "The pin").
 * **The window after `UpdateValidatorIdentity`.** The anchored key authorizes the change (`OP_CHANGE_IDENTITY`), but
   the change then retires the record. Until the next `OP_SET` the account is Ed25519-only again: no anchored key is
   needed for authority changes. Anchor the new identity (`OP_SET`) immediately after the change.
