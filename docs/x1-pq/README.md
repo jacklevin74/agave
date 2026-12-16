@@ -135,7 +135,7 @@ can create).
 | Re-key record register, replace, a transfer under the sunset | `mldsa-cli rekey register / replace / transfer / show` | `enable_mldsa_account_rekey`, `require_mldsa_rekey_signature` |
 | Standalone BLS voting key | `mldsa-cli bls keygen`, `vote authorize-bls`, `--authorized-voter-bls-keypair` | `require_standalone_bls_vote_key` (GD8) |
 | Governance activation and approval | `mldsa-cli governance activate / approve / ids`; `--offline` to sign on an air-gapped machine, `mldsa-cli send-raw` to submit | `require_mldsa_feature_governance` |
-| Load keys into a running validator | `agave-validator authorized-voter add-bls <file>` (admin RPC `addAuthorizedVoterBls`), `agave-validator authorized-voter set-mldsa-identity <file> [--next <file>]` (admin RPC `setMldsaIdentity`: refused unless a key opens the vote account's active anchor; the identity service re-signs its binding and attestations) | all |
+| Load keys into a running validator | `agave-validator authorized-voter add-bls <file>` (admin RPC `addAuthorizedVoterBls`), `agave-validator authorized-voter set-mldsa-identity <file> [--next <file>]` (admin RPC `setMldsaIdentity`: refused unless a key opens the active anchor of the node identity's pinned vote account, the one replay checks; the identity service re-signs its binding and attestations); `agave-validator set-identity [--mldsa-identity <file> [--mldsa-identity-next <file>]] [--skip-mldsa-identity-check]` (with ML-DSA slot signatures active, switching to an anchored identity is refused unless a configured or given key opens its pinned anchor) | all |
 
 Details and limits (Review 16):
 

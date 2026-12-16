@@ -113,7 +113,11 @@ identity_bench -- 1000`). Signing uses RustCrypto `ml-dsa`, deterministic. Verif
   `ValidatorConfig::mldsa_identity`. The gate does not affect loading. It decides whether the binding is published.
 * **Hot swap** (`set-identity`): the binding names the identity. When the node identity changes, the service publishes
   a new binding for the new identity with the same ML-DSA key. An operator who moves a staked identity to a standby
-  machine moves the ML-DSA key file with it.
+  machine moves the ML-DSA key file with it. Once `enable_mldsa_slot_signatures` is active, `set-identity` refuses an
+  identity with an anchor that no configured ML-DSA key opens (the anchor of its pinned vote account, the one replay
+  checks): the cluster would reject every slot the node leads. Give the key with the switch (`--mldsa-identity`,
+  optionally `--mldsa-identity-next`; checked like `set-mldsa-identity`, then loaded together with the identity), load
+  it first, or switch anyway with `--skip-mldsa-identity-check`.
 
 ## 4. Binding the ML-DSA key to the node identity (BUILT)
 

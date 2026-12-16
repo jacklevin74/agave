@@ -74,7 +74,7 @@ pub fn command<'a>() -> App<'a, 'a> {
             SubCommand::with_name("set-mldsa-identity")
                 .about(
                     "Replace the ML-DSA identity key at run time (SIGAUDIT NC6); refused unless a \
-                     key opens the vote account's anchor",
+                     key opens the anchor of the node identity's pinned vote account",
                 )
                 .arg(
                     Arg::with_name("mldsa_identity")
