@@ -3983,10 +3983,15 @@ mod tests {
         };
         assert!(admits(&block_4));
         assert!(admits(&block_5));
+        // Another version of slot 4, in the alternate column.
+        let (other_shreds, other_4) = x1_full_block(4, block_1);
+        x1_insert_alternate(&test_context, &other_shreds, other_4);
         blockstore.set_dead_slot(4).unwrap();
         assert!(test_context.voting_context.x1_admits(&block_4));
         assert!(!admits(&block_4));
         assert!(!admits(&block_5));
+        // The dead flag is for the original column's block only.
+        assert!(admits(&other_4));
         blockstore.remove_dead_slot(4).unwrap();
         assert!(admits(&block_4));
         assert!(admits(&block_5));
