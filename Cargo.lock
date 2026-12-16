@@ -13852,6 +13852,7 @@ dependencies = [
  "x1-mldsa-pq",
  "x1-mldsa-program",
  "x1-mldsa-rekey-program",
+ "x1-mldsa-verify",
  "zeroize",
 ]
 
