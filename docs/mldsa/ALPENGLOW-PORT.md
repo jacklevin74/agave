@@ -119,7 +119,9 @@ What changed is the replay plumbing: in v4.5 replay is component-based for every
 
 **Unchanged.** Of the parent bank's vote accounts whose node identity is the slot leader and that hold an active record
 for it, the one with the smallest (anchored slot, address). The leader schedule under Alpenglow is still derived from
-vote accounts and node identities, so "the leader's vote accounts" has the same meaning.
+vote accounts and node identities, so "the leader's vote accounts" has the same meaning. **Replaced 2026-12-16
+(artifact T1/T2, owner sign-off pending):** the anchor is read from the vote account the leader schedule keyed the
+slot by; see [`DECISIONS.md`](DECISIONS.md) and [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 6a.
 
 ### 3d. Votes stay classical until a post-quantum certificate exists
 

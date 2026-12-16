@@ -135,21 +135,24 @@ impl StandardBroadcastRun {
     }
 
     /// X1: the configured ML-DSA key anchored for `bank`'s slot (the same
-    /// anchor replay checks: the slot's parent bank state) and the vote
-    /// account it speaks for; `None` without a configured key.
+    /// anchor replay checks: the slot's parent bank state, on the vote
+    /// account the leader schedule keyed the slot by) and the vote account
+    /// it speaks for; `None` without a configured key.
     fn select_mldsa_slot_signer(&self, bank: &Bank) -> Option<(MlDsaSlotKey, Pubkey)> {
         let signer = self.mldsa_slot_signer.read().unwrap().clone()?;
         let leader = *bank.leader_id();
-        let anchors = solana_ledger::blockstore_processor::leader_identity_anchors(bank, &leader);
+        let anchors =
+            solana_ledger::blockstore_processor::leader_identity_anchors(bank, bank.leader());
         let selected =
             select_slot_signing_key(&signer.keys, &leader, &anchors, &signer.vote_account)
                 .map(|(key, vote_account)| (key.clone(), vote_account));
         if selected.is_none() {
             error!(
-                "slot {}: no configured ML-DSA identity key is anchored for {leader}; the slot \
-                 will be rejected (configure the anchored key, or the next key with \
-                 --mldsa-identity-next before rotating)",
-                bank.slot()
+                "slot {}: no configured ML-DSA identity key is anchored for {leader} on its \
+                 scheduled vote account {}; the slot will be rejected (configure the anchored \
+                 key, or the next key with --mldsa-identity-next before rotating)",
+                bank.slot(),
+                bank.leader().vote_address,
             );
         }
         selected

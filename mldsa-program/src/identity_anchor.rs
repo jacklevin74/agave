@@ -54,7 +54,11 @@
 //! `[2] the vote account's authorized withdrawer (signer)`. Both a set and a
 //! rotation need the node identity's and the withdrawer's signatures as well
 //! as the ML-DSA signature, so the hot node identity key alone can never
-//! anchor a key (and so take identity changes away from the withdrawer).
+//! anchor a key on an existing vote account (and so take identity changes
+//! away from its withdrawer). On a vote account it creates itself the
+//! creator chooses the withdrawer; such an account holds none of the
+//! validator's stake, and only the vote account a slot is keyed by in the
+//! leader schedule speaks for the leader (artifact T1/T2).
 //!
 //! * `op = 0` ([`OP_SET`]): first set, or a set over a retired record. The
 //!   ML-DSA signature must be by the new key: the precompile's public key
@@ -263,9 +267,10 @@ pub struct AnchorRecord {
     /// sequence still counts.
     pub retired: bool,
     pub sequence: u64,
-    /// Slot of the set for this node identity (kept by rotations): with the
-    /// vote account address, it orders the vote accounts anchored for one
-    /// node identity (the earliest is the leader's primary vote account).
+    /// Slot of the set for this node identity (kept by rotations; part of
+    /// the signed messages). It no longer picks the leader's vote account
+    /// (artifact T1/T2: the leader schedule does); the identity-keyed rule
+    /// uses it only to break a tie of equal stake.
     pub anchored_slot: u64,
     pub node_identity: Pubkey,
     pub commitment: [u8; 32],

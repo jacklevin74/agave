@@ -81,11 +81,12 @@ the FEC sets before it through the chained merkle roots (option B's coverage, fo
 `solana_ledger::mldsa_shred_guard::MlDsaShredGuard`, one per blockstore (`Blockstore::mldsa_shred_guard`), in memory.
 
 * **Root.** The window service's insert thread moves it to the root bank once per batch (`set_root`):
-  * it reads the gate and the node identities with an active identity anchor (earliest anchored vote account, as
-    replay picks it);
+  * it reads the gate and the anchored vote accounts with the node identity each anchors
+    (`anchored_vote_accounts`: an active record, or under `require_mldsa_identity_anchor` a retired one);
   * it prunes evidence below the root.
 * **Insertion.** `keeps_alive(slot)` is true under the gate for a slot past the root whose leader (`LeaderScheduleCache`,
-  root bank) is anchored, while no ML-DSA proof is held for the slot. Then none of these marks the slot dead:
+  root bank) is anchored on the vote account the schedule keyed the slot by (the pin replay uses, artifact T1/T2),
+while no ML-DSA proof is held for the slot. Then none of these marks the slot dead:
   * `Blockstore::mark_slot_dead_if_not_full` (invalid or conflicting data / coding shred, bad erasure config);
   * `mark_slot_dead_if_not_full_before_batch` (failed recovery checks);
   * `set_dead_slot_if_duplicate_and_not_full` (the window service's duplicate check).

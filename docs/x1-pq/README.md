@@ -240,8 +240,10 @@ epoch boundary, after checking its precondition.
    * `enable_mldsa_slot_signatures` is active; without it only the `OP_SET` half runs;
    * **every** leader in the schedules of the activation epoch and the next is anchored, otherwise its slots are dead;
    * **every staked validator** has anchored (SIGAUDIT GD4): under the gate an unanchored vote account gets no vote
-     weight and is frozen (no authority change, identity change or withdraw), and an identity that is not anchored
-     yet can be anchored first by a forger of its Ed25519 key (doc 04 §2, §4).
+     weight and is frozen (no authority change, identity change or withdraw). Before the gate, a vote account that is not
+     anchored yet can be anchored first by a forger of its node identity's and withdrawer's Ed25519 keys; under the
+     gate a first set needs an ML-DSA (off-curve) withdrawer, so only the holder of that key can, and a vote account
+     the forger creates itself never counts for the validator's slots (doc 04 §2, §4; artifact T1/T2).
 
    A validator that changes its node identity keeps the old identity's already-scheduled slots: its retired record
    still anchors them, with the same ML-DSA key (review S2, doc 04 §3). The new identity needs an `OP_SET` before the
