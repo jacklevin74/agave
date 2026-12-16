@@ -378,7 +378,9 @@ bank):
 * **On**: the client offers `[X25519MLKEM768, X25519]` with both key shares (rustls adds the X25519 component of the
   hybrid share). A server with the gate picks the hybrid (rustls servers follow the client's order); a server without
   it, or an older binary, picks X25519 from the second share, without a HelloRetryRequest. A server completes the
-  share it is given by its length, so a gate flip between the group choice and the completion cannot mismatch.
+  share it is given by its length, so a gate turning on between the group choice and the completion cannot mismatch.
+  External audit I2: a server with the gate off runs no ML-KEM; a hybrid-length share (which an off server only
+  gets named X25519) is refused, so only a handshake caught by the gate turning off fails.
 * The switch is process-wide: every QUIC endpoint of the node (TPU, TPU-forward, TPU-vote, Votor, tpu-client-next,
   the legacy connection cache; repair and turbine use UDP in this tree).
 
@@ -409,8 +411,9 @@ stacks is by construction of the draft layout; the tests check both sides of thi
   the ring provider restricted to X25519 (upstream's `crypto_provider`) byte for byte, once the per-connection random
   values (random, session id, key share) are zeroed and the extensions sorted (rustls shuffles their order per
   connection); so does the process-wide provider; the switched-on one differs.
-* `server_completes_by_share_length`: a flip between choice and completion; a truncated server share refused; a forged
-  ML-KEM ciphertext gives another secret.
+* `server_completes_by_share_length`: a hybrid share refused by an off server (I2); a classical share completed by an
+  on server (flip on between choice and completion); a truncated server share refused; a forged ML-KEM ciphertext
+  gives another secret.
 * `solana-tls-utils` `tests/x1_hybrid_kex_quic.rs`, real QUIC (quinn) with the validator's TLS configuration: off,
   X25519; on, X25519MLKEM768 on both sides (counters) and a 5,000-byte stream delivered; off again, X25519.
 
