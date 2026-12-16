@@ -563,12 +563,28 @@ impl PqFinalityStatus {
     /// this node holds, and then applies [`Self::admits_block`]'s rule: it
     /// gives the answer `admits_block` would give on the block's bank once
     /// replayed (whose ancestry is that chain). Undecided (a link missing,
-    /// more than [`MAX_ANCESTRY_STEPS`] steps) is not admitted.
+    /// more than [`MAX_ANCESTRY_STEPS`] steps) is not admitted. No block is
+    /// treated as rejected: see [`Self::admits_by_ancestry_rejecting`].
     pub fn admits_by_ancestry(
         &self,
         slot: Slot,
         block_id: &[u8; 32],
+        parent_of: impl FnMut(Slot, &[u8; 32]) -> Option<(Slot, [u8; 32])>,
+    ) -> bool {
+        self.admits_by_ancestry_rejecting(slot, block_id, parent_of, |_, _| false)
+    }
+
+    /// [`Self::admits_by_ancestry`], refusing a walk through a block
+    /// `rejected(slot, block_id)` names (one that this node's replay
+    /// rejected, best effort), held bank or not: neither it nor a block built
+    /// on it is admitted (PR4 first-slot review r2 S1). The certified block
+    /// itself is admitted by its id before this check.
+    pub fn admits_by_ancestry_rejecting(
+        &self,
+        slot: Slot,
+        block_id: &[u8; 32],
         mut parent_of: impl FnMut(Slot, &[u8; 32]) -> Option<(Slot, [u8; 32])>,
+        mut rejected: impl FnMut(Slot, &[u8; 32]) -> bool,
     ) -> bool {
         if !self.is_consensus_bound() {
             return true;
@@ -581,6 +597,9 @@ impl PqFinalityStatus {
                 .filter(|bank| bank.block_id().is_some_and(|id| id.as_bytes() == block_id))
         };
         if slot < certified_slot {
+            if rejected(slot, block_id) {
+                return false;
+            }
             // `admits_block` below the certified slot needs only the id.
             if let Some(bank) = held(slot, block_id) {
                 return admits_block_at(&bank, certified_slot, &certified_id, |slot| {
@@ -603,6 +622,9 @@ impl PqFinalityStatus {
             }
             if slot < certified_slot {
                 // The chain skips the certified slot.
+                return false;
+            }
+            if rejected(slot, &block_id) {
                 return false;
             }
             if let Some(bank) = held(slot, &block_id) {
@@ -961,6 +983,46 @@ mod tests {
         }));
         assert_eq!(pq.certified_checkpoint(), Some((4, [4; 32])));
         assert!(!pq.admits_by_ancestry(5, &[5; 32], link));
+    }
+
+    /// PR4 first-slot, fable r2 S1: a block the caller names as rejected is
+    /// refused even when its bank is held (replay set its block id, then
+    /// found a bank hash mismatch), and so is a child that has no bank.
+    #[test]
+    fn admits_by_ancestry_refuses_a_rejected_block() {
+        use agave_votor_messages::consensus_message::BlockId;
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        let insert = |parent_slot: Slot, slot: Slot, id: u8| {
+            let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+            let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+            bank.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [id; 32],
+            ))));
+            bank_forks.write().unwrap().insert(bank);
+        };
+        // Held: 1 (certified), 4 (child of 1). Block 5 (no bank) -> 4.
+        insert(0, 1, 1);
+        insert(1, 4, 4);
+        let pq = PqFinalityStatus::default();
+        pq.set_bank_forks(&bank_forks);
+        assert!(pq.start_consensus(1, 4));
+        pq.record_certified(1, [1; 32]);
+        let link = |slot: Slot, _: &[u8; 32]| (slot == 5).then_some((4, [4; 32]));
+        let none = |_: Slot, _: &[u8; 32]| false;
+        let four = |slot: Slot, id: &[u8; 32]| slot == 4 && *id == [4; 32];
+        assert!(pq.admits_by_ancestry_rejecting(4, &[4; 32], link, none));
+        assert!(pq.admits_by_ancestry_rejecting(5, &[5; 32], link, none));
+        assert!(!pq.admits_by_ancestry_rejecting(4, &[4; 32], link, four));
+        assert!(!pq.admits_by_ancestry_rejecting(5, &[5; 32], link, four));
+        // Another version of slot 4 is not affected.
+        assert!(!four(4, &[0x44; 32]));
+        // The certified block is admitted by its id.
+        assert!(pq.admits_by_ancestry_rejecting(1, &[1; 32], link, |_, _| true));
+        // Below the certified slot (now 4) too.
+        pq.record_certified(4, [4; 32]);
+        assert!(pq.admits_by_ancestry_rejecting(1, &[1; 32], link, none));
+        assert!(!pq.admits_by_ancestry_rejecting(1, &[1; 32], link, |slot, _| slot == 1));
     }
 
     /// Review 3 M1: the finalized bank below the root reads the account

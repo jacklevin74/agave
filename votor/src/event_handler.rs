@@ -3951,6 +3951,47 @@ mod tests {
         assert!(admits(&test_context, &block_5));
     }
 
+    /// X1 PR4 first-slot (fable r2 S1): replay set the block id and froze
+    /// the bank, then marked the slot dead (a bank hash mismatch): the bank
+    /// stays held. Neither the block nor its child (no bank) is admitted
+    /// from its ancestry while the slot is dead.
+    #[test]
+    fn test_x1_rejected_held_bank_not_admitted_from_ancestry() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let block_1 = Block {
+            slot: 1,
+            block_id: BlockId::new_unique(),
+        };
+        x1_bind(&mut test_context, *block_1.block_id.as_bytes());
+        let bank1 = x1_insert_bank(&test_context, root_bank, block_1);
+        let (shreds_4, block_4) = x1_full_block(4, block_1);
+        let (shreds_5, block_5) = x1_full_block(5, block_4);
+        let blockstore = test_context.shared_context.blockstore.clone();
+        blockstore.insert_shreds(shreds_4, true).unwrap();
+        blockstore.insert_shreds(shreds_5, true).unwrap();
+        x1_insert_bank(&test_context, bank1, block_4);
+        let admits = |block: &Block| {
+            test_context
+                .voting_context
+                .x1_admits_by_ancestry(block, &test_context.shared_context.blockstore)
+        };
+        assert!(admits(&block_4));
+        assert!(admits(&block_5));
+        blockstore.set_dead_slot(4).unwrap();
+        assert!(test_context.voting_context.x1_admits(&block_4));
+        assert!(!admits(&block_4));
+        assert!(!admits(&block_5));
+        blockstore.remove_dead_slot(4).unwrap();
+        assert!(admits(&block_4));
+        assert!(admits(&block_5));
+    }
+
     /// X1 PR4 first-slot (fable r1 S3): the event loop's receive runs the
     /// held-block retry tick, and while blocks are held it waits at most
     /// X1_HELD_RETRY_INTERVAL, so a held block is voted on within about one

@@ -176,9 +176,12 @@ impl VotingContext {
         blockstore: &solana_ledger::blockstore::Blockstore,
     ) -> bool {
         self.x1_pq_finality.as_ref().is_none_or(|status| {
-            status.admits_by_ancestry(block.slot, block.block_id.as_bytes(), |slot, block_id| {
-                x1_committed_parent(blockstore, slot, block_id)
-            })
+            status.admits_by_ancestry_rejecting(
+                block.slot,
+                block.block_id.as_bytes(),
+                |slot, block_id| x1_committed_parent(blockstore, slot, block_id),
+                |slot, block_id| x1_rejected(blockstore, slot, block_id),
+            )
         })
     }
 
@@ -202,31 +205,52 @@ impl VotingContext {
 /// `block_id`. The root's last leaf hashes that parent, so the link is fixed
 /// by the block id. `None` if no full copy with that root is held, the parent
 /// block id is not set (a block without a header), or on a blockstore error.
-///
-/// Also `None` (fable r1 S1) if that copy is in the original column and
-/// replay marked the slot dead: replay rejected this very block (for example
-/// an invalid or missing ML-DSA slot signature), so neither it nor a block
-/// built on it is admitted from its ancestry. A block that is simply not
-/// replayed (not received, or held in the alternate column) is not affected.
 pub(crate) fn x1_committed_parent(
     blockstore: &solana_ledger::blockstore::Blockstore,
     slot: Slot,
     block_id: &[u8; 32],
 ) -> Option<(Slot, [u8; 32])> {
-    let (slot_meta, location) = blockstore
+    let (slot_meta, _location) = blockstore
         .get_slot_meta_for_block_id(slot, solana_hash::Hash::new_from_array(*block_id))
         .ok()
         .flatten()?;
-    if matches!(
-        location,
-        solana_ledger::blockstore_meta::BlockLocation::Original
-    ) && blockstore.is_dead(slot)
-    {
-        return None;
-    }
     let parent_slot = slot_meta.parent_slot?;
     (slot_meta.parent_block_id != solana_hash::Hash::default())
         .then(|| (parent_slot, slot_meta.parent_block_id.to_bytes()))
+}
+
+/// X1 (PR4 first-slot, fable r1 S1 and r2 S1-S2): whether this node's
+/// replay rejected the block (`slot`, `block_id`): the slot is marked dead
+/// and its original-column copy (the one replay works on) has that double
+/// merkle root. Covers a rejection before the bank's block id is set (an
+/// invalid or missing ML-DSA slot signature) and after it (a bank hash
+/// mismatch, whose bank stays held). The ancestry walk admits neither such a
+/// block nor one built on it.
+///
+/// Best effort, as "dead" does not always mean "replay rejected this block":
+/// * the refusal is lost once replay switches to another version of the
+///   slot (the rejected block moves to the alternate column and the dead
+///   flag is cleared), or if that switch lands between the two reads here;
+/// * insertion also marks a slot dead for a conflicting shred while it is
+///   not full; if the slot then fills with the block, it is refused although
+///   replay never saw it (as before the ancestry walk), until its
+///   certificate or the root;
+/// * a block that is full but not yet replayed is admitted: the refusal
+///   applies only once replay has marked it dead.
+pub(crate) fn x1_rejected(
+    blockstore: &solana_ledger::blockstore::Blockstore,
+    slot: Slot,
+    block_id: &[u8; 32],
+) -> bool {
+    blockstore.is_dead(slot)
+        && blockstore
+            .get_double_merkle_root(
+                slot,
+                solana_ledger::blockstore_meta::BlockLocation::Original,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|root| root.to_bytes() == *block_id)
 }
 
 /// X1 (gap 3 of `docs/x1-pq`): the key under which a BLS keypair loaded
