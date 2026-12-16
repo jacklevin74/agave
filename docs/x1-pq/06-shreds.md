@@ -106,6 +106,15 @@ the FEC sets before it through the chained merkle roots (option B's coverage, fo
   signature covers the root of the whole block, known only at its end. So there is no per-shred ML-DSA check at ingest,
   and nothing to stop retransmitting in this step. Dropping unverified shreds before retransmit is step 2
   (checkpointed per-FEC-set signatures). It needs a shred wire-format change and its own gate.
+* **Repair responses for the node's own leader slots are kept** (PR4 snapshot-restart fix). Upstream shred sigverify
+  discards every shred whose slot leader is the node itself (circular transmission). A node restarted from a snapshot
+  older than its own last leader slots can get those blocks back only by repair, so a repair response
+  (`PacketFlags::REPAIR`; the shred fetch stage checked its nonce) for one of its own slots is now verified against its
+  own pubkey and kept (`get_slot_leaders` in `turbine/src/sigverify_shreds.rs`). The same shred over turbine is still
+  discarded, and a repair response for its slot signed by another key fails verification. Under
+  `require_mldsa_fec_signatures` its original-column copies are held like any anchored leader's (§8: the node no
+  longer has its own FEC signatures for those slots), so such a slot opens through `FetchBlock`. Test: `solana-turbine`,
+  `sigverify_shreds::tests::test_sigverify_repaired_shreds_of_own_leader_slot_are_kept`.
 * **Suspect slots and block-id repair** (review 2 M1).
   * Upstream relies on an invariant: turbine plus eager repair either fills a slot or marks it dead, and `FetchBlock`
     starts block-id repair only for a dead slot or a full slot with another block id.
@@ -363,7 +372,8 @@ each FEC set before its shreds are retransmitted or inserted.
   `MlDsaFecRoots::stop_filtering(slot)` as soon as it is asked with `RepairEvent::FetchBlock` for a block of a slot
   the node does not hold. From then on nothing of that slot is dropped or held, and what was held goes on at once.
   Shreds that block-id repair fetches into the alternate column (`BlockLocation::Alternate`) are never held or
-  filtered. Repaired shreds of the original column are filtered, never held. This guards against the phase 3 attack
+  filtered. Without `require_mldsa_fec_signatures`, repaired shreds of the original column are filtered, never held;
+  under it they are held like turbine shreds (§8, "Repair shreds"). This guards against the phase 3 attack
   where a leader signs root A, sends that signature to chosen nodes, and broadcasts block B. **`FetchBlock` is not
   only for certified blocks** (PR4 first-slot review r2 S3; pre-existing, unchanged): Votor sends it on a certificate,
   and the consensus pool also sends it for every pending intrawindow SafeToNotar block (at least 20 % notarize stake),
@@ -658,9 +668,12 @@ rule change.
   that stops signing, pass on Ed25519 alone. With it, every leader anchored on chain and staked in the slot's epoch
   (`FecIngestContext::leader_required`, `Committee::is_anchored`) is held from its first shred, **whether or not its
   key is known here** (gap-status fix, after the MF-2 review note: deciding on "key known" let a leader through on
-  Ed25519 alone while its gossip binding was kept from this node). Until the binding arrives its sets cannot be
-  verified, so they wait and are dropped at the deadline, and repair brings them back after (fail closed, as MF-2 for
-  QUIC, Votor and repair). Its sets never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never demoted.
+  Ed25519 alone while its gossip binding was kept from this node). Until the binding arrives (and the cached committee
+  is rebuilt) its sets cannot be verified, so they wait and are dropped at the deadline (fail closed, as MF-2 for
+  QUIC, Votor and repair). Repair does **not** bring them back: the signatures travel on turbine only and were
+  discarded, so the repaired original-column shreds are held and dropped again. Only a `FetchBlock` opens such a slot
+  (see "Catching up" below and doc 01). Its sets never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never
+  demoted.
 * **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
   (`num_dropped_required`), not released. A lost signature is recovered by the next set's verified shreds (its
   chained root decides the set) and repair. A slot without any signature is recovered only through block-id repair
