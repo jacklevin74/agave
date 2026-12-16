@@ -414,13 +414,22 @@ impl ConsensusPoolService {
             .leader_schedule_cache
             .slot_leader_at(*highest_parent_ready, Some(&root_bank))
         else {
-            error!(
+            // X1: the root bank is too far behind the cluster's parent-ready
+            // slot for that slot's leader schedule to be known (its epoch is
+            // more than one past the root's), e.g. a node catching up from
+            // an older snapshot. The window is skipped, as another leader's
+            // would be (not producing is always safe), and the node keeps
+            // replaying; the next parent-ready slot is checked again.
+            // Upstream exits here, which turns a lagging node into a stopped
+            // one.
+            warn!(
                 "my_pubkey={}: unable to compute leader: \
-                 highest_parent_ready={highest_parent_ready} root_bank_slot={}.  Exiting",
+                 highest_parent_ready={highest_parent_ready} root_bank_slot={}; not producing, \
+                 still catching up",
                 ctx.cluster_info.id(),
                 root_bank.slot()
             );
-            ctx.exit.store(true, Ordering::Relaxed);
+            stats.parent_ready_leader_unknown += 1;
             return;
         };
 
@@ -1274,6 +1283,52 @@ mod tests {
         assert!(
             produce_event.is_some(),
             "Should have received a ProduceWindow event"
+        );
+    }
+
+    /// A node whose root is more than an epoch behind the cluster's
+    /// parent-ready slot (catching up from an older snapshot) cannot compute
+    /// that slot's leader: it skips the window and keeps running instead of
+    /// exiting.
+    #[test]
+    fn test_parent_ready_with_unknown_leader_does_not_exit() {
+        let epoch_schedule = EpochSchedule::custom(32, 32, false);
+        let mut ctx = TestContext::new(
+            Some(epoch_schedule.clone()),
+            Arc::new(MigrationStatus::post_migration_status()),
+        );
+        let root_bank = ctx.ctx.sharable_banks.root();
+        assert_eq!(root_bank.slot(), 0);
+        // The root's epoch is 0: the leader schedules of epochs 0 and 1 are
+        // known, epoch 2's is not.
+        let unknown_slot = epoch_schedule.get_first_slot_in_epoch(2);
+        assert!(
+            ctx.ctx
+                .leader_schedule_cache
+                .slot_leader_at(unknown_slot, Some(&root_bank))
+                .is_none()
+        );
+
+        let mut stats = ConsensusPoolServiceStats::new();
+        let mut highest_parent_ready = root_bank.slot();
+        let mut events = vec![VotorEvent::ParentReady {
+            slot: unknown_slot,
+            parent_block: Block::new_unique(unknown_slot - 1),
+        }];
+        ConsensusPoolService::add_produce_block_event(
+            &mut highest_parent_ready,
+            &ctx.consensus_pool,
+            &mut ctx.ctx,
+            &mut events,
+            &mut stats,
+        );
+        assert!(!ctx.ctx.exit.load(Ordering::Relaxed));
+        assert_eq!(highest_parent_ready, unknown_slot);
+        assert_eq!(stats.parent_ready_leader_unknown.0, 1);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, VotorEvent::ProduceWindow(_)))
         );
     }
 
