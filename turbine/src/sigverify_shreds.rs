@@ -528,10 +528,8 @@ fn maybe_clear_retransmitter_signature(shred: &mut shred::Payload) -> Result<(),
 // A repair response for one of the node's own leader slots is kept and
 // verified against the node's own pubkey: it answers a request of this node
 // (the shred fetch stage checked its nonce) and only the node itself can
-// have signed it. A node that restarts from a snapshot older than its last
-// leader slots, or with a blockstore missing the end of its own block, can
-// only get those blocks back by repair; discarding them leaves a gap that
-// replay never crosses.
+// have signed it. A node restarted from a snapshot older than its last
+// leader slots can only get those blocks back by repair.
 fn get_slot_leaders<'a>(
     self_pubkey: &'a Pubkey,
     batch: &'a mut PacketBatch,
