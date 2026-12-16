@@ -185,6 +185,9 @@ pub struct MlDsaFecRoots {
     last_sign_queue: (Sender<OwnFecRoot>, Receiver<OwnFecRoot>),
     /// Review 16 S10: stale last-in-slot roots signed anyway (required).
     num_sign_stale_last_kept: AtomicU64,
+    /// Artifact T5: own roots a lagging signer left unsigned under GD6,
+    /// a later root of their slot being signed instead.
+    num_sign_coalesced: AtomicU64,
     num_dropped: AtomicU64,
     num_verified: AtomicU64,
     num_equivocations: AtomicU64,
@@ -253,6 +256,7 @@ impl Default for MlDsaFecRoots {
             sign_queue: crossbeam_channel::bounded(SIGN_QUEUE_SIZE),
             last_sign_queue: crossbeam_channel::bounded(LAST_SIGN_QUEUE_SIZE),
             num_sign_stale_last_kept: AtomicU64::default(),
+            num_sign_coalesced: AtomicU64::default(),
             num_dropped: AtomicU64::default(),
             num_verified: AtomicU64::default(),
             num_equivocations: AtomicU64::default(),
@@ -409,6 +413,19 @@ impl MlDsaFecRoots {
     pub fn note_sign_stale_last_kept(&self) {
         self.num_sign_stale_last_kept
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Artifact T5: the signer, behind under `require_mldsa_fec_signatures`,
+    /// left `count` own roots unsigned because it signs a later root of the
+    /// same slot (whose chained roots vouch for them).
+    pub fn note_sign_coalesced(&self, count: u64) {
+        self.num_sign_coalesced.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Own roots left unsigned for a later root of their slot since the
+    /// last call.
+    pub fn take_num_sign_coalesced(&self) -> u64 {
+        self.num_sign_coalesced.swap(0, Ordering::Relaxed)
     }
 
     /// Stale last-in-slot roots signed anyway since the last call.

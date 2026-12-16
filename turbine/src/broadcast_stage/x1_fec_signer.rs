@@ -14,6 +14,13 @@
 //! as well. A tree whose root has no usable TVU address gets the packets
 //! at the next node of its shuffle. Roots whose slot is more than one slot
 //! behind the working bank are dropped, not signed late (review 4 S3).
+//! Under `require_mldsa_fec_signatures` (artifact T5) a signer that has
+//! fallen behind takes its whole backlog at once and signs only the latest
+//! root of each slot in it, and every last-in-slot root: a later root's
+//! verified shreds chain back to the earlier sets, so receivers decide them
+//! as soon as it catches up, instead of after it has signed each in turn.
+//! A leader that does not sign at all (no committee, or no matching key)
+//! still loses its slots under that gate (doc 06 "Rollout"; accepted).
 //! Nothing goes through Votor.
 
 use {
@@ -105,6 +112,33 @@ pub(crate) fn drops_as_stale(own: &OwnFecRoot, working_slot: Slot, required: boo
     own.slot.saturating_add(1) < working_slot && !(required && own.last_in_slot)
 }
 
+/// Artifact T5: own roots a signer takes at once when it is behind (under
+/// `require_mldsa_fec_signatures`).
+pub const MAX_SIGN_BACKLOG: usize = 256;
+/// Artifact T5: a backlog of at least this many own roots means the signer
+/// is behind (about 4 ms of signing; a broadcast batch makes a few FEC sets
+/// at once), and only then is it coalesced.
+pub const SIGN_BACKLOG_LAG: usize = 8;
+
+/// Artifact T5: of a signer's backlog `batch` (arrival order), the roots to
+/// sign, in that order: every last-in-slot root, and the latest root of each
+/// slot; and how many are left out. A left-out root is earlier in its slot
+/// than a signed one, whose shreds chain back to it.
+pub(crate) fn coalesce_backlog(batch: Vec<OwnFecRoot>) -> (Vec<OwnFecRoot>, usize) {
+    let mut latest: std::collections::HashMap<Slot, u32> = std::collections::HashMap::new();
+    for own in &batch {
+        let index = latest.entry(own.slot).or_insert(own.fec_set_index);
+        *index = (*index).max(own.fec_set_index);
+    }
+    let total = batch.len();
+    let kept: Vec<OwnFecRoot> = batch
+        .into_iter()
+        .filter(|own| own.last_in_slot || latest.get(&own.slot) == Some(&own.fec_set_index))
+        .collect();
+    let skipped = total.saturating_sub(kept.len());
+    (kept, skipped)
+}
+
 /// Signer threads sharing the queue. Measured in a release build (review 4
 /// S3): about 0.5 ms per signature with its packets at ML-DSA-44 and 0.8 ms
 /// at ML-DSA-87, so a 200-FEC-set slot at 200 ms (1,000 signatures per
@@ -126,11 +160,44 @@ pub(crate) fn spawn(
                 CLUSTER_NODES_CACHE_NUM_EPOCH_CAP,
                 CLUSTER_NODES_CACHE_TTL,
             );
+            let mut backlog = std::collections::VecDeque::new();
             while !exit.load(Ordering::Relaxed) {
-                let own = match fec_roots.next_own(Duration::from_secs(1)) {
-                    Ok(own) => own,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
+                let own = match backlog.pop_front() {
+                    Some(own) => own,
+                    None => {
+                        let own = match fec_roots.next_own(Duration::from_secs(1)) {
+                            Ok(own) => own,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        };
+                        if !fec_roots.is_required() {
+                            own
+                        } else {
+                            // Artifact T5: a signer behind takes its backlog
+                            // and signs the latest root of each slot in it
+                            // (and every last-in-slot root).
+                            let mut batch = vec![own];
+                            while batch.len() < MAX_SIGN_BACKLOG {
+                                let Ok(more) = fec_roots.next_own(Duration::ZERO) else {
+                                    break;
+                                };
+                                batch.push(more);
+                            }
+                            if batch.len() >= SIGN_BACKLOG_LAG {
+                                let (kept, skipped) = coalesce_backlog(batch);
+                                if skipped > 0 {
+                                    fec_roots.note_sign_coalesced(skipped as u64);
+                                }
+                                backlog.extend(kept);
+                            } else {
+                                backlog.extend(batch);
+                            }
+                            let Some(own) = backlog.pop_front() else {
+                                continue;
+                            };
+                            own
+                        }
+                    }
                 };
                 let (root_bank, working_bank) = {
                     let bank_forks = bank_forks.read().unwrap();
@@ -225,5 +292,41 @@ mod tests {
         assert!(drops_as_stale(&own(10, false), 12, true));
         assert!(drops_as_stale(&own(10, true), 12, false));
         assert!(!drops_as_stale(&own(10, true), 12, true));
+    }
+
+    /// Artifact T5: a lagging signer's backlog keeps every last-in-slot
+    /// root and the latest root of each slot, in arrival order; a backlog of
+    /// one is unchanged.
+    #[test]
+    fn lagging_signer_signs_the_latest_root_of_each_slot() {
+        let own = |slot, fec_set_index, last_in_slot| OwnFecRoot {
+            slot,
+            fec_set_index,
+            merkle_root: Hash::new_from_array([fec_set_index as u8; 32]),
+            last_in_slot,
+        };
+        let key = |own: &OwnFecRoot| (own.slot, own.fec_set_index, own.last_in_slot);
+        let (kept, skipped) = coalesce_backlog(vec![own(10, 0, false)]);
+        assert_eq!(
+            (kept.iter().map(key).collect::<Vec<_>>(), skipped),
+            (vec![(10, 0, false)], 0)
+        );
+        // Slot 10's last root came first (its own queue), then the rest of
+        // slot 10's backlog and slot 11's.
+        let batch = vec![
+            own(10, 160, true),
+            own(10, 64, false),
+            own(10, 96, false),
+            own(10, 128, false),
+            own(11, 0, false),
+            own(11, 32, false),
+            own(11, 64, false),
+        ];
+        let (kept, skipped) = coalesce_backlog(batch);
+        assert_eq!(
+            kept.iter().map(key).collect::<Vec<_>>(),
+            vec![(10, 160, true), (11, 64, false)]
+        );
+        assert_eq!(skipped, 5);
     }
 }

@@ -464,6 +464,9 @@ fn run_shred_sigverify(
 
     stats.num_retransmit_shreds += retransmit_shreds.len();
 
+    // SIGAUDIT GD6 (artifact T6): relayed signatures the retransmit queue
+    // refuses are marked unrelayed, so a later copy in their tree goes on.
+    let x1_fec_required = mldsa_fec_roots.is_some_and(|roots| roots.is_required());
     for shreds in &retransmit_shreds
         .into_iter()
         .chunks(RETRANSMIT_SHRED_BATCH_SIZE)
@@ -472,6 +475,15 @@ fn run_shred_sigverify(
             match send_err {
                 TrySendError::Full(shreds) => {
                     stats.num_retransmit_stage_overflow_shreds += shreds.len();
+                    if x1_fec_required {
+                        for shred in &shreds {
+                            if solana_ledger::mldsa_fec_roots::is_signature_packet(shred.as_ref()) {
+                                x1_ingest.ingest.unrelay(shred.as_ref());
+                            }
+                        }
+                        let x1_stats = x1_ingest.ingest.take_stats();
+                        stats.x1_fec.accumulate(&x1_stats);
+                    }
                 }
                 TrySendError::Disconnected(_) => {
                     return Err(ShredSigverifyError::SendError);
@@ -719,6 +731,43 @@ impl ShredSigVerifyStats {
                 i64
             ),
             (
+                "num_x1_fec_hold_full_repaired",
+                self.x1_fec.num_hold_full_repaired,
+                i64
+            ),
+            (
+                "num_x1_fec_hold_duplicates",
+                self.x1_fec.num_hold_duplicates,
+                i64
+            ),
+            (
+                "num_x1_fec_sigs_parked_keyless",
+                self.x1_fec.num_signatures_parked_keyless,
+                i64
+            ),
+            (
+                "num_x1_fec_sigs_parked_refused",
+                self.x1_fec.num_signatures_parked_refused,
+                i64
+            ),
+            (
+                "num_x1_fec_parked_dropped",
+                self.x1_fec.num_parked_dropped,
+                i64
+            ),
+            (
+                "num_x1_fec_sigs_promoted",
+                self.x1_fec.num_signatures_promoted,
+                i64
+            ),
+            (
+                "num_x1_fec_sig_relay_unsent",
+                self.x1_fec.num_relay_unsent,
+                i64
+            ),
+            ("max_x1_fec_held_shreds", self.x1_fec.max_held_shreds, i64),
+            ("max_x1_fec_parked", self.x1_fec.max_parked, i64),
+            (
                 "num_x1_fec_dropped_ahead",
                 self.x1_fec.num_dropped_ahead,
                 i64
@@ -839,13 +888,15 @@ impl FecIngestContext for X1IngestContext<'_> {
 /// whether or not its key is known here. An anchored leader whose gossip
 /// binding has not arrived is held too (fail closed, as MF-2 does for QUIC,
 /// Votor and repair): its sets cannot be verified until the binding
-/// arrives (and the cached committee is rebuilt), so they wait and are
-/// dropped at the deadline. Repair does not bring them back: signatures
-/// travel on turbine only, and the ones received were discarded, so the
-/// repaired original-column shreds are held and dropped again. Only a
-/// block-id repair `FetchBlock` (which calls `stop_filtering`) opens such a
-/// slot. Deciding on "key known" let a leader through on Ed25519 alone
-/// whenever its binding was kept from this node.
+/// arrives (and the cached committee is rebuilt). Its signatures received
+/// meanwhile are parked, not discarded (artifact T4), and verified once the
+/// key is known: within the hold the sets go on; after it they have been
+/// dropped, but the recorded roots let ordinary repair pass them. A
+/// signature that never reached this node is not repaired (signatures
+/// travel on turbine only): then only a block-id repair `FetchBlock` (which
+/// calls `stop_filtering`) opens such a slot. Deciding on "key known" let a
+/// leader through on Ed25519 alone whenever its binding was kept from this
+/// node.
 fn x1_fec_leader_required(
     required: bool,
     leader: Option<Pubkey>,
