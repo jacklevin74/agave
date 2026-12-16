@@ -292,13 +292,13 @@ each FEC set before its shreds are retransmitted or inserted.
     ahead of the leader's signature keep it out, as review 5 M1 had excluded). Signatures for a FEC set with held
     shreds of their root, or for the next set the leader is expected to sign, come first. A full queue gives up
     first its lowest-priority entry, if of a worse class than the newcomer (review 6 S1; gap-status review r2 SF1:
-    before any per-set rule). Otherwise, within the newcomer's class (`MAX_PENDING_PER_SET`, M7 / R2-M5): for a
-    newcomer of a set with 8 or more queued, only that set's own worst, if the newcomer ranks better; otherwise the
-    worst of the set with the most queued, if that set has more than 8 (so one set's junk cannot keep other sets'
-    signatures out); else the newcomer is refused (test `full_queue_gives_up_a_worse_class_first`). At most 32
-    verifications run per call of the sigverify loop, as one batch on a pool of 2 threads of their own (L11). The
-    sigverify coordinator still waits for the batch (`ThreadPool::install`), so this about halves the time it spends
-    on them rather than taking them off it (gap-status review r1 SF6: L11 / item 18 reduced, not closed). After 4 ML-DSA
+    before any per-set rule). Otherwise, within the newcomer's class (`MAX_PENDING_PER_SET`, M7 / R2-M5): a newcomer
+    of a set with 8 or more queued is refused; otherwise the set with the most queued, if it has more than 8, gives
+    up its worst (so one set's junk cannot keep other sets' signatures out); else the newcomer is refused (test
+    `full_queue_gives_up_a_worse_class_first`). At most 32 verifications run per call of the sigverify loop, as one
+    batch on a pool of 2 threads of their own (L11). The sigverify coordinator still waits for the batch
+    (`ThreadPool::install`), so this about halves the time it spends on them rather than taking them off it
+    (gap-status review r1 SF6: L11 / item 18 reduced, not closed). After 4 ML-DSA
     verifications that ran and failed for a FEC set **and root**, that root's signatures go to the lowest classes,
     verified last but not refused for those failures (anyone can send well-formed garbage, so refusing would let them
     block the leader's signature, review 5 M1): class 2 if the set has held shreds of that root, else class 3.
