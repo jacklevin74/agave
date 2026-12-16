@@ -174,6 +174,13 @@ Gate `enable_mldsa_repair_ping`, opt-in, with `enable_mldsa_repair_sessions` (re
 identity service: `MlDsaRepairSessions::set_ping_gating`). Review 2 S3: a forged grant from a spoofed source costs a
 verification; with ping gating it costs none.
 
+**Rule for operators (external audit M6):** always activate `enable_mldsa_repair_ping` together with
+`enable_mldsa_repair_sessions`: request both at once. Sessions are its prerequisite, so the runtime activates the ping
+gate one epoch after the sessions (external audit L3); there is no reason to wait longer. Without it the 128 grant
+verifications per second are one budget that every source, spoofed or not, draws from, so a flood of forged grants
+keeps honest requesters' grants waiting (they are then served as unstaked). With it only grants from addresses that
+answered a ping are verified.
+
 **Rule.** A server verifies a grant (one ML-DSA verification) only if the grant's requester has answered a repair ping
 from the grant's source IP within `PONG_LIFETIME_MS` (20 minutes):
 * the upstream Ed25519 pong: a `RepairProtocol::Pong` the server verified (`decode_requests_with_tokens` records it,
@@ -222,6 +229,16 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
    old, the pong budget `MAX_PONG_VERIFICATIONS_PER_SECOND` (128), the requester's anchored key; the ping is spent by
    the check, so a bad pong is not replayed against the budget), records the pong for that IP, bound to that port
    (Review 17 M1), and then verifies the grant.
+
+**Replayed pings (section-3 item 17).** A copy of an ML-DSA ping replayed to a requester costs that requester at most
+one verification each, within its 32 verifications per second; an answer goes only to the ping's source, for a server
+it has a session with, and the server spends the ping at its first pong check, so a replayed pong is refused
+unverified. The cost is bounded, not avoided; nothing else depends on it.
+
+**Reflected pings (external audit L7).** A grant needs no signature check to cause a ping, so its source address can
+be spoofed and the ping sent to a third party. Pings from the general budget go to one IP address at most
+`MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND` (2) times a second per server, whatever requester the grants name (test
+`grant_pings_per_address_are_capped`); validated and cookie pings go only to addresses that proved a round trip.
 
 **Liveness.** A server without an anchored key sends no ML-DSA ping; the requester's Ed25519 pong (the server pings a
 new requester at its first request, as upstream) lets its grants in, including the resend at request 32. Until a

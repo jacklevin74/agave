@@ -705,6 +705,11 @@ pub const MAX_VALIDATED_PINGS_PER_REQUESTER_PER_SECOND: u32 = 4;
 /// requester and second. Nothing else spends them.
 pub const MAX_COOKIE_PINGS_PER_SECOND: u32 = 64;
 pub const MAX_COOKIE_PINGS_PER_REQUESTER_PER_SECOND: u32 = 4;
+/// External audit L7: pings from the general budget (grants from addresses
+/// with no round trip, whose source may be spoofed) to one IP address per
+/// second, whatever requester the grants name: a grant flood cannot point
+/// more than this many pings a second from one server at one address.
+pub const MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND: u32 = 2;
 /// Review 18 M1: Ed25519 pong hashes kept per round-trip pair (each of the
 /// requester's repair sockets answers pings with its own).
 const MAX_COOKIES_PER_PAIR: usize = 4;
@@ -843,15 +848,25 @@ impl<const LIMIT: u32> Default for LimitBudget<LIMIT> {
 }
 
 /// Per-key shares of a budget in the current second (Review 17 M1). Keys
-/// are committee members (checked before), so the map stays small.
-#[derive(Debug, Default)]
-struct Shares {
+/// are committee members (checked before), or (external audit L7) addresses
+/// pinged within the budget, so the map stays small.
+#[derive(Debug)]
+struct Shares<K = Pubkey> {
     second: u64,
-    counts: HashMap<Pubkey, u32>,
+    counts: HashMap<K, u32>,
 }
 
-impl Shares {
-    fn take(&mut self, key: Pubkey, limit: u32, now_ms: u64) -> bool {
+impl<K> Default for Shares<K> {
+    fn default() -> Self {
+        Self {
+            second: 0,
+            counts: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Shares<K> {
+    fn take(&mut self, key: K, limit: u32, now_ms: u64) -> bool {
         let second = now_ms / 1_000;
         if second != self.second {
             self.second = second;
@@ -929,6 +944,8 @@ pub struct ServerSessions {
     /// Review 18 M1: pings answering cookies, and their shares.
     cookie_budget: LimitBudget<MAX_COOKIE_PINGS_PER_SECOND>,
     cookie_shares: Shares,
+    /// External audit L7: per-address shares of the general ping budget.
+    general_ping_shares: Shares<IpAddr>,
     /// Review 19 S1: see [`MAX_DEFERRED_COOKIES`].
     deferred_cookies: Vec<(RepairCookie, SocketAddr)>,
     /// Review 16 M2: pong verifications.
@@ -1089,7 +1106,13 @@ impl ServerSessions {
             PingCause::Grant => {
                 (filled <= MAX_VALIDATED_OUTBOX_PACKETS
                     && self.take_validated_ping(requester, source, now_ms))
-                    || (filled <= MAX_GENERAL_OUTBOX_PACKETS && self.ping_budget.0.take(now_ms))
+                    || (filled <= MAX_GENERAL_OUTBOX_PACKETS
+                        && self.general_ping_shares.take(
+                            source.ip(),
+                            MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND,
+                            now_ms,
+                        )
+                        && self.ping_budget.0.take(now_ms))
             }
             PingCause::Cookie => {
                 self.cookie_shares.take(
@@ -2619,6 +2642,60 @@ mod tests {
         sessions.set_refuse_ed25519_pong(true);
         assert!(!sessions.authenticate(&requester, None, 1_000));
         assert!(!sessions.refuses_ed25519_pong(&requester));
+    }
+
+    /// External audit L7: grants naming several anchored requesters, from
+    /// many ports of one address with no round trip, get at most
+    /// `MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND` pings sent to that address
+    /// per second; another address still gets its ping, and the next second
+    /// the first one does again.
+    #[test]
+    fn grant_pings_per_address_are_capped() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5, 5, 5, 5]);
+        let (server, server_key) = keys.pop().unwrap();
+        let forger = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[99; 32]).unwrap();
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key: Some(Arc::new(server_key)),
+            committee,
+        }));
+        serving.set_ping_gating(true);
+        let mut token = || [5; 32];
+        let target = IpAddr::from([192, 0, 2, 7]);
+        let mut send = |requester: Pubkey, source: SocketAddr, now_ms: u64| {
+            let chain = SessionChain::new([source.port() as u8; 32], 10);
+            let grant =
+                SessionGrant::sign(&forger, &GENESIS, requester, server, &chain, 60_000).encode();
+            for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                serving.on_packet_from(source, &f, now_ms, &mut token);
+            }
+            serving.num_pings_sent.load(Ordering::Relaxed)
+        };
+        let mut pings = 0;
+        for (i, (requester, _)) in keys.iter().enumerate() {
+            for port in 0..4u16 {
+                let source = SocketAddr::new(target, 1_000 + 10 * i as u16 + port);
+                pings = send(*requester, source, 5_000);
+            }
+        }
+        assert_eq!(pings, u64::from(MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND));
+        let other = SocketAddr::new(IpAddr::from([192, 0, 2, 8]), 1_000);
+        assert_eq!(send(keys[0].0, other, 5_000), pings + 1);
+        let next_second = SocketAddr::new(target, 2_000);
+        assert_eq!(send(keys[0].0, next_second, 6_000), pings + 2);
+        let outbox = serving.take_outbox();
+        assert_eq!(
+            outbox
+                .iter()
+                .map(|(addr, _)| *addr)
+                .collect::<std::collections::HashSet<_>>()
+                .iter()
+                .filter(|addr| addr.ip() == target)
+                .count(),
+            MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND as usize + 1
+        );
     }
 
     /// Review 2 S3, with ping gating: a flood of forged grants naming an
