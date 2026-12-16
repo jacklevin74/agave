@@ -17721,13 +17721,31 @@ fn test_x1_feature_governance_transactions() {
     let target = feature_set::disable_classical_zk_elgamal_proof::id();
     let approval = approval_instruction(&governance, &target, rent).unwrap();
     let approval_address = approval.accounts[1].pubkey;
+    // Review r1 SF5: the transaction is built (a placeholder, zero,
+    // signature in the governance's signer slot) and reaches the bank, which
+    // refuses it at signature verification.
+    let placeholder = solana_signer::null_signer::NullSigner::new(&governance);
     for ix in [
         activation_instruction(&governance, name, rent).unwrap(),
         approval,
     ] {
-        let refused = build_v1_transaction(&other_key, &[ix], &[], bank.last_blockhash(), config)
-            .map_or(true, |tx| process_one(&bank, tx).is_err());
-        assert!(refused);
+        let tx = build_v1_transaction(
+            &other_key,
+            &[ix],
+            &[&placeholder],
+            bank.last_blockhash(),
+            config,
+        )
+        .unwrap();
+        assert!(tx.message.static_account_keys().contains(&governance));
+        assert_eq!(
+            bank.verify_transaction(
+                transaction_view_from_versioned_transaction(tx).unwrap(),
+                TransactionVerificationMode::FullVerification,
+            )
+            .map(|_| ()),
+            Err(TransactionError::SignatureFailure)
+        );
     }
     assert!(bank.get_account(&id).is_none());
     assert!(bank.get_account(&approval_address).is_none());
