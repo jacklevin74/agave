@@ -76,7 +76,7 @@ take on the current behaviour.
 
 | gate | public key | enables | requires |
 |---|---|---|---|
-| `enable_tx_v1` (upstream id on v4.5) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, accepted only together with `enable_x1_tx_v1_fees` (`FeatureSnapshot::accepts_tx_v1`); `MAX_BLOCK_TX_BYTES` 16 MiB on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (v1 needs both) |
+| `enable_tx_v1` (the X1 v4.1 id, not the upstream one) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, accepted only together with `enable_x1_tx_v1_fees` (`FeatureSnapshot::accepts_tx_v1`); `MAX_BLOCK_TX_BYTES` 16 MiB on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (v1 needs both) |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the v1 fee rules (§7) for every v1 message | – |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | ML-DSA per-signature price and the 1,500-lamport minimum also for legacy / v0 messages; the v1 fee rules | – |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | `MLDSASigVerify1111…` (levels 44, 65) in v1 transactions only (legacy / v0 with an instruction to it → `UnsupportedVersion`, no fee); ML-DSA block cost; per-signature fee (at most 8 counted per instruction); the v1 fee rules; reserved context refused | `enable_tx_v1` (to fit) |
@@ -918,7 +918,7 @@ and how to recover); Ed25519 signature checks go through `x1_mldsa_account::chec
 which runs the same per-signer `Signature::verify` as before for transactions without an ML-DSA marker slot; and
 RPC `sendTransaction` / `simulateTransaction` sanitize a transaction before verifying its signatures.
 
-**Gate ids and meanings.** `enable_tx_v1` (upstream id on v4.5) keeps its id, but its meaning changes: it also switches on
+**Gate ids and meanings.** `enable_tx_v1` (the X1 v4.1 id, not the upstream one) keeps its id, but its meaning changes: it also switches on
 the per-block v1 byte budget, and v1 transactions are accepted only while `enable_x1_tx_v1_fees` is active as well
 (it does not select the v1 fee rules itself). Neither change can affect a block that was valid before it is
 active (v1 transactions cannot exist before), and it is inactive on every X1 cluster (feature account absent on

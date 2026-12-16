@@ -92,3 +92,10 @@ There is no code change, as the audit recommends: the check is a stopgap for una
 `require_mldsa_identity_anchor` is active, an unanchored leader's slots are dead, every remaining leader is anchored
 on chain, and replay checks each slot signature against the on-chain anchor, which wins over any gossip pin (§3).
 Activate the anchor gate (README, activation order) rather than relying on this one.
+
+**The binding names no cluster (section-3 item 19).** The binding payload (`x1_mldsa_identity::binding`) signs the
+identity, the key and a wallclock, not a genesis hash, so a binding made on one cluster verifies on any other where
+the same Ed25519 identity and ML-DSA key are used. The anchor decides what a binding opens (an anchored key on this
+cluster's chain), so a foreign binding only matters for the same identity with the same key. **Never reuse an ML-DSA
+identity key, or an Ed25519 identity, across clusters** (testnet and mainnet): use separate keys per cluster. The CRDS
+and peer attestations, the checkpoint votes and the repair grants do sign the genesis hash.

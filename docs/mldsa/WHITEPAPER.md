@@ -364,7 +364,7 @@ or the `sol_mldsa_verify` syscall.
 
 | gate | public key | enables |
 |---|---|---|
-| `enable_tx_v1` (upstream id on v4.5) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, per-block byte budget on v1 bytes |
+| `enable_tx_v1` (the X1 v4.1 id, not the upstream one) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, per-block byte budget on v1 bytes |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the v1 fee rules for every v1 message |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | per-signature ML-DSA price and the minimum fee also for legacy / v0, and the v1 fee rules |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the precompile (levels 44, 65; v1 only) and its block cost, and the v1 fee rules |
