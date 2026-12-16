@@ -2568,10 +2568,13 @@ pub mod x1_feature_governance {
     //! **Key** (phase 16): the native ML-DSA-44 address of the X1 governance
     //! key generated for this branch. Only the address is in the repository;
     //! the key file is held on the build box and must move to offline or HSM
-    //! custody before any real activation. To change the key, set its
-    //! address here and re-derive the ids (`cargo test -p solana-runtime
-    //! --lib print_governance_feature_ids -- --ignored` with
-    //! `X1_GOVERNANCE_ADDRESS` set); every governance-derived id changes.
+    //! custody before any real activation. Whoever holds it decides which
+    //! features activate on a chain with `require_mldsa_feature_governance`
+    //! active. Every governance-derived id is derived from this address, so
+    //! the key can be replaced only before a chain uses it (for a PQ
+    //! genesis: before genesis): set the new address here and re-derive the
+    //! ids (`cargo test -p solana-runtime --lib print_governance_feature_ids
+    //! -- --ignored` with `X1_GOVERNANCE_ADDRESS` set).
     solana_pubkey::declare_id!("3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL");
 
     /// The governance key's native ML-DSA address.
