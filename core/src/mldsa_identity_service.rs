@@ -111,8 +111,10 @@ struct PublishedAttestation {
 /// retired record made for it); if the account has none, the identity has
 /// no on-chain anchor here rather than let a less staked anchored account
 /// speak for it: the binding cache then follows the gossip rules (first
-/// binding pinned), and FEC signatures and QUIC attestation are no longer
-/// required of the identity (Ed25519 alone is accepted).
+/// binding pinned), and everything else that asks for the anchored key no
+/// longer does so for this identity: FEC signatures, QUIC attestation and
+/// TPU identity pins, repair sessions, and the ContactInfo / SnapshotHashes
+/// attestations. Ed25519 alone is accepted.
 ///
 /// A vote account staked for an identity in none of the three epochs never
 /// counts for it: creating a vote account needs only the node identity's

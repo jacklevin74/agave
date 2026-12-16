@@ -96,8 +96,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   however small; the validator then has no slots of its own in that epoch. Without `require_mldsa_identity_anchor`
   the attacker does not even need to anchor the account, since the most staked account without a record leaves the
   identity with **no** on-chain anchor: the binding cache then follows the gossip rules (first binding pinned), and
-  FEC signatures and QUIC attestation are no longer required of the identity: Ed25519 alone is accepted. It costs
-  that stake for at least an epoch. The validator's own slots stay checked against
+  everything else that asks for the anchored key no longer does so for this identity: FEC signatures, QUIC
+  attestation and TPU identity pins, repair sessions, and the ContactInfo / SnapshotHashes attestations. Ed25519
+  alone is accepted. It costs that stake for at least an epoch. The validator's own slots stay checked against
   its own account's anchor.
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise
