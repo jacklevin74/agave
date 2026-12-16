@@ -22,6 +22,10 @@ fi
 RUNS=${*:-"on mldsa87-off tx8k-off accts-off fee-off all-off none tx-v1-only register-on register-mldsa87-off identity-on identity-off anchor-on anchor-nokey anchor-off"}
 OUT="$X1_MLDSA_OUT/e2e"
 EXPLORER="$X1_MLDSA_OUT/explorer"
+if [ -z "$X1_MLDSA_LEDGER_ROOT" ]; then
+  X1_MLDSA_LEDGER_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/x1-mldsa-tests-ledgers.XXXXXX")
+fi
+: "${X1_MLDSA_KEYS_DIR:=$X1_MLDSA_LEDGER_ROOT/keys}"
 mkdir -p "$OUT" "$EXPLORER" "$X1_MLDSA_LEDGER_ROOT"
 for b in "$VALIDATOR_BIN" "$E2E_ACCOUNTS" "$LOCALNET_TOOL" "$MLDSA_CLI" "$LEDGER_TOOL"; do
   [ -x "$b" ] || [ -f "$b" ] || { echo "missing $b (run mldsa-tests/build.sh)"; exit 2; }
