@@ -202,8 +202,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      path (gap 6 step 2, doc 06) go out every 5 s (`COMMITTEE_PUBLISH_INTERVAL`), and at the next loop iteration
      after a rebuild that changed one (PR 4 combined review S1). A binding that arrives therefore reaches the shred
      path after about 5 s, at most about 10 s (it was about 35 s before). The 5 s rule covers a missing key only: a
-     member's replaced key (a rotation) is picked up at the 30 s rebuild of a fully keyed committee, so that leader's
-     new signatures can fail for up to about 30 s (PR 4 combined review r2 N3; doc 06 §8 "Rollout").
+     member's replaced key (a rotation) is picked up at the 30 s rebuild of a fully keyed committee, checked at the
+     5 s publish tick, so that leader's new signatures can fail for up to about 35 s (PR 4 combined review r2 N3;
+     doc 06 §8 "Rollout").
 6. **PQ finality.** A checkpoint is **PQ-final** once a certificate certifies it **and** it is this node's own rooted
    checkpoint of the interval. `PqFinalityStatus::pq_finalized_slot` then advances, with an `x1-pq-finality` datapoint
    and a log line. A certificate that arrives before the node roots the block waits for it.
@@ -371,7 +372,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       The vote also needs this node's own vote in the slot and no notarize or finalize vote for that block (or slot);
       set-identity reconciles the held set against the restored history. Held blocks are dropped at the root; while
       voting is halted they stay held.
-    * **Admission from the committed ancestry** (PR4 first-slot follow-up, Fable stall review S2). For the
+    * **Admission from the committed ancestry** (PR4 first-slot follow-up, stall review S2). For the
       notarize-fallback vote the check does not need the block's own bank
       (`PqFinalityStatus::admits_by_ancestry_rejecting`, `VotingContext::x1_admits_by_ancestry`). When the bank is not
       held, it reads the block's parent from the block's full blockstore copy (either column) whose double merkle root
@@ -380,7 +381,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       the certified slot (admitted only if it is the certified block) or to the first block whose bank is held (then
       `admits_block` on that bank). A chain that skips the certified slot, or that cannot be followed, is not admitted.
       The whole walk uses the one certified checkpoint it read first, so a certificate recorded meanwhile is never
-      applied to an ancestor alone (Fable first-slot review M1). The answer is the one `admits_block` would give on the
+      applied to an ancestor alone (first-slot review M1). The answer is the one `admits_block` would give on the
       block's bank once replayed. This closes the two limits of the hold: (a) the first slot of a leader window, which
       `SafeToNotar` can name before any shred arrives, and (b) another version of the slot held here (replay switches
       versions only on ParentReady). The vote is cast without replaying the block, as upstream does, once the block's
@@ -428,8 +429,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       signature verifies and vouches for the earlier sets through the chained roots, and repair then brings those
       back: PR 4 combined review r2 N2.) A held first-slot block of
       such a leader stays held until a `FetchBlock` for its slot (a certificate, a pending intrawindow SafeToNotar
-      block, or a child's parent fetch) or until the root passes it. Starting block-id repair for a held block after a delay is a possible follow-up (Fable first-slot
-      review S4).
+      block, or a child's parent fetch) or until the root passes it. Starting block-id repair for a held block after a
+      delay is a possible follow-up (first-slot review S4).
     * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
       (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
       Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
@@ -494,8 +495,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   enforcement ends.
 * `solana-rpc`, `test_x1_finalized_bank_below_root` (review 3 M1): gate on, the chain rooted past the kept
   finalized bank, an account written after it, a flush and a clean on the root: `getBalance` at `finalized` and with
-  no commitment returns the value at the finalized slot; scans are refused (`-32090`; the `getLargestAccounts` and
-  `getSupply` path with a `ScanError`, `-32012`); `getLatestBlockhash` without
+  no commitment returns the value at the finalized slot; scans are refused (`-32090`, and the `getLargestAccounts` /
+  `getSupply` path is refused); `getLatestBlockhash` without
   a commitment returns the root's blockhash, with `finalized` the finalized bank's; past the bound `getBalance` at
   `finalized` returns `-32090` (not 0) while `getSlot` still answers; enforcement off: as upstream.
 * `solana-runtime` `x1_pq_finality::tests::halt_is_persisted_and_refuses_restart` (review 3 S1): the first halt writes

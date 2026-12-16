@@ -81,7 +81,8 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   trust-on-first-use.
 * **Anchor activation is one block** (section 6a): a set or rotation applies from the next block on the same fork,
   and a rotation revokes the old key at once. A leader that rotates must run with both keys
-  (`--mldsa-identity-next`) or it loses its slots from that block on.
+  (`--mldsa-identity-next` at start, or at run time `agave-validator authorized-voter set-mldsa-identity <key file>
+  --next <next key file>`) or it loses its slots from that block on.
 * **Primary vote account: the first anchored one (DECIDED 2026-12-08, built).** Stake does not move it. A successor
   becomes primary only after the pinned account's anchor is ended with its anchored key (identity change or close).
   The race for the very first anchor of an identity is decided by block order and, within a block, by address.

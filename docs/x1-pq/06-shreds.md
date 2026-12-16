@@ -478,7 +478,8 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
      the leader alone: every node then repairs it from the leader (or a node that has it). Upstream already allows
      the same cut for less: two forged variants of a shred id sent to its root exhaust the retransmit deduper
      (`MAX_DUPLICATE_COUNT` = 2), 128 packets per set. What the cap adds is that the hit node does not insert its
-     own copy either; it repairs it (original-column repair is not held).
+     own copy either; it repairs it (original-column repair is not held, except under
+     `require_mldsa_fec_signatures`, §8, where repaired shreds are held too and count against the same caps).
 
    This costs liveness, not safety, and needs no code change. Signing before sending would not remove it: the
    signature reaches everyone but the roots of its two (or four) trees by relay, while the set's shreds go from the
@@ -498,14 +499,16 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    verified after the other classes. A flood in its class or a class above it still delays it, and once 2,048 are
    queued with none of a worse class may refuse it, or evict it for another set's newcomer of its class (review r2
    SF1: that needs the whole queue in its class or above). Its set then waits as if the signature were lost.
-   Without `require_mldsa_fec_signatures` it is released unchecked past the slot's expected end: liveness only,
-   one set. **Under `require_mldsa_fec_signatures` (§8) it is dropped, not released** (`num_dropped_required`), and
-   ordinary repair alone does not bring it back: a later verified set of the slot decides it through the chained
-   roots (its repaired shreds then pass), or block-id repair (`FetchBlock`) fetches a certified block. A flood that
-   gets the signature of a slot's last set (or every signature of the slot) refused at a node keeps that node from
-   completing the slot; if the nodes it reaches hold more than about 40 % of stake, the rest cannot certify the
-   slot and it is lost, and a flood kept up across leaders stops finalization. So under that gate this item costs
-   whole slots, not only delay. Not addressed yet; open before the gate is activated (artifact review 3EZYr2, T4).
+   Without `require_mldsa_fec_signatures` it is released unchecked past its deadline. One refused signature costs a
+   delay; a flood that keeps out every signature of a slot also gets the leader demoted until its next verified
+   signature, as in item 3, so its shreds then pass unfiltered at that node. **Under `require_mldsa_fec_signatures`
+   (§8) it is dropped, not released** (`num_dropped_required`), and ordinary repair alone does not bring it back: a
+   later verified set of the slot decides it through the chained roots (its repaired shreds then pass), or block-id
+   repair (`FetchBlock`) fetches a certified block. A flood that gets the signature of a slot's last set (or every
+   signature of the slot) refused at a node keeps that node from completing the slot; if the nodes it reaches hold
+   more than about 40 % of stake, the rest cannot certify the slot and it is lost, and a flood kept up across
+   leaders stops finalization. So under that gate this item costs whole slots, not only delay. Not addressed yet;
+   open before the gate is activated (artifact review 3EZYr2, T4).
 6. **Original-column repair.** Without `require_mldsa_fec_signatures`, shreds repaired into the original column
    are filtered, not held: a forged set repaired before its signature arrives is inserted. Under that gate a
    required leader's repaired shreds are held like turbine shreds (§8).
@@ -705,11 +708,11 @@ rule change.
   gets its slots only through block-id repair on gated nodes (the ungated ones still certify the block). **With the
   gate on every node, an anchored leader that does not sign loses every slot**: no node completes it, so no
   certificate starts block-id repair. The same holds for a leader whose loaded ML-DSA key differs from its anchor, so
-  rotate keys well away from the node's leader slots (`solana leader-schedule`): rotate the anchor on chain
-  (`mldsa-cli identity-anchor --new-key`), then load the new key into the running node at once (`agave-validator
-  authorized-voter set-mldsa-identity <new key file>`). Leader slots between the two steps are lost, and so can be
-  those of the next 30 s or so: other nodes pick up a replaced key only when their committee is rebuilt (every 30 s
-  while it is fully keyed, doc 01 §6).
+  rotate keys well away from the node's leader slots (`solana leader-schedule`): load both keys first
+  (`agave-validator authorized-voter set-mldsa-identity <old key file> --next <new key file>`), then rotate the
+  anchor on chain (`mldsa-cli identity-anchor --new-key`). Leader slots up to about 35 s after the rotation is rooted
+  can still be lost: the leader's own signer and the other nodes use the replaced key only once their cached
+  committee is rebuilt (every 30 s while it is fully keyed, doc 01 §6).
 * **The signer under the gate** (Review 16 S10). A slot's last root goes to a queue of its own
   (`LAST_SIGN_QUEUE_SIZE`) that the signer takes first, and under the gate it is signed even when the signer is behind
   (`num_sign_stale_last_kept`): a signed last set vouches for every earlier set through the chained roots, while sets

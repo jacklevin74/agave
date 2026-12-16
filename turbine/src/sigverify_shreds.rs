@@ -847,8 +847,8 @@ impl FecIngestContext for X1IngestContext<'_> {
 /// calls `stop_filtering`) opens such a slot. If the key arrives while the
 /// leader is still sending the slot, a later set's verified signature
 /// vouches for the earlier sets through the chained roots, and repair then
-/// brings those back. Deciding on "key known" let a leader through on Ed25519 alone
-/// whenever its binding was kept from this node.
+/// brings those back. Deciding on "key known" let a leader through on
+/// Ed25519 alone whenever its binding was kept from this node.
 fn x1_fec_leader_required(
     required: bool,
     leader: Option<Pubkey>,
