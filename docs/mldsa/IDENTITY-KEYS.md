@@ -113,15 +113,15 @@ identity_bench -- 1000`). Signing uses RustCrypto `ml-dsa`, deterministic. Verif
 * **Validator flag**: `--mldsa-identity <PATH>` (also on `tachyon-test-validator`). The key is loaded and checked at
   start-up, and a bad file stops the validator. The short form is logged and the key goes into
   `ValidatorConfig::mldsa_identity`. The gate does not affect loading. It decides whether the binding is published.
-* **Hot swap** (`set-identity`): the binding names the identity. When the node identity changes, the service publishes
-  a new binding for the new identity with the same ML-DSA key. An operator who moves a staked identity to a standby
+* **Hot swap** (`set-identity`): the binding names the identity. When the node identity changes, the service publishes a
+  new binding for the new identity with the same ML-DSA key. An operator who moves a staked identity to a standby
   machine moves the ML-DSA key file with it. Once `enable_mldsa_slot_signatures` and `enable_mldsa_identity_anchor` are
   both active, `set-identity` refuses an identity with an anchor that no configured ML-DSA key opens. It checks every
-  anchor that speaks for the identity: the identity-keyed one (its most staked vote account's, section 4), the record
-  of each vote account staked for it in the current or next epoch's stake snapshot (replay checks each slot against
-  the account the leader schedule keyed it by, section 6a), and the record of the vote account the node is configured
-  with; each active, or under `require_mldsa_identity_anchor` the retired record made for the identity. Without the
-  key the cluster would reject every slot the node leads for that account. Give the key with the switch (`--mldsa-identity`,
+  anchor that speaks for the identity: the identity-keyed one (its most staked vote account's, section 4), the record of
+  each vote account staked for it in the current or next epoch's stake snapshot (replay checks each slot against the
+  account the leader schedule keyed it by, section 6a), and the record of the vote account the node is configured with;
+  each active, or under `require_mldsa_identity_anchor` the retired record made for the identity. Without the key the
+  cluster would reject every slot the node leads for that account. Give the key with the switch (`--mldsa-identity`,
   optionally `--mldsa-identity-next`; checked like `set-mldsa-identity`, then loaded together with the identity), load
   it first, or switch anyway with `--skip-mldsa-identity-check`.
 
@@ -436,7 +436,8 @@ validator and changed rarely.
 4. Rotate: load both keys, then send the rotation. To load them, either restart the validator with
    `--mldsa-identity old.json --mldsa-identity-next new.json`, or, without a restart, run
    `agave-validator --ledger <LEDGER> authorized-voter set-mldsa-identity old.json --next new.json` (refused unless a
-   key opens the identity's anchor: its most staked vote account's, else the configured vote account's). Either way the keys must be loaded **before** the on-chain rotation lands.
+   key opens one of the identity's anchors: its most staked vote account's or another staked one's, else the
+   configured vote account's). Either way the keys must be loaded **before** the on-chain rotation lands.
    Then send `mldsa-cli identity-anchor ... --withdrawer <withdrawer-keypair.json> --key old.json --new-key new.json`.
    The rotation applies from the next block on the fork that carries it, and the leader signs every slot with
    whichever of the two keys is anchored for it (section 6a), so the rotation can land at any time. Once the rotation
@@ -462,11 +463,11 @@ withdrawer is an ML-DSA account (KNOWN-LIMITS).
 **Identity change: the gap (documented, not closed).** The node identity can be changed at any time with the current
 anchored key. Three things are unprotected for a while afterwards:
 
-* **The old identity's remaining slots.** It keeps the leader slots of the current and the next epoch (the schedule
-  was computed before), but no vote account names it any more, so without `require_mldsa_identity_anchor` it has no
-  anchor and those slots need no slot signature: an Ed25519 forger of the old identity can produce them. Under the
-  gate the slots keyed by the changed vote account keep its retired record and need the old key (section 6a). Keep the old keys until two epoch boundaries
-  have passed if the old identity's machine keeps producing those slots.
+* **The old identity's remaining slots.** It keeps the leader slots of the current and the next epoch (the schedule was
+  computed before), but no vote account names it any more, so without `require_mldsa_identity_anchor` it has no anchor
+  and those slots need no slot signature: an Ed25519 forger of the old identity can produce them. Under the gate the
+  slots keyed by the changed vote account keep its retired record and need the old key (section 6a). Keep the old keys
+  until two epoch boundaries have passed if the old identity's machine keeps producing those slots.
 * **The new identity until its own set lands.** The change retires the record; the new identity is unanchored until
   it sets its own anchor (op 0, sequence continues) in a later transaction, and its slots in between need no
   signature. Send the set right after the change; the new identity has no leader slots before the first epoch whose
@@ -829,8 +830,8 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
   be moved. Forged stake authorities can still move `L`'s stake, and with it the slots of later epochs, to another
   vote account with its own anchor, until `require_mldsa_stake_authority` is active (doc 02 section 4,
   [`02-vote-stake-authorities.md`](../x1-pq/02-vote-stake-authorities.md)). A test cluster made with
-  `solana-genesis --activate-x1-pq-features` has that gate on from genesis, so there this applies only to a cluster
-  started without it, before the gate is activated.
+  `solana-genesis --activate-x1-pq-features` has that gate on from genesis, so this does not apply to it; it applies
+  to a cluster started without that flag, until the gate is activated.
 * **What remains:**
   * **Unanchored validators can be locked out.** A forger with `L`'s Ed25519 key and the Ed25519 withdrawer of `L`'s
     own vote account can anchor its own ML-DSA key on that account while it has no anchor yet (a set needs the node

@@ -364,11 +364,11 @@ each FEC set before its shreds are retransmitted or inserted.
     first. Neither counts toward the slot's timeouts. The leader is demoted (no longer held to signing) only if
     the slot has no verified signature at all: a leader that really stopped signing. A forged shred for a later
     slot of a signing leader therefore neither ends holding nor demotes it.
-  * Caps: at most 4 roots and 64 shreds per root per held FEC set, 8,192 held shreds per slot and 32,768 in all.
-    Over a cap shreds are **dropped**, latest slot first, never passed unchecked (`num_hold_full`); honest ones
-    come back through repair. Under `require_mldsa_fec_signatures` repaired shreds have a cap of their own (§8,
-    "Repair shreds"), and the turbine caps count turbine shreds only. A fifth root for a FEC set is dropped even if it is the honest one: see exposure
-    item 3.
+  * Caps: at most 4 roots and 64 shreds per root per held FEC set, 8,192 held shreds per slot and 32,768 in all. Over a
+    cap shreds are **dropped**, latest slot first, never passed unchecked (`num_hold_full`); honest ones come back
+    through repair. Under `require_mldsa_fec_signatures` repaired shreds have a cap of their own (§8, "Repair shreds"),
+    and the turbine caps count turbine shreds only. A fifth root for a FEC set is dropped even if it is the honest one:
+    see exposure item 3.
   * A leader that signs two roots for one FEC set, a signed root that contradicts a pinned chained root, or a
     signature past its own last set stops the filtering for that slot (its own equivocation); step 1 and replay
     then apply.
@@ -738,12 +738,12 @@ rule change.
   for a reached set before they drop it.
 * **Catching up** (Review 16 S9). Signatures travel on turbine only; they are not stored and not served by repair. A
   node that missed a slot's signatures (it was down or lagging) holds that slot's repaired shreds and drops them past
-  the deadline; the slot opens only when block-id repair fetches a block of it with `FetchBlock` (the certified block,
-  a pending intrawindow SafeToNotar block, or the parent of either; `FetchBlock` calls `stop_filtering`), one parent
-  at a time. Recovery therefore rests entirely on block-id repair. This was reasoned through, **not run**: no restart
-  or lagging-node test with the gate on exists yet. Held repaired shreds of such slots count against
-  `MAX_HELD_REPAIRED_SHREDS` (above), not against the turbine caps of the tip. Not done: dropping at once, and skipping eager repair for,
-  slots below the tip that have no signature anchor.
+  the deadline; the slot opens only when block-id repair fetches a block of it with `FetchBlock` (the certified block, a
+  pending intrawindow SafeToNotar block, or the parent of either; `FetchBlock` calls `stop_filtering`), one parent at a
+  time. Recovery therefore rests entirely on block-id repair. This was reasoned through, **not run**: no restart or
+  lagging-node test with the gate on exists yet. Held repaired shreds of such slots count against
+  `MAX_HELD_REPAIRED_SHREDS` (above), not against the turbine caps of the tip. Not done: dropping at once, and skipping
+  eager repair for, slots below the tip that have no signature anchor.
 
 **Not done: the trailing set in the signed root.** The slot signature covers the entry FEC sets, not the trailing
 set that carries the record (it cannot: the record holds the signature). Replay checks that the trailing set holds

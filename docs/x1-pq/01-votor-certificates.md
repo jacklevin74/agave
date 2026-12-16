@@ -424,18 +424,18 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       filled (for example because the FEC root filter keeps the block's shreds out: the leader signed another root, and
       that version never completes), waits until turbine or eager repair fills or kills the slot, the root passes it, or
       the block's slot is released by a `FetchBlock`. Upstream votes without the block; X1 cannot check its ancestry
-      without it. Under `require_mldsa_fec_signatures` (doc 06 §8) one case of this limit is certain, not occasional
-      (PR4 combined review S2): an anchored leader whose key is not yet in this node's committee (its gossip binding
-      arrived late, or after the cached committee was built). Its FEC signatures cannot be verified until the key
-      arrives; they are parked meanwhile (artifact T4, doc 06 §8), and its original-column shreds, turbine and
-      repaired alike, are held and dropped at the deadline. Once the key arrives the parked signatures are verified
-      and repair brings the sets back. A signature that never reached this node is not repaired (signatures travel on
-      turbine only); unless a later set's verified signature vouches for its set through the chained roots, that set
-      does not come back, and for a slot none of whose signatures verified here the original column never completes,
-      so `FetchHeldBlock` waits (`KeepPending`) and, never releasing the filter, cannot help. A held first-slot block of
-      such a leader stays held until a `FetchBlock` for its slot (a certificate, a pending intrawindow SafeToNotar
-      block, or a child's parent fetch) or until the root passes it. Starting block-id repair for a held block after a
-      delay is a possible follow-up (first-slot review S4).
+      without it. Under `require_mldsa_fec_signatures` (doc 06 §8) one case of this limit lasts until the leader's key
+      arrives, and is certain if its signatures never reached this node (PR4 combined review S2): an anchored leader
+      whose key is not yet in this node's committee (its gossip binding arrived late, or after the cached committee was
+      built). Its FEC signatures cannot be verified until the key arrives; they are parked meanwhile (artifact T4, doc
+      06 §8), and its original-column shreds, turbine and repaired alike, are held and dropped at the deadline. Once the
+      key arrives the parked signatures are verified and repair brings the sets back. A signature that never reached
+      this node is not repaired (signatures travel on turbine only); unless a later set's verified signature vouches for
+      its set through the chained roots, that set does not come back, and for a slot none of whose signatures verified
+      here the original column never completes, so `FetchHeldBlock` waits (`KeepPending`) and, never releasing the
+      filter, cannot help. A held first-slot block of such a slot stays held until a `FetchBlock` for its slot (a
+      certificate, a pending intrawindow SafeToNotar block, or a child's parent fetch) or until the root passes it.
+      Starting block-id repair for a held block after a delay is a possible follow-up (first-slot review S4).
     * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
       (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
       Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
