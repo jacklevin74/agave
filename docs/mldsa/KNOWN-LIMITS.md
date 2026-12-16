@@ -80,12 +80,11 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   misused, can no longer do it for the validator's slots: it lacks the withdrawer of the validator's account, and a
   vote account it creates itself (where it chooses the withdrawer) holds none of the validator's stake and is never
   consulted for them (with more stake than the validator's it does take the identity-keyed side, see "Moving stake
-  moves the pin" below). Before that
-  fix the first anchored account of any stake was the pin, and such an account could lock the validator out. An
-  Ed25519 forger forges an Ed25519 withdrawer too and still can, but only before `require_mldsa_identity_anchor` is
-  active: under that gate a set needs an off-curve (ML-DSA account) withdrawer signing at top level, so the attacker
-  must hold its ML-DSA key. Against the quantum threat, anchoring early is the protection
-  ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
+  moves the pin" below). Before that fix the first anchored account of any stake was the pin, and such an account
+  could lock the validator out. An Ed25519 forger forges an Ed25519 withdrawer too and still can, but only before
+  `require_mldsa_identity_anchor` is active: under that gate a set needs an off-curve (ML-DSA account) withdrawer
+  signing at top level, so the attacker must hold its ML-DSA key. Against the quantum threat, anchoring early is the
+  protection ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5, "Lockouts").
 * **Moving stake moves the pin, in a later epoch** (artifact T1/T2). A vote account that gains stake earns slots once
   that stake has activated and entered an epoch's stake snapshot, and those slots need that account's own anchor.
   The identity-keyed rule (gossip, FEC signatures, QUIC attestation, repair sessions) counts an account's stake for
@@ -120,9 +119,11 @@ lost-key and anchor-first lockouts are kept as they are (decided).
     this: it counts per vote account, so the validator's own account still counts as anchored.
   * Replay still checks the validator's slots against its own account's anchor, but under the FEC gate its blocks
     normally do not reach replay. The validator is therefore protected **in replay only**. It costs the attacker
-    that stake for at least an epoch, and the node key (for the 30 % and 10 % figures above, the node keys of
-    validators holding the rest). Whether to accept this or change the identity-keyed rule is
-    part of the pending owner decision ([`DECISIONS.md`](DECISIONS.md), top row; not built).
+    that stake for at least an epoch (an Ed25519 forger can redelegate other people's stake for this, the
+    validator's own included, until `require_mldsa_stake_authority` is active; a test cluster made with
+    `solana-genesis --activate-x1-pq-features` has that gate on from genesis), and the node key (for the 30 % and
+    10 % figures above, the node keys of validators holding the rest). Whether to accept this or change the
+    identity-keyed rule is part of the pending owner decision ([`DECISIONS.md`](DECISIONS.md), top row; not built).
 * **Gossip pins are not used to reject blocks** (confirmed by the owner, R9b). Only on-chain anchors are
   (deterministic on every node); a gossip binding is cross-checked against the anchor and otherwise
   trust-on-first-use.

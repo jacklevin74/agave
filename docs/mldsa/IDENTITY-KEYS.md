@@ -816,8 +816,12 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
 * **The withdrawer** (closed by decision 7): pointing the account at another identity and back, or the reset path
   (withdraw everything, transfer back, `InitializeAccount`, set), needs the anchored key's signature while the record
   is active. With the R6 rule a forger holding an Ed25519 withdrawer could re-anchor from the next block; that is no
-  longer possible. So with Ed25519 keys alone (node identity, withdrawer, stake authorities) neither the anchor of
-  `L`'s pinned account nor the pin itself can be moved.
+  longer possible. So with Ed25519 keys alone (node identity, withdrawer) the anchor of `L`'s pinned account cannot
+  be moved. Forged stake authorities can still move `L`'s stake, and with it the slots of later epochs, to another
+  vote account with its own anchor, until `require_mldsa_stake_authority` is active (doc 02 section 4,
+  [`02-vote-stake-authorities.md`](../x1-pq/02-vote-stake-authorities.md)). A test cluster made with
+  `solana-genesis --activate-x1-pq-features` has that gate on from genesis, so there this applies only to a cluster
+  started without it, before the gate is activated.
 * **What remains:**
   * **Unanchored validators can be locked out.** A forger with `L`'s Ed25519 key and the Ed25519 withdrawer of `L`'s
     own vote account can anchor its own ML-DSA key on that account while it has no anchor yet (a set needs the node
@@ -829,9 +833,9 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
     new identity and vote account. This is the strongest reason to anchor before Ed25519 is at risk: an anchored
     validator is immune to it in replay, an unanchored one is not. (On the identity-keyed side an attacker with the
     node key and more stake than the validator can still take over; see KNOWN-LIMITS, "Moving stake moves the
-    pin".) A thief of the hot node identity key alone cannot do this:
-    on `L`'s own account it lacks the withdrawer, and an account it creates itself (with its own withdrawer) holds
-    none of `L`'s stake and is never consulted (artifact T1/T2; section 5, "Lockouts").
+    pin".) A thief of the hot node identity key alone cannot do this: on `L`'s own account it lacks the withdrawer,
+    and an account it creates itself (with its own withdrawer) holds none of `L`'s stake and is never consulted for
+    `L`'s slots (artifact T1/T2; section 5, "Lockouts").
   * **The race for the first anchor.** Only on `L`'s own vote account, and only for someone who holds its withdrawer
     key or, before `require_mldsa_identity_anchor`, forges an Ed25519 one: the first set to land decides, as above.
   * **Leaders without an anchor** remain forgeable (their slots need no signature).
