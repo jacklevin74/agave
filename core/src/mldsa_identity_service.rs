@@ -396,6 +396,8 @@ pub(crate) struct State {
     /// (the Votor transport admits them too), whose anchored identities
     /// must attest even though they are not in the current-epoch committee.
     other_epochs_staked: Vec<Arc<HashMap<Pubkey, u64>>>,
+    /// External audit L4: whether gossip got the chunk origins once.
+    chunk_origins_set: bool,
 }
 
 /// SIGAUDIT GD5: the file the anchored identity bindings are saved to,
@@ -464,6 +466,7 @@ impl State {
             persisted_at: None,
             staked: None,
             other_epochs_staked: Vec::new(),
+            chunk_origins_set: false,
         }
     }
 
@@ -652,9 +655,26 @@ impl State {
         // The other epochs first: `set_staked_nodes` evicts against all.
         let others_changed = self.set_other_epochs_staked_nodes(others);
         let current_changed = self.set_staked_nodes(current);
+        if current_changed || others_changed || !self.chunk_origins_set {
+            // External audit L4: gossip keeps ML-DSA binding and attestation
+            // chunks of these origins only (also below 500 staked nodes).
+            cluster_info.set_mldsa_chunk_origins(self.staked_in_any_epoch());
+            self.chunk_origins_set = true;
+        }
         if current_changed || others_changed {
             self.apply_missing_bindings(cluster_info);
         }
+    }
+
+    /// The identities staked in the current, previous or next epoch.
+    fn staked_in_any_epoch(&self) -> HashSet<Pubkey> {
+        self.staked
+            .iter()
+            .chain(&self.other_epochs_staked)
+            .flat_map(|nodes| nodes.iter())
+            .filter(|(_, stake)| **stake > 0)
+            .map(|(identity, _)| *identity)
+            .collect()
     }
 
     /// MF-2 review S3: apply the gossip binding chunks of anchored identities
@@ -2252,6 +2272,12 @@ mod tests {
             vec![nodes(&[(node.pubkey(), 5)])],
         );
         assert!(held(), "a next-epoch staker's binding was evicted");
+        // External audit L4: gossip keeps the chunks of the stakers of all
+        // three epochs, and of them only.
+        assert_eq!(
+            cluster_info.mldsa_chunk_origins().as_deref(),
+            Some(&HashSet::from([other, node.pubkey()]))
+        );
         let config = state
             .peer_attestation_config(true, other, [3; 32], [(other, 10)])
             .unwrap();
@@ -2263,6 +2289,10 @@ mod tests {
         // Staked nowhere: evicted (the chunks stay in CRDS).
         state.update_staked_nodes(&cluster_info, nodes(&[(other, 10)]), vec![]);
         assert!(!held());
+        assert_eq!(
+            cluster_info.mldsa_chunk_origins().as_deref(),
+            Some(&HashSet::from([other]))
+        );
         // Review S3: staked again: applied again from CRDS at once.
         state.update_staked_nodes(&cluster_info, nodes(&[(node.pubkey(), 5)]), vec![]);
         assert!(held(), "the binding was not applied again from CRDS");

@@ -1,7 +1,7 @@
 use {
     crate::{crds_data::CrdsData, crds_value::CrdsValue},
     solana_pubkey::Pubkey,
-    std::collections::HashMap,
+    std::collections::{HashMap, HashSet},
 };
 
 pub(crate) enum GossipFilterDirection {
@@ -21,18 +21,40 @@ pub(crate) const MIN_STAKE_FOR_GOSSIP: u64 = solana_native_token::LAMPORTS_PER_S
 /// `direction` controls whether we are looking at
 /// incoming packet (via Push or PullResponse) or
 /// we are about to make a packet.
-#[inline]
+#[cfg(test)]
 #[must_use]
 pub(crate) fn should_retain_crds_value(
     value: &CrdsValue,
     stakes: &HashMap<Pubkey, u64>,
     direction: GossipFilterDirection,
 ) -> bool {
+    should_retain_crds_value_with_origins(value, stakes, direction, None)
+}
+
+/// [`should_retain_crds_value`], with (external audit L4) the origins whose
+/// ML-DSA chunks (identity bindings, CRDS attestations) are kept: the nodes
+/// staked in the previous, current or next epoch, as the ML-DSA identity
+/// service sets them. Without them (before the service's first pass, or an
+/// empty set), chunks follow the staked-gossip rule, which keeps every
+/// origin below [`MIN_NUM_STAKED_NODES`] staked nodes.
+#[inline]
+#[must_use]
+pub(crate) fn should_retain_crds_value_with_origins(
+    value: &CrdsValue,
+    stakes: &HashMap<Pubkey, u64>,
+    direction: GossipFilterDirection,
+    chunk_origins: Option<&HashSet<Pubkey>>,
+) -> bool {
     let retain_if_staked = || {
         stakes.len() < MIN_NUM_STAKED_NODES || {
             let stake = stakes.get(&value.pubkey()).copied();
             stake.unwrap_or_default() >= MIN_STAKE_FOR_GOSSIP
         }
+    };
+
+    let retain_chunk = || match chunk_origins.filter(|origins| !origins.is_empty()) {
+        Some(origins) => origins.contains(&value.pubkey()),
+        None => retain_if_staked(),
     };
 
     use GossipFilterDirection::*;
@@ -63,10 +85,10 @@ pub(crate) fn should_retain_crds_value(
         // X1: ML-DSA identity bindings matter for staked nodes only (leaders);
         // ClusterInfo also drops them while enable_mldsa_identity_binding is
         // inactive.
-        CrdsData::MlDsaIdentityBindingChunk(_) => retain_if_staked(),
+        CrdsData::MlDsaIdentityBindingChunk(_) => retain_chunk(),
         // X1 gap 7: attestations are checked for anchored (staked) origins
         // only; ClusterInfo also drops them while
         // enable_mldsa_crds_attestation is inactive.
-        CrdsData::MlDsaCrdsAttestationChunk(_) => retain_if_staked(),
+        CrdsData::MlDsaCrdsAttestationChunk(_) => retain_chunk(),
     }
 }

@@ -356,7 +356,9 @@ pub struct MlDsaCrdsAttestationChunk {
 impl Sanitize for MlDsaCrdsAttestationChunk {
     fn sanitize(&self) -> Result<(), SanitizeError> {
         sanitize_wallclock(self.wallclock)?;
+        // External audit L4: no more chunks than an attestation takes.
         if x1_mldsa_pq::attestation::CrdsKind::from_tag(self.kind).is_none()
+            || self.num_chunks > x1_mldsa_pq::attestation::MAX_CRDS_ATTESTATION_CHUNKS
             || !x1_mldsa_identity::chunks::is_well_formed(
                 self.index,
                 self.num_chunks,
@@ -691,6 +693,29 @@ mod test {
         solana_time_utils::timestamp,
         solana_vote_program::{vote_instruction, vote_state},
     };
+
+    /// External audit L4: an attestation chunk claiming more chunks than an
+    /// attestation takes fails sanitize.
+    #[test]
+    fn attestation_chunk_count_is_capped() {
+        let chunk = |num_chunks: u8| MlDsaCrdsAttestationChunk {
+            from: Pubkey::new_unique(),
+            wallclock: 1,
+            kind: 1,
+            attestation_hash: Hash::default(),
+            // The last chunk: shorter than a full one.
+            index: num_chunks.saturating_sub(1),
+            num_chunks,
+            bytes: vec![0; 10],
+        };
+        let max = x1_mldsa_pq::attestation::MAX_CRDS_ATTESTATION_CHUNKS;
+        assert!(chunk(max).sanitize().is_ok());
+        assert_eq!(chunk(max + 1).sanitize(), Err(SanitizeError::InvalidValue));
+        assert_eq!(
+            chunk(x1_mldsa_identity::chunks::MAX_CHUNKS).sanitize(),
+            Err(SanitizeError::InvalidValue)
+        );
+    }
 
     #[test]
     fn test_lowest_slot_sanitize() {

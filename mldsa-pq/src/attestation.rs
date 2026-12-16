@@ -76,6 +76,11 @@ pub fn crds_value_hash(kind: CrdsKind, serialized_data: &[u8]) -> [u8; 32] {
     hashv(&[b"x1-pq-crds-value-v1", &[kind as u8], serialized_data]).to_bytes()
 }
 
+/// External audit L4: gossip chunks an encoded [`CrdsAttestation`] takes at
+/// most (ML-DSA-87: 75 + 4,627 bytes in 1,000-byte chunks); ML-DSA-44
+/// takes 3. A chunk that claims more is never part of an attestation.
+pub const MAX_CRDS_ATTESTATION_CHUNKS: u8 = 5;
+
 /// An ML-DSA attestation of one gossip value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrdsAttestation {
@@ -392,6 +397,19 @@ mod tests {
         let bytes = att.encode();
         assert_eq!(bytes.len(), 75 + 2_420);
         assert_eq!(CrdsAttestation::decode(&bytes).unwrap(), att);
+        // External audit L4: the chunk cap fits the largest level.
+        let att87 = CrdsAttestation::sign(
+            &MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[7; 32]).unwrap(),
+            &G,
+            *origin,
+            CrdsKind::ContactInfo,
+            1_000,
+            contact_info,
+        );
+        assert_eq!(
+            att87.encode().len().div_ceil(1_000),
+            usize::from(MAX_CRDS_ATTESTATION_CHUNKS)
+        );
         // Three gossip-sized chunks (the binding chunk budget is 1,000 B).
         assert_eq!(
             fragment::fragment(&bytes, 1_000 + fragment::HEADER_SIZE)
