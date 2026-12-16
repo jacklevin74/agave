@@ -20,6 +20,12 @@
 //!   node sends no ML-DSA client attestation on its QUIC (TPU, TPU-forward,
 //!   TPU-vote) and Votor connections, as a forger holding a validator's
 //!   Ed25519 key but not its ML-DSA key would.
+//! * `X1_TEST_DROP_TURBINE_FIRST_SLOT=1` (PR4 first-slot SafeToNotar), on a
+//!   **receiver**: this node's window service drops every shred of the
+//!   first slot of a leader window that did not come from repair, so those
+//!   blocks reach it only through repair (after retransmitting them as
+//!   usual). Its notarize-fallback votes for such blocks then depend on the
+//!   held-SafeToNotar path.
 //!
 //! With MF-2 fixed, the server gives the attacker (an identity listed in
 //! `X1_TEST_MF2_UNKNOWN_BINDINGS`) no stake-weighted QUIC service, refuses
@@ -35,6 +41,9 @@ use solana_pubkey::Pubkey;
 pub const UNKNOWN_BINDINGS_ENV: &str = "X1_TEST_MF2_UNKNOWN_BINDINGS";
 /// Environment variable: send no ML-DSA client attestation (`1`).
 pub const SKIP_CLIENT_ATTESTATION_ENV: &str = "X1_TEST_MF2_SKIP_CLIENT_ATTESTATION";
+/// Environment variable: drop the turbine shreds of every leader window's
+/// first slot (`1`).
+pub const DROP_TURBINE_FIRST_SLOT_ENV: &str = "X1_TEST_DROP_TURBINE_FIRST_SLOT";
 
 /// Whether the hooks are compiled in (the `x1-test-hooks` feature).
 pub const ENABLED: bool = cfg!(feature = "x1-test-hooks");
@@ -71,6 +80,13 @@ mod enabled {
             std::env::var(super::SKIP_CLIENT_ATTESTATION_ENV).is_ok_and(|v| v == "1")
         })
     }
+
+    pub(super) fn drop_turbine_first_slot() -> bool {
+        static DROP: OnceLock<bool> = OnceLock::new();
+        *DROP.get_or_init(|| {
+            std::env::var(super::DROP_TURBINE_FIRST_SLOT_ENV).is_ok_and(|v| v == "1")
+        })
+    }
 }
 
 /// Server hook: the identities in [`UNKNOWN_BINDINGS_ENV`], whose gossip
@@ -102,6 +118,20 @@ pub fn skip_client_attestation() -> bool {
     }
 }
 
+/// Receiver hook: whether this node drops the turbine shreds of every
+/// leader window's first slot ([`DROP_TURBINE_FIRST_SLOT_ENV`] is `1`).
+/// Always false without the feature.
+pub fn drop_turbine_first_slot() -> bool {
+    #[cfg(feature = "x1-test-hooks")]
+    {
+        enabled::drop_turbine_first_slot()
+    }
+    #[cfg(not(feature = "x1-test-hooks"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +143,7 @@ mod tests {
     fn hooks_are_off_without_the_feature() {
         const { assert!(!ENABLED) };
         assert!(!skip_client_attestation());
+        assert!(!drop_turbine_first_slot());
         assert!(unknown_bindings().is_empty());
     }
 

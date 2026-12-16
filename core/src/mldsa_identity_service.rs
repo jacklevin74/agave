@@ -1132,10 +1132,11 @@ impl MlDsaIdentityService {
     ) -> Self {
         if x1_mldsa_pq::test_hooks::ENABLED {
             warn!(
-                "x1-test-hooks compiled in: the MF-2 test hooks ({}, {}) are honored; never use \
+                "x1-test-hooks compiled in: the test hooks ({}, {}, {}) are honored; never use \
                  this build outside a local test cluster",
                 x1_mldsa_pq::test_hooks::UNKNOWN_BINDINGS_ENV,
                 x1_mldsa_pq::test_hooks::SKIP_CLIENT_ATTESTATION_ENV,
+                x1_mldsa_pq::test_hooks::DROP_TURBINE_FIRST_SLOT_ENV,
             );
         }
         let mut state = State::new(keys, cache);
