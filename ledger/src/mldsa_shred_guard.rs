@@ -352,12 +352,19 @@ mod tests {
     }
 
     fn fixture_with(gate: bool, anchored: bool, required: bool) -> Fixture {
-        fixture_full(gate, anchored, required, false)
+        fixture_full(gate, anchored, required, false, false)
     }
 
     /// With `thief`: a second, unstaked vote account naming the leader,
-    /// anchored with another key (artifact T1).
-    fn fixture_full(gate: bool, anchored: bool, required: bool, thief: bool) -> Fixture {
+    /// anchored with another key (artifact T1). With `require_anchor`:
+    /// `require_mldsa_identity_anchor` active.
+    fn fixture_full(
+        gate: bool,
+        anchored: bool,
+        required: bool,
+        thief: bool,
+        require_anchor: bool,
+    ) -> Fixture {
         let leader = Pubkey::new_unique();
         let GenesisConfigInfo {
             mut genesis_config,
@@ -404,6 +411,12 @@ mod tests {
             activate_feature(
                 &mut genesis_config,
                 agave_feature_set::require_mldsa_fec_signatures::id(),
+            );
+        }
+        if require_anchor {
+            activate_feature(
+                &mut genesis_config,
+                agave_feature_set::require_mldsa_identity_anchor::id(),
             );
         }
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
@@ -477,7 +490,7 @@ mod tests {
     #[test_case(false ; "only the second account anchored")]
     #[test_case(true ; "staked account anchored too")]
     fn keeps_alive_only_for_the_slots_vote_account(staked_anchored: bool) {
-        let f = fixture_full(true, staked_anchored, false, true);
+        let f = fixture_full(true, staked_anchored, false, true, false);
         let anchored = anchored_vote_accounts(&f.bank);
         assert_eq!(
             anchored.values().filter(|node| **node == f.leader).count(),
@@ -486,6 +499,44 @@ mod tests {
         let guard = MlDsaShredGuard::default();
         guard.set_root(&f.bank, &f.cache);
         assert_eq!(guard.keeps_alive(5), staked_anchored);
+    }
+
+    /// Fable review r1 N1: the guard's retired-record branch. The leader's
+    /// scheduled vote account changes its node identity (the anchored key
+    /// authorized it; the record is retired). Its remaining slots for the
+    /// old identity are kept alive only under
+    /// `require_mldsa_identity_anchor`, as replay anchors them then.
+    #[test_case(true ; "require gate on")]
+    #[test_case(false ; "require gate off")]
+    fn keeps_alive_with_a_retired_record_only_under_the_require_gate(require: bool) {
+        use {
+            solana_account::WritableAccount, solana_leader_schedule::SlotLeader,
+            x1_mldsa_program::identity_anchor::RECORD_OFFSET,
+        };
+        let f = fixture_full(true, true, false, false, require);
+        assert_eq!(
+            f.bank
+                .feature_set
+                .is_active(&agave_feature_set::require_mldsa_identity_anchor::id()),
+            require
+        );
+        let bank1 = Bank::new_from_parent(f.bank.clone(), SlotLeader::default(), 1);
+        let mut account = bank1.get_account(&f.vote).unwrap();
+        let retired = AnchorRecord::from_vote_account_data(account.data())
+            .unwrap()
+            .retire();
+        account.data_as_mut_slice()[4..36].copy_from_slice(Pubkey::new_unique().as_ref());
+        account.data_as_mut_slice()[RECORD_OFFSET..].copy_from_slice(&retired.encode());
+        bank1.store_account(&f.vote, &account);
+        bank1.freeze();
+        let bank1 = Arc::new(bank1);
+        assert_eq!(
+            anchored_vote_accounts(&bank1).get(&f.vote),
+            require.then_some(&f.leader)
+        );
+        let guard = MlDsaShredGuard::default();
+        guard.set_root(&bank1, &f.cache);
+        assert_eq!(guard.keeps_alive(5), require);
     }
 
     #[test]
