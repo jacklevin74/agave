@@ -80,8 +80,8 @@ pub fn command<'a>() -> App<'a, 'a> {
                 .takes_value(true)
                 .help(
                     "ML-DSA identity key file to switch to together with the identity; refused \
-                     unless it opens the new identity's ML-DSA identity anchor (if any) [default: \
-                     keep the configured ML-DSA identity keys]",
+                     unless it opens one of the new identity's ML-DSA identity anchors (if any) \
+                     [default: keep the configured ML-DSA identity keys]",
                 ),
         )
         .arg(
@@ -99,8 +99,8 @@ pub fn command<'a>() -> App<'a, 'a> {
                 .help(
                     "Switch even if the new identity has an ML-DSA identity anchor that no \
                      configured ML-DSA identity key opens (while ML-DSA slot signatures are \
-                     active, the cluster then rejects every slot the node leads until the \
-                     anchored key is loaded)",
+                     active, the cluster then rejects every slot it leads for a vote account \
+                     whose key is missing, until that key is loaded)",
                 ),
         )
         .after_help(
