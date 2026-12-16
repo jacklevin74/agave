@@ -430,7 +430,9 @@ fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut Genes
 /// leaves them off. Returns the gates activated. Not the reissued ids
 /// (`X1_REISSUED_FEATURES`, aliases of gates activated here) and not
 /// `require_mldsa_transaction_signers` (the final sunset, activated on a
-/// live cluster once users have re-keyed; SIGAUDIT GD2 step 2), and not the
+/// live cluster once users have re-keyed; SIGAUDIT GD2 step 2), not the
+/// re-key sunset `require_mldsa_rekey_signature` (external audit L3 (c):
+/// it needs re-key active in an earlier epoch), and not the
 /// phase 16 gates (`X1_PHASE16_FEATURES`, activated on a live cluster once
 /// its operators are ready).
 pub fn activate_x1_pq_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
@@ -445,7 +447,11 @@ pub fn x1_pq_genesis_features() -> Vec<Pubkey> {
     agave_feature_set::X1_OPT_IN_FEATURES
         .iter()
         .filter(|feature_id| {
+            // External audit L3 (c): not the re-key sunset either (as
+            // `solana-genesis`): a sunset at genesis closes registration
+            // before any record can exist.
             **feature_id != agave_feature_set::require_mldsa_transaction_signers::id()
+                && **feature_id != agave_feature_set::require_mldsa_rekey_signature::id()
                 && !agave_feature_set::X1_PHASE16_FEATURES.contains(feature_id)
                 && !agave_feature_set::X1_REISSUED_FEATURES
                     .iter()
@@ -971,7 +977,6 @@ mod tests {
                 require_mldsa_stake_authority::id(),
                 enable_mldsa_finality_checkpoints::id(),
                 enable_mldsa_account_rekey::id(),
-                require_mldsa_rekey_signature::id(),
                 enable_mldsa_shred_equivocation_proofs::id(),
                 enable_mldsa_crds_attestation::id(),
                 enable_mldsa_peer_attestation::id(),
@@ -984,6 +989,8 @@ mod tests {
                 enable_mldsa_checkpoint_consensus::id(),
             ]
         );
+        // External audit L3 (c): not the re-key sunset (as solana-genesis).
+        assert!(!genesis_features.contains(&require_mldsa_rekey_signature::id()));
         let all = FeatureSet::all_enabled();
         for id in X1_OPT_IN_FEATURES {
             assert!(FEATURE_NAMES.contains_key(id));

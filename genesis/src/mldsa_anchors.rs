@@ -65,8 +65,9 @@ pub fn anchor_from_public_key_file(
 
 /// The gates `--activate-x1-pq-features` activates: every opt-in X1 gate
 /// of `solana_runtime::genesis_utils::x1_pq_genesis_features` (not the
-/// reissued aliases, not the final `require_mldsa_transaction_signers`) but
-/// the re-key sunset `require_mldsa_rekey_signature`.
+/// reissued aliases, not the final `require_mldsa_transaction_signers`, not
+/// the re-key sunset `require_mldsa_rekey_signature`, which that list leaves
+/// out too since external audit L3).
 pub fn x1_pq_genesis_features() -> impl Iterator<Item = Pubkey> {
     solana_runtime::genesis_utils::x1_pq_genesis_features()
         .into_iter()

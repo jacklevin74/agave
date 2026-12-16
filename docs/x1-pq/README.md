@@ -174,7 +174,13 @@ be quick; these commands do not support durable nonces. Approvals work the same 
 --feature-id <id> --offline ...`).
 
 **Prerequisites** (Review 16 S1). `governance activate` refuses a gate whose prerequisites (`X1_GATE_PREREQUISITES`,
-through either id of a reissued pair) are not active, unless `--skip-prerequisite-check`.
+through either id of a reissued pair) are not active, unless `--skip-prerequisite-check`. The runtime enforces the
+same table (external audit L3, `agave_feature_set::x1_runtime_prerequisites`): at an epoch boundary a pending X1
+opt-in gate stays pending until every prerequisite was active **before** that boundary, so no gate activates without
+its prerequisites or in the same epoch as one of them (e.g. the re-key sunset requested with
+`enable_mldsa_account_rekey` activates one epoch later, so registration is open for at least an epoch). Gates shared
+with X1 v4.1 are not covered (their history must replay unchanged). Activation at genesis is not affected
+(`solana-genesis` checks the table itself).
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
 epoch boundary, after checking its precondition.
