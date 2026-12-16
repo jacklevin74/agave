@@ -152,9 +152,14 @@ enum PendingRepairDecision {
 }
 
 /// Action to perform as a result of a repair event
+///
+/// `held`: X1 (PR4 first-slot SafeToNotar), the block is wanted only for a
+/// held `SafeToNotar` ([`RepairEvent::FetchHeldBlock`]): the parent it leads
+/// to is fetched the same way, which never releases ML-DSA FEC root
+/// filtering.
 enum RepairAction {
-    StartRepair { block: Block },
-    QueueParent { slot_meta: SlotMeta },
+    StartRepair { block: Block, held: bool },
+    QueueParent { slot_meta: SlotMeta, held: bool },
 }
 
 struct RepairState {
@@ -186,6 +191,13 @@ struct RepairState {
 
     /// Blocks we've previously requested. Used to avoid re-initiating repair for an in progress block.
     requested_blocks: HashSet<Block>,
+    /// X1 (PR4 first-slot SafeToNotar): the blocks of `requested_blocks`
+    /// requested only by [`RepairEvent::FetchHeldBlock`]. The parent fetch a
+    /// response for one of them queues is a held-block fetch too, so it does
+    /// not release ML-DSA FEC root filtering either. A
+    /// [`RepairEvent::FetchBlock`] for such a block (it got certified)
+    /// removes it here and requests its metadata again.
+    held_requested_blocks: HashSet<Block>,
 
     // Stats
     response_stats: BlockIdRepairResponsesStats,
@@ -327,6 +339,7 @@ impl BlockIdRepairService {
                     expected_ping_responses: HashMap::default(),
                     sent_requests: HashMap::default(),
                     requested_blocks: HashSet::default(),
+                    held_requested_blocks: HashSet::default(),
                     pending_repair_events: BTreeSet::default(),
                     response_stats: BlockIdRepairResponsesStats::default(),
                     request_stats: BlockIdRepairRequestsStats::default(),
@@ -404,6 +417,9 @@ impl BlockIdRepairService {
 
         // Clean up old request tracking
         state.requested_blocks.retain(|block| block.slot > root);
+        state
+            .held_requested_blocks
+            .retain(|block| block.slot > root);
         state.prune_expected_ping_responses(timestamp());
 
         // Process responses, generate new requests / repair events
@@ -422,6 +438,7 @@ impl BlockIdRepairService {
 
         // Filter out actionable repair events from the pending queue
         let requested_blocks = &state.requested_blocks;
+        let held_requested_blocks = &state.held_requested_blocks;
         state.pending_repair_events.retain(|event| {
             if first_error.is_some() {
                 return true;
@@ -433,6 +450,7 @@ impl BlockIdRepairService {
                 root,
                 context.blockstore.as_ref(),
                 requested_blocks,
+                held_requested_blocks,
             ) {
                 Ok(PendingRepairDecision::KeepPending) => true,
                 Ok(PendingRepairDecision::Drop) => false,
@@ -613,12 +631,22 @@ impl BlockIdRepairService {
                 parent_proof: _,
             } => {
                 // Queue a request to repair the parent (filtered out later if we already have the parent)
-                state.push_pending_repair_event(RepairEvent::FetchBlock {
-                    block: Block {
-                        slot: p_slot,
-                        block_id: BlockId::from(p_block_id),
+                let parent = Block {
+                    slot: p_slot,
+                    block_id: BlockId::from(p_block_id),
+                };
+                // X1: the parent of a block wanted only for a held
+                // SafeToNotar is fetched without releasing FEC filtering.
+                state.push_pending_repair_event(
+                    if state
+                        .held_requested_blocks
+                        .contains(&Block { slot, block_id })
+                    {
+                        RepairEvent::FetchHeldBlock { block: parent }
+                    } else {
+                        RepairEvent::FetchBlock { block: parent }
                     },
-                });
+                );
 
                 // Queue FecSetRoot requests
                 state
@@ -733,14 +761,24 @@ impl BlockIdRepairService {
         root: Slot,
         blockstore: &Blockstore,
         requested_blocks: &HashSet<Block>,
+        held_requested_blocks: &HashSet<Block>,
     ) -> Result<PendingRepairDecision, BlockstoreError> {
         if event.slot() <= root {
             return Ok(PendingRepairDecision::Drop);
         }
 
+        // X1 (PR4 first-slot SafeToNotar): a held SafeToNotar block
+        // (`FetchHeldBlock`) is fetched like a certified one, except that it
+        // never releases ML-DSA FEC root filtering, and its parent is fetched
+        // the same way.
+        let held = !event.releases_fec_filter();
         match event {
-            RepairEvent::FetchBlock { block } => {
-                if requested_blocks.contains(&block) {
+            RepairEvent::FetchBlock { block } | RepairEvent::FetchHeldBlock { block } => {
+                // A certified fetch of a block requested only as held goes on
+                // (it is upgraded in `process_repair_decision`).
+                if requested_blocks.contains(&block)
+                    && (held || !held_requested_blocks.contains(&block))
+                {
                     return Ok(PendingRepairDecision::Drop);
                 }
 
@@ -750,6 +788,7 @@ impl BlockIdRepairService {
                 {
                     return Ok(PendingRepairDecision::Act(RepairAction::QueueParent {
                         slot_meta,
+                        held,
                     }));
                 }
 
@@ -757,11 +796,13 @@ impl BlockIdRepairService {
                 // slot is wanted that we do not hold. The FEC root filter
                 // must not keep its shreds out, even against a root the
                 // leader signed (a leader can sign one block's root to some
-                // validators and broadcast another block).
-                if blockstore
-                    .mldsa_shred_guard()
-                    .fec_roots()
-                    .stop_filtering(block.slot)
+                // validators and broadcast another block). Not for a block
+                // wanted only for a held SafeToNotar (not certified).
+                if !held
+                    && blockstore
+                        .mldsa_shred_guard()
+                        .fec_roots()
+                        .stop_filtering(block.slot)
                 {
                     info!(
                         "{my_pubkey}: FetchBlock: slot {} released from ML-DSA FEC root filtering \
@@ -788,6 +829,7 @@ impl BlockIdRepairService {
                     );
                     return Ok(PendingRepairDecision::Act(RepairAction::StartRepair {
                         block,
+                        held,
                     }));
                 }
 
@@ -809,6 +851,7 @@ impl BlockIdRepairService {
                         );
                         Ok(PendingRepairDecision::Act(RepairAction::StartRepair {
                             block,
+                            held,
                         }))
                     }
                     Some(_) => {
@@ -824,6 +867,7 @@ impl BlockIdRepairService {
                         {
                             Ok(PendingRepairDecision::Act(RepairAction::QueueParent {
                                 slot_meta,
+                                held,
                             }))
                         } else {
                             Ok(PendingRepairDecision::KeepPending)
@@ -841,8 +885,25 @@ impl BlockIdRepairService {
         state: &mut RepairState,
     ) -> Result<(), BlockstoreError> {
         match action {
-            RepairAction::StartRepair { block } => {
+            RepairAction::StartRepair { block, held } => {
                 if state.requested_blocks.contains(&block) {
+                    // X1: requested only for a held SafeToNotar, and now
+                    // wanted as certified: request its metadata again so that
+                    // its parent is fetched as certified too.
+                    if !held && state.held_requested_blocks.remove(&block) {
+                        info!(
+                            "{my_pubkey}: FetchBlock: {block:?} requested for a held SafeToNotar \
+                             is now wanted as certified, requesting its parent again"
+                        );
+                        state
+                            .pending_repair_requests
+                            .push(OutgoingMessage::Metadata(
+                                BlockIdRepairType::ParentAndFecSetCount {
+                                    slot: block.slot,
+                                    block_id: block.block_id,
+                                },
+                            ));
+                    }
                     return Ok(());
                 }
 
@@ -877,26 +938,37 @@ impl BlockIdRepairService {
                         },
                     ));
                 state.requested_blocks.insert(block);
+                if held {
+                    state.held_requested_blocks.insert(block);
+                } else {
+                    state.held_requested_blocks.remove(&block);
+                }
                 Ok(())
             }
-            RepairAction::QueueParent { slot_meta } => {
-                Self::queue_fetch_parent_block(slot_meta, state)
+            RepairAction::QueueParent { slot_meta, held } => {
+                Self::queue_fetch_parent_block(slot_meta, held, state)
             }
         }
     }
 
     /// Helper to fetch the parent block for a slot we already have
+    /// `held`: X1, the block is wanted only for a held SafeToNotar, so its
+    /// parent is fetched the same way (no FEC filter release).
     fn queue_fetch_parent_block(
         meta: SlotMeta,
+        held: bool,
         state: &mut RepairState,
     ) -> Result<(), BlockstoreError> {
         debug_assert!(meta.is_full());
 
-        state.push_pending_repair_event(RepairEvent::FetchBlock {
-            block: Block {
-                slot: meta.parent_slot.expect("Parent must exist for full slots"),
-                block_id: BlockId::from(meta.parent_block_id),
-            },
+        let block = Block {
+            slot: meta.parent_slot.expect("Parent must exist for full slots"),
+            block_id: BlockId::from(meta.parent_block_id),
+        };
+        state.push_pending_repair_event(if held {
+            RepairEvent::FetchHeldBlock { block }
+        } else {
+            RepairEvent::FetchBlock { block }
         });
 
         Ok(())
@@ -994,6 +1066,9 @@ impl BlockIdRepairService {
                         })
                     else {
                         state.requested_blocks.remove(&block_id_repair_type.block());
+                        state
+                            .held_requested_blocks
+                            .remove(&block_id_repair_type.block());
                         continue;
                     };
 
@@ -1029,10 +1104,12 @@ impl BlockIdRepairService {
                             );
                         })
                     else {
-                        state.requested_blocks.remove(&Block {
+                        let block = Block {
                             slot: shred_request.slot(),
                             block_id: BlockId::from(shred_request.block_id().unwrap()),
-                        });
+                        };
+                        state.requested_blocks.remove(&block);
+                        state.held_requested_blocks.remove(&block);
                         continue;
                     };
 
@@ -1165,6 +1242,7 @@ mod tests {
             expected_ping_responses: HashMap::default(),
             sent_requests: HashMap::default(),
             requested_blocks: HashSet::default(),
+            held_requested_blocks: HashSet::default(),
             pending_repair_events: BTreeSet::default(),
             response_stats: BlockIdRepairResponsesStats::default(),
             request_stats: BlockIdRepairRequestsStats::default(),
@@ -1186,6 +1264,7 @@ mod tests {
             root,
             blockstore,
             &state.requested_blocks,
+            &state.held_requested_blocks,
         )? {
             PendingRepairDecision::KeepPending => {
                 state.push_pending_repair_event(event);
@@ -1469,7 +1548,9 @@ mod tests {
 
         // Verify: FetchBlock event for parent was added to pending_repair_events
         assert_eq!(state.pending_repair_events.len(), 1);
-        let RepairEvent::FetchBlock { block } = state.pending_repair_events.first().unwrap();
+        let RepairEvent::FetchBlock { block } = state.pending_repair_events.first().unwrap() else {
+            panic!("expected FetchBlock");
+        };
         assert_eq!(block.slot, parent_slot);
         assert_eq!(block.block_id.to_hash(), parent_block_id);
 
@@ -1852,7 +1933,9 @@ mod tests {
 
         // Verify: Event was deferred
         assert_eq!(state.pending_repair_events.len(), 1);
-        let RepairEvent::FetchBlock { block } = state.pending_repair_events.first().unwrap();
+        let RepairEvent::FetchBlock { block } = state.pending_repair_events.first().unwrap() else {
+            panic!("expected FetchBlock");
+        };
         assert_eq!(block.slot, slot);
         assert_eq!(block.block_id, block_id);
 
@@ -1911,6 +1994,219 @@ mod tests {
         // Other slots keep filtering.
         fec_roots.record_verified(slot + 1, 0, root_a);
         assert!(!fec_roots.keep(slot + 1, 0, Hash::new_unique(), Hash::default()));
+    }
+
+    /// X1 (PR4 first-slot SafeToNotar): a held SafeToNotar block
+    /// (`FetchHeldBlock`) is fetched without releasing the ML-DSA FEC root
+    /// filter for its slot (it is not certified): its event waits for
+    /// turbine like `FetchBlock`, and the filter still drops the shreds of a
+    /// FEC set whose signed root differs. A later `FetchBlock` (certified)
+    /// for the block releases it as before.
+    #[test]
+    fn test_x1_fetch_held_block_keeps_fec_root_filter() {
+        use {
+            solana_entry::entry::create_ticks,
+            solana_keypair::Keypair,
+            solana_ledger::{mldsa_fec_roots::shred_key, shred::Shredder},
+        };
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+        let (mut state, _bank_forks) = create_test_repair_state();
+        let slot = 100;
+        let leader = Keypair::new();
+        let shredder = Shredder::new(slot, slot - 1, 1, 0).unwrap();
+        let block = || {
+            let (data, code) = shredder.entries_to_resigned_merkle_shreds_for_tests(
+                &leader,
+                &create_ticks(4, 1, Hash::new_unique()),
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+            );
+            data.into_iter().chain(code).collect::<Vec<_>>()
+        };
+        let (block_a, block_b) = (block(), block());
+        let fec_roots = blockstore.mldsa_shred_guard().fec_roots().clone();
+        fec_roots.set_root(0, true);
+        let (_, fec_set_index, root_a, _) = shred_key(block_a[0].payload()).unwrap();
+        fec_roots.record_verified(slot, fec_set_index, root_a);
+        let keep_b =
+            || fec_roots.keep_payloads(block_b.iter().map(|shred| shred.payload().as_ref()));
+        assert!(keep_b().iter().all(|keep| !keep));
+        let held = Block {
+            slot,
+            block_id: BlockId::new_unique(),
+        };
+        process_repair_event_for_test(
+            Pubkey::new_unique(),
+            RepairEvent::FetchHeldBlock { block: held },
+            0,
+            &blockstore,
+            &mut state,
+        )
+        .unwrap();
+        // Still filtered; the event waits for turbine.
+        assert!(keep_b().iter().all(|keep| !keep));
+        assert!(fec_roots.filters(slot));
+        assert_eq!(
+            state.pending_repair_events.first(),
+            Some(&RepairEvent::FetchHeldBlock { block: held })
+        );
+        assert!(state.pending_repair_requests.is_empty());
+        // Certified: released.
+        process_repair_event_for_test(
+            Pubkey::new_unique(),
+            RepairEvent::FetchBlock { block: held },
+            0,
+            &blockstore,
+            &mut state,
+        )
+        .unwrap();
+        assert!(keep_b().iter().all(|keep| *keep));
+    }
+
+    /// X1 (PR4 first-slot SafeToNotar): a held SafeToNotar block that turbine
+    /// delivered in another version is repaired by id, and the parent fetch
+    /// its response queues is a held-block fetch too. A `FetchBlock` for the
+    /// block (it got certified) upgrades it: its metadata is requested again,
+    /// and the parent is then fetched as certified.
+    #[test]
+    fn test_x1_fetch_held_block_repairs_and_upgrades() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+        let (mut state, _bank_forks) = create_test_repair_state();
+        let keypair = Keypair::new();
+        let block_id_repair_socket = test_udp_socket();
+
+        let slot = 100u64;
+        let parent_slot = 99u64;
+        let parent_block_id = Hash::new_unique();
+        let fec_set_count = 2u32;
+        let fec_set_roots: Vec<Hash> = (0..fec_set_count).map(|_| Hash::new_unique()).collect();
+        let parent_info_leaf = hashv(&[
+            &parent_slot.to_le_bytes(),
+            parent_block_id.as_ref(),
+            &fec_set_count.to_le_bytes(),
+        ]);
+        let mut leaves = fec_set_roots.clone();
+        leaves.push(parent_info_leaf);
+        let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block = Block {
+            slot,
+            block_id: BlockId::from(block_id),
+        };
+        let parent = Block {
+            slot: parent_slot,
+            block_id: BlockId::from(parent_block_id),
+        };
+        let parent_proof = proofs[usize::try_from(fec_set_count).unwrap()].clone();
+        // Answers the queued ParentAndFecSetCount request for `block`, and
+        // returns the parent fetch it queues.
+        let respond = |state: &mut RepairState| {
+            let request = BlockIdRepairType::ParentAndFecSetCount {
+                slot,
+                block_id: block.block_id,
+            };
+            let queued: Vec<_> = std::iter::from_fn(|| state.pending_repair_requests.pop())
+                .filter(|queued| *queued == OutgoingMessage::Metadata(request))
+                .collect();
+            assert_eq!(queued.len(), 1);
+            let nonce = state.outstanding_requests.add_request(request, timestamp());
+            state
+                .sent_requests
+                .insert(OutgoingMessage::Metadata(request), timestamp());
+            let response = BlockIdRepairResponse::ParentFecSetCount {
+                fec_set_count,
+                parent_info: (parent_slot, parent_block_id),
+                parent_proof: parent_proof.clone(),
+            };
+            let packet = make_packet(&serialize_response(&response, nonce));
+            BlockIdRepairService::process_block_id_repair_response(
+                &Pubkey::new_unique(),
+                &packet,
+                &keypair,
+                &block_id_repair_socket,
+                state,
+            );
+            state.pending_repair_requests.clear();
+            let event = *state.pending_repair_events.first().unwrap();
+            state.pending_repair_events.clear();
+            event
+        };
+
+        // Turbine completed another version of the slot.
+        blockstore
+            .set_double_merkle_root(slot, BlockLocation::Original, Hash::new_unique())
+            .unwrap();
+        process_repair_event_for_test(
+            Pubkey::new_unique(),
+            RepairEvent::FetchHeldBlock { block },
+            0,
+            &blockstore,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.requested_blocks.contains(&block));
+        assert!(state.held_requested_blocks.contains(&block));
+        assert_eq!(
+            respond(&mut state),
+            RepairEvent::FetchHeldBlock { block: parent }
+        );
+        // A repeated held fetch is dropped.
+        process_repair_event_for_test(
+            Pubkey::new_unique(),
+            RepairEvent::FetchHeldBlock { block },
+            0,
+            &blockstore,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.pending_repair_requests.is_empty());
+
+        // Certified now: upgraded.
+        process_repair_event_for_test(
+            Pubkey::new_unique(),
+            RepairEvent::FetchBlock { block },
+            0,
+            &blockstore,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.requested_blocks.contains(&block));
+        assert!(!state.held_requested_blocks.contains(&block));
+        assert_eq!(
+            respond(&mut state),
+            RepairEvent::FetchBlock { block: parent }
+        );
+        // A repeated certified fetch is dropped.
+        process_repair_event_for_test(
+            Pubkey::new_unique(),
+            RepairEvent::FetchBlock { block },
+            0,
+            &blockstore,
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.pending_repair_requests.is_empty());
+    }
+
+    /// X1: held and certified fetches are queued by block (slot first), so
+    /// the bounded queue keeps the lowest slots whatever their kind.
+    #[test]
+    fn test_x1_repair_event_order() {
+        let low = Block::new_unique(5);
+        let high = Block::new_unique(6);
+        assert!(
+            RepairEvent::FetchHeldBlock { block: low } < RepairEvent::FetchBlock { block: high }
+        );
+        assert!(
+            RepairEvent::FetchBlock { block: low } < RepairEvent::FetchHeldBlock { block: high }
+        );
+        assert_ne!(
+            RepairEvent::FetchBlock { block: low },
+            RepairEvent::FetchHeldBlock { block: low }
+        );
     }
 
     #[test]
@@ -2090,6 +2386,7 @@ mod tests {
                 0,
                 &blockstore,
                 &requested_blocks,
+                &HashSet::new(),
             )
             .unwrap()
         };
@@ -2141,6 +2438,7 @@ mod tests {
                     0,
                     &blockstore,
                     &state.requested_blocks,
+                    &state.held_requested_blocks,
                 )
                 .unwrap()
                 {
