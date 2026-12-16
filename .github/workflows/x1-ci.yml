@@ -102,7 +102,7 @@ jobs:
           - name: solana-core-x1
             timeout: 180
             run: |
-              cargo test -p solana-core --lib -- mldsa_identity_service test_x1_mldsa repair::ancestor_hashes_service::test::test_x1
+              cargo test -p solana-core --lib -- mldsa_identity_service test_x1_mldsa repair::ancestor_hashes_service::test::test_x1 repair::block_id_repair_service test_admin_repair_request_uses_mldsa_session snapshot_gossip_manager
 
           - name: solana-runtime-x1
             timeout: 180
@@ -112,7 +112,7 @@ jobs:
           - name: solana-gossip-mldsa
             timeout: 120
             run: |
-              cargo test -p solana-gossip --lib -- mldsa
+              cargo test -p solana-gossip --lib -- mldsa attestation_chunk_count_is_capped
 
           # ML-DSA slot signatures / FEC roots / anchors in replay and the
           # blockstore.
