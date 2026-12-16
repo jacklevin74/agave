@@ -34,7 +34,7 @@
 use {
     crate::committee::Committee,
     solana_pubkey::Pubkey,
-    std::collections::{BTreeMap, HashMap},
+    std::collections::{BTreeMap, HashMap, HashSet},
     x1_mldsa_identity::{
         Level, MlDsaIdentityKeypair, PQ_FINALITY_CONTEXT, identity_level, verify_protocol_message,
     },
@@ -463,6 +463,10 @@ pub struct CheckpointAggregator {
     /// voter -> checkpoint it voted for, per interval (equivocation
     /// detection).
     voted: HashMap<(u64, Pubkey), CheckpointVote>,
+    /// (interval, voter) already reported as equivocating (external audit
+    /// L12): further conflicting votes are dropped unverified and
+    /// unreported.
+    equivocated: HashSet<(u64, Pubkey)>,
 }
 
 /// What [`CheckpointAggregator::add_vote`] did with a vote.
@@ -488,6 +492,7 @@ impl CheckpointAggregator {
             lowest: 1,
             votes: HashMap::new(),
             voted: HashMap::new(),
+            equivocated: HashSet::new(),
         }
     }
 
@@ -510,12 +515,16 @@ impl CheckpointAggregator {
         }
         let key = (interval_index, vote.voter);
         if let Some(previous) = self.voted.get(&key) {
-            if previous.checkpoint == vote.checkpoint {
+            // External audit L12: once the voter is reported for the
+            // interval, a replayed (or further) conflicting vote costs no
+            // ML-DSA verify and is not reported again.
+            if previous.checkpoint == vote.checkpoint || self.equivocated.contains(&key) {
                 return Ok(AggregatorEvent::Duplicate);
             }
             // A second checkpoint for the interval: evidence only if it
             // verifies (the held one did).
             vote.verify(domain, committee)?;
+            self.equivocated.insert(key);
             return Ok(AggregatorEvent::Equivocation(Box::new(
                 CheckpointEquivocation {
                     first: previous.clone(),
@@ -543,6 +552,7 @@ impl CheckpointAggregator {
         let lowest = self.lowest;
         self.votes.retain(|c, _| c.interval_index >= lowest);
         self.voted.retain(|(k, _), _| *k >= lowest);
+        self.equivocated.retain(|(k, _)| *k >= lowest);
     }
 }
 
@@ -577,6 +587,9 @@ impl CheckpointEquivocation {
 pub struct PqFinalityTracker {
     /// Interval index -> its certified checkpoint.
     certified: BTreeMap<u64, Checkpoint>,
+    /// Review 15 nit 10 (b): intervals below this are no longer kept
+    /// ([`Self::purge_below`]).
+    floor: u64,
 }
 
 impl PqFinalityTracker {
@@ -586,6 +599,11 @@ impl PqFinalityTracker {
     /// alert.
     pub fn apply(&mut self, certificate: &CheckpointCertificate) -> Result<(), FinalityError> {
         let checkpoint = certificate.checkpoint;
+        // Review 15 nit 10 (b): an interval below the floor is behind the
+        // root (the aggregator drops its votes too): not kept again.
+        if checkpoint.interval_index < self.floor {
+            return Ok(());
+        }
         match self.certified.get(&checkpoint.interval_index) {
             Some(existing) if *existing != checkpoint => {
                 Err(FinalityError::ConflictingCertificate {
@@ -597,6 +615,16 @@ impl PqFinalityTracker {
                 Ok(())
             }
         }
+    }
+
+    /// Review 15 nit 10 (b): forget the certified checkpoints of intervals
+    /// below `lowest` (called with the aggregator's purge, as the root
+    /// advances), except the latest one.
+    pub fn purge_below(&mut self, lowest: u64) {
+        self.floor = self.floor.max(lowest);
+        let latest = self.certified.keys().next_back().copied();
+        self.certified
+            .retain(|k, _| *k >= lowest || Some(*k) == latest);
     }
 
     /// The latest PQ-certified checkpoint.
@@ -847,6 +875,19 @@ mod tests {
             panic!("expected equivocation");
         };
         assert_eq!(evidence.verify(&GENESIS, &committee), Ok(keys[4].0));
+        // External audit L12: replayed, or a third checkpoint, or bytes that
+        // would not even verify: no second report (and no verify).
+        assert_eq!(
+            add(&mut agg, vote(4, checkpoint(900, 2))),
+            Ok(AggregatorEvent::Duplicate)
+        );
+        assert_eq!(
+            add(&mut agg, vote(4, checkpoint(900, 3))),
+            Ok(AggregatorEvent::Duplicate)
+        );
+        let mut unverifiable = vote(4, checkpoint(900, 4));
+        unverifiable.signature[0] ^= 1;
+        assert_eq!(add(&mut agg, unverifiable), Ok(AggregatorEvent::Duplicate));
         // Not evidence: one checkpoint twice.
         let same = CheckpointEquivocation {
             first: vote(4, cp),
@@ -861,7 +902,7 @@ mod tests {
         bad.signature[0] ^= 1;
         assert!(add(&mut agg, bad).is_err());
         agg.purge_below(2);
-        assert!(agg.votes.is_empty() && agg.voted.is_empty());
+        assert!(agg.votes.is_empty() && agg.voted.is_empty() && agg.equivocated.is_empty());
     }
 
     /// Review S9: the aggregator checks shape, window and held votes before
@@ -949,6 +990,18 @@ mod tests {
             Err(FinalityError::ConflictingCertificate { interval_index: 1 })
         );
         assert_eq!(tracker.latest(), Some(&checkpoint(900, 1)));
+        // Review 15 nit 10 (b): pruned as the root advances, keeping the
+        // latest; an interval below the floor is not kept again.
+        let c = sign_all(checkpoint(1_800, 3), &[0, 1]);
+        tracker.apply(&c).unwrap();
+        tracker.purge_below(2);
+        assert_eq!(tracker.certified.len(), 1);
+        assert_eq!(tracker.latest(), Some(&checkpoint(1_800, 3)));
+        tracker.apply(&a).unwrap();
+        assert_eq!(tracker.certified.len(), 1);
+        assert!(tracker.covers(900, &[9; 32]));
+        tracker.purge_below(5);
+        assert_eq!(tracker.latest(), Some(&checkpoint(1_800, 3)));
     }
 
     #[test]

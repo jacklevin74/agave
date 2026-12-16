@@ -22,7 +22,7 @@ use {
             self, CrdsData, EpochSlotsIndex, LowestSlot, MAX_VOTES, MlDsaCrdsAttestationChunk,
             MlDsaIdentityBindingChunk, SnapshotHashes, Vote,
         },
-        crds_filter::{GossipFilterDirection, should_retain_crds_value},
+        crds_filter::{GossipFilterDirection, should_retain_crds_value_with_origins},
         crds_gossip::CrdsGossip,
         crds_gossip_error::CrdsGossipError,
         crds_gossip_pull::{
@@ -252,6 +252,10 @@ pub struct ClusterInfo {
     /// time at the next `set_mldsa_crds_attestation_active(true)` (the
     /// service's next poll).
     mldsa_repurge: Mutex<Vec<Pubkey>>,
+    /// External audit L4: the origins whose ML-DSA binding and attestation
+    /// chunks gossip keeps (staked in the previous, current or next epoch),
+    /// set by the ML-DSA identity service; `None` until then.
+    mldsa_chunk_origins: RwLock<Option<Arc<HashSet<Pubkey>>>>,
     /// X1 gap 7: received ContactInfo / SnapshotHashes values of attested
     /// origins dropped for lack of a matching attestation.
     num_unattested_values_dropped: AtomicU64,
@@ -327,6 +331,7 @@ impl ClusterInfo {
             mldsa_identity_binding_active: AtomicBool::new(false),
             mldsa_crds_attestations: RwLock::default(),
             mldsa_repurge: Mutex::default(),
+            mldsa_chunk_origins: RwLock::default(),
             num_unattested_values_dropped: AtomicU64::default(),
             num_unattested_values_removed: AtomicU64::default(),
             mldsa_slot_signer: MlDsaSlotSignerHandle::default(),
@@ -1020,6 +1025,19 @@ impl ClusterInfo {
             self.mldsa_identity_binding_active(),
             self.mldsa_crds_attestation_active(),
         )
+    }
+
+    /// External audit L4: set the origins whose ML-DSA binding and
+    /// attestation chunks are accepted and forwarded (the nodes staked in
+    /// the previous, current or next epoch). An empty set falls back to the
+    /// staked-gossip rule.
+    pub fn set_mldsa_chunk_origins(&self, origins: HashSet<Pubkey>) {
+        *self.mldsa_chunk_origins.write() = Some(Arc::new(origins));
+    }
+
+    /// External audit L4: see [`Self::set_mldsa_chunk_origins`].
+    pub fn mldsa_chunk_origins(&self) -> Option<Arc<HashSet<Pubkey>>> {
+        self.mldsa_chunk_origins.read().clone()
     }
 
     /// X1 gap 7: record whether `enable_mldsa_crds_attestation` is active.
@@ -2221,16 +2239,18 @@ impl ClusterInfo {
         // Review 23 M1: read before the CRDS lock is taken.
         let binding_active = self.mldsa_identity_binding_active();
         let attestation_active = self.mldsa_crds_attestation_active();
+        let chunk_origins = self.mldsa_chunk_origins();
         let (entries, push_messages, num_pushes) = {
             let _st = ScopedTimer::from(&self.stats.new_push_requests);
             self.flush_push_queue();
             self.gossip
                 .new_push_messages(&self_id, timestamp(), stakes, |value| {
                     Self::mldsa_binding_gate_with(value, binding_active, attestation_active)
-                        && should_retain_crds_value(
+                        && should_retain_crds_value_with_origins(
                             value,
                             stakes,
                             GossipFilterDirection::EgressPush,
+                            chunk_origins.as_deref(),
                         )
                 })
         };
@@ -2615,6 +2635,7 @@ impl ClusterInfo {
         // Review 23 M1: read before the CRDS lock is taken.
         let binding_active = self.mldsa_identity_binding_active();
         let attestation_active = self.mldsa_crds_attestation_active();
+        let chunk_origins = self.mldsa_chunk_origins();
         let pull_responses = {
             let _st = ScopedTimer::from(&self.stats.generate_pull_responses);
             self.gossip.generate_pull_responses(
@@ -2623,10 +2644,11 @@ impl ClusterInfo {
                 now,
                 |value| {
                     Self::mldsa_binding_gate_with(value, binding_active, attestation_active)
-                        && should_retain_crds_value(
+                        && should_retain_crds_value_with_origins(
                             value,
                             stakes,
                             GossipFilterDirection::EgressPullResponse,
+                            chunk_origins.as_deref(),
                         )
                 },
                 |request, scan_entries| {
@@ -3112,6 +3134,7 @@ impl ClusterInfo {
             sigverify_cache: &SigVerifyCache,
             mldsa_identity_binding_active: bool,
             mldsa_crds_attestation_active: bool,
+            mldsa_chunk_origins: Option<&HashSet<Pubkey>>,
         ) -> Option<(SocketAddr, Protocol)> {
             let result: wincode::ReadResult<Protocol> = packet
                 .data(..)
@@ -3128,6 +3151,7 @@ impl ClusterInfo {
                         stakes,
                         mldsa_identity_binding_active,
                         mldsa_crds_attestation_active,
+                        mldsa_chunk_origins,
                     )
                 });
                 if values.is_empty() {
@@ -3144,6 +3168,7 @@ impl ClusterInfo {
             .unwrap_or_default();
         let mldsa_binding_active = self.mldsa_identity_binding_active();
         let mldsa_attestation_active = self.mldsa_crds_attestation_active();
+        let mldsa_chunk_origins = self.mldsa_chunk_origins();
         let packets_verified: Vec<_> = {
             let _st = ScopedTimer::from(&self.stats.verify_gossip_packets_time);
             if num_packets < 2 * MIN_SIGVERIFY_PACKETS_PER_TASK {
@@ -3158,6 +3183,7 @@ impl ClusterInfo {
                             &self.sigverify_cache,
                             mldsa_binding_active,
                             mldsa_attestation_active,
+                            mldsa_chunk_origins.as_deref(),
                         )
                     })
                     .collect()
@@ -3178,6 +3204,7 @@ impl ClusterInfo {
                                 &self.sigverify_cache,
                                 mldsa_binding_active,
                                 mldsa_attestation_active,
+                                mldsa_chunk_origins.as_deref(),
                             )
                         })
                         .collect()
@@ -3434,10 +3461,16 @@ fn retain_ingress_value(
     stakes: &HashMap<Pubkey, u64>,
     mldsa_identity_binding_active: bool,
     mldsa_crds_attestation_active: bool,
+    mldsa_chunk_origins: Option<&HashSet<Pubkey>>,
 ) -> bool {
     (mldsa_identity_binding_active || value.mldsa_identity_binding_chunk().is_none())
         && (mldsa_crds_attestation_active || value.mldsa_crds_attestation_chunk().is_none())
-        && should_retain_crds_value(value, stakes, GossipFilterDirection::Ingress)
+        && should_retain_crds_value_with_origins(
+            value,
+            stakes,
+            GossipFilterDirection::Ingress,
+            mldsa_chunk_origins,
+        )
 }
 
 pub fn push_messages_to_peer_for_tests(
@@ -5309,6 +5342,7 @@ mod mldsa_identity_tests {
         super::*,
         crate::{
             crds_data::MlDsaIdentityBindingChunk,
+            crds_filter::should_retain_crds_value,
             protocol::{PUSH_MESSAGE_MAX_PAYLOAD_SIZE, split_crds_values, split_gossip_messages},
         },
         solana_packet::PACKET_DATA_SIZE,
@@ -5497,10 +5531,16 @@ mod mldsa_identity_tests {
                 .get_mldsa_identity_binding_origins(&mut Cursor::default())
                 .is_empty()
         );
-        assert!(!retain_ingress_value(&peer_chunk, &stakes, false, false));
+        assert!(!retain_ingress_value(
+            &peer_chunk,
+            &stakes,
+            false,
+            false,
+            None
+        ));
         assert!(!cluster_info.mldsa_binding_gate(&peer_chunk));
         assert_eq!(
-            retain_ingress_value(&other, &stakes, false, false),
+            retain_ingress_value(&other, &stakes, false, false, None),
             should_retain_crds_value(&other, &stakes, GossipFilterDirection::Ingress)
         );
         assert!(cluster_info.mldsa_binding_gate(&other));
@@ -5516,13 +5556,89 @@ mod mldsa_identity_tests {
         let held = cluster_info.get_mldsa_identity_binding_chunks(&node.pubkey());
         assert_eq!(held.len(), 8);
         assert_eq!(chunks::assemble(&held).unwrap(), encoded);
-        assert!(retain_ingress_value(&peer_chunk, &stakes, true, false));
+        assert!(retain_ingress_value(
+            &peer_chunk,
+            &stakes,
+            true,
+            false,
+            None
+        ));
         assert!(cluster_info.mldsa_binding_gate(&peer_chunk));
         // Oversized bindings are refused.
         assert!(
             cluster_info
                 .push_mldsa_identity_binding(&vec![0; chunks::MAX_ENCODED_BINDING_SIZE + 1])
                 .is_err()
+        );
+    }
+
+    /// External audit L4: with the staked origins set (any of the three
+    /// epochs), an ML-DSA chunk of another origin is dropped in every
+    /// direction even below 500 staked nodes; other values are unaffected,
+    /// and an empty set keeps the staked-gossip rule.
+    #[test]
+    fn chunks_only_from_staked_origins_once_set() {
+        let peer = Keypair::new();
+        let encoded = MlDsaIdentityBinding::new(peer.pubkey(), &key(Level::MlDsa44, 1), 1).encode();
+        let chunk = chunk_values(&peer, &encoded).remove(0);
+        let contact_info = CrdsValue::new(
+            CrdsData::ContactInfo(ContactInfo::new_localhost(&peer.pubkey(), 0)),
+            &peer,
+        );
+        let stakes: HashMap<Pubkey, u64> = [(Pubkey::new_unique(), 10)].into_iter().collect();
+        let others: HashSet<Pubkey> = [Pubkey::new_unique()].into_iter().collect();
+        let with_peer: HashSet<Pubkey> = [peer.pubkey()].into_iter().collect();
+        for i in 0..3 {
+            let direction = || match i {
+                0 => GossipFilterDirection::Ingress,
+                1 => GossipFilterDirection::EgressPush,
+                _ => GossipFilterDirection::EgressPullResponse,
+            };
+            assert!(should_retain_crds_value(&chunk, &stakes, direction()));
+            assert!(!should_retain_crds_value_with_origins(
+                &chunk,
+                &stakes,
+                direction(),
+                Some(&others)
+            ));
+            assert!(should_retain_crds_value_with_origins(
+                &chunk,
+                &stakes,
+                direction(),
+                Some(&with_peer)
+            ));
+            assert!(should_retain_crds_value_with_origins(
+                &chunk,
+                &stakes,
+                direction(),
+                Some(&HashSet::new())
+            ));
+            assert!(should_retain_crds_value_with_origins(
+                &contact_info,
+                &stakes,
+                direction(),
+                Some(&others)
+            ));
+        }
+        assert!(!retain_ingress_value(
+            &chunk,
+            &stakes,
+            true,
+            true,
+            Some(&others)
+        ));
+        // Through ClusterInfo's setter.
+        let node = Keypair::new();
+        let cluster_info = ClusterInfo::new(
+            ContactInfo::new_localhost(&node.pubkey(), 0),
+            Arc::new(node),
+            SocketAddrSpace::Unspecified,
+        );
+        assert!(cluster_info.mldsa_chunk_origins().is_none());
+        cluster_info.set_mldsa_chunk_origins(with_peer.clone());
+        assert_eq!(
+            cluster_info.mldsa_chunk_origins().as_deref(),
+            Some(&with_peer)
         );
     }
 
@@ -6155,19 +6271,19 @@ mod mldsa_crds_attestation_tests {
         let chunk = chunk_values(&origin, CrdsKind::ContactInfo, &[1; 10]).remove(0);
         let stakes = HashMap::from([(origin.pubkey(), 1)]);
         assert!(!cluster_info.mldsa_binding_gate(&chunk));
-        assert!(!retain_ingress_value(&chunk, &stakes, true, false));
+        assert!(!retain_ingress_value(&chunk, &stakes, true, false, None));
         assert_eq!(
             cluster_info.push_mldsa_crds_attestation(CrdsKind::ContactInfo, &[1; 10]),
             Ok(0)
         );
         cluster_info.set_mldsa_crds_attestation_active(true);
         assert!(cluster_info.mldsa_binding_gate(&chunk));
-        assert!(retain_ingress_value(&chunk, &stakes, false, true));
+        assert!(retain_ingress_value(&chunk, &stakes, false, true, None));
         // Staked origins only, once the cluster is staked (500+ nodes).
         let others: HashMap<Pubkey, u64> = (0..600)
             .map(|_| (Pubkey::new_unique(), solana_native_token::LAMPORTS_PER_SOL))
             .collect();
-        assert!(!retain_ingress_value(&chunk, &others, false, true));
+        assert!(!retain_ingress_value(&chunk, &others, false, true, None));
         assert_eq!(
             cluster_info.push_mldsa_crds_attestation(CrdsKind::ContactInfo, &[1; 2500]),
             Ok(3)

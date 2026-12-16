@@ -33,6 +33,9 @@ pub(crate) struct RootContext {
     /// X1 (gap 1): root advances for the ML-DSA checkpoint service, sent
     /// while `enable_mldsa_finality_checkpoints` is active on the new root.
     pub(crate) x1_pq_rooted_sender: Option<Sender<crate::pq_checkpoint::PqRooted>>,
+    /// External audit I7: a root advance the full channel did not take,
+    /// sent with the next one (merged) instead of dropped.
+    pub(crate) x1_pq_rooted_carry: std::sync::Mutex<Option<crate::pq_checkpoint::PqRooted>>,
 }
 
 /// Sets the root for the votor event handling loop. Handles rooting all things

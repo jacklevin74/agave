@@ -65,6 +65,14 @@ pub struct MlDsaKeypair {
     inner: Inner,
 }
 
+impl Drop for MlDsaKeypair {
+    fn drop(&mut self) {
+        // External audit: the seed does not outlive the key (the signing
+        // key zeroizes itself: ml-dsa `zeroize` feature).
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+
 impl std::fmt::Debug for MlDsaKeypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlDsaKeypair")
@@ -225,7 +233,10 @@ fn fill_random(buf: &mut [u8]) -> Result<()> {
         .context("reading /dev/urandom")
 }
 
-/// Verify a pure ML-DSA signature (used by `mldsa-cli verify` and tests).
+/// Verify a pure ML-DSA signature (used by `mldsa-cli verify`, release
+/// manifests and tests). External audit: through `x1-mldsa-verify` (AWS-LC on
+/// x86_64), the verifier the validator and `agave-install` use, so the CLI
+/// accepts exactly what they accept.
 pub fn verify(
     parameter_set: MlDsaParameterSet,
     public_key: &[u8],
@@ -233,24 +244,9 @@ pub fn verify(
     context: &[u8],
     signature: &[u8],
 ) -> bool {
-    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsaParams, Signature, VerifyingKey};
-    fn inner<P: MlDsaParams>(pk: &[u8], m: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
-        let Ok(pk) = EncodedVerifyingKey::<P>::try_from(pk) else {
-            return false;
-        };
-        let Ok(sig) = EncodedSignature::<P>::try_from(sig) else {
-            return false;
-        };
-        let Some(sig) = Signature::<P>::decode(&sig) else {
-            return false;
-        };
-        VerifyingKey::<P>::decode(&pk).verify_with_context(m, ctx, &sig)
-    }
-    match parameter_set {
-        MlDsaParameterSet::MlDsa44 => inner::<MlDsa44>(public_key, message, context, signature),
-        MlDsaParameterSet::MlDsa65 => inner::<MlDsa65>(public_key, message, context, signature),
-        MlDsaParameterSet::MlDsa87 => inner::<MlDsa87>(public_key, message, context, signature),
-    }
+    x1_mldsa_verify::Level::from_u8(parameter_set as u8).is_some_and(|level| {
+        x1_mldsa_verify::verify(level, public_key, message, context, signature).is_ok()
+    })
 }
 
 /// Write a secret (key file) with mode 0600. Refuses to overwrite unless

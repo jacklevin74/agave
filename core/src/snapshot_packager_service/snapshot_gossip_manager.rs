@@ -55,6 +55,13 @@ struct X1SnapshotHold {
     /// The cap last reported as having no archive on disk (review 3 nit:
     /// logged once per cap).
     reported_no_archive: Option<Slot>,
+    /// Review 15 nit 10 (c): the advertised full slot whose archive the
+    /// last listing did not show. It is withdrawn only if the next listing
+    /// does not show it either, so one empty or partial listing does not
+    /// withdraw a good hash. (Review r1 N8: two listings, not a time span:
+    /// the next one may come milliseconds later, when a new snapshot is
+    /// pushed, so a gap longer than that is not covered.)
+    missing_full: Option<Slot>,
 }
 
 impl SnapshotGossipManager {
@@ -79,6 +86,7 @@ impl SnapshotGossipManager {
                 full: VecDeque::new(),
                 incremental: VecDeque::new(),
                 reported_no_archive: None,
+                missing_full: None,
             }),
         };
         if let Some(starting_snapshot_hashes) = starting_snapshot_hashes {
@@ -187,6 +195,11 @@ impl SnapshotGossipManager {
                 .map(|c| c.full.0.0)
                 .filter(|slot| !retained.full.contains(slot))
             {
+                if hold.missing_full != Some(gone) {
+                    hold.missing_full = Some(gone);
+                    return;
+                }
+                hold.missing_full = None;
                 self.latest_snapshot_hashes = None;
                 self.cluster_info.withdraw_snapshot_hashes();
                 error!(
@@ -201,6 +214,7 @@ impl SnapshotGossipManager {
                 );
                 return;
             }
+            hold.missing_full = None;
             if hold.reported_no_archive != Some(cap) {
                 hold.reported_no_archive = Some(cap);
                 warn!(
@@ -223,6 +237,7 @@ impl SnapshotGossipManager {
             .max_by_key(|(_, i)| i.0.0)
             .map(|(_, i)| i);
         let chosen = LatestSnapshotHashes { full, incremental };
+        hold.missing_full = None;
         // Forget what can no longer be chosen.
         hold.full.retain(|f| f.0.0 > full.0.0);
         let chosen_incremental = incremental.map_or(0, |i| i.0.0);
@@ -516,9 +531,25 @@ mod tests {
             ))
         };
         assert!(pq.start_enforcing(&bank(120)));
-        // A newer full snapshot is held; 100's archive is purged meanwhile.
+        // Review 15 nit 10 (c): one listing without 100's archive (empty,
+        // or partial) does not withdraw it; the archive is there again at
+        // the next one.
+        keep(&[]);
+        manager.x1_refresh();
+        assert_eq!(in_crds(), Some(100));
+        keep(&[100]);
+        manager.x1_refresh();
+        keep(&[]);
+        manager.x1_refresh();
+        assert_eq!(in_crds(), Some(100));
+        keep(&[100]);
+        manager.x1_refresh();
+        // A newer full snapshot is held; 100's archive is purged meanwhile:
+        // withdrawn at the second listing without it.
         keep(&[300]);
         manager.push_snapshot_hash(full_kind, full(300));
+        assert_eq!(in_crds(), Some(100));
+        manager.x1_refresh();
         assert!(manager.latest_snapshot_hashes.is_none());
         assert_eq!(in_crds(), None);
         // PQ finality reaches 300: advertised again.

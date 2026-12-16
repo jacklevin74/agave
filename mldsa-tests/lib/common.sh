@@ -23,8 +23,11 @@ REPO=$(cd "$MLDSA_TESTS_DIR/.." && pwd)
 : "${X1_MLDSA_DYNAMIC_PORTS:=61920-61990}"
 # Ledgers (contain the validator's identity keypair: never ship them) and the
 # scratch dir for the e2e key files (secret seeds, 0600; deleted at the end).
-: "${X1_MLDSA_LEDGER_ROOT:=${TMPDIR:-/tmp}/x1-mldsa-tests-ledgers}"
-: "${X1_MLDSA_KEYS_DIR:=$X1_MLDSA_LEDGER_ROOT/keys}"
+# External audit: unset, e2e.sh makes a fresh private directory per run
+# (mktemp -d, mode 0700) instead of a fixed, guessable path in a shared /tmp
+# that it would rm -rf.
+: "${X1_MLDSA_LEDGER_ROOT:=}"
+: "${X1_MLDSA_KEYS_DIR:=}"
 # Results (safe to publish: no ledgers, no key files).
 : "${X1_MLDSA_OUT:=$MLDSA_TESTS_DIR/out}"
 

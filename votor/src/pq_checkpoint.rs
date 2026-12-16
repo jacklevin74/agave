@@ -188,6 +188,32 @@ pub fn is_active(bank: &Bank) -> bool {
             .is_some_and(|bps| bps >= MIN_KEYED_STAKE_BPS)
 }
 
+/// NEXT-REVIEW C14: whether the stall alert may fire at `root`: once
+/// enforcement (started at root `enforced_at` in this process) has run for a
+/// whole checkpoint `interval`.
+fn stall_alert_due(enforced_at: Option<Slot>, root: Slot, interval: u64) -> bool {
+    enforced_at.is_some_and(|at| root >= at.saturating_add(interval))
+}
+
+/// Review 15 S5: [`is_active`] on root banks, computed once per epoch (it
+/// reads every vote account of the epoch's stakes): the gates and the
+/// epoch's stakes of a rooted bank change only at an epoch boundary.
+#[derive(Default)]
+struct ActiveCache(Option<(u64, bool)>);
+
+impl ActiveCache {
+    fn is_active(&mut self, root_bank: &Bank) -> bool {
+        match self.0 {
+            Some((epoch, active)) if epoch == root_bank.epoch() => active,
+            _ => {
+                let active = is_active(root_bank);
+                self.0 = Some((root_bank.epoch(), active));
+                active
+            }
+        }
+    }
+}
+
 /// SIGAUDIT GD1: whether the checkpoints bind consensus on `bank`
 /// (`enable_mldsa_checkpoint_consensus` with [`is_active`]).
 pub fn is_consensus_active(bank: &Bank) -> bool {
@@ -241,6 +267,59 @@ impl PartialEq for PqRooted {
 }
 
 impl Eq for PqRooted {}
+
+/// External audit I7: checkpoints a carried root advance keeps at most (the
+/// newest; each holds its bank).
+const MAX_CARRIED_CHECKPOINTS: usize = 64;
+
+impl PqRooted {
+    /// External audit I7: this root advance with the checkpoints of
+    /// `older`, an earlier one the channel did not take, in front. Banks
+    /// stay aligned with their checkpoints (dropped if either side has
+    /// none, as in tests); at most [`MAX_CARRIED_CHECKPOINTS`], the newest.
+    pub fn merged_after(self, older: PqRooted) -> PqRooted {
+        // Review r1 N5: checkpoints cut with another interval (the consensus
+        // gate turned on between the two root advances) are not carried
+        // into this one: they would be signed under the new domain.
+        let consensus_gate = |rooted: &PqRooted| {
+            rooted.root_bank.as_ref().map(|bank| {
+                bank.feature_set
+                    .is_active(&enable_mldsa_checkpoint_consensus::id())
+            })
+        };
+        let older = if consensus_gate(&older) == consensus_gate(&self) {
+            older
+        } else {
+            PqRooted {
+                checkpoints: Vec::new(),
+                banks: Vec::new(),
+                ..older
+            }
+        };
+        let aligned = older.banks.len() == older.checkpoints.len()
+            && self.banks.len() == self.checkpoints.len();
+        let mut checkpoints = older.checkpoints;
+        checkpoints.extend(self.checkpoints);
+        let mut banks = if aligned {
+            let mut banks = older.banks;
+            banks.extend(self.banks);
+            banks
+        } else {
+            Vec::new()
+        };
+        let excess = checkpoints.len().saturating_sub(MAX_CARRIED_CHECKPOINTS);
+        checkpoints.drain(..excess);
+        if !banks.is_empty() {
+            banks.drain(..excess);
+        }
+        PqRooted {
+            root: self.root,
+            checkpoints,
+            banks,
+            root_bank: self.root_bank,
+        }
+    }
+}
 
 /// The checkpoints that rooting `new_root` on top of `old_root` finalizes:
 /// for every interval `k` with `old_root < k * interval <= new_root`, the
@@ -372,6 +451,34 @@ impl PqIngress {
             .ok()
             .flatten()
     }
+
+    /// External audit L12: forget the reassembly state of peers outside
+    /// `staked` (the Votor transport admits stakers of the previous, the
+    /// current and the next epoch only), so peers whose stake ended do not
+    /// hold places up to [`MAX_SOURCES`] for good.
+    pub fn retain_sources(&mut self, staked: impl Fn(&Pubkey) -> bool) {
+        self.sources.retain(|source, _| staked(source));
+    }
+
+    pub fn num_sources(&self) -> usize {
+        self.sources.len()
+    }
+}
+
+/// External audit L12: whether `node` is staked in the epoch before, at or
+/// after `bank`'s (the peers the Votor transport admits).
+fn is_votor_staked(bank: &Bank, node: &Pubkey) -> bool {
+    let epoch = bank.epoch();
+    [epoch.saturating_sub(1), epoch, epoch.saturating_add(1)]
+        .into_iter()
+        .any(|epoch| {
+            bank.epoch_stakes(epoch).is_some_and(|stakes| {
+                stakes
+                    .node_id_to_vote_accounts()
+                    .get(node)
+                    .is_some_and(|node| node.total_stake > 0)
+            })
+        })
 }
 
 /// Where an object goes.
@@ -470,6 +577,7 @@ impl PqCheckpointState {
             .saturating_sub(1)
             .max(1);
         self.aggregator.purge_below(lowest);
+        self.tracker.purge_below(lowest);
         self.own.retain(|k, _| *k >= lowest);
         self.own_banks.retain(|k, _| *k >= lowest);
         self.my_votes.retain(|k, _| *k >= lowest);
@@ -910,8 +1018,11 @@ impl PqCheckpointService {
     /// `root_bank` (the interval switches with the consensus gate: a new
     /// domain, so votes cut with the old interval no longer count), and the
     /// consensus binding follows the gate while PQ finality is enforced.
+    /// `active`: [`is_active`] on `root_bank` (review r1 SF4: from the
+    /// caller's per-epoch cache, not a scan of the vote accounts per call).
     fn sync_domain(
         root_bank: &Bank,
+        active: bool,
         cluster_info: &ClusterInfo,
         base_interval: u64,
         state: &mut PqCheckpointState,
@@ -927,7 +1038,11 @@ impl PqCheckpointService {
             // Review 15 M7: a certificate of the old domain is not served.
             status.remove_latest_certificate();
         }
-        if status.is_enforced() && is_consensus_active(root_bank) {
+        let consensus_active = active
+            && root_bank
+                .feature_set
+                .is_active(&enable_mldsa_checkpoint_consensus::id());
+        if status.is_enforced() && consensus_active {
             if status.start_consensus(root_bank.slot(), domain.interval) {
                 info!(
                     "X1 PQ finality binds consensus from root {}: no vote or root while halted, \
@@ -956,10 +1071,14 @@ impl PqCheckpointService {
         } = config;
         let mut last_failure_reset = Instant::now();
         let mut ingress = PqIngress::default();
+        let mut ingress_epoch = None;
+        let mut active_cache = ActiveCache::default();
         let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
         let mut last_resend = Instant::now();
         let mut last_committee_publish: Option<(Epoch, Instant)> = None;
         let mut reported_stall: Option<u64> = None;
+        // NEXT-REVIEW C14: the root enforcement started at in this process.
+        let mut enforced_at: Option<Slot> = None;
         // Review 15 S7: the highest root Votor reported; the shared root bank
         // can lag it (PqRooted is sent before the root is set), and syncing
         // the domain against an older root could switch the interval back.
@@ -1096,12 +1215,17 @@ impl PqCheckpointService {
             // Enforcement follows the gate: it starts with the first root
             // advance Votor reports under the gate (at the root then), and
             // ends if the gate is no longer active on the root bank.
-            if status.is_enforced() && !is_active(&root_bank) {
+            let active = active_cache.is_active(&root_bank);
+            if status.is_enforced() && !active {
                 status.stop_enforcing();
+            }
+            if !status.is_enforced() {
+                enforced_at = None;
             }
             if root_bank.slot() >= highest_rooted {
                 Self::sync_domain(
                     &root_bank,
+                    active,
                     &cluster_info,
                     base_interval,
                     &mut state,
@@ -1116,7 +1240,7 @@ impl PqCheckpointService {
                     committee_for(root_bank.slot()).is_some_and(|c| c.get(&me).is_some()),
                 );
             }
-            if is_active(&root_bank)
+            if active
                 && let Some(encoded) = boot_certificate.as_deref()
                 && boot_last_attempt.is_none_or(|at| at.elapsed() >= COMMITTEE_REFRESH)
             {
@@ -1157,7 +1281,13 @@ impl PqCheckpointService {
                 status.remove_boot_certificate();
             }
             // External audit M5: alert when PQ finality trails the root.
-            if let Some(finalized) = status.finalized_slot() {
+            // NEXT-REVIEW C14: not before the first checkpoint interval
+            // after enforcement started has passed (until then `finalized`
+            // may still stand where it started, e.g. at a boot checkpoint).
+            if let Some(finalized) = status
+                .finalized_slot()
+                .filter(|_| stall_alert_due(enforced_at, root_bank.slot(), domain.interval))
+            {
                 let behind = root_bank.slot().saturating_sub(finalized);
                 let stalled = behind > STALL_ALERT_INTERVALS.saturating_mul(domain.interval);
                 let k = root_bank
@@ -1196,6 +1326,7 @@ impl PqCheckpointService {
                     highest_rooted = highest_rooted.max(new_root_bank.slot());
                     check_boot_checkpoint(&mut boot_checkpoint, &new_root_bank);
                     if status.start_enforcing(&new_root_bank) {
+                        enforced_at = Some(new_root_bank.slot());
                         info!(
                             "X1 PQ finality enforced from slot {}: finalized follows \
                              ML-DSA checkpoint certificates",
@@ -1203,10 +1334,17 @@ impl PqCheckpointService {
                         );
                     }
                     status.on_root(&new_root_bank);
+                    // External audit L12: at each new epoch, drop the
+                    // reassembly state of peers no longer staked.
+                    if ingress_epoch != Some(new_root_bank.epoch()) {
+                        ingress_epoch = Some(new_root_bank.epoch());
+                        ingress.retain_sources(|node| is_votor_staked(&new_root_bank, node));
+                    }
                     // The event handler cut these checkpoints with the
                     // interval of this bank.
                     Self::sync_domain(
                         &new_root_bank,
+                        active_cache.is_active(&new_root_bank),
                         &cluster_info,
                         base_interval,
                         &mut state,
@@ -1216,7 +1354,7 @@ impl PqCheckpointService {
                 }
                 recv(datagram_receiver) -> datagram => {
                     let Ok(Datagram { peer_pubkey, message, .. }) = datagram else { break };
-                    if !is_active(&root_bank) {
+                    if !active {
                         continue;
                     }
                     let Some(object) = ingress.insert(peer_pubkey, &message) else {
@@ -1654,8 +1792,96 @@ mod tests {
             checkpoint(1, 6, 4),
             v.identity,
         ));
-        net.deliver(1, vec![first, second]);
+        net.deliver(1, vec![first, second.clone()]);
         assert_eq!(net.states[0].status().evidence_count(), 1);
+        // External audit L12: replayed, it is not verified and counted again.
+        net.deliver(1, vec![second.clone(), second]);
+        assert_eq!(net.states[0].status().evidence_count(), 1);
+    }
+
+    /// External audit L12: the reassembly state of peers staked in none of
+    /// the previous, current and next epochs is dropped.
+    #[test]
+    fn ingress_sources_outside_the_staked_set_are_dropped() {
+        let validator = ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new());
+        let genesis = create_genesis_config_with_vote_accounts(
+            1_000_000_000,
+            std::slice::from_ref(&validator),
+            vec![100],
+        );
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let staked = validator.node_keypair.pubkey();
+        let gone = Pubkey::new_unique();
+        assert!(is_votor_staked(&bank, &staked));
+        assert!(!is_votor_staked(&bank, &gone));
+        let mut ingress = PqIngress::default();
+        // A first fragment of a two-fragment object from each.
+        let object = vec![7u8; 2 * VOTOR_FRAGMENT_MTU];
+        let first = fragment::fragment(&object, VOTOR_FRAGMENT_MTU)
+            .unwrap()
+            .remove(0);
+        for source in [staked, gone] {
+            assert_eq!(ingress.insert(source, &first), None);
+        }
+        assert_eq!(ingress.num_sources(), 2);
+        ingress.retain_sources(|node| is_votor_staked(&bank, node));
+        assert_eq!(ingress.num_sources(), 1);
+        assert!(ingress.sources.contains_key(&staked));
+    }
+
+    /// External audit I7: a root advance the full channel did not take goes
+    /// with the next one, its checkpoints first, at most the newest
+    /// `MAX_CARRIED_CHECKPOINTS`.
+    #[test]
+    fn carried_root_advance_merges_in_order() {
+        let rooted = |root, ks: std::ops::Range<u64>| PqRooted {
+            root,
+            checkpoints: ks.map(|k| checkpoint(k, k * 10, k as u8)).collect(),
+            banks: vec![],
+            root_bank: None,
+        };
+        let merged = rooted(30, 3..4).merged_after(rooted(20, 1..3));
+        assert_eq!(merged.root, 30);
+        assert_eq!(
+            merged
+                .checkpoints
+                .iter()
+                .map(|c| c.interval_index)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let merged = rooted(1_000, 60..100).merged_after(rooted(600, 0..60));
+        assert_eq!(merged.checkpoints.len(), MAX_CARRIED_CHECKPOINTS);
+        assert_eq!(merged.checkpoints[0].interval_index, 36);
+        assert_eq!(merged.checkpoints.last().unwrap().interval_index, 99);
+        // Review r1 N5: not across the consensus gate turning on (another
+        // interval); with the same gate state, carried.
+        let bank = |consensus: bool| {
+            let mut genesis_config = create_genesis_config(1_000_000).genesis_config;
+            if consensus {
+                activate_feature(&mut genesis_config, enable_mldsa_checkpoint_consensus::id());
+            }
+            Some(Arc::new(Bank::new_for_tests(&genesis_config)))
+        };
+        let (off, on) = (bank(false), bank(true));
+        let with_bank = |root, ks, root_bank: &Option<Arc<Bank>>| PqRooted {
+            root_bank: root_bank.clone(),
+            ..rooted(root, ks)
+        };
+        let merged = with_bank(30, 3..4, &on).merged_after(with_bank(20, 1..3, &off));
+        assert_eq!(merged.checkpoints.len(), 1);
+        let merged = with_bank(30, 3..4, &on).merged_after(with_bank(20, 1..3, &on));
+        assert_eq!(merged.checkpoints.len(), 3);
+    }
+
+    /// NEXT-REVIEW C14: no stall alert before enforcement has run one
+    /// checkpoint interval.
+    #[test]
+    fn stall_alert_waits_one_interval_after_enforcement() {
+        assert!(!stall_alert_due(None, 10_000, 100));
+        assert!(!stall_alert_due(Some(1_000), 1_000, 100));
+        assert!(!stall_alert_due(Some(1_000), 1_099, 100));
+        assert!(stall_alert_due(Some(1_000), 1_100, 100));
     }
 
     /// SIGAUDIT NC3: the certificate of a new PQ-final checkpoint is written
@@ -2140,11 +2366,20 @@ mod tests {
         let consensus = enable_mldsa_checkpoint_consensus::id();
         // The checkpoints gate alone, even fully anchored: off.
         assert!(!is_active(&bank_with(&[checkpoints], 5)));
+        // Review 15 S5: the cache answers per epoch.
+        let mut cache = ActiveCache::default();
+        assert!(!cache.is_active(&bank_with(&[checkpoints], 5)));
+        assert_eq!(cache.0, Some((0, false)));
         // With the anchor gate: 3 of 5 (60 %) anchored is off, 4 of 5 on.
         assert!(!is_active(&bank_with(&[checkpoints, anchor], 3)));
         let bank = bank_with(&[checkpoints, anchor], 4);
         assert_eq!(bank.x1_epoch_anchored_stake_bps(bank.epoch()), Some(8_000));
         assert!(is_active(&bank));
+        // Review 15 S5: within an epoch the cached answer stands (a root
+        // bank's gates and epoch stakes change only at a boundary); a fresh
+        // cache reads the bank.
+        assert!(!cache.is_active(&bank));
+        assert!(ActiveCache::default().is_active(&bank));
         assert!(!is_consensus_active(&bank));
         assert_eq!(
             checkpoint_interval(&bank, CHECKPOINT_INTERVAL),
@@ -2162,6 +2397,50 @@ mod tests {
             CONSENSUS_CHECKPOINT_INTERVAL
         );
         assert_eq!(checkpoint_interval(&bank, INTERVAL), INTERVAL);
+
+        // Review 15 S14 (2), SIGAUDIT GD1: `sync_domain` moves the domain to
+        // the interval in force (a new domain when the consensus gate turns
+        // on or off) and binds consensus only while finality is enforced on
+        // a root bank with the binding gate.
+        let node = Keypair::new();
+        let cluster_info = ClusterInfo::new(
+            solana_gossip::contact_info::ContactInfo::new_localhost(&node.pubkey(), 0),
+            Arc::new(node),
+            solana_net_utils::SocketAddrSpace::Unspecified,
+        );
+        let status = Arc::new(PqFinalityStatus::default());
+        let plain = bank_with(&[checkpoints, anchor], 4);
+        let bound = Arc::new(bank);
+        let mut state = PqCheckpointState::with_status(
+            PqCheckpointService::domain(&plain, &cluster_info, CHECKPOINT_INTERVAL),
+            status.clone(),
+        );
+        let sync = |bank: &Bank, state: &mut PqCheckpointState| {
+            PqCheckpointService::sync_domain(
+                bank,
+                is_active(bank),
+                &cluster_info,
+                CHECKPOINT_INTERVAL,
+                state,
+                &status,
+            )
+        };
+        sync(&plain, &mut state);
+        assert_eq!(state.domain().interval, CHECKPOINT_INTERVAL);
+        assert!(!status.is_consensus_bound());
+        // The binding gate, not enforced: the shorter interval, not bound.
+        sync(&bound, &mut state);
+        assert_eq!(state.domain().interval, CONSENSUS_CHECKPOINT_INTERVAL);
+        assert!(!status.is_consensus_bound());
+        // Enforced: bound; the gate off again on the root bank: unbound,
+        // and the domain goes back to the base interval.
+        assert!(status.start_enforcing(&bound));
+        sync(&bound, &mut state);
+        assert!(status.is_consensus_bound());
+        sync(&plain, &mut state);
+        assert!(!status.is_consensus_bound());
+        assert_eq!(state.domain().interval, CHECKPOINT_INTERVAL);
+        status.stop_enforcing();
     }
 
     /// The service end to end: two validators (half the stake each, so both

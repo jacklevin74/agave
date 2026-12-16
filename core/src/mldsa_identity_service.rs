@@ -128,15 +128,57 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the gap 7, 8 and 9 counters are reported.
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Review R2-M3 readiness: (keyed, unkeyed) anchored stake of `committee`,
+/// in basis points of the epoch's stake.
+fn readiness_bps(committee: &Committee) -> (u64, u64) {
+    let bps = |stake: u64| {
+        u128::from(stake)
+            .saturating_mul(10_000)
+            .checked_div(u128::from(committee.total_stake()))
+            .unwrap_or(0) as u64
+    };
+    (bps(committee.keyed_stake()), bps(committee.unkeyed_stake()))
+}
+
+/// Review R2-M3 readiness: log when the share of anchored stake whose key
+/// is unknown here changes (by 1% or more, or to or from zero). Measure
+/// only: MF-2 is unchanged.
+fn log_readiness((keyed, unkeyed): (u64, u64)) {
+    static LAST_UNKEYED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST_UNKEYED.swap(unkeyed, std::sync::atomic::Ordering::Relaxed);
+    if last.abs_diff(unkeyed) >= 100 || (last == 0) != (unkeyed == 0) {
+        if unkeyed > 0 {
+            warn!(
+                "X1 readiness: {}.{:02}% of the stake is anchored without a known ML-DSA key here \
+                 (its Votor and TPU votes are refused until its binding arrives); {}.{:02}% \
+                 anchored and keyed",
+                unkeyed / 100,
+                unkeyed % 100,
+                keyed / 100,
+                keyed % 100,
+            );
+        } else {
+            info!(
+                "X1 readiness: every anchored validator's ML-DSA key is known here ({}.{:02}% of \
+                 the stake keyed)",
+                keyed / 100,
+                keyed % 100,
+            );
+        }
+    }
+}
+
 /// Report the gap 7 (gossip), 8 (QUIC) and 9 (repair) counters.
 fn report_counters(
     cluster_info: &ClusterInfo,
     peer_attestation: &MlDsaPeerAttestation,
     repair_sessions: &MlDsaRepairSessions,
+    readiness: (u64, u64),
 ) {
     let load = |counter: &std::sync::atomic::AtomicU64| {
         counter.load(std::sync::atomic::Ordering::Relaxed) as i64
     };
+    log_readiness(readiness);
     datapoint_info!(
         "x1_mldsa_network_attestations",
         (
@@ -179,6 +221,12 @@ fn report_counters(
                 .map_or(0, |config| config.committee.num_unkeyed()) as i64,
             i64
         ),
+        // Review R2-M3 readiness: shares (basis points of this epoch's
+        // stake) of the anchored stake whose key is known here, and of the
+        // anchored stake whose key is not (MF-2 refuses its Votor and TPU
+        // votes).
+        ("readiness_keyed_stake_bps", readiness.0 as i64, i64),
+        ("readiness_unkeyed_stake_bps", readiness.1 as i64, i64),
         ("server_sent", load(&peer_attestation.num_server_sent), i64),
         (
             "server_verified",
@@ -396,6 +444,8 @@ pub(crate) struct State {
     /// (the Votor transport admits them too), whose anchored identities
     /// must attest even though they are not in the current-epoch committee.
     other_epochs_staked: Vec<Arc<HashMap<Pubkey, u64>>>,
+    /// External audit L4: whether gossip got the chunk origins once.
+    chunk_origins_set: bool,
 }
 
 /// SIGAUDIT GD5: the file the anchored identity bindings are saved to,
@@ -464,6 +514,7 @@ impl State {
             persisted_at: None,
             staked: None,
             other_epochs_staked: Vec::new(),
+            chunk_origins_set: false,
         }
     }
 
@@ -652,9 +703,26 @@ impl State {
         // The other epochs first: `set_staked_nodes` evicts against all.
         let others_changed = self.set_other_epochs_staked_nodes(others);
         let current_changed = self.set_staked_nodes(current);
+        if current_changed || others_changed || !self.chunk_origins_set {
+            // External audit L4: gossip keeps ML-DSA binding and attestation
+            // chunks of these origins only (also below 500 staked nodes).
+            cluster_info.set_mldsa_chunk_origins(self.staked_in_any_epoch());
+            self.chunk_origins_set = true;
+        }
         if current_changed || others_changed {
             self.apply_missing_bindings(cluster_info);
         }
+    }
+
+    /// The identities staked in the current, previous or next epoch.
+    fn staked_in_any_epoch(&self) -> HashSet<Pubkey> {
+        self.staked
+            .iter()
+            .chain(&self.other_epochs_staked)
+            .flat_map(|nodes| nodes.iter())
+            .filter(|(_, stake)| **stake > 0)
+            .map(|(identity, _)| *identity)
+            .collect()
     }
 
     /// MF-2 review S3: apply the gossip binding chunks of anchored identities
@@ -1337,8 +1405,11 @@ impl MlDsaIdentityService {
                         ),
                     );
                     // Review 2 nit: the gap 7, 8 and 9 counters as
-                    // datapoints (only while one of the gates is active).
-                    if (attestation_active
+                    // datapoints (only while one of the gates is active;
+                    // R2-M3: the binding gate counts, for the readiness
+                    // measure before `enable_mldsa_peer_attestation`).
+                    if (active
+                        || attestation_active
                         || peer_active
                         || repair_active
                         || server_active
@@ -1346,7 +1417,30 @@ impl MlDsaIdentityService {
                         && last_report.elapsed() >= REPORT_INTERVAL
                     {
                         last_report = Instant::now();
-                        report_counters(&cluster_info, &peer_attestation, &repair_sessions);
+                        // Review R2-M3 readiness: from the committee the peer
+                        // gate uses, also while that gate is off (what an
+                        // operator checks before activating it).
+                        let readiness = peer_attestation
+                            .config()
+                            .or_else(|| {
+                                state
+                                    .peer_attestation_config(
+                                        active,
+                                        cluster_info.id(),
+                                        root_bank.genesis_hash().to_bytes(),
+                                        staked_nodes
+                                            .iter()
+                                            .map(|(identity, stake)| (*identity, *stake)),
+                                    )
+                                    .map(Arc::new)
+                            })
+                            .map_or((0, 0), |config| readiness_bps(&config.committee));
+                        report_counters(
+                            &cluster_info,
+                            &peer_attestation,
+                            &repair_sessions,
+                            readiness,
+                        );
                     }
                     thread::sleep(POLL_INTERVAL);
                 }
@@ -2184,6 +2278,43 @@ mod tests {
         unstaked_flood_does_not_keep_a_staked_binding_out(false);
     }
 
+    /// Review R2-M3 readiness: the shares of anchored stake with and
+    /// without a known key.
+    #[test]
+    fn readiness_shares_of_anchored_stake() {
+        let mut cache = MlDsaIdentityCache::new();
+        let (keyed, unkeyed, plain) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (k1, k2) = (key(Level::MlDsa44, 1), key(Level::MlDsa44, 2));
+        let anchor = |identity: &Pubkey, key: &MlDsaIdentityKeypair| {
+            let vote_account = Pubkey::new_unique();
+            AnchoredKey {
+                vote_account,
+                level: key.level().as_u8(),
+                commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                    key,
+                    identity,
+                    &vote_account,
+                ),
+            }
+        };
+        let a1 = anchor(&keyed, &k1);
+        cache.set_onchain_anchors(HashMap::from([
+            (keyed, vec![a1]),
+            (unkeyed, vec![anchor(&unkeyed, &k2)]),
+        ]));
+        cache
+            .insert(&keyed, &MlDsaIdentityBinding::new(keyed, &k1, 1))
+            .unwrap();
+        let committee =
+            Committee::from_identity_cache([(keyed, 50), (unkeyed, 30), (plain, 20)], &cache);
+        assert_eq!(readiness_bps(&committee), (5_000, 3_000));
+        assert_eq!(readiness_bps(&Committee::new(0)), (0, 0));
+    }
+
     /// MF-2 review S5: the staked nodes count as changed only when their
     /// contents change, not at every new root (each bank builds its own
     /// `Arc` of them), so missing bindings are not applied again, and a
@@ -2253,6 +2384,12 @@ mod tests {
             vec![nodes(&[(node.pubkey(), 5)])],
         );
         assert!(held(), "a next-epoch staker's binding was evicted");
+        // External audit L4: gossip keeps the chunks of the stakers of all
+        // three epochs, and of them only.
+        assert_eq!(
+            cluster_info.mldsa_chunk_origins().as_deref(),
+            Some(&HashSet::from([other, node.pubkey()]))
+        );
         let config = state
             .peer_attestation_config(true, other, [3; 32], [(other, 10)])
             .unwrap();
@@ -2264,6 +2401,10 @@ mod tests {
         // Staked nowhere: evicted (the chunks stay in CRDS).
         state.update_staked_nodes(&cluster_info, nodes(&[(other, 10)]), vec![]);
         assert!(!held());
+        assert_eq!(
+            cluster_info.mldsa_chunk_origins().as_deref(),
+            Some(&HashSet::from([other]))
+        );
         // Review S3: staked again: applied again from CRDS at once.
         state.update_staked_nodes(&cluster_info, nodes(&[(node.pubkey(), 5)]), vec![]);
         assert!(held(), "the binding was not applied again from CRDS");

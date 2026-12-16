@@ -13,8 +13,8 @@ mldsa-tests/stop-validator.sh     # stops only the validator it started (idempot
 tmux attach -t agave-validator    # the validator's status line (detach: Ctrl-b d)
 ```
 
-* `solana-test-validator` from this branch, RPC `http://127.0.0.1:8899` (websocket 8900, faucet 9900,
-  gossip 8000, dynamic ports 8002-8100), in the tmux session `agave-validator`.
+* `solana-test-validator` from this branch, RPC `http://127.0.0.1:18899` (websocket 18900, faucet 9900,
+  gossip 18000, dynamic ports 18002-18100), in the tmux session `agave-validator`.
 * Every feature is active at genesis, the X1 gates included (`enable_tx_v1`, `enable_x1_tx_v1_fees`,
   `enable_tx_v1_8k`, the ML-DSA precompile / syscall / fee model / accounts / ML-DSA-87 gates, identity
   binding, identity anchor, slot signatures, the X1 fee gates) and `alpenglow`.
@@ -81,7 +81,7 @@ slot-signature checks are SKIPped (they need the validator's log, keypairs and l
 `mldsa-tests/two-node-report.sh` runs a live two-validator Alpenglow cluster on this build (every X1
 gate on) and covers live what the single-node report SKIPs. It is the local-cluster test
 `test_mldsa_slot_signatures_two_nodes` (`local-cluster/tests/mldsa_slot_signatures.rs`, debug test
-build, LocalCluster ports from 2000: it does not touch the validator on 8899) plus a judge
+build, LocalCluster ports from 2000: it does not touch the validator on 18899) plus a judge
 (`py/two_node_report.py`):
 
 ```bash

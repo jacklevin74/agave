@@ -6808,6 +6808,22 @@ impl Bank {
                             );
                         }
                     }
+                    None if include_pending
+                        && !agave_feature_set::x1_runtime_prerequisites(feature_id)
+                            .iter()
+                            .all(|prerequisite| self.feature_set.is_active(prerequisite)) =>
+                    {
+                        // External audit L3: an X1 gate stays pending until
+                        // its prerequisites were active before this boundary
+                        // (never with them in one epoch, never without them).
+                        if x1_boundary {
+                            warn!(
+                                "X1 gate {feature_id} stays pending: a prerequisite is not active \
+                                 yet ({:?})",
+                                agave_feature_set::x1_runtime_prerequisites(feature_id)
+                            );
+                        }
+                    }
                     None if include_pending => {
                         // Feature activation is pending
                         pending.insert(*feature_id);

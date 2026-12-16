@@ -104,7 +104,10 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
 5. **Evidence:**
    * two valid checkpoint votes by one validator for one interval (`CheckpointEquivocation`), or
    * two certificates for different checkpoints of one interval (`PqFinalityTracker::apply` returns
-     `ConflictingCertificate`).
+     `ConflictingCertificate`). Since review 15 nit 10 (b) the tracker keeps the certificates of the intervals from
+     one before the root's onward (and the latest), as the aggregator keeps votes; a certificate for an older interval
+     is ignored, so a conflict that first shows up there is not detected by this node (gap-status review r1 N7: by
+     then the interval's own certificate was checked against everything seen while it was current).
 
    Both are PQ-authenticated. The node halts and alerts, and the votes are slashable evidence that needs neither BLS nor
    Ed25519.

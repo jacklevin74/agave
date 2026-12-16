@@ -632,6 +632,30 @@ pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     ),
 ];
 
+/// X1 (external audit L3): the prerequisites (`X1_GATE_PREREQUISITES`) the
+/// runtime holds an X1 opt-in gate to when its feature account activates
+/// mid-chain: it stays pending until every one of them was active before
+/// the epoch boundary (`Bank::compute_active_feature_set`), so a gate never
+/// activates without them or in the same epoch as them (e.g. the re-key
+/// sunset with or before `enable_mldsa_account_rekey`). Only the opt-in
+/// gates (`X1_OPT_IN_FEATURES`, never active on an existing cluster):
+/// gates shared with X1 v4.1 keep the upstream rule, so replaying their
+/// history is unchanged. A reissued id takes its original's
+/// prerequisites. Empty for any other id.
+pub fn x1_runtime_prerequisites(feature_id: &Pubkey) -> &'static [Pubkey] {
+    if !X1_OPT_IN_FEATURES.contains(feature_id) {
+        return &[];
+    }
+    let original = X1_REISSUED_FEATURES
+        .iter()
+        .find(|(_, reissued)| reissued == feature_id)
+        .map_or(*feature_id, |(original, _)| *original);
+    X1_GATE_PREREQUISITES
+        .iter()
+        .find(|(gate, _)| *gate == original)
+        .map_or(&[], |(_, prerequisites)| prerequisites)
+}
+
 /// X1 (external audit R2-M1): gates of X1 v4.1 (608203cef9) that this
 /// version does not implement. A node of this version on a chain where one of
 /// them has a feature account (pending or active) would ignore it and

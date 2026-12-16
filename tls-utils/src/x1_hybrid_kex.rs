@@ -192,9 +192,14 @@ impl SupportedKxGroup for Preferred {
     }
 
     fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
-        // The share decides, not the switch: the group was chosen by its
-        // name a moment ago, and the length says which it was.
-        if client_share.len() != CLIENT_SHARE_LEN {
+        // The length says which group the share is for. External audit I2:
+        // with the switch off this server runs no ML-KEM: a hybrid-length
+        // share (named X25519, since the off server names no hybrid group)
+        // goes to X25519, which refuses it. Only a handshake caught by the
+        // switch turning off (gate deactivation) between the choice of the
+        // group and this call fails so; one caught by it turning on still
+        // completes as X25519.
+        if client_share.len() != CLIENT_SHARE_LEN || !self.switch.load(Ordering::Relaxed) {
             return X25519.start_and_complete(client_share);
         }
         let (encapsulation_key, classical_share) =
@@ -791,10 +796,26 @@ mod tests {
 
     #[test]
     fn server_completes_by_share_length() {
-        // A hybrid share completes as the hybrid even if the switch read
-        // X25519 (a flip between the choice and the completion).
+        // External audit I2: a server with the switch off runs no ML-KEM: a
+        // hybrid-length share is refused (by X25519).
         let client = kx_groups_with_switch(&ON)[0].start().unwrap();
-        let server = kx_groups_with_switch(&OFF)[0]
+        assert!(
+            kx_groups_with_switch(&OFF)[0]
+                .start_and_complete(client.pub_key())
+                .is_err()
+        );
+        // A classical share completes as X25519 whatever the switch (a flip
+        // on between the choice and the completion).
+        let classical = kx_groups_with_switch(&OFF)[0].start().unwrap();
+        assert_eq!(
+            kx_groups_with_switch(&ON)[0]
+                .start_and_complete(classical.pub_key())
+                .unwrap()
+                .group,
+            NamedGroup::X25519
+        );
+        // With the switch on, a hybrid share completes as the hybrid.
+        let server = kx_groups_with_switch(&ON)[0]
             .start_and_complete(client.pub_key())
             .unwrap();
         assert_eq!(server.group, NamedGroup::X25519MLKEM768);

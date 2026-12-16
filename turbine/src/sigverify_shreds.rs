@@ -291,6 +291,19 @@ pub fn spawn_shred_sigverify(
             leader_schedule_cache: leader_schedule_cache.clone(),
             last_root: None,
         };
+        // External audit L11: the FEC set signatures' ML-DSA verifications
+        // of a call run in parallel on a small pool of their own. This
+        // coordinator thread (it also drives the Ed25519 workers and the hold
+        // deadlines) waits for the batch, so its time on them is about
+        // halved, not removed (review r1 SF6).
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(X1_FEC_VERIFY_THREADS)
+            .thread_name(|i| format!("solX1FecVrfy{i:02}"))
+            .build()
+        {
+            Ok(pool) => x1_ingest.ingest.set_verify_pool(Arc::new(pool)),
+            Err(err) => warn!("X1 FEC verify pool not started ({err}): verifying inline"),
+        }
 
         loop {
             if deduper.maybe_reset(&mut rng, DEDUPER_FALSE_POSITIVE_RATE, DEDUPER_RESET_CYCLE) {
@@ -729,6 +742,9 @@ impl ShredSigVerifyStats {
     }
 }
 
+/// External audit L11: threads of the FEC set signature verify pool.
+const X1_FEC_VERIFY_THREADS: usize = 2;
+
 /// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
 /// what it looks leaders and committees up in.
 struct X1Ingest {
@@ -807,14 +823,31 @@ impl FecIngestContext for X1IngestContext<'_> {
     }
 
     /// SIGAUDIT GD6: under `require_mldsa_fec_signatures`, the slot's leader
-    /// must sign if it is in the slot's committee (anchored, staked).
+    /// must sign if it is anchored and staked ([`x1_fec_leader_required`]).
     fn leader_required(&self, slot: Slot) -> bool {
-        self.fec_roots.is_required()
-            && self.leader(slot).is_some_and(|leader| {
-                self.committee(slot)
-                    .is_some_and(|committee| committee.get(&leader).is_some())
-            })
+        x1_fec_leader_required(
+            self.fec_roots.is_required(),
+            self.leader(slot),
+            self.committee(slot).as_deref(),
+        )
     }
+}
+
+/// SIGAUDIT GD6 (MF-2 review r1/r2 note): whether `leader` is held to
+/// signing its FEC sets under `require_mldsa_fec_signatures`: it is anchored
+/// on chain and staked in the slot's epoch (`Committee::is_anchored`),
+/// whether or not its key is known here. An anchored leader whose gossip
+/// binding has not arrived is held too (fail closed, as MF-2 does for QUIC,
+/// Votor and repair): its sets cannot be verified until the binding
+/// arrives, so they wait and are dropped at the deadline, and repair brings
+/// them back once it has. Deciding on "key known" let a leader through on
+/// Ed25519 alone whenever its binding was kept from this node.
+fn x1_fec_leader_required(
+    required: bool,
+    leader: Option<Pubkey>,
+    committee: Option<&x1_mldsa_pq::committee::Committee>,
+) -> bool {
+    required && leader.is_some_and(|leader| committee.is_some_and(|c| c.is_anchored(&leader)))
 }
 
 #[cfg(test)]
@@ -1632,5 +1665,75 @@ mod tests {
             .collect();
         assert_eq!(discards, vec![true, false, false, true]);
         assert_eq!(worker_stats.num_discards_post, 2);
+    /// SIGAUDIT GD6 (MF-2 review note): under `require_mldsa_fec_signatures`
+    /// a leader is held to signing when it is anchored and staked, with or
+    /// without its key known here; not an unanchored or unstaked one, and
+    /// nobody with the gate off. Fails with the earlier "key known" rule
+    /// (`committee.get(..)`) on the unkeyed leader.
+    #[test]
+    fn x1_fec_leader_required_follows_the_anchor() {
+        use {
+            std::collections::HashMap,
+            x1_mldsa_identity::{
+                Level, MlDsaIdentityBinding, MlDsaIdentityKeypair,
+                cache::{AnchoredKey, MlDsaIdentityCache},
+            },
+            x1_mldsa_pq::committee::Committee,
+        };
+        let key = |seed: u8| MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap();
+        let (keyed, unkeyed, unstaked, unanchored) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (k1, k2, k3) = (key(1), key(2), key(3));
+        let anchor = |identity: &Pubkey, key: &MlDsaIdentityKeypair| {
+            let vote = Pubkey::new_unique();
+            AnchoredKey {
+                vote_account: vote,
+                level: key.level().as_u8(),
+                commitment: x1_mldsa_program::identity_anchor::commitment(
+                    key.level().as_u8(),
+                    key.public_key(),
+                    identity,
+                    &vote,
+                ),
+            }
+        };
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([
+            (keyed, vec![anchor(&keyed, &k1)]),
+            (unkeyed, vec![anchor(&unkeyed, &k2)]),
+            (unstaked, vec![anchor(&unstaked, &k3)]),
+        ]));
+        // Only `keyed` has a gossip binding here.
+        cache
+            .insert(&keyed, &MlDsaIdentityBinding::new(keyed, &k1, 1))
+            .unwrap();
+        let committee = Committee::from_identity_cache(
+            [(keyed, 10), (unkeyed, 10), (unstaked, 0), (unanchored, 10)],
+            &cache,
+        );
+        assert!(committee.get(&unkeyed).is_none());
+        for (leader, expected) in [
+            (keyed, true),
+            (unkeyed, true),
+            (unstaked, false),
+            (unanchored, false),
+        ] {
+            assert_eq!(
+                x1_fec_leader_required(true, Some(leader), Some(&committee)),
+                expected,
+                "{leader}"
+            );
+            assert!(!x1_fec_leader_required(
+                false,
+                Some(leader),
+                Some(&committee)
+            ));
+        }
+        assert!(!x1_fec_leader_required(true, None, Some(&committee)));
+        assert!(!x1_fec_leader_required(true, Some(keyed), None));
     }
 }

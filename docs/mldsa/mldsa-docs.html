@@ -218,7 +218,7 @@ commands).</p>
 <p>One table, checked against <code>feature-set/src/lib.rs</code> (ids, <code>FEATURE_NAMES</code>, <code>FeatureSnapshot::accepts_tx_v1</code>).
 All gates are inactive by default; <code>tachyon-test-validator</code> activates all of them unless told otherwise. Every
 gate except <code>enable_tx_v1</code> has a new id in this release (old ids: <a href="#rollout"><code>rollout.md</code></a>). The keys of all
-gates except <code>enable_tx_v1</code> (upstream id on v4.5) are X1 dev-team keys held off-repo; rotate them before any public
+gates except <code>enable_tx_v1</code> (the X1 v4.1 id, not the upstream one) are X1 dev-team keys held off-repo; rotate them before any public
 cluster.</p>
 <table>
 <thead>
@@ -240,7 +240,7 @@ cluster.</p>
 </tr>
 <tr>
 <td>1</td>
-<td><code>enable_tx_v1</code> (upstream id on v4.5; X1 used <code>4uvXM3…</code> on v4.1; meaning extended)</td>
+<td><code>enable_tx_v1</code> (the X1 v4.1 id <code>4uvXM3…</code>, kept on v4.5 in place of the upstream id; meaning extended)</td>
 <td><code>4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv</code></td>
 <td>v1 transactions ≤ 4,096 B, accepted only while <code>enable_x1_tx_v1_fees</code> is active too (enforced in code); 16 MiB per-block budget on v1 wire bytes</td>
 <td><code>enable_x1_tx_v1_fees</code></td>
@@ -1498,7 +1498,7 @@ or the <code>sol_mldsa_verify</code> syscall.</p>
 </thead>
 <tbody>
 <tr>
-<td><code>enable_tx_v1</code> (upstream id on v4.5)</td>
+<td><code>enable_tx_v1</code> (the X1 v4.1 id, not the upstream one)</td>
 <td><code>4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv</code></td>
 <td>v1 transactions ≤ 4,096 B, per-block byte budget on v1 bytes</td>
 </tr>
@@ -1764,7 +1764,7 @@ take on the current behaviour.</p>
 </thead>
 <tbody>
 <tr>
-<td><code>enable_tx_v1</code> (upstream id on v4.5)</td>
+<td><code>enable_tx_v1</code> (the X1 v4.1 id, not the upstream one)</td>
 <td><code>4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv</code></td>
 <td>v1 transactions ≤ 4,096 B, accepted only together with <code>enable_x1_tx_v1_fees</code> (<code>FeatureSnapshot::accepts_tx_v1</code>); <code>MAX_BLOCK_TX_BYTES</code> 16 MiB on the wire size of the v1 transactions in a block</td>
 <td><code>enable_x1_tx_v1_fees</code> (v1 needs both)</td>
@@ -2869,7 +2869,7 @@ is logged, rate-limited and counted, it never aborts; <a href="#rollout"><code>r
 and how to recover); Ed25519 signature checks go through <code>x1_mldsa_account::check_transaction_signatures</code>,
 which runs the same per-signer <code>Signature::verify</code> as before for transactions without an ML-DSA marker slot; and
 RPC <code>sendTransaction</code> / <code>simulateTransaction</code> sanitize a transaction before verifying its signatures.</p>
-<p><strong>Gate ids and meanings.</strong> <code>enable_tx_v1</code> (upstream id on v4.5) keeps its id, but its meaning changes: it also switches on
+<p><strong>Gate ids and meanings.</strong> <code>enable_tx_v1</code> (the X1 v4.1 id, not the upstream one) keeps its id, but its meaning changes: it also switches on
 the per-block v1 byte budget, and v1 transactions are accepted only while <code>enable_x1_tx_v1_fees</code> is active as well
 (it does not select the v1 fee rules itself). Neither change can affect a block that was valid before it is
 active (v1 transactions cannot exist before), and it is inactive on every X1 cluster (feature account absent on
@@ -5517,7 +5517,7 @@ cases).</p>
 <tbody>
 <tr>
 <td><code>enable_tx_v1</code></td>
-<td><code>4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv</code> (upstream id on v4.5; X1 used <code>4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv</code> on v4.1)</td>
+<td><code>4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv</code> (the X1 v4.1 id, kept on v4.5 in place of the upstream id)</td>
 <td>v1 (SIMD-0385) transactions, up to 4,096 bytes, <strong>accepted only while <code>enable_x1_tx_v1_fees</code> is active as well</strong> (X1); the per-block budget <code>MAX_BLOCK_TX_BYTES</code> (16 MiB) on the wire size of the v1 transactions in a block</td>
 <td><code>enable_x1_tx_v1_fees</code> (enforced in code: v1 is accepted only while both are active)</td>
 <td>1</td>
@@ -5594,7 +5594,7 @@ cases).</p>
 </tr>
 </tbody>
 </table>
-<p>The X1 dev team holds every key except <code>enable_tx_v1</code> (upstream id on v4.5). The keypairs are kept off-repo. This is dev code: rotate the keys before any public cluster (owner decision 2026-12-08, R9b: at activation, not in #71; see the activation checklist below).</p>
+<p>The X1 dev team holds every key except <code>enable_tx_v1</code> (the X1 v4.1 id, not the upstream one). The keypairs are kept off-repo. This is dev code: rotate the keys before any public cluster (owner decision 2026-12-08, R9b: at activation, not in #71; see the activation checklist below).</p>
 <h3 id="rollout-new-ids-in-this-revision">New ids in this revision</h3>
 <p>Every ML-DSA gate changed behavior between earlier heads of PR #71 and this one, so each was given a new id (and a new keypair), and nothing activated under an old id can mean the new behavior:</p>
 <table>

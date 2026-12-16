@@ -2069,6 +2069,7 @@ impl Validator {
             snapshot_controller,
             blockstore: blockstore.clone(),
             votor_event_sender,
+            mldsa_repair_sessions: Some(mldsa_repair_sessions.clone()),
         });
 
         Ok(Self {

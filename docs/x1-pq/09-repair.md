@@ -39,13 +39,21 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
     reset the session and make its spent tokens valid again.
   * A new grant from the same requester replaces its session.
 * Request *i* carries `t_i = H^(n−i)(s)` (32 B) instead of a signature. The server checks
-  `H^(i − last)(t_i) = t_last`, allowing a gap of up to 64 for lost requests, then stores `t_i`. That is one SHA-256
+  `H^(i − last)(t_i) = t_last`, allowing `i − last` up to 64 (63 lost requests), then stores `t_i`. That is one SHA-256
   per request: no KEM and no shared secret.
+* External audit L6 (a): a request that arrives after a later one (requests go out over more than one socket) is
+  still served: a token up to 63 behind the newest checks as `H^(last − i)(t_last) = t_i`, and a 64-bit spent mask
+  makes each token good once (`MAX_TOKEN_REORDER`; test `session_tokens_out_of_order`). Before, it was refused and the
+  request lost its stake. Index 0 is the public head and never a token.
 * **Properties:**
   * only the grant signer can produce the next token;
   * a token seen on the wire is spent;
   * a stolen in-flight token buys one request, which carries no data integrity anyway (shreds are verified
-    separately).
+    separately);
+  * (gap-status review r1 SF7) since L6 (a), earlier tokens being hashes of later ones, whoever sees token *i* can
+    also spend the not yet spent tokens among the 63 before it (lost, or still in flight), each once: at most 63
+    requests at the requester's stake priority per token seen, and nothing else (repair data is verified on its
+    own). Before L6 (a) a delivered token made every earlier one useless.
 * **Ping/pong:** the pong is replaced by the token of index 0 for an existing session. New peers still use Ed25519
   ping/pong, which only grants unstaked treatment.
 * **Policy (gate active):** stake-weighted serving uses the stake of the session's *anchored* requester. Ed25519-only
@@ -80,9 +88,15 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 
 **Requester** (`ServeRepair::x1_wrap_request`, in `map_repair_request`, `map_block_id_repair_request` and
 `ancestor_repair_request_bytes`). With an anchored key, one session per server:
-* 256 requests, renewed 30 s before its 5-minute expiry. Half the server's 10-minute cap, which leaves room for clock
-  skew.
-* The chain is computed up front (256 × 32 bytes), so each token is O(1).
+* 1,024 requests (external audit L6: 256 left catch-up bursts waiting on new grants), renewed 30 s before its
+  5-minute expiry, whichever comes first. Half the server's 10-minute cap, which leaves room for clock skew.
+  Review r1 SF3: not longer, because 64 or more consecutive lost requests to one server (or its restart) leave the
+  rest of the session refused, the requester served as unstaked, until the next grant; the requester gets no signal
+  of it (test `lost_run_past_the_gap_ends_the_session`). 4,096 would have made that up to 16 times longer.
+* The chain is hashed once up front, keeping every 64th value (512 B for 1,024); the 64 tokens after a kept value are
+  hashed again when the first of them is used, so a token costs about two hashes.
+* External audit L6 (c): admin repair requests (`repair_shred_from_peer`) go through the same sessions
+  (`x1_wrap_repair_request`; test `test_admin_repair_request_uses_mldsa_session`).
 * The grant is sent with the first request, and again with request 32 in case the first copy was lost. The server
   refuses the copy as `Replayed` if it has the first; if not, the session starts there, within the 64-token gap.
 
@@ -167,6 +181,13 @@ Gate `enable_mldsa_repair_ping`, opt-in, with `enable_mldsa_repair_sessions` (re
 identity service: `MlDsaRepairSessions::set_ping_gating`). Review 2 S3: a forged grant from a spoofed source costs a
 verification; with ping gating it costs none.
 
+**Rule for operators (external audit M6):** always activate `enable_mldsa_repair_ping` together with
+`enable_mldsa_repair_sessions`: request both at once. Sessions are its prerequisite, so the runtime activates the ping
+gate one epoch after the sessions (external audit L3); there is no reason to wait longer. Without it the 128 grant
+verifications per second are one budget that every source, spoofed or not, draws from, so a flood of forged grants
+keeps honest requesters' grants waiting (they are then served as unstaked). With it only grants from addresses that
+answered a ping are verified.
+
 **Rule.** A server verifies a grant (one ML-DSA verification) only if the grant's requester has answered a repair ping
 from the grant's source IP within `PONG_LIFETIME_MS` (20 minutes):
 * the upstream Ed25519 pong: a `RepairProtocol::Pong` the server verified (`decode_requests_with_tokens` records it,
@@ -215,6 +236,20 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
    old, the pong budget `MAX_PONG_VERIFICATIONS_PER_SECOND` (128), the requester's anchored key; the ping is spent by
    the check, so a bad pong is not replayed against the budget), records the pong for that IP, bound to that port
    (Review 17 M1), and then verifies the grant.
+
+**Replayed pings (section-3 item 17).** A copy of an ML-DSA ping replayed to a requester costs that requester at most
+one verification each, within its 32 verifications per second; an answer goes only to the ping's source, for a server
+it has a session with, and the server spends the ping at its first pong check, so a replayed pong is refused
+unverified. The cost is bounded, not avoided; nothing else depends on it.
+
+**Reflected pings (external audit L7).** A grant needs no signature check to cause a ping, so its source address can
+be spoofed and the ping sent to a third party. Pings from the general budget go to one IP address at most
+`MAX_GENERAL_PINGS_PER_ADDRESS_PER_SECOND` (2) times a second per server, whatever requester the grants name (test
+`grant_pings_per_address_are_capped`); validated and cookie pings go only to addresses that proved a round trip.
+The global budget is checked first, so only addresses actually pinged are counted (review r1 N3). Review r1 N4: two
+grants a second with a requester's spoofed source address use up that address's general pings for the second; the
+requester still gets its ping through the cookie path (its cookie proves the round trip), so this delays it by at most
+the cookie exchange.
 
 **Liveness.** A server without an anchored key sends no ML-DSA ping; the requester's Ed25519 pong (the server pings a
 new requester at its first request, as upstream) lets its grants in, including the resend at request 32. Until a

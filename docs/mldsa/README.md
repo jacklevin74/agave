@@ -73,13 +73,13 @@ commands).
 One table, checked against `feature-set/src/lib.rs` (ids, `FEATURE_NAMES`, `FeatureSnapshot::accepts_tx_v1`).
 All gates are inactive by default; `tachyon-test-validator` activates all of them unless told otherwise. Every
 gate except `enable_tx_v1` has a new id in this release (old ids: [`rollout.md`](rollout.md)). The keys of all
-gates except `enable_tx_v1` (upstream id on v4.5) are X1 dev-team keys held off-repo; rotate them before any public
+gates except `enable_tx_v1` (the X1 v4.1 id, not the upstream one) are X1 dev-team keys held off-repo; rotate them before any public
 cluster.
 
 | step | gate | public key | enables | requires |
 |---|---|---|---|---|
 | 1 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | X1 v1 fee rules: configured CU limit prices the transaction, compute-budget instructions in v1 ignored, 1,500-lamport minimum | `enable_tx_v1` (alone it accepts nothing) |
-| 1 | `enable_tx_v1` (upstream id on v4.5; X1 used `4uvXM3…` on v4.1; meaning extended) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, accepted only while `enable_x1_tx_v1_fees` is active too (enforced in code); 16 MiB per-block budget on v1 wire bytes | `enable_x1_tx_v1_fees` |
+| 1 | `enable_tx_v1` (the X1 v4.1 id `4uvXM3…`, kept on v4.5 in place of the upstream id; meaning extended) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, accepted only while `enable_x1_tx_v1_fees` is active too (enforced in code); 16 MiB per-block budget on v1 wire bytes | `enable_x1_tx_v1_fees` |
 | 1 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | per-signature ML-DSA price and the 1,500-lamport minimum for every message (legacy / v0 too); the v1 fee rules | – |
 | 2 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the precompile (v1 only, legacy / v0 rejected), its block cost and v1 price, ≤ 8 signatures counted per instruction, reserved context refused | v1 accepted |
 | 2-3 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify`; reserved context refused | – (in practice v1) |

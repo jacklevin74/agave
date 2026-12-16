@@ -75,15 +75,28 @@ like the binding.
   chunk machinery (`x1_mldsa_identity::chunks`).
 * A full chunk value is 1,151 bytes and travels alone in a gossip packet (≤ 1,232 B). An ML-DSA-44 attestation (2,495
   B) is 3 chunks, an ML-DSA-87 one (4,702 B) 5.
-* Chunks are produced, accepted and forwarded only while the gate is active (as the binding). Inbound they are
-  filtered by `retain_if_staked`, which keeps only staked origins **only once the cluster has 500 or more staked
-  nodes** (external audit L4): below that every origin's chunks are kept, so unstaked nodes can fill the table with
-  chunk values (bounded by CRDS limits, evicted each root). A direct stake check for both chunk kinds is left for a
-  later decision.
+* Chunks are produced, accepted and forwarded only while the gate is active (as the binding). External audit L4:
+  binding and attestation chunks are kept (inbound, push and pull responses) only from the origins staked in the
+  previous, the current or the next epoch, which the ML-DSA identity service hands gossip at every pass
+  (`ClusterInfo::set_mldsa_chunk_origins`), whatever the number of staked nodes. Before, `retain_if_staked` kept every
+  origin's chunks below 500 staked nodes, so unstaked nodes could fill the table with chunk values. Until the service's
+  first pass (or with an empty set) the old rule applies, so a starting node still takes the chunks it needs.
+  Tests: `chunks_only_from_staked_origins_once_set` (gossip), `update_staked_nodes` in `mldsa_identity_service`.
+* External audit L4: an attestation chunk that claims more than 5 chunks (an ML-DSA-87 attestation's count) fails
+  sanitize (`MAX_CRDS_ATTESTATION_CHUNKS`; test `attestation_chunk_count_is_capped`); binding chunks keep the binding
+  limit of 16.
 * Older binaries cannot decode the variant, so the gate is activated once every node runs a binary that knows it.
 
 **Attested content.** `solana_gossip::mldsa_crds_attestation::attested_content` is the value's data with the gossip
-wallclock zeroed. Re-pushing an unchanged value with a new wallclock needs no new attestation. The attestation carries
+wallclock zeroed. Re-pushing an unchanged value with a new wallclock needs no new attestation.
+* The hash is over the value **re-serialized** by the receiver (wincode), not over the bytes received. Producer and
+  consumer serialize the same structure with the same encoder, so they agree as long as both run the same encoding of
+  `ContactInfo` / `SnapshotHashes`. A change of that encoding (a new field, an encoder upgrade) must ship to every node
+  before the attestations it produces are relied on, or the old nodes drop the new values as unattested. Two encodings
+  of one value cannot both verify, so this costs availability, never acceptance.
+* `retain_attested` runs on received values before the CRDS table's duplicate filter, so a value already held is
+  looked up in the attestation table again (a hash map lookup and the attested-content hash). The cost is bounded by
+  the gossip packet budget and was judged negligible (external audit), so the order is left as is. The attestation carries
 its own wallclock, and only a newer one replaces the held one (no rollback).
 
 **Producer** (`core/src/mldsa_identity_service.rs`, `State::run_attestations`; it needs the binding gate too). With the

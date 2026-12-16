@@ -701,6 +701,48 @@ pub(crate) fn x1_send_cookie(
     }
 }
 
+/// X1 gap 9: `request` to `recipient` behind the next token of this node's
+/// session with it, sending the session grant (and kept cookies) to the
+/// recipient's repair address from the grant socket when needed; unchanged
+/// while `enable_mldsa_repair_sessions` is off or without an anchored key.
+/// Also used by the admin repair path (external audit L6 (c)).
+pub(crate) fn x1_wrap_repair_request(
+    sessions: &MlDsaRepairSessions,
+    cluster_info: &ClusterInfo,
+    recipient: &Pubkey,
+    request: Vec<u8>,
+) -> Vec<u8> {
+    let wrapped = sessions.wrap_request(recipient, request, timestamp(), rand::random);
+    // Review 18 M1, Review 20 S1: kept cookies go out from the grant
+    // socket after the grant: at once for pongs answered before the
+    // session existed, then every 2 s until an ML-DSA ping of the
+    // recipient is answered.
+    let cookies = sessions.take_cookie_packets(recipient, timestamp());
+    if wrapped.grant.is_some() || !cookies.is_empty() {
+        match cluster_info
+            .lookup_contact_info(recipient, |node| node.serve_repair(Protocol::UDP))
+            .flatten()
+        {
+            Some(addr) => {
+                // Review 18 S1: the node's one grant socket.
+                let socket = sessions.grant_socket(x1_bind_grant_socket(cluster_info));
+                if let Some(grant) = &wrapped.grant
+                    && !socket.is_some_and(|socket| sessions.send_grant(socket, addr, grant))
+                {
+                    debug!("ML-DSA repair session grant to {recipient} not sent");
+                }
+                for cookie in &cookies {
+                    if !socket.is_some_and(|socket| socket.send_to(cookie, addr).is_ok()) {
+                        debug!("ML-DSA repair cookie to {recipient} not sent");
+                    }
+                }
+            }
+            None => debug!("no repair address for {recipient}: grant not sent"),
+        }
+    }
+    wrapped.packet
+}
+
 /// X1 Review 20 nit 4, Review 21 nit 2: the grant socket is bound to the
 /// address the node's repair sockets are bound to (the first bind address:
 /// `Node` binds them at startup, before any multihoming switch, and never
@@ -1013,37 +1055,9 @@ impl ServeRepair {
         let Some(sessions) = &self.mldsa_repair_sessions else {
             return request;
         };
-        let wrapped = sessions.wrap_request(recipient, request, timestamp(), rand::random);
-        // Review 18 M1, Review 20 S1: kept cookies go out from the grant
-        // socket after the grant: at once for pongs answered before the
-        // session existed, then every 2 s until an ML-DSA ping of the
-        // recipient is answered.
-        let cookies = sessions.take_cookie_packets(recipient, timestamp());
-        if wrapped.grant.is_some() || !cookies.is_empty() {
-            match self
-                .cluster_info
-                .lookup_contact_info(recipient, |node| node.serve_repair(Protocol::UDP))
-                .flatten()
-            {
-                Some(addr) => {
-                    // Review 18 S1: the node's one grant socket.
-                    let socket = sessions.grant_socket(x1_bind_grant_socket(&self.cluster_info));
-                    if let Some(grant) = &wrapped.grant
-                        && !socket.is_some_and(|socket| sessions.send_grant(socket, addr, grant))
-                    {
-                        debug!("ML-DSA repair session grant to {recipient} not sent");
-                    }
-                    for cookie in &cookies {
-                        if !socket.is_some_and(|socket| socket.send_to(cookie, addr).is_ok()) {
-                            debug!("ML-DSA repair cookie to {recipient} not sent");
-                        }
-                    }
-                }
-                None => debug!("no repair address for {recipient}: grant not sent"),
-            }
-        }
+        let packet = x1_wrap_repair_request(sessions, &self.cluster_info, recipient, request);
         self.x1_answer_pings(sessions);
-        wrapped.packet
+        packet
     }
 
     /// X1 Review 18 M1, requester side: this node answered `server`'s

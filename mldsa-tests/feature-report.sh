@@ -5,7 +5,7 @@
 # (feature | PASS/FAIL/SKIP | detail). See mldsa-tests/FEATURE-REPORT.md.
 #
 # Usage: mldsa-tests/feature-report.sh [--rpc URL] [--ledger DIR] [--out-dir DIR]
-#   --rpc URL     JSON-RPC URL (default http://127.0.0.1:$X1_LOCAL_RPC_PORT, 8899)
+#   --rpc URL     JSON-RPC URL (default http://127.0.0.1:$X1_LOCAL_RPC_PORT, 18899)
 #   --ledger DIR  the validator's ledger (default as start-validator.sh). Needed
 #                 for the identity / anchor / slot-signature checks (validator
 #                 log, node identity and vote keypairs, ledger copy); those are
@@ -23,7 +23,7 @@ set -uo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
 : "${X1_LOCAL_LEDGER:=$(cd "$REPO/.." && pwd)/ledger-local}"
-: "${X1_LOCAL_RPC_PORT:=8899}"
+: "${X1_LOCAL_RPC_PORT:=18899}"
 RPC_URL="http://127.0.0.1:$X1_LOCAL_RPC_PORT"
 LEDGER=$X1_LOCAL_LEDGER
 OUT_DIR="$(cd "$REPO/.." && pwd)/reports"

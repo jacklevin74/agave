@@ -190,10 +190,28 @@ Gossip had the same flaw and was made to fail closed by GD5; these paths were no
     (`gossip/src/crds_filter.rs`) drops the bindings of identities below 1 SOL in the current epoch, so a validator new
     in N+1 is refused (`key unknown`) until the root reaches N+1 and its binding arrives: the M2 cycle remains possible
     there. Keeping next-epoch stakers' binding chunks in that filter is not done here (gossip would need the next
-    epoch's stakes).
+    epoch's stakes). Update (external audit L4, gap-status fix): once the identity service has handed gossip the
+    identities staked in the previous, current or next epoch (`ClusterInfo::set_mldsa_chunk_origins`), binding and
+    attestation chunks are kept from those origins only, at any cluster size, so a validator staked only in N+1 has
+    its binding chunks carried and is no longer refused for that reason; the M2 cycle remains possible only before the
+    node knows N+1's stakes (doc 07 §L4).
   * Honest cost (review N8): a validator staked only in the next or previous epoch whose binding this node does not hold
     is refused on Votor, as a server by Votor clients and by tpu-client-next (transactions do not reach it as a leader
     directly), until its binding arrives.
+* **Readiness before activation (review R2-M3, gap-status item 2).** MF-2 is unchanged: once
+  `enable_mldsa_peer_attestation` is active, an anchored validator whose key a node does not know (no binding, or one
+  run without `--mldsa-identity`) is refused on TPU-vote and the Votor transport by that node. Nothing measured
+  beforehand how much stake that would refuse. Each node now reports it while the binding gate is active, whether
+  the peer gate is on or not (`solana-core` `mldsa_identity_service`, every 10 s): datapoint
+  `x1_mldsa_network_attestations`, fields `readiness_keyed_stake_bps` (anchored stake whose key is known here) and
+  `readiness_unkeyed_stake_bps` (anchored stake whose key is not), in basis points of the epoch's stake, and a log
+  line `X1 readiness: ...` when the unkeyed share changes by 1% or more, or to or from zero. **Activation rule:**
+  activate `enable_mldsa_peer_attestation` only when `readiness_unkeyed_stake_bps` is 0 (or a known, small set of
+  validators being fixed) on the nodes that carry most of the stake, and in any case far below 4,000 (finalization
+  needs 60% of the stake: more than 40% refused on Votor halts it, as in review M2 above), **and** when
+  `readiness_keyed_stake_bps` is at the anchored share expected on chain (review r1 N9: the unkeyed share is also 0
+  when no anchors are loaded, with the anchor gate off or on a node that just started). The measure is per node
+  (what that node would refuse); it changes no decision. Test: `readiness_shares_of_anchored_stake`.
 * Server (TPU, TPU-forward, TPU-vote, Votor): an anchored client whose key is unknown here is read as before (the
   stream is consumed, so it is not taken for a transaction) and refused as `key unknown`, whether it sent an
   attestation or not: unstaked QoS on TPU / TPU-forward, refused on TPU-vote and the Votor transport.
@@ -378,7 +396,9 @@ bank):
 * **On**: the client offers `[X25519MLKEM768, X25519]` with both key shares (rustls adds the X25519 component of the
   hybrid share). A server with the gate picks the hybrid (rustls servers follow the client's order); a server without
   it, or an older binary, picks X25519 from the second share, without a HelloRetryRequest. A server completes the
-  share it is given by its length, so a gate flip between the group choice and the completion cannot mismatch.
+  share it is given by its length, so a gate turning on between the group choice and the completion cannot mismatch.
+  External audit I2: a server with the gate off runs no ML-KEM; a hybrid-length share (which an off server only
+  gets named X25519) is refused, so only a handshake caught by the gate turning off fails.
 * The switch is process-wide: every QUIC endpoint of the node (TPU, TPU-forward, TPU-vote, Votor, tpu-client-next,
   the legacy connection cache; repair and turbine use UDP in this tree).
 
@@ -409,8 +429,9 @@ stacks is by construction of the draft layout; the tests check both sides of thi
   the ring provider restricted to X25519 (upstream's `crypto_provider`) byte for byte, once the per-connection random
   values (random, session id, key share) are zeroed and the extensions sorted (rustls shuffles their order per
   connection); so does the process-wide provider; the switched-on one differs.
-* `server_completes_by_share_length`: a flip between choice and completion; a truncated server share refused; a forged
-  ML-KEM ciphertext gives another secret.
+* `server_completes_by_share_length`: a hybrid share refused by an off server (I2); a classical share completed by an
+  on server (flip on between choice and completion); a truncated server share refused; a forged ML-KEM ciphertext
+  gives another secret.
 * `solana-tls-utils` `tests/x1_hybrid_kex_quic.rs`, real QUIC (quinn) with the validator's TLS configuration: off,
   X25519; on, X25519MLKEM768 on both sides (counters) and a 5,000-byte stream delivered; off again, X25519.
 

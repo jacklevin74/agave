@@ -112,8 +112,18 @@ them (`Bank::x1_unimplemented_v41_features`). These ids are ordinary keypair add
 one (or forge its Ed25519 signature) can create a pending account there and stop every node that restarts (Review 15
 M4). Therefore, with `require_mldsa_feature_governance` active, a pending account without the governance approval
 (it never activates) does not count; and the operator can allow an id after checking that it is not and will not be
-activated on the cluster (`--x1-allow-unimplemented-v41-feature ID`, repeatable; logged as a warning). Whether any
-of the 12 has an account on X1 mainnet has not been checked; if one does, this version needs that flag there.
+activated on the cluster (`--x1-allow-unimplemented-v41-feature ID`, repeatable; logged as a warning).
+
+**MF5, closed: not ported, the target is a new cluster (owner decision, NEXT-REVIEW D1).** This version is meant for
+a **new** cluster, not for the existing X1 mainnet or testnet; `vote_min_stake_1_xnt` is not ported. Checked on
+2026-12-14: four of the 12 v4.1-only gates are **active** on X1 mainnet and testnet (`vote_min_stake_1_xnt`,
+`enable_transaction_loading_failure_fees`, `enable_native_mint_wrap_account`, `committed_update`), so this binary
+refuses to start there. The flag is **not** the answer on those chains: `vote_min_stake_1_xnt` is a v4.1 consensus rule
+(fee-exempt vote admission) this version does not have, so until the Alpenglow genesis certificate (after which no
+vote is exempt) bank hashes can differ. The other three look built in or one-off, but that is not proven. Running this
+version on an existing chain would need the rule ported (or shown unnecessary on the chosen upgrade path) first. The
+flag is only for an id that has an account but is not and will not be active (Review 15 M4: a pending account anyone
+can create).
 
 **Operator tooling (SIGAUDIT NC6, phase 16).** Every authorization the gates demand has a command:
 
@@ -174,7 +184,15 @@ be quick; these commands do not support durable nonces. Approvals work the same 
 --feature-id <id> --offline ...`).
 
 **Prerequisites** (Review 16 S1). `governance activate` refuses a gate whose prerequisites (`X1_GATE_PREREQUISITES`,
-through either id of a reissued pair) are not active, unless `--skip-prerequisite-check`.
+through either id of a reissued pair) are not active, unless `--skip-prerequisite-check`. The runtime enforces the
+same table (external audit L3, `agave_feature_set::x1_runtime_prerequisites`): at an epoch boundary a pending X1
+opt-in gate stays pending until every prerequisite was active **before** that boundary, so no gate activates without
+its prerequisites or in the same epoch as one of them (e.g. the re-key sunset requested with
+`enable_mldsa_account_rekey` activates one epoch later, so registration is open for at least an epoch). Gates shared
+with X1 v4.1 are not covered (their history must replay unchanged). Activation at genesis is not affected
+(`solana-genesis` checks the table itself). The rule has no gate of its own (review r1 N11): on a cluster running an
+earlier build of this work, upgrade every node before creating the feature account of a gate whose prerequisites are
+not all active, or nodes of the two builds disagree at that boundary.
 
 Existing clusters do nothing until a gate's feature account is created. Gates are activated in this order, each at an
 epoch boundary, after checking its precondition.
@@ -263,7 +281,8 @@ epoch boundary, after checking its precondition.
      run a binary that knows them before activation. Activate gap 8 after most anchored validators upgraded, since
      anchored clients that do not attest lose their stake QoS and their first stream. Also before gap 8: no anchored
      validator runs `--vote-use-quic` (TowerBFT QUIC votes do not attest and TPU-vote refuses them, doc 08 §5).
-   * The ids were declared in PR #3 as prototypes. **Do not activate any of them before this wiring release.**
+   * The ids were first declared by the phase-1 prototype binaries (external audit I5: not "PR #3"; see the dev-cluster
+     note below). **Do not activate any of them before this wiring release.**
      Otherwise the behaviour would switch at the binary upgrade rather than at an epoch boundary. If one was activated
      by mistake, issue a new id.
    * **Dev clusters from a phase-1 binary** (review 2 nit): the prototype ids were then additive, so `all_enabled` and
@@ -295,8 +314,8 @@ prerequisites in `X1_GATE_PREREQUISITES`. Pinned bank hashes do not change.
 | GD9 curve, pairing, `big_mod_exp` syscalls | `disable_classical_curve_syscalls` | `D1GLyLJUdiBDH6nPWycpiawDsf5e8oUpcyAH1At7dfAL` | `disable_classical_signature_verifiers` | [10 §2b](10-classical-precompiles.md) |
 | GD10 Ed25519 repair pongs | `require_mldsa_repair_pong` | `AbkFZkvrPoUDwiaqbj6A5o5oHWCABGfrVjVZ8t7Yjs2A` | `enable_mldsa_repair_ping`, `enable_mldsa_repair_sessions` | [09 §7](09-repair.md) |
 | GD6 unsigned FEC sets of committee leaders | `require_mldsa_fec_signatures` | `MsuuTsHHpu7vxGH5f65APahDGhbZfPbR31xvLqb37sE` | `enable_mldsa_fec_signatures`, `enable_mldsa_shred_equivocation_proofs` | [06 §8](06-shreds.md) |
-| GD7 TPU identities, classical key exchange | `require_mldsa_tpu_identity` | `76wT4e6mwxrCmjufDbwJo3eLBdcikuW7raDd4csTq3XT` | `enable_mldsa_server_attestation`, `enable_mlkem_hybrid_kex` | [08 §8](08-quic-tls.md) |
-| NC4 wait-for-supermajority | `require_mldsa_wfsm_attestation` | `4A1rtBtyhGMo1YzS9rC2u5xk1xAa8cFLcSFzitqjieoC` | `enable_mldsa_crds_attestation` | [07 §8](07-gossip-crds.md) |
+| GD7 TPU identities, classical key exchange | `require_mldsa_tpu_identity` | `76wT4e6mwxrCmjufDbwJo3eLBdcikuW7raDd4csTq3XT` | `enable_mldsa_server_attestation`, `enable_mlkem_hybrid_kex`, `enable_mldsa_peer_attestation`, `enable_mldsa_crds_attestation` | [08 §8](08-quic-tls.md) |
+| NC4 wait-for-supermajority | `require_mldsa_wfsm_attestation` | `4A1rtBtyhGMo1YzS9rC2u5xk1xAa8cFLcSFzitqjieoC` | `enable_mldsa_crds_attestation`, `require_mldsa_identity_anchor` | [07 §8](07-gossip-crds.md) |
 
 Items without a gate:
 

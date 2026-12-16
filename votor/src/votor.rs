@@ -270,6 +270,7 @@ impl Votor {
             bank_notification_sender,
             bank_forks_controller,
             x1_pq_rooted_sender,
+            x1_pq_rooted_carry: std::sync::Mutex::default(),
         };
 
         let timer_manager = Arc::new(PlRwLock::new(TimerManager::new(

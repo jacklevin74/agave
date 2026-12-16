@@ -149,6 +149,33 @@ const fn const_eq(a: &[u8], b: &[u8]) -> bool {
     }
     true
 }
+
+/// Domain of the re-key program's proof of possession (the program's
+/// `REGISTER_DOMAIN`).
+pub const REKEY_REGISTER_DOMAIN: &[u8] = b"x1-mldsa-rekey-register-v1";
+/// Domain of the re-key program's replacement authorization (the program's
+/// `REPLACE_DOMAIN`).
+pub const REKEY_REPLACE_DOMAIN: &[u8] = b"x1-mldsa-rekey-replace-v1";
+
+/// MF3: whether `message` has the shape of a re-key program message:
+/// `REKEY_REGISTER_DOMAIN || genesis hash || address || parameter set ||
+/// public key of that set`, or `REKEY_REPLACE_DOMAIN || genesis hash ||
+/// address || parameter set || commitment (32) || sequence (u64)`.
+pub fn is_rekey_message(message: &[u8]) -> bool {
+    if let Some(rest) = message.strip_prefix(REKEY_REGISTER_DOMAIN) {
+        return match (rest.get(64), rest.get(65..)) {
+            (Some(&set), Some(public_key)) => x1_mldsa_program::MlDsaParameterSet::from_u8(set)
+                .is_some_and(|set| public_key.len() == set.public_key_size()),
+            _ => false,
+        };
+    }
+    if let Some(rest) = message.strip_prefix(REKEY_REPLACE_DOMAIN) {
+        return rest.len() == 32 + 32 + 1 + 32 + 8
+            && x1_mldsa_program::MlDsaParameterSet::from_u8(rest[64]).is_some();
+    }
+    false
+}
+
 /// Parameter-set byte for ML-DSA-44 (same naming as the ML-DSA precompile).
 pub const PARAMETER_SET_MLDSA_44: u8 = 44;
 /// Parameter-set byte for ML-DSA-87 (same naming as the ML-DSA precompile).

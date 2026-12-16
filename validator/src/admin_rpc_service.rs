@@ -805,6 +805,7 @@ impl AdminRpc for AdminRpcImpl {
                 shred_index,
                 &post_init.repair_socket,
                 post_init.outstanding_repair_requests.clone(),
+                post_init.mldsa_repair_sessions.as_deref(),
             );
             if sent {
                 Ok(())
@@ -1384,6 +1385,7 @@ mod tests {
                     snapshot_controller,
                     blockstore,
                     votor_event_sender,
+                    mldsa_repair_sessions: None,
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
                 rpc_to_plugin_manager_sender: None,
