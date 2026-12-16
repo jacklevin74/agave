@@ -150,8 +150,10 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   `set-identity` refuses to switch to an anchored identity unless the configured keys open every anchor that speaks
   for it (each vote account staked for it in the current or next epoch, its most staked account, the configured
   account); the key can be given with the switch (`--mldsa-identity`), and `--skip-mldsa-identity-check` switches
-  anyway. `setMldsaIdentity` checks only one anchor: with several staked vote accounts anchored with different keys,
-  load a key for each (at most two).
+  anyway. An anchored account staked for the identity whose key the operator does not hold (another's, as in "Moving
+  stake moves the pin" above) makes every switch to that identity need the override; the error names the account.
+  `setMldsaIdentity` checks only one anchor: with several staked vote accounts anchored with different keys, load a
+  key for each (at most two).
 * **A vote account's withdrawer** can no longer change the node identity of an anchored vote account or close it
   without the anchored key (decision of 2026-12-08). It can still withdraw down to the rent-exempt minimum and
   change the identity of an account that was never anchored; protecting the lamports with ML-DSA is the
