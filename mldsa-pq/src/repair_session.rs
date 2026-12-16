@@ -69,11 +69,22 @@ pub fn chain_head(seed: &[u8; 32], n: u32) -> [u8; 32] {
     (0..n).fold(*seed, |t, _| step(&t))
 }
 
-/// The requester's side of a session. The whole chain is computed up front
-/// (`length` hashes, 32 bytes each): O(1) per token.
+/// Tokens between two kept points of a [`SessionChain`].
+const CHAIN_CHECKPOINT_INTERVAL: u32 = 64;
+
+/// The requester's side of a session. The chain is hashed once up front,
+/// keeping every [`CHAIN_CHECKPOINT_INTERVAL`]-th value; the tokens between
+/// two kept values are hashed again when the first of them is used (external
+/// audit L6: long sessions in a few KiB, about two hashes per token).
 pub struct SessionChain {
-    /// `tokens[k] = H^k(seed)`, `k = 0..=length`.
-    tokens: Vec<[u8; 32]>,
+    /// `checkpoints[i] = H^(i * CHAIN_CHECKPOINT_INTERVAL)(seed)`, below
+    /// `length`.
+    checkpoints: Vec<[u8; 32]>,
+    head: [u8; 32],
+    /// The checkpoint `segment` was hashed from, and
+    /// `segment[j] = H^(base * CHAIN_CHECKPOINT_INTERVAL + j)(seed)`.
+    segment_base: Option<usize>,
+    segment: Vec<[u8; 32]>,
     length: u32,
     used: u32,
 }
@@ -81,21 +92,27 @@ pub struct SessionChain {
 impl SessionChain {
     pub fn new(seed: [u8; 32], length: u32) -> Self {
         let length = length.min(MAX_SESSION_REQUESTS);
-        let mut tokens = Vec::with_capacity((length as usize).saturating_add(1));
-        tokens.push(seed);
-        for _ in 0..length {
-            let next = step(tokens.last().unwrap());
-            tokens.push(next);
+        let mut checkpoints =
+            Vec::with_capacity((length / CHAIN_CHECKPOINT_INTERVAL).saturating_add(1) as usize);
+        let mut value = seed;
+        for k in 0..length {
+            if k % CHAIN_CHECKPOINT_INTERVAL == 0 {
+                checkpoints.push(value);
+            }
+            value = step(&value);
         }
         Self {
-            tokens,
+            checkpoints,
+            head: value,
+            segment_base: None,
+            segment: Vec::new(),
             length,
             used: 0,
         }
     }
 
     pub fn head(&self) -> [u8; 32] {
-        self.tokens[self.length as usize]
+        self.head
     }
 
     pub fn length(&self) -> u32 {
@@ -107,16 +124,29 @@ impl SessionChain {
         self.used >= self.length
     }
 
+    /// `H^k(seed)`, for `k < length`.
+    fn value(&mut self, k: u32) -> [u8; 32] {
+        let base = (k / CHAIN_CHECKPOINT_INTERVAL) as usize;
+        if self.segment_base != Some(base) {
+            self.segment.clear();
+            let mut value = self.checkpoints[base];
+            for _ in 0..CHAIN_CHECKPOINT_INTERVAL {
+                self.segment.push(value);
+                value = step(&value);
+            }
+            self.segment_base = Some(base);
+        }
+        self.segment[(k % CHAIN_CHECKPOINT_INTERVAL) as usize]
+    }
+
     /// The token of the next request (`None` when the chain is spent).
     pub fn next_token(&mut self) -> Option<(u32, [u8; 32])> {
         if self.is_spent() {
             return None;
         }
         self.used = self.used.saturating_add(1);
-        Some((
-            self.used,
-            self.tokens[self.length.saturating_sub(self.used) as usize],
-        ))
+        let token = self.value(self.length.saturating_sub(self.used));
+        Some((self.used, token))
     }
 }
 
@@ -252,10 +282,17 @@ pub struct ServerSession {
     last: [u8; 32],
     index: u32,
     length: u32,
+    /// External audit L6 (a): bit `d` set when the token of request
+    /// `index - d` is spent (bit 0: `index` itself, or nothing yet).
+    spent: u64,
 }
 
 /// How far ahead (lost requests) a token may be.
 pub const MAX_TOKEN_GAP: u32 = 64;
+/// How far behind the newest spent token a token may still be spent once
+/// (external audit L6 (a)): requests sent over more than one socket arrive
+/// out of order; each token is still spent at most once.
+pub const MAX_TOKEN_REORDER: u32 = 63;
 
 impl ServerSession {
     /// Accept `grant` for this server (`me`) if signed by the requester's
@@ -313,6 +350,7 @@ impl ServerSession {
             last: grant.head,
             index: 0,
             length: grant.length,
+            spent: 0,
         })
     }
 
@@ -324,17 +362,31 @@ impl ServerSession {
         if index > self.length {
             return Err(SessionError::Spent);
         }
-        let gap = index
-            .checked_sub(self.index)
-            .filter(|g| (1..=MAX_TOKEN_GAP).contains(g));
-        let Some(gap) = gap else {
+        if index == 0 {
+            // Index 0 is the grant's head: public, never a token.
             return Err(SessionError::BadToken);
-        };
-        if chain_head(token, gap) != self.last {
+        }
+        if index <= self.index {
+            // External audit L6 (a): a token behind the newest spent one,
+            // within the window and not spent yet. The tokens before the
+            // newest are hashes of it.
+            let behind = self.index.saturating_sub(index);
+            if behind > MAX_TOKEN_REORDER
+                || self.spent & (1 << behind) != 0
+                || chain_head(&self.last, behind) != *token
+            {
+                return Err(SessionError::BadToken);
+            }
+            self.spent |= 1 << behind;
+            return Ok(());
+        }
+        let gap = index.saturating_sub(self.index);
+        if gap > MAX_TOKEN_GAP || chain_head(token, gap) != self.last {
             return Err(SessionError::BadToken);
         }
         self.last = *token;
         self.index = index;
+        self.spent = self.spent.checked_shl(gap).unwrap_or(0) | 1;
         Ok(())
     }
 }
@@ -461,8 +513,10 @@ pub fn unwrap_request(packet: &[u8]) -> Option<(u32, [u8; 32], &[u8])> {
 }
 
 /// Requests per requester session: a new grant (one ML-DSA signature, three
-/// packets at ML-DSA-44) every 256 requests to one server.
-pub const REQUESTER_SESSION_LENGTH: u32 = 256;
+/// packets at ML-DSA-44) every 4,096 requests to one server (external audit
+/// L6: 256 left catch-up bursts waiting on grants), or when the session
+/// expires, whichever comes first.
+pub const REQUESTER_SESSION_LENGTH: u32 = 4_096;
 /// Lifetime of a requester session (half the server's cap, leaving room
 /// for clock skew).
 pub const REQUESTER_SESSION_LIFETIME_MS: u64 = MAX_SESSION_LIFETIME_MS / 2;
@@ -2084,10 +2138,20 @@ mod tests {
         session.check(i1, &t1, 1).unwrap();
         // Replay of a spent token.
         assert_eq!(session.check(i1, &t1, 1), Err(SessionError::BadToken));
-        // A lost request: the next token is two steps ahead.
-        let _lost = chain.next_token().unwrap();
+        // A lost (or late) request: the next token is two steps ahead.
+        let (i2, t2) = chain.next_token().unwrap();
         let (i3, t3) = chain.next_token().unwrap();
         session.check(i3, &t3, 2).unwrap();
+        // External audit L6 (a): the late one is still spent, once.
+        session.check(i2, &t2, 2).unwrap();
+        assert_eq!(session.check(i2, &t2, 2), Err(SessionError::BadToken));
+        assert_eq!(session.check(i1, &t1, 2), Err(SessionError::BadToken));
+        assert_eq!(session.check(i3, &t3, 2), Err(SessionError::BadToken));
+        // Index 0 is the public head, never a token.
+        assert_eq!(
+            session.check(0, &grant.head, 2),
+            Err(SessionError::BadToken)
+        );
         // A guessed token.
         assert_eq!(
             session.check(i3 + 1, &[1; 32], 2),
@@ -2101,6 +2165,71 @@ mod tests {
         let mut short = SessionChain::new([1; 32], 1);
         assert!(short.next_token().is_some());
         assert!(short.next_token().is_none());
+    }
+
+    /// External audit L6: the checkpointed chain gives `H^(n-i)(seed)` for
+    /// request `i`, across checkpoint boundaries and for lengths that are or
+    /// are not a multiple of the interval.
+    #[test]
+    fn session_chain_tokens_match_the_hash_chain() {
+        for length in [1, 63, 64, 65, 128, 200] {
+            let seed = [length as u8; 32];
+            let mut chain = SessionChain::new(seed, length);
+            assert_eq!(chain.head(), chain_head(&seed, length));
+            for i in 1..=length {
+                assert_eq!(chain.next_token(), Some((i, chain_head(&seed, length - i))));
+            }
+            assert!(chain.is_spent() && chain.next_token().is_none());
+        }
+    }
+
+    /// External audit L6 (a): requests that arrive out of order (sent over
+    /// several sockets) are served, each token once, within
+    /// `MAX_TOKEN_REORDER` behind the newest.
+    #[test]
+    fn session_tokens_out_of_order() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[10, 5, 5]);
+        let (requester, key) = &keys[0];
+        let server = keys[1].0;
+        let mut chain = SessionChain::new([9; 32], 200);
+        let grant = SessionGrant::sign(key, &GENESIS, *requester, server, &chain, 1_000);
+        let mut session = ServerSession::accept(&grant, &GENESIS, &server, 0, &committee).unwrap();
+        let tokens: Vec<_> = (0..130).map(|_| chain.next_token().unwrap()).collect();
+        // 1..=64 in reverse order: the first jumps 64 ahead, the rest are
+        // behind it.
+        for (index, token) in tokens[..64].iter().rev() {
+            session.check(*index, token, 1).unwrap();
+        }
+        for (index, token) in &tokens[..64] {
+            assert_eq!(session.check(*index, token, 1), Err(SessionError::BadToken));
+        }
+        // Interleaved: 66 before 65, then 129 (63 past 66); 66 replayed is
+        // refused.
+        session.check(tokens[65].0, &tokens[65].1, 1).unwrap();
+        session.check(tokens[64].0, &tokens[64].1, 1).unwrap();
+        session.check(tokens[128].0, &tokens[128].1, 1).unwrap();
+        assert_eq!(
+            session.check(tokens[65].0, &tokens[65].1, 1),
+            Err(SessionError::BadToken)
+        );
+        // 65 is 64 behind 129: out of the window (it was spent anyway); 67
+        // is 62 behind and still spendable once.
+        assert_eq!(tokens[128].0 - tokens[66].0, 62);
+        session.check(tokens[66].0, &tokens[66].1, 1).unwrap();
+        assert_eq!(
+            session.check(tokens[66].0, &tokens[66].1, 1),
+            Err(SessionError::BadToken)
+        );
+        // A wrong token behind is refused and spends nothing.
+        assert_eq!(
+            session.check(tokens[67].0, &[0; 32], 1),
+            Err(SessionError::BadToken)
+        );
+        session.check(tokens[67].0, &tokens[67].1, 1).unwrap();
+        // 129 is index 129; index 65 (64 behind) is outside the window.
+        let (index, token) = tokens[64];
+        assert_eq!(tokens[128].0 - index, 64);
+        assert_eq!(session.check(index, &token, 1), Err(SessionError::BadToken));
     }
 
     /// Review S3: a replayed grant cannot reset a session (its spent tokens

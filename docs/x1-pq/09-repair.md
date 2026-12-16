@@ -41,6 +41,10 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 * Request *i* carries `t_i = H^(n−i)(s)` (32 B) instead of a signature. The server checks
   `H^(i − last)(t_i) = t_last`, allowing a gap of up to 64 for lost requests, then stores `t_i`. That is one SHA-256
   per request: no KEM and no shared secret.
+* External audit L6 (a): a request that arrives after a later one (requests go out over more than one socket) is
+  still served: a token up to 63 behind the newest checks as `H^(last − i)(t_last) = t_i`, and a 64-bit spent mask
+  makes each token good once (`MAX_TOKEN_REORDER`; test `session_tokens_out_of_order`). Before, it was refused and the
+  request lost its stake. Index 0 is the public head and never a token.
 * **Properties:**
   * only the grant signer can produce the next token;
   * a token seen on the wire is spent;
@@ -80,9 +84,12 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 
 **Requester** (`ServeRepair::x1_wrap_request`, in `map_repair_request`, `map_block_id_repair_request` and
 `ancestor_repair_request_bytes`). With an anchored key, one session per server:
-* 256 requests, renewed 30 s before its 5-minute expiry. Half the server's 10-minute cap, which leaves room for clock
-  skew.
-* The chain is computed up front (256 × 32 bytes), so each token is O(1).
+* 4,096 requests (external audit L6: 256 left catch-up bursts waiting on new grants), renewed 30 s before its
+  5-minute expiry, whichever comes first. Half the server's 10-minute cap, which leaves room for clock skew.
+* The chain is hashed once up front, keeping every 64th value (2 KiB for 4,096); the 64 tokens after a kept value are
+  hashed again when the first of them is used, so a token costs about two hashes.
+* External audit L6 (c): admin repair requests (`repair_shred_from_peer`) go through the same sessions
+  (`x1_wrap_repair_request`; test `test_admin_repair_request_uses_mldsa_session`).
 * The grant is sent with the first request, and again with request 32 in case the first copy was lost. The server
   refuses the copy as `Replayed` if it has the first; if not, the session starts there, within the 64-token gap.
 
