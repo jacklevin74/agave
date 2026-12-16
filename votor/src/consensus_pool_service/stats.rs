@@ -17,7 +17,6 @@ pub(super) struct ConsensusPoolServiceStats {
     pub(super) new_finalized_slot: Saturating<usize>,
     pub(super) parent_ready_missed_window: Saturating<usize>,
     pub(super) parent_ready_produce_window: Saturating<usize>,
-    pub(super) parent_ready_leader_unknown: Saturating<usize>,
     pub(super) own_votes_received: Saturating<u64>,
     pub(super) footer_certs_received: Saturating<u64>,
     pub(super) vote_aggregates_received: Saturating<u64>,
@@ -42,7 +41,6 @@ impl ConsensusPoolServiceStats {
             new_finalized_slot: Saturating(0),
             parent_ready_missed_window: Saturating(0),
             parent_ready_produce_window: Saturating(0),
-            parent_ready_leader_unknown: Saturating(0),
             own_message_receive_limit_reached: Saturating(0),
             footer_message_receive_limit_reached: Saturating(0),
             consensus_message_batch_receive_limit_reached: Saturating(0),
@@ -66,7 +64,6 @@ impl ConsensusPoolServiceStats {
             new_finalized_slot,
             parent_ready_missed_window,
             parent_ready_produce_window,
-            parent_ready_leader_unknown,
             own_votes_received,
             footer_certs_received,
             vote_aggregates_received,
@@ -98,11 +95,6 @@ impl ConsensusPoolServiceStats {
             (
                 "parent_ready_produce_window",
                 parent_ready_produce_window.0,
-                i64
-            ),
-            (
-                "parent_ready_leader_unknown",
-                parent_ready_leader_unknown.0,
                 i64
             ),
             ("vote_aggregates_received", vote_aggregates_received.0, i64),
