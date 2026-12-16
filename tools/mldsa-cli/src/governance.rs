@@ -1,6 +1,6 @@
 //! X1 SIGAUDIT NC1 governance transactions (`mldsa-cli governance`): the
 //! transactions the governance ML-DSA key signs to activate a
-//! governance-derived gate or to approve an on-curve feature under
+//! governance-derived gate or to approve any other feature under
 //! `require_mldsa_feature_governance`. Mirrors
 //! `solana_runtime::x1_feature_governance` (derivation, instructions).
 //!
@@ -150,8 +150,18 @@ pub fn activation_instructions(
     )
 }
 
-/// The approval instructions of the on-curve `feature_id` given the
-/// approval address's state.
+/// Whether `feature_id` is a governance-derived gate
+/// (`X1_GOVERNANCE_FEATURES`), the only ids that need no approval
+/// (`solana_runtime::x1_feature_governance::is_governance_feature`).
+pub fn is_governance_feature(feature_id: &Pubkey) -> bool {
+    agave_feature_set::X1_GOVERNANCE_FEATURES
+        .iter()
+        .any(|(_, id)| id == feature_id)
+}
+
+/// The approval instructions of `feature_id` given the approval address's
+/// state. Any id outside `X1_GOVERNANCE_FEATURES` needs an approval, an
+/// off-curve upstream id too (artifact T12).
 pub fn approval_instructions(
     governance: &Pubkey,
     feature_id: &Pubkey,
@@ -159,8 +169,9 @@ pub fn approval_instructions(
     target: Target,
 ) -> Result<Vec<Instruction>> {
     ensure!(
-        feature_id.is_on_curve(),
-        "{feature_id} is off-curve: it needs no approval"
+        !is_governance_feature(feature_id),
+        "{feature_id} is a governance-derived gate: it needs no approval (use `governance \
+         activate`)"
     );
     let (seed, address) = approval_seed_and_address(governance, feature_id)
         .ok_or_else(|| anyhow!("no off-curve approval address for {feature_id}"))?;
@@ -347,9 +358,18 @@ mod tests {
         };
         assert_eq!((space, owner), (0, feature));
         assert!(seed.starts_with(APPROVAL_SEED_PREFIX));
-        // Off-curve ids need no approval.
+        // Governance-derived ids need no approval.
         let off = agave_feature_set::require_mldsa_feature_governance::id();
+        assert!(is_governance_feature(&off));
         assert!(approval_instructions(&address, &off, 500, Target::Absent).is_err());
+        // Artifact T12: an upstream off-curve id does.
+        let upstream = agave_feature_set::alpenglow_fast_leader_handover::id();
+        assert!(!upstream.is_on_curve());
+        assert!(!is_governance_feature(&upstream));
+        let ixs = approval_instructions(&address, &upstream, 500, Target::Absent).unwrap();
+        let (_, approval) = approval_seed_and_address(&address, &upstream).unwrap();
+        assert_eq!(ixs.len(), 1);
+        assert_eq!(ixs[0].accounts[1].pubkey, approval);
         // A tampered signature fails the client check.
         assert!(native::verify_transaction(&native::tamper(tx).unwrap()).is_err());
     }

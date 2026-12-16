@@ -68,7 +68,7 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   --address <address>`; both need the address only). `GOVERNANCE_IS_PLACEHOLDER` (Review 15 S1) is now false;
   `solana-genesis --activate-x1-pq-features` refuses to run while it is true, and the ignored test
   `governance_address_is_set` checks it before a release. The governance transactions are built with `mldsa-cli
-  governance activate` (a governance-derived gate) and `mldsa-cli governance approve` (an on-curve feature id; it
+  governance activate` (a governance-derived gate) and `mldsa-cli governance approve` (any other feature id; it
   refuses unless the feature account exists and is pending). Each is about 4.1 KB (ML-DSA-44 auth entry plus
   `create_account_with_seed`), over the 4096-byte v1 limit, so `enable_tx_v1_8k` is a prerequisite of
   `require_mldsa_feature_governance` (`X1_GATE_PREREQUISITES`) and must be active before any governance transaction.
@@ -79,8 +79,10 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   (`activation_instruction`: `create_account_with_seed`, base and fee payer `GOVERNANCE`). A gate is active once its
   original or its reissued id is; the runtime activates the original with the reissued one (same slot, same hooks).
   The original ids stay valid, so clusters that activated them keep them.
-* **Approval** (`require_mldsa_feature_governance`, opt-in). Once active, a pending feature account at an on-curve id
-  (every upstream gate, the original X1 ids) activates only if the governance key approved it: an account owned by the
+* **Approval** (`require_mldsa_feature_governance`, opt-in). Once active, a pending feature account at any id outside
+  `X1_GOVERNANCE_FEATURES` (every upstream gate, the original X1 ids) activates only if the governance key approved
+  it. Being off-curve does not exempt an id (artifact T12): 21 other declared ids are off-curve too, 20 of them from
+  upstream, seed or program addresses whose authority may be classical. The approval is an account owned by the
   feature id at its approval address, the first off-curve `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>",
   feature id)` (`approval_instruction`). Otherwise it stays pending. A squatter who funds the approval address first
   makes a system account, which does not count. `create_account_with_seed` fails on such a pre-funded address, so
@@ -95,14 +97,16 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
 * Genesis (`activate_x1_pq_features`, `--activate-x1-pq-features`) activates the original ids, not the reissued
   aliases.
 * **Order.** Activate `require_mldsa_feature_governance` itself through its governance-derived id, as the first X1
-  gate after the governance address is set. After that, every upstream or X1 activation at an on-curve id needs an
-  approval transaction too. It applies from the boundary at which it activates itself (Review 15 S2): a pending
-  account at an on-curve id created in that epoch without approval does not activate alongside it. Until that
-  boundary, pending accounts at on-curve ids activate as upstream.
+  gate after the governance address is set. After that, every activation at an id outside `X1_GOVERNANCE_FEATURES`
+  (upstream or X1, on-curve or off-curve) needs an approval transaction too. It applies from the boundary at which it
+  activates itself (Review 15 S2): such a pending account created in that epoch without approval does not activate
+  alongside it. Until that boundary, pending accounts activate as upstream.
 * Tests: `x1_feature_governance::tests` (derived ids off-curve and in `X1_OPT_IN_FEATURES`, approval address and
-  owner checks), `bank::tests::test_x1_feature_governance` (approval needed only under the gate, wrong owner refused,
-  reissued id activates the original), `test_x1_feature_governance_transactions` (a test governance key creates a
-  feature account and an approval with v1 transactions).
+  owner checks, every original X1 id on-curve and in need of an approval, only `X1_GOVERNANCE_FEATURES` exempt:
+  every other declared id, `alpenglow_fast_leader_handover` and the other off-curve ones included, needs one),
+  `bank::tests::test_x1_feature_governance` (approval needed only under the gate, also for an upstream off-curve id,
+  wrong owner refused, reissued id activates the original), `test_x1_feature_governance_transactions` (a test
+  governance key creates a feature account and an approval with v1 transactions).
 
 **X1 v4.1 ids** (external audit R2-M1). Every gate shared with X1 v4.1 uses v4.1's id (`alpenglow` `Akbg7s…`,
 `enable_tx_v1` `4uvXM3…`, 111 gates in all). The 12 v4.1 gates this version does not implement

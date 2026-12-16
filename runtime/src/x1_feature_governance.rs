@@ -2,16 +2,20 @@
 //! (`agave_feature_set::x1_feature_governance`).
 //!
 //! * **Approval** (`require_mldsa_feature_governance`): a pending feature
-//!   account at an **on-curve** id activates only if the governance key
-//!   approved it ([`approved`]). The approval is an account at
-//!   [`approval_address`], a `create_with_seed(GOVERNANCE,
-//!   "x1-feature-approval/<n>", feature id)` address that is off-curve, so
+//!   account at any id outside `agave_feature_set::X1_GOVERNANCE_FEATURES`
+//!   activates only if the governance key approved it ([`approved`]). The
+//!   approval is an account at [`approval_address`], a
+//!   `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>", feature id)`
+//!   address that is off-curve, so
 //!   only a transaction signed by the governance ML-DSA key (the base) can
 //!   create it, and its owner is the feature id (the owner the address is
 //!   derived with). Nothing is verified at the epoch boundary: the account's
-//!   existence is the proof, checked once when it was created. Off-curve ids
-//!   (the governance-derived ones) need no approval: no Ed25519 key exists
-//!   for them.
+//!   existence is the proof, checked once when it was created. The
+//!   governance-derived ids (`X1_GOVERNANCE_FEATURES`) need no approval:
+//!   only the governance key can create them. Being off-curve is not enough
+//!   (artifact T12): some upstream ids are off-curve too (seed or program
+//!   addresses, whose authority may be classical), and they need an
+//!   approval like any other id.
 //! * **Reissued ids** (`agave_feature_set::X1_REISSUED_FEATURES`): an X1
 //!   opt-in gate is active once its original or its reissued id is; the
 //!   original is activated with the reissued one (same slot, same
@@ -74,8 +78,9 @@ pub fn activation_instruction(
 }
 
 /// Tooling: the instruction that approves the pending activation of the
-/// on-curve feature `feature_id` under `require_mldsa_feature_governance`
-/// (an empty account owned by `feature_id` at its approval address). Signed
+/// feature `feature_id` (any id outside `X1_GOVERNANCE_FEATURES`) under
+/// `require_mldsa_feature_governance` (an empty account owned by
+/// `feature_id` at its approval address). Signed
 /// like [`activation_instruction`]. If someone funded the approval address
 /// first (a system account), `assign_with_seed` with the same seed, also
 /// signed by the governance key, turns it into the approval.
@@ -92,14 +97,25 @@ pub fn approval_instruction(
     )
 }
 
+/// Whether `feature_id` is a governance-derived gate
+/// (`agave_feature_set::X1_GOVERNANCE_FEATURES`): its feature account can
+/// only be created by the governance key.
+pub fn is_governance_feature(feature_id: &Pubkey) -> bool {
+    agave_feature_set::X1_GOVERNANCE_FEATURES
+        .iter()
+        .any(|(_, id)| id == feature_id)
+}
+
 /// Whether a pending feature account at `feature_id` may activate under
-/// `require_mldsa_feature_governance`: an off-curve id, or an approval
-/// account (owned by `feature_id`, with lamports) at its approval address.
+/// `require_mldsa_feature_governance`: a governance-derived id
+/// ([`is_governance_feature`]), or an approval account (owned by
+/// `feature_id`, with lamports) at its approval address. Any other id,
+/// on-curve or off-curve, needs the approval (artifact T12).
 pub fn approved(
     feature_id: &Pubkey,
     get_account: impl Fn(&Pubkey) -> Option<(u64, Pubkey)>,
 ) -> bool {
-    !feature_id.is_on_curve()
+    is_governance_feature(feature_id)
         || approval_address(feature_id)
             .and_then(|address| get_account(&address))
             .is_some_and(|(lamports, owner)| lamports > 0 && owner == *feature_id)
@@ -169,9 +185,71 @@ mod tests {
             .then_some((1, Pubkey::default()))));
         assert!(!approved(&feature, |a| (*a == address).then_some((0, feature))));
         assert!(!approved(&feature, |a| (*a != address).then_some((1, feature))));
-        // Off-curve ids need nothing.
+        // Governance-derived ids need nothing.
         let reissued = agave_feature_set::x1_reissued::enable_mldsa_repair_ping::id();
         assert!(approved(&reissued, |_| None));
+        // Artifact T14: every original X1 id is on-curve and needs the
+        // approval; its reissued id does not.
+        for (original, reissued) in X1_REISSUED_FEATURES {
+            let name = agave_feature_set::FEATURE_NAMES[original];
+            assert!(original.is_on_curve(), "{name}");
+            assert!(!is_governance_feature(original), "{name}");
+            assert!(!approved(original, |_| None), "{name}");
+            let address = approval_address(original).unwrap();
+            assert!(!address.is_on_curve(), "{name}");
+            assert!(
+                approved(original, |a| (*a == address).then_some((1, *original))),
+                "{name}"
+            );
+            assert!(approved(reissued, |_| None), "{name}");
+        }
+    }
+
+    /// Artifact T12: only the governance-derived ids
+    /// (`X1_GOVERNANCE_FEATURES`) skip the approval. An off-curve id is not
+    /// enough: upstream declares off-curve ids too, and they need the
+    /// approval like on-curve ones.
+    #[test]
+    fn only_governance_derived_ids_skip_the_approval() {
+        for (name, id) in agave_feature_set::X1_GOVERNANCE_FEATURES {
+            assert!(is_governance_feature(id), "{name}");
+            assert!(approved(id, |_| None), "{name}");
+        }
+
+        // An upstream off-curve id.
+        let upstream = agave_feature_set::alpenglow_fast_leader_handover::id();
+        assert!(!upstream.is_on_curve());
+        assert!(!is_governance_feature(&upstream));
+        assert!(!approved(&upstream, |_| None));
+        let address = approval_address(&upstream).unwrap();
+        assert!(approved(&upstream, |a| (*a == address).then_some((1, upstream))));
+        assert!(!approved(&upstream, |a| (*a == address)
+            .then_some((1, Pubkey::default()))));
+
+        // Every other declared id, on-curve or off-curve, needs the approval
+        // and can get one.
+        let mut off_curve = 0;
+        for (id, name) in agave_feature_set::FEATURE_NAMES.iter() {
+            if is_governance_feature(id) {
+                continue;
+            }
+            if !id.is_on_curve() {
+                off_curve += 1;
+            }
+            assert!(!approved(id, |_| None), "{name}");
+            let address = approval_address(id).unwrap();
+            assert!(
+                approved(id, |a| (*a == address).then_some((1, *id))),
+                "{name}"
+            );
+        }
+        // 21 declared ids at the time of review T12 (20 from upstream
+        // v4.5.0): before this fix they activated without an approval.
+        assert_eq!(
+            off_curve, 21,
+            "a declared id became off-curve or stopped being: it needs an approval unless it is \
+             in X1_GOVERNANCE_FEATURES"
+        );
     }
 
     /// Tooling: the ids and seeds for a governance address

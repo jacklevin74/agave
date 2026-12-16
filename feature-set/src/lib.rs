@@ -2600,12 +2600,13 @@ pub mod x1_feature_governance {
 
 pub mod require_mldsa_feature_governance {
     //! X1 SIGAUDIT NC1 (opt-in): once active, a **pending** feature account
-    //! at an on-curve id (every upstream feature and the original X1 ids)
-    //! activates only if the governance key approved it: an account exists
-    //! at the first off-curve `create_with_seed(GOVERNANCE,
-    //! "x1-feature-approval/<n>", feature id)` (n = 0..=255), which only the
-    //! governance key can create. Without approval it stays pending. Off-curve
-    //! ids (the governance-derived ones) need nothing more. Seed
+    //! at any id outside `X1_GOVERNANCE_FEATURES` (every upstream feature,
+    //! on-curve or off-curve, and the original X1 ids) activates only if the
+    //! governance key approved it: an account exists at the first off-curve
+    //! `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>", feature id)`
+    //! (n = 0..=255), which only the governance key can create. Without
+    //! approval it stays pending. The governance-derived ids need nothing
+    //! more (artifact T12: being off-curve is not enough). Seed
     //! `require_mldsa_feature_govern/1`.
     solana_pubkey::declare_id!("GsJxUA3Qfmo74Gzun8HxxHneBfCheXfbmqnu1VKpXMqN");
 }
