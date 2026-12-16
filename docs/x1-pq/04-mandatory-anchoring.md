@@ -162,7 +162,10 @@ anchors itself:
   should move to an ML-DSA withdrawer and anchor early.
 * **Identities that are not anchored yet (SIGAUDIT GD4; artifact T1/T2).** Replay reads the anchor of the vote
   account the leader schedule keyed the slot by, the one that holds the leader's stake, and the identity-keyed users
-  take the identity's most staked account. A vote account someone else creates for the identity is never consulted.
+  take the identity's most staked account. A vote account someone else creates for the identity is never consulted
+  while it has no stake; one with more stake than the validator's takes over the identity-keyed side
+  ([`KNOWN-LIMITS.md`](../mldsa/KNOWN-LIMITS.md), "Moving stake moves the pin"), though never the validator's slots
+  in replay.
   Until the T1/T2 fix replay took the earliest anchor among all vote accounts naming the identity, so a thief of the
   node identity key alone (no forgery needed: creating a vote account needs only the node identity's signature, and
   the creator chooses the withdrawer) could anchor its own key first. What remains is the validator's own account

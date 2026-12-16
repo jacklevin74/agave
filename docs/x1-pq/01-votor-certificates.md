@@ -114,7 +114,12 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
 
 **Why 60 %.** It is the Votor Finalize threshold. Two conflicting checkpoint certificates then need ≥ 20 % of stake to
 sign both, which is the same Byzantine bound Alpenglow already assumes. A quantum attacker who forges BLS does not get
-past a checkpoint without that 20 % of real, ML-DSA-keyed equivocating stake.
+past a checkpoint without that 20 % of real, ML-DSA-keyed equivocating stake. **Exception (artifact T1/T2, pending
+the owner's decision):** the committee credits an identity with the sum of its vote accounts' stake and takes its key
+from the identity's most staked vote account. An attacker who holds or forges a validator's node key and points an
+anchored vote account with a little more stake than the validator's at that identity votes with both stakes, so a
+little over 10 % of real stake can supply the 20 % ([`KNOWN-LIMITS.md`](../mldsa/KNOWN-LIMITS.md), "Moving stake
+moves the pin").
 
 **What a quantum attacker can still do.**
 

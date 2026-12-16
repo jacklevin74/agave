@@ -823,7 +823,9 @@ cluster that already ran with the gates on under the earlier rule needs a new ge
     From the next block `L`'s slots need the forger's key, so `L`'s honest blocks are dead and the forger's are
     accepted. Under decision 7 the honest operator cannot end that anchor (it needs the forger's key); recovery is a
     new identity and vote account. This is the strongest reason to anchor before Ed25519 is at risk: an anchored
-    validator is immune to it, an unanchored one is not. A thief of the hot node identity key alone cannot do this:
+    validator is immune to it in replay, an unanchored one is not. (On the identity-keyed side an attacker with the
+    node key and more stake than the validator can still take over; see KNOWN-LIMITS, "Moving stake moves the
+    pin".) A thief of the hot node identity key alone cannot do this:
     on `L`'s own account it lacks the withdrawer, and an account it creates itself (with its own withdrawer) holds
     none of `L`'s stake and is never consulted (artifact T1/T2; section 5, "Lockouts").
   * **The race for the first anchor.** Only on `L`'s own vote account, and only for someone who holds its withdrawer
