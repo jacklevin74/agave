@@ -282,18 +282,34 @@ each FEC set before its shreds are retransmitted or inserted.
     sign is not affected.
   * A leader can sign at most two roots for one FEC set that count: the second is its own equivocation, which stops
     the filtering for the slot, and nothing more of that slot is verified or relayed.
-  * A complete signature goes into a bounded verification queue (2,048). Signatures for a FEC set with held shreds,
-    or for the next set the leader is expected to sign, come first; a full queue evicts its lowest-priority entry.
-    At most 32 verifications run per call of the sigverify loop. After 4 failures for a FEC set its signatures go
-    to the lowest classes, verified last but not refused for those failures (anyone can send well-formed garbage, so
-    refusing would let them block the leader's signature, review 5 M1): class 2 if the set has held shreds of that
-    root, else class 3. A full queue still evicts its lowest-class newest entry, or refuses a newcomer of the lowest
-    class (review 6 S1). A verified signature resets the count. A missing committee or unknown slot leader (this
-    node is behind) is not counted as a failure. Each signature is verified **once** against the anchored key of
-    the slot's leader in the root bank's schedule. The second tree's copy (same chunk hashes) is not verified again;
-    other bytes for the same root are verified, never accepted on the cached result.
+  * External audit L11: the cheap checks (FEC set index, filtered slot, room, lead limit, already relayed) read the
+    packet header only (`shred_path::peek`); the chunk and hash-list hashes come after them.
+  * External audit M7 / R2-M5: a complete signature is decoded, and checked to name this slot, set and root and the
+    slot's leader, before it is queued. Bytes that fail that cost no ML-DSA verification, take no place in the queue
+    and count as no failure for the set (counted in `num_signatures_invalid`).
+  * A complete signature goes into a bounded verification queue (2,048), at most 8 per FEC set
+    (`MAX_PENDING_PER_SET`, the same ranking within the set: a better newcomer evicts the set's worst, M7 / R2-M5).
+    Signatures for a FEC set with held shreds of their root, or for the next set the leader is expected to sign, come
+    first; a full queue evicts its lowest-priority entry. At most 32 verifications run per call of the sigverify loop,
+    as one batch on a pool of 2 threads of their own (L11), off the sigverify coordinator thread. After 4 ML-DSA
+    verifications that ran and failed for a FEC set **and root**, that root's signatures go to the lowest classes,
+    verified last but not refused for those failures (anyone can send well-formed garbage, so refusing would let them
+    block the leader's signature, review 5 M1): class 2 if the set has held shreds of that root, else class 3.
+    Failures for one root do not demote another root of the set, and a signature's class is taken again when it
+    leaves the queue (failures since it was queued move it down, M7 / R2-M5). A full queue still evicts its
+    lowest-class newest entry, or refuses a newcomer of the lowest class (review 6 S1). A verified signature resets
+    the set's counts. A missing committee or unknown slot leader (this node is behind) is not counted as a failure.
+    Each signature is verified **once** against the anchored key of the slot's leader in the root bank's schedule.
+    The second tree's copy (same chunk hashes) is not verified again; other bytes for the same root are verified,
+    never accepted on the cached result.
   * A verified root is recorded (`MlDsaFecRoots::record_verified`) and its packets are relayed, unless the record
-    was ignored (an unfiltered slot).
+    was ignored (an unfiltered slot). External audit I8: an ignored record is not remembered as verified either, so a
+    later copy is verified and recorded instead of relayed unrecorded.
+  * External audit L10: the packet's tree byte, like its chunk-hash digest, is framing, not signed (the signature
+    covers the slot, set, root and leader), so a relaying node can resend a signature's packets labelled with another
+    tree. A node relays a signature once per (slot, set, root, tree) and there are at most four trees (two for a set,
+    four for the slot's last), so a node relays one signature at most four times. That bound is what limits
+    relabelling; putting the tree byte into the digest would not help, since the digest is unsigned too.
   * Then every shred that passed its Ed25519 check is classified (`MlDsaFecRoots::classify`, one lock per batch):
     * **dropped**: a shred of a FEC set whose verified root is another, or of a FEC set past the leader's verified
       last set (the set of its LAST_SHRED_IN_SLOT data shred);
@@ -443,12 +459,14 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    the signature. To get ahead of every shred the leader would also have to send the signature to all 64 first-hop
    nodes (192 more packets per set at ML-DSA-44, four times its shred egress), or delay its shreds by a relay hop.
 5. **Verification flood.** Anyone can send well-formed signature packets with a garbage signature; each costs one
-   ML-DSA verification (30 µs, release). At most 32 run per sigverify loop iteration, and signatures for held sets
-   and the next expected set go first, then the rest, then sets past 4 failures. A flood that outruns the budget
-   (about 32,000 signatures, 96,000 packets, a second at ML-DSA-44) in the first class delays honest signatures
-   there. After 4 garbage signatures for a set (12 packets), that set's signatures are in a lower class, so a flood
-   in any class above it delays them, and once 2,048 are queued may refuse them. Their sets then wait as if the
-   signature were lost (released past the slot's expected end, liveness only).
+   ML-DSA verification (30 µs, release) if it names the slot's leader (bytes that do not decode or name another
+   leader cost none and count for nothing, M7 / R2-M5). At most 32 run per sigverify loop iteration, and signatures
+   for held sets and the next expected set go first, then the rest, then roots past 4 failures. A flood that
+   outruns the budget (about 32,000 signatures, 96,000 packets, a second at ML-DSA-44) in the first class delays
+   honest signatures there. A set holds at most 8 queued signatures. Failures are counted per root, so garbage
+   naming the leader for a forged root does not demote the honest root's signature; a flood in a class above it
+   still delays it, and once 2,048 are queued may refuse it. Its set then waits as if the signature were lost
+   (released past the slot's expected end, liveness only).
 6. **Original-column repair.** Shreds repaired into the original column are filtered, not held: a forged set
    repaired before its signature arrives is inserted.
 7. **Released slots.** A slot released by block-id repair (review 3 M2) or by the leader's own equivocation is not

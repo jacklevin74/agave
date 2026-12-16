@@ -265,6 +265,15 @@ pub mod shred_path {
         ))
     }
 
+    /// The slot, FEC set index, merkle root and tree a packet names, read
+    /// without hashing anything (external audit L11): for the cheap checks
+    /// an ingest runs before [`parse`] hashes the chunk and the hash list.
+    /// Unauthenticated, like everything in the header.
+    pub fn peek(bytes: &[u8]) -> Option<(u64, u32, [u8; 32], u8)> {
+        let (slot, fec_set_index, tree) = route(bytes)?;
+        Some((slot, fec_set_index, bytes[20..52].try_into().ok()?, tree))
+    }
+
     /// The packets of `signature` for `tree`.
     pub fn packets(signature: &FecSetSignature, tree: u8) -> Vec<Vec<u8>> {
         let message = signature.encode();
@@ -412,6 +421,8 @@ mod tests {
                     );
                     assert_eq!((packet.slot, packet.fec_set_index), (42, 96));
                     assert_eq!(packet.merkle_root, [5; 32]);
+                    // External audit L11: the cheap header read agrees.
+                    assert_eq!(peek(bytes), Some((42, 96, [5; 32], tree)));
                     assert_eq!(packet.digest, parsed[0].digest);
                 }
                 let chunks: Vec<&[u8]> = parsed.iter().map(|p| p.chunk).collect();

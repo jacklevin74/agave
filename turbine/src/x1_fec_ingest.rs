@@ -91,7 +91,10 @@ use {
         sync::Arc,
         time::{Duration, Instant},
     },
-    x1_mldsa_pq::{committee::Committee, fec_signature::shred_path},
+    x1_mldsa_pq::{
+        committee::Committee,
+        fec_signature::{FecSetSignature, shred_path},
+    },
 };
 
 /// How long a held FEC set the leader has provably reached (at most one set
@@ -164,10 +167,16 @@ pub const MAX_PENDING_VERIFICATIONS: usize = 2_048;
 /// ML-DSA verifications per call of [`FecSignatureIngest::on_packets`]
 /// (the rest wait for the next call).
 pub const MAX_VERIFICATIONS_PER_CALL: usize = 32;
-/// Failed verifications per FEC set after which its further signatures are
-/// verified last (not refused for them: review 5 M1). Reset when one
-/// verifies.
+/// Failed verifications per FEC set and root after which further signatures
+/// for that root are verified last (not refused for them: review 5 M1).
+/// Only ML-DSA verifications that ran and failed count (external audit M7,
+/// R2-M5): bytes that do not decode or name another leader are dropped
+/// before the queue and cost no verify. Reset when one of the set verifies.
 pub const MAX_INVALID_PER_SET: u32 = 4;
+/// Reassembled signatures of one FEC set waiting for verification at most
+/// (external audit M7, R2-M5): a full set keeps its best-ranked ones, as the
+/// whole queue does, so one set's junk cannot fill the queue.
+pub const MAX_PENDING_PER_SET: usize = 8;
 /// A leader that signed one of its slots is held to signing its slots up to
 /// this many slots later.
 pub const SIGNING_LEADER_MEMORY_SLOTS: Slot = 100_000;
@@ -202,7 +211,13 @@ struct Reassembly {
 struct Candidate {
     key: ReassemblyKey,
     packets: Vec<Bytes>,
+    /// The decoded signature (external audit M7: decoded, and its leader
+    /// field checked, before it is queued).
+    signature: FecSetSignature,
 }
+
+/// A queue entry's place: (priority class, arrival).
+type PendingEntry = (u8, u64);
 
 #[derive(Default)]
 struct SlotHold {
@@ -218,8 +233,9 @@ struct SlotHold {
     leader: Option<Option<Pubkey>>,
     /// SIGAUDIT GD6: whether the leader must sign, looked up once.
     required: Option<bool>,
-    /// Failed verifications per FEC set index.
-    invalid: HashMap<u32, u32>,
+    /// Failed ML-DSA verifications per (FEC set index, root) (external
+    /// audit M7, R2-M5).
+    invalid: HashMap<(u32, [u8; 32]), u32>,
     /// The slot was untracked (no room) while this node had state for it
     /// (review 12 S1): a signature for it may have been skipped, so at a
     /// held set's deadline, with no recorded signature, the slot gets the
@@ -307,9 +323,18 @@ enum Outcome {
     Relay,
     /// Verified, but the record was ignored (the slot is not filtered).
     Ignored,
-    /// No committee or leader known for the slot (this node is behind).
-    Unverifiable,
-    Invalid,
+}
+
+/// The signature in `packets` (one reassembled key), if it decodes and names
+/// the slot, FEC set and root of its packets. No ML-DSA verification.
+fn decode_signature(packets: &[Bytes]) -> Option<FecSetSignature> {
+    let parsed: Vec<_> = packets
+        .iter()
+        .map(|packet| shred_path::parse(packet))
+        .collect::<Option<_>>()?;
+    let first = parsed.first()?;
+    let chunks: Vec<&[u8]> = parsed.iter().map(|packet| packet.chunk).collect();
+    shred_path::assemble(first, &chunks)
 }
 
 /// `anchor`'s slot plus the slots elapsed since at `duration`.
@@ -337,8 +362,14 @@ pub struct FecSignatureIngest {
     /// Reassemblies per slot, oldest first.
     slot_reassemblies: BTreeMap<Slot, VecDeque<ReassemblyKey>>,
     /// Reassembled signatures to verify, by (priority, arrival).
-    pending: BTreeMap<(u8, u64), Candidate>,
+    pending: BTreeMap<PendingEntry, Candidate>,
+    /// The entries of `pending` per (slot, FEC set index), for
+    /// [`MAX_PENDING_PER_SET`].
+    pending_per_set: HashMap<(Slot, u32), BTreeSet<PendingEntry>>,
     pending_seq: u64,
+    /// External audit L11: where the ML-DSA verifications of a call run
+    /// (off the shred sigverify coordinator thread); inline without one.
+    verify_pool: Option<Arc<rayon::ThreadPool>>,
     /// Signatures already verified: (slot, FEC set index, root, digest of
     /// the signature's chunks). The second tree's copy of a signature
     /// (same digest) is not verified again; other bytes for the same root
@@ -398,7 +429,9 @@ impl Default for FecSignatureIngest {
             reassemblies: HashMap::new(),
             slot_reassemblies: BTreeMap::new(),
             pending: BTreeMap::new(),
+            pending_per_set: HashMap::new(),
             pending_seq: 0,
+            verify_pool: None,
             verified: HashSet::new(),
             verified_order: VecDeque::new(),
             relayed: HashSet::new(),
@@ -439,13 +472,15 @@ impl FecSignatureIngest {
         let mut relay = Vec::new();
         for bytes in packets {
             self.stats.num_packets += 1;
-            let Some(packet) = shred_path::parse(&bytes) else {
+            // External audit L11: the cheap checks read the header only;
+            // the chunk and hash-list hashes come after them.
+            let Some((slot, fec_set_index, root, tree)) = shred_path::peek(&bytes) else {
                 self.stats.num_bad_packets += 1;
                 continue;
             };
             // Only the index of a FEC set a slot can have (review 4 S4).
-            if !packet.fec_set_index.is_multiple_of(SET)
-                || packet.fec_set_index as usize >= MAX_DATA_SHREDS_PER_SLOT
+            if !fec_set_index.is_multiple_of(SET)
+                || fec_set_index as usize >= MAX_DATA_SHREDS_PER_SLOT
             {
                 self.stats.num_bad_packets += 1;
                 continue;
@@ -457,29 +492,28 @@ impl FecSignatureIngest {
             // signature whose packets straddle the moment the slot gets room
             // is lost in that tree (a node that far behind; the other
             // tree's copy may still land).
-            match fec_roots.signature_room(packet.slot) {
+            match fec_roots.signature_room(slot) {
                 None => continue,
                 Some(false) => {
                     self.stats.num_signature_packets_no_room += 1;
-                    self.mark_untracked(packet.slot, now);
+                    self.mark_untracked(slot, now);
                     continue;
                 }
                 Some(true) => {}
             }
             // Not for a slot far past the present (review 5 M2).
-            if lead_limit.is_some_and(|limit| packet.slot > limit) {
+            if lead_limit.is_some_and(|limit| slot > limit) {
                 self.stats.num_signatures_refused += 1;
                 continue;
             }
-            let (slot, fec_set_index, root) =
-                (packet.slot, packet.fec_set_index, packet.merkle_root);
-            if self
-                .relayed
-                .contains(&(slot, fec_set_index, root, packet.tree))
-            {
+            if self.relayed.contains(&(slot, fec_set_index, root, tree)) {
                 continue;
             }
-            let key = (slot, fec_set_index, root, packet.digest, packet.tree);
+            let Some(packet) = shred_path::parse(&bytes) else {
+                self.stats.num_bad_packets += 1;
+                continue;
+            };
+            let key = (slot, fec_set_index, root, packet.digest, tree);
             let count = usize::from(packet.count);
             if !self.reassemblies.contains_key(&key) {
                 self.start_reassembly(key, count);
@@ -498,7 +532,26 @@ impl FecSignatureIngest {
                 continue;
             };
             let packets: Vec<Bytes> = reassembly.packets.into_iter().flatten().collect();
-            self.queue_candidate(Candidate { key, packets });
+            // External audit M7, R2-M5: bytes that do not decode into a
+            // signature of this slot, set and root, or that name another
+            // leader than the slot's, are dropped here: no ML-DSA verify, no
+            // place in the queue, and no failure counted against the set.
+            let Some(signature) = decode_signature(&packets) else {
+                self.stats.num_signatures_invalid += 1;
+                continue;
+            };
+            if context
+                .leader(slot)
+                .is_some_and(|leader| leader != signature.leader)
+            {
+                self.stats.num_signatures_invalid += 1;
+                continue;
+            }
+            self.queue_candidate(Candidate {
+                key,
+                packets,
+                signature,
+            });
         }
         relay.extend(self.verify_pending(context, fec_roots, now));
         relay
@@ -653,10 +706,15 @@ impl FecSignatureIngest {
         Some(self.present_slot(now)?.saturating_add(MAX_SIGNATURE_LEAD))
     }
 
-    fn queue_candidate(&mut self, candidate: Candidate) {
-        let (slot, fec_set_index, root, _, _) = candidate.key;
+    /// The queue class of a signature for `root` of FEC set `fec_set_index`
+    /// of `slot`, from this node's current state (external audit M7: taken
+    /// again when it leaves the queue). 0: a set with held shreds of that
+    /// root, or the next set of a signed slot; 1: any other set; past
+    /// [`MAX_INVALID_PER_SET`] failures for that root, verified last (review
+    /// 5 M1): 2 with held shreds, 3 without (review 6 S1).
+    fn priority(&self, slot: Slot, fec_set_index: u32, root: &[u8; 32]) -> u8 {
         let state = self.slots.get(&slot);
-        let root_hash = Hash::new_from_array(root);
+        let root_hash = Hash::new_from_array(*root);
         let held_root = self
             .held
             .get(&(slot, fec_set_index))
@@ -665,25 +723,65 @@ impl FecSignatureIngest {
             .and_then(|state| state.highest_signed)
             .map_or(0, |highest| highest.saturating_add(SET));
         let invalid = state
-            .and_then(|state| state.invalid.get(&fec_set_index))
+            .and_then(|state| state.invalid.get(&(fec_set_index, *root)))
             .copied()
             .unwrap_or_default();
+        if invalid >= MAX_INVALID_PER_SET {
+            if held_root { 2 } else { 3 }
+        } else {
+            u8::from(!(held_root || fec_set_index == next_expected))
+        }
+    }
+
+    fn insert_pending(&mut self, entry: PendingEntry, candidate: Candidate) {
+        let (slot, fec_set_index, ..) = candidate.key;
+        self.pending_per_set
+            .entry((slot, fec_set_index))
+            .or_default()
+            .insert(entry);
+        self.pending.insert(entry, candidate);
+    }
+
+    fn remove_pending(&mut self, entry: &PendingEntry) -> Option<Candidate> {
+        let candidate = self.pending.remove(entry)?;
+        let set = (candidate.key.0, candidate.key.1);
+        if let Some(entries) = self.pending_per_set.get_mut(&set) {
+            entries.remove(entry);
+            if entries.is_empty() {
+                self.pending_per_set.remove(&set);
+            }
+        }
+        Some(candidate)
+    }
+
+    fn queue_candidate(&mut self, candidate: Candidate) {
+        let (slot, fec_set_index, root, _, _) = candidate.key;
         // A set past its failure cap is verified last, not refused for its
         // failures (review 5 M1): the verification budget and the queue
         // bound the work; a full queue still evicts or refuses the lowest
         // class, those of sets without held shreds first (review 6 S1).
-        let priority = if invalid >= MAX_INVALID_PER_SET {
-            if held_root { 2 } else { 3 }
-        } else {
-            u8::from(!(held_root || fec_set_index == next_expected))
-        };
-        let entry = (priority, self.pending_seq);
+        let entry = (self.priority(slot, fec_set_index, &root), self.pending_seq);
         self.pending_seq = self.pending_seq.wrapping_add(1);
+        // External audit M7, R2-M5: the same rule within one FEC set.
+        let worst_of_set = self
+            .pending_per_set
+            .get(&(slot, fec_set_index))
+            .filter(|entries| entries.len() >= MAX_PENDING_PER_SET)
+            .and_then(|entries| entries.last().copied());
+        if let Some(worst) = worst_of_set {
+            if worst > entry {
+                self.remove_pending(&worst);
+            } else {
+                self.stats.num_signatures_refused += 1;
+                return;
+            }
+            self.stats.num_signatures_refused += 1;
+        }
         if self.pending.len() >= MAX_PENDING_VERIFICATIONS {
             match self.pending.last_key_value() {
                 Some((last, _)) if *last > entry => {
                     let last = *last;
-                    self.pending.remove(&last);
+                    self.remove_pending(&last);
                 }
                 _ => {
                     self.stats.num_signatures_refused += 1;
@@ -692,7 +790,24 @@ impl FecSignatureIngest {
             }
             self.stats.num_signatures_refused += 1;
         }
-        self.pending.insert(entry, candidate);
+        self.insert_pending(entry, candidate);
+    }
+
+    /// Takes the next candidate to verify: the first in the queue once its
+    /// class, taken again now (external audit M7, R2-M5: failures since it
+    /// was queued move it down), is no lower than when it was queued.
+    fn next_pending(&mut self) -> Option<Candidate> {
+        loop {
+            let entry = *self.pending.first_key_value()?.0;
+            let candidate = self.remove_pending(&entry)?;
+            let (slot, fec_set_index, root, ..) = candidate.key;
+            let priority = self.priority(slot, fec_set_index, &root);
+            if priority <= entry.0 {
+                return Some(candidate);
+            }
+            // Classes only go up (at most three times per candidate).
+            self.insert_pending((priority, entry.1), candidate);
+        }
     }
 
     fn verify_pending(
@@ -704,107 +819,141 @@ impl FecSignatureIngest {
         let mut relay = Vec::new();
         let mut verifications = 0;
         while verifications < MAX_VERIFICATIONS_PER_CALL {
-            let Some((_, Candidate { key, packets })) = self.pending.pop_first() else {
-                break;
-            };
-            let (slot, fec_set_index, root, digest, tree) = key;
-            match fec_roots.signature_room(slot) {
-                None => continue,
-                Some(false) => {
-                    self.stats.num_signature_packets_no_room += packets.len();
-                    self.mark_untracked(slot, now);
-                    continue;
-                }
-                Some(true) => {}
-            }
-            if self.relayed.contains(&(slot, fec_set_index, root, tree)) {
-                continue;
-            }
-            let id = (slot, fec_set_index, root, digest);
-            // A failure is not remembered: whether bytes verify depends on
-            // the committee this node has, which changes.
-            if !self.verified.contains(&id) {
-                verifications += 1;
-                match self.verify(&packets, context, fec_roots, now) {
-                    Outcome::Relay => {}
-                    Outcome::Ignored => continue,
-                    // The node is behind (no committee or leader for the
-                    // slot): not the signature's fault, not counted.
-                    Outcome::Unverifiable => {
-                        self.stats.num_signatures_refused += 1;
+            // A batch of distinct signatures to verify; copies of one
+            // already verified are relayed at once, copies of one in the
+            // batch wait for its result.
+            let mut batch: Vec<(Candidate, Option<Arc<Committee>>)> = Vec::new();
+            let mut batch_ids = HashSet::new();
+            let mut deferred = Vec::new();
+            while verifications.saturating_add(batch.len()) < MAX_VERIFICATIONS_PER_CALL {
+                let Some(candidate) = self.next_pending() else {
+                    break;
+                };
+                let (slot, fec_set_index, root, digest, tree) = candidate.key;
+                match fec_roots.signature_room(slot) {
+                    None => continue,
+                    Some(false) => {
+                        self.stats.num_signature_packets_no_room += candidate.packets.len();
+                        self.mark_untracked(slot, now);
                         continue;
                     }
-                    Outcome::Invalid => {
+                    Some(true) => {}
+                }
+                if self.relayed.contains(&(slot, fec_set_index, root, tree)) {
+                    continue;
+                }
+                let id = (slot, fec_set_index, root, digest);
+                // A failure is not remembered: whether bytes verify depends
+                // on the committee this node has, which changes.
+                if self.verified.contains(&id) {
+                    self.relay(candidate, &mut relay);
+                } else if batch_ids.insert(id) {
+                    // The leader may have become known since it was queued.
+                    let leader = context.leader(slot);
+                    if leader.is_some_and(|leader| leader != candidate.signature.leader) {
+                        self.stats.num_signatures_invalid += 1;
+                        continue;
+                    }
+                    let committee = leader.and_then(|_| context.committee(slot));
+                    batch.push((candidate, committee));
+                } else {
+                    deferred.push(candidate);
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            verifications = verifications.saturating_add(batch.len());
+            let genesis_hash = context.genesis_hash();
+            let verify = |(candidate, committee): &(Candidate, Option<Arc<Committee>>)| {
+                committee
+                    .as_ref()
+                    .map(|committee| candidate.signature.verify(&genesis_hash, committee).is_ok())
+            };
+            // External audit L11: off the coordinator thread when a pool is
+            // set.
+            let results: Vec<Option<bool>> = match &self.verify_pool {
+                Some(pool) if batch.len() > 1 => {
+                    use rayon::prelude::*;
+                    pool.install(|| batch.par_iter().map(verify).collect())
+                }
+                _ => batch.iter().map(verify).collect(),
+            };
+            for ((candidate, _), result) in batch.into_iter().zip(results) {
+                let (slot, fec_set_index, root, ..) = candidate.key;
+                match result {
+                    // The node is behind (no committee or leader for the
+                    // slot): not the signature's fault, not counted.
+                    None => self.stats.num_signatures_refused += 1,
+                    Some(false) => {
+                        self.stats.num_signatures_invalid += 1;
                         *self
                             .slots
                             .entry(slot)
                             .or_default()
                             .invalid
-                            .entry(fec_set_index)
+                            .entry((fec_set_index, root))
                             .or_default() += 1;
-                        continue;
                     }
+                    Some(true) => match self.on_verified(&candidate, fec_roots, now) {
+                        Outcome::Relay => self.relay(candidate, &mut relay),
+                        Outcome::Ignored => {}
+                    },
                 }
             }
-            self.relayed.insert((slot, fec_set_index, root, tree));
-            self.stats.num_relayed_packets += packets.len();
-            relay.extend(packets);
+            // Copies of a batch member: relayed now if it verified, queued
+            // again otherwise (verified on their own later).
+            for candidate in deferred {
+                let (slot, fec_set_index, root, digest, tree) = candidate.key;
+                if self.relayed.contains(&(slot, fec_set_index, root, tree)) {
+                    continue;
+                }
+                if self.verified.contains(&(slot, fec_set_index, root, digest)) {
+                    self.relay(candidate, &mut relay);
+                } else {
+                    let entry = (self.priority(slot, fec_set_index, &root), self.pending_seq);
+                    self.pending_seq = self.pending_seq.wrapping_add(1);
+                    self.insert_pending(entry, candidate);
+                }
+            }
         }
         relay
     }
 
-    /// Verify a reassembled signature and record its root.
-    fn verify(
+    fn relay(&mut self, candidate: Candidate, relay: &mut Vec<Bytes>) {
+        let (slot, fec_set_index, root, _, tree) = candidate.key;
+        self.relayed.insert((slot, fec_set_index, root, tree));
+        self.stats.num_relayed_packets += candidate.packets.len();
+        relay.extend(candidate.packets);
+    }
+
+    /// Records a verified signature's root.
+    fn on_verified(
         &mut self,
-        packets: &[Bytes],
-        context: &impl FecIngestContext,
+        candidate: &Candidate,
         fec_roots: &MlDsaFecRoots,
         now: Instant,
     ) -> Outcome {
-        let parsed: Vec<_> = packets
-            .iter()
-            .filter_map(|p| shred_path::parse(p))
-            .collect();
-        let Some(first) = parsed.first() else {
-            self.stats.num_signatures_invalid += 1;
-            return Outcome::Invalid;
-        };
-        let id = (
-            first.slot,
-            first.fec_set_index,
-            first.merkle_root,
-            first.digest,
-        );
-        let chunks: Vec<&[u8]> = parsed.iter().map(|p| p.chunk).collect();
-        let Some(signature) = shred_path::assemble(first, &chunks) else {
-            self.stats.num_signatures_invalid += 1;
-            return Outcome::Invalid;
-        };
-        let (Some(leader), Some(committee)) = (
-            context.leader(signature.slot),
-            context.committee(signature.slot),
-        ) else {
-            return Outcome::Unverifiable;
-        };
-        if leader != signature.leader
-            || signature
-                .verify(&context.genesis_hash(), &committee)
-                .is_err()
-        {
-            self.stats.num_signatures_invalid += 1;
-            return Outcome::Invalid;
-        }
+        let (slot, fec_set_index, root, digest, _) = candidate.key;
+        let leader = candidate.signature.leader;
         self.stats.num_signatures_verified += 1;
-        remember(&mut self.verified, &mut self.verified_order, id);
-        let (slot, fec_set_index, root, _) = id;
         let recorded = fec_roots.record_verified(slot, fec_set_index, Hash::new_from_array(root));
         if recorded == Recorded::Ignored {
+            // External audit I8: not remembered, so a later copy is verified
+            // and recorded again instead of being relayed unrecorded.
             return Outcome::Ignored;
         }
+        remember(
+            &mut self.verified,
+            &mut self.verified_order,
+            (slot, fec_set_index, root, digest),
+        );
         let state = self.slots.entry(slot).or_default();
         let first_of_slot = state.first_signed_at.is_none();
         state.first_signed_at.get_or_insert(now);
-        state.invalid.remove(&fec_set_index);
+        state
+            .invalid
+            .retain(|(index, _), _| *index != fec_set_index);
         state.highest_signed = Some(
             state
                 .highest_signed
@@ -818,6 +967,11 @@ impl FecSignatureIngest {
         *last = (*last).max(slot);
         self.dirty.insert(slot);
         Outcome::Relay
+    }
+
+    /// External audit L11: the pool the ML-DSA verifications run on.
+    pub fn set_verify_pool(&mut self, pool: Arc<rayon::ThreadPool>) {
+        self.verify_pool = Some(pool);
     }
 
     /// The expected end of each of `slots` (ascending). A slot with a
@@ -1366,6 +1520,7 @@ impl FecSignatureIngest {
     /// signatures waiting are dropped.
     pub fn drain_located(&mut self) -> Vec<HeldShred> {
         self.pending.clear();
+        self.pending_per_set.clear();
         self.reassemblies.clear();
         self.slot_reassemblies.clear();
         self.reassembly_order.clear();
@@ -1461,6 +1616,7 @@ impl FecSignatureIngest {
         self.slot_reassemblies = self.slot_reassemblies.split_off(&root.saturating_add(1));
         self.anchors = self.anchors.split_off(&root.saturating_add(1));
         self.pending.retain(|_, candidate| candidate.key.0 > root);
+        self.pending_per_set.retain(|(slot, _), _| *slot > root);
     }
 
     pub fn take_stats(&mut self) -> FecIngestStats {
@@ -3992,5 +4148,244 @@ mod tests {
                 set[0].merkle_root().ok()
             );
         }
+    }
+
+    /// A signature by `signer` for `SLOT`, FEC set `fec_set_index`, root
+    /// `[root; 32]`, naming `leader`, as a queue candidate (tree 0).
+    fn candidate(
+        signer: &MlDsaIdentityKeypair,
+        leader: Pubkey,
+        fec_set_index: u32,
+        root: u8,
+    ) -> Candidate {
+        let signature =
+            FecSetSignature::sign(signer, &GENESIS, SLOT, fec_set_index, [root; 32], leader);
+        let packets: Vec<Bytes> = shred_path::packets(&signature, TREE_DATA)
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        let digest = shred_path::parse(&packets[0]).unwrap().digest;
+        Candidate {
+            key: (SLOT, fec_set_index, [root; 32], digest, TREE_DATA),
+            packets,
+            signature,
+        }
+    }
+
+    /// External audit M7, R2-M5: only ML-DSA verifications that ran count as
+    /// failures, per (set, root). Junk that does not decode, or names another
+    /// leader, is dropped before the queue (no verify, no failure counted),
+    /// so it cannot push the leader's signature for that set to the last
+    /// class; failures for one root do not demote another root of the set.
+    #[test]
+    fn only_real_verify_failures_count_against_a_set() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let t0 = Instant::now();
+        // Garbage that does not decode for its header, and impostor
+        // signatures naming another leader: dropped, nothing counted.
+        let mut junk: Vec<Bytes> = (0..6u8).flat_map(|v| garbage(SLOT, 32, v)).collect();
+        for root in 0..6u8 {
+            junk.extend(candidate(&impostor, Pubkey::new_unique(), 32, root).packets);
+        }
+        assert_eq!(deliver_at(&mut ingest, junk, &context, &roots, t0), 0);
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_signatures_invalid, 12);
+        assert_eq!(stats.num_signatures_verified, 0);
+        assert!(ingest.pending.is_empty());
+        assert!(
+            ingest
+                .slots
+                .get(&SLOT)
+                .is_none_or(|state| state.invalid.is_empty())
+        );
+        assert_eq!(ingest.priority(SLOT, 32, &[1; 32]), 1);
+        // Impostor signatures naming the right leader: verified, failed,
+        // counted for their root only.
+        let real: Vec<Bytes> = (0..MAX_INVALID_PER_SET as u8)
+            .flat_map(|i| {
+                let mut c = candidate(&impostor, leader.identity.pubkey(), 32, 1);
+                // Distinct bytes (another digest) per copy: a new chunk.
+                c.packets = shred_path::packets(
+                    &FecSetSignature::sign(
+                        &impostor,
+                        &GENESIS,
+                        SLOT,
+                        32,
+                        [1; 32],
+                        leader.identity.pubkey(),
+                    ),
+                    [TREE_DATA, TREE_CODE, TREE_DATA_NEXT, TREE_CODE_NEXT][usize::from(i)],
+                )
+                .into_iter()
+                .map(Bytes::from)
+                .collect();
+                c.packets
+            })
+            .collect();
+        assert_eq!(deliver_at(&mut ingest, real, &context, &roots, t0), 0);
+        assert!(ingest.take_stats().num_signatures_invalid >= 1);
+        let failures = ingest.slots[&SLOT].invalid.get(&(32, [1; 32])).copied();
+        assert!(failures.is_some_and(|n| n >= 1));
+        assert_eq!(ingest.slots[&SLOT].invalid.get(&(32, [2; 32])), None);
+        assert_eq!(ingest.priority(SLOT, 32, &[2; 32]), 1);
+    }
+
+    /// External audit M7, R2-M5: a FEC set holds at most
+    /// `MAX_PENDING_PER_SET` queued signatures; a newcomer that ranks better
+    /// than the set's worst takes its place, one that does not is refused;
+    /// other sets are unaffected.
+    #[test]
+    fn queued_signatures_are_capped_per_set() {
+        let leader = Leader::new();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let mut ingest = FecSignatureIngest::default();
+        let pubkey = leader.identity.pubkey();
+        // Set 64 is not the next expected set (0): class 1.
+        for root in 0..(MAX_PENDING_PER_SET as u8 + 3) {
+            ingest.queue_candidate(candidate(&impostor, pubkey, 64, root));
+        }
+        assert_eq!(ingest.pending.len(), MAX_PENDING_PER_SET);
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 64)].len(),
+            MAX_PENDING_PER_SET
+        );
+        assert_eq!(ingest.take_stats().num_signatures_refused, 3);
+        // Set 0 (the next expected one, class 0) still gets in, and a class
+        // 0 newcomer for set 64 evicts the set's worst.
+        ingest.queue_candidate(candidate(&impostor, pubkey, 0, 1));
+        assert_eq!(ingest.pending.len(), MAX_PENDING_PER_SET + 1);
+        ingest.slots.entry(SLOT).or_default().highest_signed = Some(32);
+        ingest.queue_candidate(candidate(&impostor, pubkey, 64, 200));
+        assert_eq!(
+            ingest.pending_per_set[&(SLOT, 64)].len(),
+            MAX_PENDING_PER_SET
+        );
+        assert_eq!(ingest.pending.first_key_value().unwrap().0.0, 0);
+        assert!(
+            ingest
+                .pending
+                .values()
+                .any(|c| c.key.1 == 64 && c.key.2 == [200; 32])
+        );
+        // The index follows removals.
+        while ingest.next_pending().is_some() {}
+        assert!(ingest.pending_per_set.is_empty());
+    }
+
+    /// External audit M7, R2-M5: a queued signature's class is taken again
+    /// when it leaves the queue: failures for its root since it was queued
+    /// put it behind signatures of other sets.
+    #[test]
+    fn class_is_taken_again_at_dequeue() {
+        let leader = Leader::new();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let mut ingest = FecSignatureIngest::default();
+        let pubkey = leader.identity.pubkey();
+        // Set 0, root 1: class 0 (next expected); set 64: class 1.
+        ingest.queue_candidate(candidate(&impostor, pubkey, 0, 1));
+        ingest.queue_candidate(candidate(&impostor, pubkey, 64, 2));
+        ingest
+            .slots
+            .entry(SLOT)
+            .or_default()
+            .invalid
+            .insert((0, [1; 32]), MAX_INVALID_PER_SET);
+        let first = ingest.next_pending().unwrap();
+        assert_eq!((first.key.1, first.key.2), (64, [2; 32]));
+        let second = ingest.next_pending().unwrap();
+        assert_eq!((second.key.1, second.key.2), (0, [1; 32]));
+        assert!(ingest.next_pending().is_none());
+    }
+
+    /// External audit I8: a verified signature whose root the tracker
+    /// ignores is not remembered as verified, so a later copy is verified
+    /// and recorded instead of relayed unrecorded.
+    #[test]
+    fn ignored_record_is_not_remembered() {
+        let leader = Leader::new();
+        let mut ingest = FecSignatureIngest::default();
+        let c = candidate(&leader.key, leader.identity.pubkey(), 0, 1);
+        let id = (SLOT, 0, [1; 32], c.key.3);
+        // Not active: every record is ignored.
+        let inactive = MlDsaFecRoots::default();
+        assert!(matches!(
+            ingest.on_verified(&c, &inactive, Instant::now()),
+            Outcome::Ignored
+        ));
+        assert!(!ingest.verified.contains(&id));
+        let roots = active_roots();
+        assert!(matches!(
+            ingest.on_verified(&c, &roots, Instant::now()),
+            Outcome::Relay
+        ));
+        assert!(ingest.verified.contains(&id));
+        assert_eq!(
+            roots.verified_root(SLOT, 0),
+            Some(Hash::new_from_array([1; 32]))
+        );
+    }
+
+    /// External audit L11: with a verify pool the results are the same as
+    /// inline: the honest signature of a held set and a flood of failing
+    /// ones, verified in batches on the pool.
+    #[test]
+    fn verify_pool_gives_the_same_results() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let (sets, _) = make_slot(&leader.identity, 2, 0);
+        let mut results = vec![];
+        for pool in [false, true] {
+            let roots = active_roots();
+            let mut ingest = FecSignatureIngest::default();
+            if pool {
+                ingest.set_verify_pool(Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(2)
+                        .build()
+                        .unwrap(),
+                ));
+            }
+            let t0 = Instant::now();
+            deliver_at(
+                &mut ingest,
+                leader.signature(&sets[0]),
+                &context,
+                &roots,
+                t0,
+            );
+            ingest.admit(payloads(&sets[0]), &context, &roots, t0);
+            assert!(
+                ingest
+                    .admit(payloads(&sets[1]), &context, &roots, t0)
+                    .is_empty()
+            );
+            let mut packets: Vec<Bytes> = (0..40u32)
+                .flat_map(|i| {
+                    candidate(&impostor, leader.identity.pubkey(), 64 + 32 * i, 1).packets
+                })
+                .collect();
+            packets.extend(leader.signature(&sets[1]));
+            let relayed = ingest.on_packets(packets, &context, &roots, t0).len();
+            while !ingest.pending.is_empty() {
+                ingest.on_packets([], &context, &roots, t0);
+            }
+            let stats = ingest.take_stats();
+            assert_eq!(
+                roots.verified_root(SLOT, sets[1][0].fec_set_index()),
+                sets[1][0].merkle_root().ok()
+            );
+            results.push((
+                relayed,
+                stats.num_signatures_invalid,
+                ingest.poll(&context, &roots, t0).len(),
+            ));
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].1, 40);
     }
 }
