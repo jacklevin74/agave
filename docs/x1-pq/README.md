@@ -243,12 +243,12 @@ epoch boundary, after checking its precondition.
      should keep enough incremental snapshot archives to cover one interval (900 slots), doc 01 §6 item 8.
      **Client-facing effect** (review 3 M1): `finalized`, RPC's default commitment, stands 0 to ~900 slots behind the
      root. Account reads at `finalized` return the state as of that slot (accounts cleaning is held there, up to
-     2,700 slots, which costs storage for the superseded account versions). Scans at `finalized`
-     (`getProgramAccounts`, token-account queries, `getLargestAccounts`, `getSupply`) are refused with error
-     `-32090`, as are account reads once the hold has lapsed (no certificate for 2,700 slots, or halted): such clients
-     must pass `confirmed`. `getLatestBlockhash`, `isBlockhashValid`, `getFeeForMessage`, `simulateTransaction` and
-     `sendTransaction` preflight without a commitment use the root bank, so default clients still land transactions;
-     with an explicit `finalized` the blockhash is usually expired.
+     2,700 slots, which costs storage for the superseded account versions). Scans at `finalized` are refused:
+     `getProgramAccounts` and the token-account queries with error `-32090`, as are account reads once the hold has
+     lapsed (no certificate for 2,700 slots, or halted); `getLargestAccounts` and `getSupply` with error `-32012`
+     (`ScanError`). Such clients must pass `confirmed`. `getLatestBlockhash`, `isBlockhashValid`, `getFeeForMessage`,
+     `simulateTransaction` and `sendTransaction` preflight without a commitment use the root bank, so default clients
+     still land transactions; with an explicit `finalized` the blockhash is usually expired.
      **Halt** (review 3 S1): a halt is recorded in the ledger directory (`x1-pq-finality-halted`); the validator then
      refuses to restart until the operator has investigated and deleted that file. The running node keeps rooting.
    * `enable_mldsa_shred_equivocation_proofs` (gap 6): anchored leaders run `--mldsa-identity` (their slot signatures
@@ -281,6 +281,11 @@ epoch boundary, after checking its precondition.
      run a binary that knows them before activation. Activate gap 8 after most anchored validators upgraded, since
      anchored clients that do not attest lose their stake QoS and their first stream. Also before gap 8: no anchored
      validator runs `--vote-use-quic` (TowerBFT QUIC votes do not attest and TPU-vote refuses them, doc 08 §5).
+     The checks themselves bind anchored nodes only: wallets, RPC clients and unanchored nodes connect over QUIC
+     unchanged (doc 08 §6 "Rules and liveness"), and requests of unanchored repair requesters are served as before
+     (doc 09 §5). A node without the X1 binary is shut out of a PQ cluster mainly by the slot signatures
+     (`enable_mldsa_slot_signatures`): it does not skip a signed slot's trailing record range, so it cannot replay
+     the slot and marks it dead.
    * The ids were first declared by the phase-1 prototype binaries (external audit I5: not "PR #3"; see the dev-cluster
      note below). **Do not activate any of them before this wiring release.**
      Otherwise the behaviour would switch at the binary upgrade rather than at an epoch boundary. If one was activated

@@ -283,7 +283,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      * index scans read the latest roots, never a bank's own slot below the root, so scans at `finalized` through the
        kept bank are refused with the same error (`getProgramAccounts`, `getTokenAccountsByOwner`,
        `getTokenAccountsByDelegate`, `getTokenLargestAccounts`; `getLargestAccounts` and `getSupply` with a
-       `ScanError`). Clients that need them pass `confirmed`;
+       `ScanError`, error `-32012`). Clients that need them pass `confirmed`;
      * account and program subscriptions at `finalized` read through the kept bank under its pin (skipped once its
        state is unavailable); signature, logs and block subscriptions read the bank's own records and are exact;
    * **clients that pass no commitment (review 3 M1 (b)).** `finalized` stands 0 to ~900 slots behind the root, so
@@ -483,7 +483,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   enforcement ends.
 * `solana-rpc`, `test_x1_finalized_bank_below_root` (review 3 M1): gate on, the chain rooted past the kept
   finalized bank, an account written after it, a flush and a clean on the root: `getBalance` at `finalized` and with
-  no commitment returns the value at the finalized slot; scans are refused (`-32090`); `getLatestBlockhash` without
+  no commitment returns the value at the finalized slot; scans are refused (`-32090`; the `getLargestAccounts` and
+  `getSupply` path with a `ScanError`, `-32012`); `getLatestBlockhash` without
   a commitment returns the root's blockhash, with `finalized` the finalized bank's; past the bound `getBalance` at
   `finalized` returns `-32090` (not 0) while `getSlot` still answers; enforcement off: as upstream.
 * `solana-runtime` `x1_pq_finality::tests::halt_is_persisted_and_refuses_restart` (review 3 S1): the first halt writes
