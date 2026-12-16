@@ -131,6 +131,10 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
     if let Some(key_file) = &mldsa.mldsa_identity {
         println!("New ML-DSA identity key path: {key_file}");
     }
+    // Review S1: without an ML-DSA option the request keeps its old shape
+    // (three parameters), so this client still works against a validator
+    // that runs the previous version.
+    let mldsa = (mldsa != admin_rpc_service::SetIdentityMlDsaOptions::default()).then_some(mldsa);
 
     if require_tower {
         eprintln!(
@@ -147,17 +151,27 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
             identity_keypair.display()
         );
 
+        let identity_keypair = identity_keypair.display().to_string();
         let admin_client = admin_rpc_service::connect(ledger_path);
         admin_rpc_service::runtime().block_on(async move {
-            admin_client
-                .await?
-                .set_identity(
-                    identity_keypair.display().to_string(),
-                    require_tower,
-                    require_vote_history,
-                    Some(mldsa),
-                )
-                .await
+            let admin_client = admin_client.await?;
+            match mldsa {
+                Some(mldsa) => {
+                    admin_client
+                        .set_identity_with_mldsa_options(
+                            identity_keypair,
+                            require_tower,
+                            require_vote_history,
+                            mldsa,
+                        )
+                        .await
+                }
+                None => {
+                    admin_client
+                        .set_identity(identity_keypair, require_tower, require_vote_history)
+                        .await
+                }
+            }
         })?;
     } else {
         let mut stdin = std::io::stdin();
@@ -165,17 +179,31 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
 
         println!("New validator identity: {}", identity_keypair.pubkey());
 
+        let identity_keypair = Vec::from(identity_keypair.to_bytes());
         let admin_client = admin_rpc_service::connect(ledger_path);
         admin_rpc_service::runtime().block_on(async move {
-            admin_client
-                .await?
-                .set_identity_from_bytes(
-                    Vec::from(identity_keypair.to_bytes()),
-                    require_tower,
-                    require_vote_history,
-                    Some(mldsa),
-                )
-                .await
+            let admin_client = admin_client.await?;
+            match mldsa {
+                Some(mldsa) => {
+                    admin_client
+                        .set_identity_from_bytes_with_mldsa_options(
+                            identity_keypair,
+                            require_tower,
+                            require_vote_history,
+                            mldsa,
+                        )
+                        .await
+                }
+                None => {
+                    admin_client
+                        .set_identity_from_bytes(
+                            identity_keypair,
+                            require_tower,
+                            require_vote_history,
+                        )
+                        .await
+                }
+            }
         })?;
     }
 

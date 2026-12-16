@@ -104,6 +104,13 @@ jobs:
             run: |
               cargo test -p solana-core --lib -- mldsa_identity_service test_x1_mldsa repair::ancestor_hashes_service::test::test_x1 repair::block_id_repair_service test_admin_repair_request_uses_mldsa_session snapshot_gossip_manager
 
+          # Admin RPC set-identity / setMldsaIdentity ML-DSA identity key
+          # checks (artifact T8) and their CLI.
+          - name: agave-validator-x1
+            timeout: 180
+            run: |
+              cargo test -p agave-validator --lib -- admin_rpc_service set_identity authorized_voter
+
           - name: solana-runtime-x1
             timeout: 180
             run: |
