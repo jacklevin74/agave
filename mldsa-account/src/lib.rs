@@ -455,11 +455,10 @@ pub fn scan_v1_instructions(message: &[u8]) -> Option<Vec<V1Instruction<'_>>> {
         return None;
     }
     let mut instructions = Vec::with_capacity(num_instructions);
-    let headers = message.get(headers_offset..)?.chunks_exact(4);
-    for header in headers.take(num_instructions) {
-        let &[program_id_index, num_accounts_u8, len_lo, len_hi] = header else {
-            return None;
-        };
+    let (headers, _) = message.get(headers_offset..)?.as_chunks::<4>();
+    for &[program_id_index, num_accounts_u8, len_lo, len_hi] in
+        headers.iter().take(num_instructions)
+    {
         let program_id_index = usize::from(program_id_index);
         let num_accounts = usize::from(num_accounts_u8);
         let data_len = usize::from(u16::from_le_bytes([len_lo, len_hi]));

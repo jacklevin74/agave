@@ -18,6 +18,7 @@ packages=(
   solana-runtime
   solana-streamer
   solana-tpu-client-next
+  solana-turbine
   x1-mldsa-pq
   x1-mldsa-identity
   x1-mldsa-account
@@ -25,20 +26,14 @@ packages=(
   x1-mldsa-program
   agave-validator
 )
+# Not linted yet: solana-ledger (its X1 tests do run), which has one
+# collapsible_if from clippy 1.99 in shred/mldsa_slot_root.rs.
 
-# Packages with lints from newer clippy (1.99) that were already there when
-# this job was added; they are reported, not denied. Remove a package from
-# this list once it is clean.
-#   solana-runtime     bank/tests.rs: needless_borrow (2)
-#   x1-mldsa-account   chunks_exact_to_as_chunks (lib), collapsible_if (2 examples)
-#   x1-mldsa-identity  keypair.rs: collapsible_if
-#   x1-mldsa-program   chunks_exact_to_as_chunks (3)
-lenient=(
-  solana-runtime
-  x1-mldsa-account
-  x1-mldsa-identity
-  x1-mldsa-program
-)
+# Packages whose warnings are reported (as annotations), not denied. Empty:
+# every package above is clippy-clean. Add a package here only for lints a
+# newer clippy finds in existing code, with the reason, and remove it once it
+# is clean.
+lenient=()
 
 features=(
   agave-votor/agave-unstable-api
@@ -55,6 +50,7 @@ features=(
   solana-streamer/dev-context-only-utils
   solana-tpu-client-next/agave-unstable-api
   solana-tpu-client-next/dev-context-only-utils
+  solana-turbine/agave-unstable-api
   x1-mldsa-pq/quic
   x1-mldsa-pq/x1-test-hooks
   agave-validator/agave-unstable-api
@@ -73,4 +69,4 @@ cargo clippy --no-deps --all-targets "${pkg_args[@]}" \
   --features "$(IFS=,; echo "${features[*]}")" \
   --message-format=json-diagnostic-rendered-ansi > "$out" || status=$?
 
-python3 "$here/x1-ci-clippy-report.py" "$out" "$status" "${lenient[@]}"
+python3 "$here/x1-ci-clippy-report.py" "$out" "$status" ${lenient[@]+"${lenient[@]}"}

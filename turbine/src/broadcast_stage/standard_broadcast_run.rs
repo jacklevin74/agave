@@ -1561,12 +1561,11 @@ mod test {
             )
             .unwrap();
         }
-        let queued: Vec<_> = blockstore
-            .mldsa_shred_guard()
-            .fec_roots()
-            .sign_receiver()
-            .try_iter()
-            .collect();
+        // Drain both signer queues as the signer does (`next_own`): a slot's
+        // last root has a queue of its own (review 16 S10).
+        let fec_roots = blockstore.mldsa_shred_guard().fec_roots();
+        let queued: Vec<_> =
+            std::iter::from_fn(|| fec_roots.next_own(Duration::ZERO).ok()).collect();
         if !(gate && with_key) {
             assert!(queued.is_empty());
             return;

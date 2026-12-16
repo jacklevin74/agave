@@ -13536,12 +13536,12 @@ fn v1_fee_test_bank(enable_tx_v1: bool) -> (Arc<Bank>, Arc<RwLock<BankForks>>, K
 /// execution but is still committed and charged.
 fn quote_and_charge(bank: &Bank, payer: &Pubkey, tx: VersionedTransaction) -> (u64, u64) {
     let sanitized = verify_versioned_transaction(
-        &bank,
+        bank,
         tx.clone(),
         TransactionVerificationMode::FullVerification,
     )
     .expect("transaction verifies");
-    let quoted = fee_for_verified(&bank, &sanitized).unwrap();
+    let quoted = fee_for_verified(bank, &sanitized).unwrap();
     let before = bank.get_balance(payer);
     let committed = bank.process_transaction_with_metadata(tx).unwrap();
     assert_matches!(

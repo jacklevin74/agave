@@ -313,20 +313,20 @@ impl E {
                 json!([sig.to_string(), {"encoding": "json", "commitment": "confirmed",
                                           "maxSupportedTransactionVersion": 1}]),
             );
-            if let Ok(v) = r {
-                if !v.is_null() {
-                    let meta = &v["meta"];
-                    rec["slot"] = v["slot"].clone();
-                    rec["err"] = meta["err"].clone();
-                    rec["fee"] = meta["fee"].clone();
-                    rec["cu"] = meta["computeUnitsConsumed"].clone();
-                    rec["version"] = v["version"].clone();
-                    rec["num_required_signatures"] =
-                        v["transaction"]["message"]["header"]["numRequiredSignatures"].clone();
-                    rec["fee_payer"] = v["transaction"]["message"]["accountKeys"][0].clone();
-                    rec["status"] = json!(if meta["err"].is_null() { "ok" } else { "err" });
-                    return rec;
-                }
+            if let Ok(v) = r
+                && !v.is_null()
+            {
+                let meta = &v["meta"];
+                rec["slot"] = v["slot"].clone();
+                rec["err"] = meta["err"].clone();
+                rec["fee"] = meta["fee"].clone();
+                rec["cu"] = meta["computeUnitsConsumed"].clone();
+                rec["version"] = v["version"].clone();
+                rec["num_required_signatures"] =
+                    v["transaction"]["message"]["header"]["numRequiredSignatures"].clone();
+                rec["fee_payer"] = v["transaction"]["message"]["accountKeys"][0].clone();
+                rec["status"] = json!(if meta["err"].is_null() { "ok" } else { "err" });
+                return rec;
             }
             sleep(Duration::from_millis(500));
         }

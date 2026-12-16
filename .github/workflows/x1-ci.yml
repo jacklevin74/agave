@@ -75,8 +75,8 @@ jobs:
           key: clippy
           save-if: ${{ github.event_name != 'pull_request' }}
 
-      # Warnings are denied per crate: the script lists the crates whose
-      # pre-existing lints are only reported (as annotations).
+      # Warnings are denied in every linted crate; the script's lenient list
+      # (empty now) would name crates whose lints are only reported.
       - name: cargo clippy
         run: .github/scripts/x1-ci-clippy.sh
 
@@ -113,6 +113,20 @@ jobs:
             timeout: 120
             run: |
               cargo test -p solana-gossip --lib -- mldsa
+
+          # ML-DSA slot signatures / FEC roots / anchors in replay and the
+          # blockstore.
+          - name: solana-ledger-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-ledger --features agave-unstable-api,dev-context-only-utils --lib -- mldsa x1
+
+          # Whole lib suite: broadcast / retransmit, incl. the ML-DSA FEC
+          # ingest and shred sigverify tests.
+          - name: solana-turbine
+            timeout: 150
+            run: |
+              cargo test -p solana-turbine --features agave-unstable-api --lib
 
           # The QUIC side: ML-DSA peer / server attestation and the hooks.
           - name: pq-quic
