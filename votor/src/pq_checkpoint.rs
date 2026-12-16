@@ -278,6 +278,24 @@ impl PqRooted {
     /// stay aligned with their checkpoints (dropped if either side has
     /// none, as in tests); at most [`MAX_CARRIED_CHECKPOINTS`], the newest.
     pub fn merged_after(self, older: PqRooted) -> PqRooted {
+        // Review r1 N5: checkpoints cut with another interval (the consensus
+        // gate turned on between the two root advances) are not carried
+        // into this one: they would be signed under the new domain.
+        let consensus_gate = |rooted: &PqRooted| {
+            rooted.root_bank.as_ref().map(|bank| {
+                bank.feature_set
+                    .is_active(&enable_mldsa_checkpoint_consensus::id())
+            })
+        };
+        let older = if consensus_gate(&older) == consensus_gate(&self) {
+            older
+        } else {
+            PqRooted {
+                checkpoints: Vec::new(),
+                banks: Vec::new(),
+                ..older
+            }
+        };
         let aligned = older.banks.len() == older.checkpoints.len()
             && self.banks.len() == self.checkpoints.len();
         let mut checkpoints = older.checkpoints;
@@ -1000,8 +1018,11 @@ impl PqCheckpointService {
     /// `root_bank` (the interval switches with the consensus gate: a new
     /// domain, so votes cut with the old interval no longer count), and the
     /// consensus binding follows the gate while PQ finality is enforced.
+    /// `active`: [`is_active`] on `root_bank` (review r1 SF4: from the
+    /// caller's per-epoch cache, not a scan of the vote accounts per call).
     fn sync_domain(
         root_bank: &Bank,
+        active: bool,
         cluster_info: &ClusterInfo,
         base_interval: u64,
         state: &mut PqCheckpointState,
@@ -1017,7 +1038,11 @@ impl PqCheckpointService {
             // Review 15 M7: a certificate of the old domain is not served.
             status.remove_latest_certificate();
         }
-        if status.is_enforced() && is_consensus_active(root_bank) {
+        let consensus_active = active
+            && root_bank
+                .feature_set
+                .is_active(&enable_mldsa_checkpoint_consensus::id());
+        if status.is_enforced() && consensus_active {
             if status.start_consensus(root_bank.slot(), domain.interval) {
                 info!(
                     "X1 PQ finality binds consensus from root {}: no vote or root while halted, \
@@ -1200,6 +1225,7 @@ impl PqCheckpointService {
             if root_bank.slot() >= highest_rooted {
                 Self::sync_domain(
                     &root_bank,
+                    active,
                     &cluster_info,
                     base_interval,
                     &mut state,
@@ -1318,6 +1344,7 @@ impl PqCheckpointService {
                     // interval of this bank.
                     Self::sync_domain(
                         &new_root_bank,
+                        active_cache.is_active(&new_root_bank),
                         &cluster_info,
                         base_interval,
                         &mut state,
@@ -1827,6 +1854,24 @@ mod tests {
         assert_eq!(merged.checkpoints.len(), MAX_CARRIED_CHECKPOINTS);
         assert_eq!(merged.checkpoints[0].interval_index, 36);
         assert_eq!(merged.checkpoints.last().unwrap().interval_index, 99);
+        // Review r1 N5: not across the consensus gate turning on (another
+        // interval); with the same gate state, carried.
+        let bank = |consensus: bool| {
+            let mut genesis_config = create_genesis_config(1_000_000).genesis_config;
+            if consensus {
+                activate_feature(&mut genesis_config, enable_mldsa_checkpoint_consensus::id());
+            }
+            Some(Arc::new(Bank::new_for_tests(&genesis_config)))
+        };
+        let (off, on) = (bank(false), bank(true));
+        let with_bank = |root, ks, root_bank: &Option<Arc<Bank>>| PqRooted {
+            root_bank: root_bank.clone(),
+            ..rooted(root, ks)
+        };
+        let merged = with_bank(30, 3..4, &on).merged_after(with_bank(20, 1..3, &off));
+        assert_eq!(merged.checkpoints.len(), 1);
+        let merged = with_bank(30, 3..4, &on).merged_after(with_bank(20, 1..3, &on));
+        assert_eq!(merged.checkpoints.len(), 3);
     }
 
     /// NEXT-REVIEW C14: no stall alert before enforcement has run one
@@ -2373,6 +2418,7 @@ mod tests {
         let sync = |bank: &Bank, state: &mut PqCheckpointState| {
             PqCheckpointService::sync_domain(
                 bank,
+                is_active(bank),
                 &cluster_info,
                 CHECKPOINT_INTERVAL,
                 state,
