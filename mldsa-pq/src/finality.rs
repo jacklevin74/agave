@@ -587,6 +587,9 @@ impl CheckpointEquivocation {
 pub struct PqFinalityTracker {
     /// Interval index -> its certified checkpoint.
     certified: BTreeMap<u64, Checkpoint>,
+    /// Review 15 nit 10 (b): intervals below this are no longer kept
+    /// ([`Self::purge_below`]).
+    floor: u64,
 }
 
 impl PqFinalityTracker {
@@ -596,6 +599,11 @@ impl PqFinalityTracker {
     /// alert.
     pub fn apply(&mut self, certificate: &CheckpointCertificate) -> Result<(), FinalityError> {
         let checkpoint = certificate.checkpoint;
+        // Review 15 nit 10 (b): an interval below the floor is behind the
+        // root (the aggregator drops its votes too): not kept again.
+        if checkpoint.interval_index < self.floor {
+            return Ok(());
+        }
         match self.certified.get(&checkpoint.interval_index) {
             Some(existing) if *existing != checkpoint => {
                 Err(FinalityError::ConflictingCertificate {
@@ -607,6 +615,16 @@ impl PqFinalityTracker {
                 Ok(())
             }
         }
+    }
+
+    /// Review 15 nit 10 (b): forget the certified checkpoints of intervals
+    /// below `lowest` (called with the aggregator's purge, as the root
+    /// advances), except the latest one.
+    pub fn purge_below(&mut self, lowest: u64) {
+        self.floor = self.floor.max(lowest);
+        let latest = self.certified.keys().next_back().copied();
+        self.certified
+            .retain(|k, _| *k >= lowest || Some(*k) == latest);
     }
 
     /// The latest PQ-certified checkpoint.
@@ -972,6 +990,18 @@ mod tests {
             Err(FinalityError::ConflictingCertificate { interval_index: 1 })
         );
         assert_eq!(tracker.latest(), Some(&checkpoint(900, 1)));
+        // Review 15 nit 10 (b): pruned as the root advances, keeping the
+        // latest; an interval below the floor is not kept again.
+        let c = sign_all(checkpoint(1_800, 3), &[0, 1]);
+        tracker.apply(&c).unwrap();
+        tracker.purge_below(2);
+        assert_eq!(tracker.certified.len(), 1);
+        assert_eq!(tracker.latest(), Some(&checkpoint(1_800, 3)));
+        tracker.apply(&a).unwrap();
+        assert_eq!(tracker.certified.len(), 1);
+        assert!(tracker.covers(900, &[9; 32]));
+        tracker.purge_below(5);
+        assert_eq!(tracker.latest(), Some(&checkpoint(1_800, 3)));
     }
 
     #[test]

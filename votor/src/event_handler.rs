@@ -1168,10 +1168,27 @@ impl EventHandler {
             })
         });
         drop(bank_forks_r);
-        if let Some((sender, rooted)) = x1_pq_rooted
-            && sender.try_send(rooted).is_err()
-        {
-            warn!("{my_pubkey}: X1 PQ checkpoint channel full or closed");
+        if let Some((sender, rooted)) = x1_pq_rooted {
+            // External audit I7: a full channel does not lose the
+            // checkpoints: they go with the next root advance.
+            let mut carry = rctx.x1_pq_rooted_carry.lock().unwrap();
+            let rooted = match carry.take() {
+                Some(older) => rooted.merged_after(older),
+                None => rooted,
+            };
+            match sender.try_send(rooted) {
+                Ok(()) => {}
+                Err(crossbeam_channel::TrySendError::Full(rooted)) => {
+                    warn!(
+                        "{my_pubkey}: X1 PQ checkpoint channel full: root {} sent with the next",
+                        rooted.root
+                    );
+                    *carry = Some(rooted);
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    warn!("{my_pubkey}: X1 PQ checkpoint channel closed");
+                }
+            }
         }
         root_utils::set_root(
             my_pubkey,
@@ -1451,6 +1468,7 @@ mod tests {
             bank_notification_sender: None,
             bank_forks_controller,
             x1_pq_rooted_sender: None,
+            x1_pq_rooted_carry: std::sync::Mutex::default(),
         };
 
         let local_context = LocalContext {
