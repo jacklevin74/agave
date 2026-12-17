@@ -445,7 +445,8 @@ bank):
 * **Off** (default): one group, X25519, one X25519 key share: the upstream handshake, byte for byte.
 * **On**: the client offers `[X25519MLKEM768, X25519]` with both key shares (rustls adds the X25519 component of the
   hybrid share). A server with the gate picks the hybrid (rustls servers follow the client's order); a server without
-  it, or an older binary, picks X25519 from the second share, without a HelloRetryRequest. A server completes the
+  it, or an older binary, picks X25519 from the second share, without a HelloRetryRequest (client sessions keep no
+  key-exchange hint, §8, so a group an earlier session chose is not offered first). A server completes the
   share it is given by its length, so a gate turning on between the group choice and the completion cannot mismatch.
   External audit I2: a server with the gate off runs no ML-KEM; a hybrid-length share (which an off server only
   gets named X25519) is refused, so only a handshake caught by the gate turning off fails.
@@ -524,6 +525,15 @@ root bank. It is active only while the server attestation config is (§6).
   X25519. The hybrid share no longer carries the free X25519 share, and a retry request for X25519 fails the
   handshake (`num_classical_refused`).
 * Servers are unchanged and still accept X25519 from wallets.
+* **No key-exchange hint** (PR4 e2e M1). rustls' default client session store remembers the group each server name
+  last chose and starts the next handshake with it. A connection made while the hybrid was off left X25519 there;
+  with the hybrid required, X25519 resolves to `CLASSICAL_FALLBACK`, whose start refuses, so the ClientHello could
+  not be built and quinn panics on that error (the process exits). Every client config of
+  `solana_tls_utils::tls_client_config_builder` therefore uses `NoKxHintSessionStore`: the default store (session
+  tickets kept) that never returns a hint, so each handshake starts with the first usable group (the hybrid while on).
+  A server that wants another group still asks with a HelloRetryRequest. Test:
+  `x1_hybrid_kex::tests::required_switch_ignores_an_x25519_kx_hint` (one client config, switches off then on, same
+  server name).
 * With the gate active, every validator runs the hybrid group as a server, so validator-to-validator sessions,
   committee members included, are X25519MLKEM768 only. A quantum attacker in the path can no longer downgrade them
   by answering as an X25519-only server.

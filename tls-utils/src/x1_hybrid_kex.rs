@@ -674,6 +674,58 @@ mod tests {
         assert_eq!(c, s);
     }
 
+    /// PR4 e2e M1: ONE client config of [`tls_client_config_builder`]
+    /// connects with the switches off, then, with both switches on
+    /// (`require_mldsa_tpu_identity` after `enable_mlkem_hybrid_kex`), to
+    /// the same server name again: no X25519 hint from the first session
+    /// is used, so the ClientHello is built (hybrid) instead of failing in
+    /// `ClassicalFallback::start` (quinn unwraps that error). rustls'
+    /// default store keeps the hint, and fails so. The server side keeps
+    /// accepting an X25519 client meanwhile.
+    #[test]
+    fn required_switch_ignores_an_x25519_kx_hint() {
+        static SWITCH: AtomicBool = AtomicBool::new(false);
+        static REQUIRED: AtomicBool = AtomicBool::new(false);
+        let provider = || {
+            let mut provider = rustls::crypto::ring::default_provider();
+            provider.kx_groups = kx_groups_with_switches(&SWITCH, &REQUIRED);
+            Arc::new(provider)
+        };
+        let client = Arc::new(
+            crate::config::tls_client_config_builder_with_provider(provider())
+                .with_no_client_auth(),
+        );
+        // rustls' default store, for comparison.
+        let default_client = client_config_with_provider(provider());
+        let server = || server_config(&SWITCH);
+
+        let (group, _, c, s) = handshake(client.clone(), server());
+        assert_eq!(group, NamedGroup::X25519);
+        assert_eq!(c, s);
+        let (group, ..) = handshake(default_client.clone(), server());
+        assert_eq!(group, NamedGroup::X25519);
+
+        SWITCH.store(true, Ordering::Relaxed);
+        REQUIRED.store(true, Ordering::Relaxed);
+        assert!(
+            ClientConnection::new(
+                default_client,
+                ServerName::try_from("localhost").unwrap()
+            )
+            .is_err(),
+            "the default store's X25519 hint refuses the ClientHello"
+        );
+        let (group, _, c, s) = handshake(client.clone(), server());
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(c, s);
+        // Again, after a hybrid session.
+        let (group, ..) = handshake(client, server());
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        // The server still accepts an X25519 client.
+        let (group, ..) = handshake(client_config(&OFF), server());
+        assert_eq!(group, NamedGroup::X25519);
+    }
+
     #[test]
     fn off_provider_offers_only_x25519() {
         let groups = kx_groups_with_switch(&OFF);
