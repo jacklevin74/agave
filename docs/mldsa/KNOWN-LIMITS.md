@@ -19,6 +19,16 @@ in the design guide (§17) or the rollout notes where it belongs.
 * **Mixed-binary cluster not tested.** No run had v4.1 validators next to this release (all gates off). By
   design they compute the same bank hashes while every gate is off; this is covered by unit and bank tests
   and the `none` e2e run, not by a cluster test.
+* **Owner decisions of 2026-12-17** ([`rollout.md`](rollout.md), "Target cluster and release plan"):
+  * the PQ release targets a new cluster only, not the existing X1 mainnet or testnet;
+  * it ships from a fresh release branch off `alpenglow-base-v4.5.0` (PR #2, then #3, then #4, in reviewable pieces;
+    not created yet);
+  * no gate is activated until a gates-on live run reaches under 10 % skipped slots and about 1 s p90 latency;
+  * the owner generates the new governance key offline and holds it and its backup;
+  * stake pools and stake holders get advance notice before `require_mldsa_stake_authority`, which freezes their
+    Ed25519 stake authorities, pool deposits and withdrawals through Ed25519 wallets included.
+
+  **Open:** the human reviewer before mainnet is still to be named.
 * **Security audit.** A formal audit of the parsers (precompile records, native auth data, v1 messages), the
   verify path and the AWS-LC integration before any non-dev activation (a follow-up since #67) has not been
   done; the reviews so far are in [`REVIEWS.md`](REVIEWS.md).

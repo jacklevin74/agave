@@ -143,13 +143,18 @@ scheduling. It would also miss CPI.
 
 **Migration (before activation).**
 * Every staker, withdrawer and custodian moves to a **native ML-DSA address** with `Authorize` / `SetLockup`, signed
-  by the current Ed25519 authority. Stake pools and other programs keep PDA authorities, which stay allowed.
-* External audit M8: a pool's own stake accounts keep working (PDA authorities), but its users' Ed25519 keys are
-  refused wherever they sign as a stake authority, also through the pool's CPI: depositing a stake account whose
-  authority is the user's Ed25519 wallet (the pool has the wallet sign an `Authorize` to the pool) fails, and a
-  withdrawal that names the user's Ed25519 wallet as the new authority succeeds but leaves that stake account frozen
-  (nothing can sign for it). Pool users deposit from, and withdraw to, ML-DSA addresses. Pool operators should check
-  their flows before activation.
+  by the current Ed25519 authority.
+* **Stake pools are not exempt (external audit M8, section 3 item 4; confirmed by the owner for mainnet).** Only the
+  pool program's own PDA authorities keep working: its stake accounts stay usable by the program. The pool's users'
+  Ed25519 keys are refused wherever they sign as a stake authority, also through the pool's CPI:
+  * depositing a stake account whose authority is the user's Ed25519 wallet (the pool has the wallet sign an
+    `Authorize` to the pool) fails;
+  * a withdrawal that names the user's Ed25519 wallet as the new authority succeeds but leaves that stake account
+    frozen (nothing can sign for it).
+
+  So users' Ed25519 stake deposits and withdrawals are frozen too. Pool users deposit from, and withdraw to, ML-DSA
+  addresses. Pools and stake holders must be told well before the gate activates (`docs/mldsa/rollout.md`, advance
+  notice), and pool operators should check their flows before activation.
 * After activation an account still on Ed25519 authorities is **frozen for good** (review 2 S5): it keeps its
   delegation and earns rewards, but nothing can sign for it. Gap 5's re-key records do **not** help: the rule refuses
   every on-curve authority signer and never reads a re-key record. Unfreezing would need a rule that accepts a

@@ -248,7 +248,9 @@ Otherwise the grant is refused unverified (`repair_grants_not_ponged`), after th
 **Replayed pings (section-3 item 17).** A copy of an ML-DSA ping replayed to a requester costs that requester at most
 one verification each, within its 32 verifications per second; an answer goes only to the ping's source, for a server
 it has a session with, and the server spends the ping at its first pong check, so a replayed pong is refused
-unverified. The cost is bounded, not avoided; nothing else depends on it.
+unverified. The cost is bounded, not avoided; nothing else depends on it. Owner decision (2026-12-17): replayed pings
+stay answered each time, capped at `MAX_PING_VERIFICATIONS_PER_SECOND` (32) verifications per second per node, about
+2x amplification; documented as bounded, no `(server, token)` memory.
 
 **Reflected pings (external audit L7).** A grant needs no signature check to cause a ping, so its source address can
 be spoofed and the ping sent to a third party. Pings from the general budget go to one IP address at most
