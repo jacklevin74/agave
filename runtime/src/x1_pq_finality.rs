@@ -62,13 +62,34 @@
 //! marker, and the validator refuses to start while it exists
 //! ([`check_halt_marker`]) until the operator has investigated and deleted
 //! it.
+//!
+//! **Epoch-gap rule** (SIMD-0772, [`EpochProgress`]). Once enforcement has
+//! started, a certified checkpoint of this node's rooted chain in epoch `e`
+//! becomes PQ-final only if every epoch from the base epoch (the epoch of
+//! the trusted start) to `e - 1` has a verified proof (a certified checkpoint
+//! of the own chain); otherwise it waits, and a late proof for the missing
+//! epoch releases the waiting ones in ascending order. The same test guards
+//! the PQ-finalized slot, the certificate served to bootstrapping nodes,
+//! `finalized` (hence RPC and SnapshotHashes) and, under the consensus
+//! binding, the certified checkpoint fork choice follows
+//! ([`PqFinalityStatus::on_own_certified`],
+//! [`PqFinalityStatus::record_certified_in_epoch`]). An epoch that never
+//! gets a proof stops `finalized` for good (by design); the operator's
+//! deliberate reset is to delete [`EPOCH_PROGRESS_FILE`]. The progress is
+//! saved in the ledger directory ([`PqFinalityStatus::with_ledger`]), so a
+//! restart keeps `finalized` at the saved slot instead of the new root;
+//! while that slot's bank is gone, [`PqFinalityStatus::finalized_unavailable`]
+//! makes RPC refuse `finalized` reads instead of serving the root.
 
 pub use solana_accounts_db::accounts_db::CleanRootPin;
 use {
     crate::{bank::Bank, bank_forks::BankForks},
-    log::{error, warn},
-    solana_clock::Slot,
+    log::{error, info, warn},
+    serde::{Deserialize, Serialize},
+    solana_clock::{Epoch, Slot},
     std::{
+        collections::BTreeMap,
+        io::Write,
         path::{Path, PathBuf},
         sync::{
             Arc, Mutex, RwLock, Weak,
@@ -154,6 +175,278 @@ fn pin_state(bank: &Bank) -> Option<Arc<CleanRootPin>> {
         .map(Arc::new)
 }
 
+/// SIMD-0772: the epoch-gap state, in the ledger directory (see the module
+/// documentation). Written whole, synced and renamed.
+pub const EPOCH_PROGRESS_FILE: &str = "x1-pq-epoch-progress.json";
+/// SIMD-0772: the ledger subdirectory holding one certificate
+/// (`CheckpointCertificate::encode`) per proven epoch, `<epoch>.bin`: the
+/// newest certified checkpoint of the own chain in that epoch.
+pub const EPOCH_CERTIFICATES_DIR: &str = "x1-pq-epoch-certificates";
+/// Epoch certificates kept (the newest epochs).
+pub const MAX_EPOCH_CERTIFICATES: usize = 32;
+/// Own rooted checkpoints kept per epoch without a proof (the newest).
+pub const MAX_UNPROVEN_PER_EPOCH: usize = 8;
+/// Epochs without a proof whose own checkpoints are kept (the oldest: the
+/// gap that holds `finalized`).
+pub const MAX_UNPROVEN_EPOCHS: usize = 32;
+const EPOCH_PROGRESS_VERSION: u32 = 1;
+
+/// A checkpoint as the epoch progress keeps it (the fields of
+/// `x1_mldsa_pq::finality::Checkpoint`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressCheckpoint {
+    pub interval_index: u64,
+    pub slot: Slot,
+    pub block_id: [u8; 32],
+    pub bank_hash: [u8; 32],
+}
+
+/// SIMD-0772 epoch-gap rule (see the module documentation).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochProgress {
+    pub version: u32,
+    /// The cluster and restart it belongs to.
+    pub genesis_hash: [u8; 32],
+    pub shred_version: u16,
+    /// The root enforcement started at (the trusted start) and its epoch.
+    pub start_slot: Slot,
+    pub start_epoch: Epoch,
+    /// The first epoch that needs a proof: the start epoch, or the next one
+    /// when the start root comes after the start epoch's last checkpoint
+    /// (a node joining late in an epoch trusts that epoch's and the next
+    /// epoch's records from its starting state). Set at the first own
+    /// checkpoint after the start.
+    pub base_epoch: Option<Epoch>,
+    /// Every epoch from `base_epoch` to this one has a proof.
+    pub proven_through: Option<Epoch>,
+    /// The latest PQ-final checkpoint.
+    pub last_final: Option<ProgressCheckpoint>,
+    /// Certified own checkpoints of epochs behind a gap (the newest per
+    /// epoch): proven, waiting for the gap.
+    pub pending: BTreeMap<Epoch, ProgressCheckpoint>,
+    /// Own rooted checkpoints of epochs without a proof yet (newest
+    /// [`MAX_UNPROVEN_PER_EPOCH`] per epoch), so a late certificate for one
+    /// of them can still be matched with the own chain.
+    pub unproven: BTreeMap<Epoch, Vec<ProgressCheckpoint>>,
+}
+
+/// What [`EpochProgress::on_own_certified`] did with a checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnCertified {
+    /// Before the base epoch: not a proof, nothing moves.
+    Ignored,
+    /// A proof behind a gap: kept until the gap is filled.
+    Pending,
+    /// PQ-final now, with the pending checkpoints it released, ascending.
+    Final(Vec<(Epoch, ProgressCheckpoint)>),
+}
+
+impl EpochProgress {
+    pub fn new(genesis_hash: [u8; 32], shred_version: u16, start_slot: Slot, start_epoch: Epoch) -> Self {
+        Self {
+            version: EPOCH_PROGRESS_VERSION,
+            genesis_hash,
+            shred_version,
+            start_slot,
+            start_epoch,
+            base_epoch: None,
+            proven_through: None,
+            last_final: None,
+            pending: BTreeMap::new(),
+            unproven: BTreeMap::new(),
+        }
+    }
+
+    /// The first epoch whose certificates are not trusted yet: every epoch
+    /// below it (from the base) has a proof. A certificate for a block in an
+    /// epoch at or below it is checked against trusted records.
+    pub fn frontier(&self) -> Epoch {
+        match (self.proven_through, self.base_epoch) {
+            (Some(proven), _) => proven.saturating_add(1),
+            (None, Some(base)) => base,
+            (None, None) => self.start_epoch,
+        }
+    }
+
+    /// Whether a certificate for a block in `epoch` may steer this node
+    /// (fork choice, `finalized`): every epoch before it is proven.
+    pub fn is_trusted(&self, epoch: Epoch) -> bool {
+        epoch <= self.frontier()
+    }
+
+    fn ensure_base(&mut self, epoch: Epoch) {
+        if self.base_epoch.is_none() && epoch >= self.start_epoch {
+            self.base_epoch = Some(epoch.min(self.start_epoch.saturating_add(1)));
+        }
+    }
+
+    /// This node rooted `checkpoint` (in `epoch`). Returns whether the
+    /// progress changed (to be saved).
+    pub fn on_own_rooted(&mut self, checkpoint: ProgressCheckpoint, epoch: Epoch) -> bool {
+        let had_base = self.base_epoch.is_some();
+        if checkpoint.slot > self.start_slot {
+            self.ensure_base(epoch);
+        }
+        let changed = had_base != self.base_epoch.is_some();
+        if self.base_epoch.is_none_or(|base| epoch < base)
+            || epoch < self.frontier()
+            || self.pending.contains_key(&epoch)
+        {
+            return changed;
+        }
+        if !self.unproven.contains_key(&epoch) && self.unproven.len() >= MAX_UNPROVEN_EPOCHS {
+            return changed;
+        }
+        let kept = self.unproven.entry(epoch).or_default();
+        if kept
+            .iter()
+            .any(|held| held.interval_index == checkpoint.interval_index)
+        {
+            return changed;
+        }
+        kept.push(checkpoint);
+        kept.sort_by_key(|held| held.interval_index);
+        let excess = kept.len().saturating_sub(MAX_UNPROVEN_PER_EPOCH);
+        kept.drain(..excess);
+        true
+    }
+
+    /// A certified checkpoint of the own rooted chain (in `epoch`): PQ-final
+    /// if every epoch from the base to `epoch - 1` is proven, else pending.
+    pub fn on_own_certified(&mut self, checkpoint: ProgressCheckpoint, epoch: Epoch) -> OwnCertified {
+        self.ensure_base(epoch);
+        let Some(base) = self.base_epoch.filter(|base| epoch >= *base) else {
+            return OwnCertified::Ignored;
+        };
+        if epoch > self.frontier() {
+            let held = self.pending.entry(epoch).or_insert(checkpoint);
+            if held.slot < checkpoint.slot {
+                *held = checkpoint;
+            }
+            self.unproven.remove(&epoch);
+            return OwnCertified::Pending;
+        }
+        let mut released = vec![(epoch, checkpoint)];
+        self.proven_through = Some(self.proven_through.unwrap_or(base).max(epoch));
+        while let Some(pending_epoch) = self
+            .pending
+            .keys()
+            .next()
+            .copied()
+            .filter(|pending_epoch| *pending_epoch <= self.frontier())
+        {
+            if let Some(pending) = self.pending.remove(&pending_epoch) {
+                released.push((pending_epoch, pending));
+            }
+            self.proven_through = Some(self.proven_through.unwrap_or(base).max(pending_epoch));
+        }
+        let frontier = self.frontier();
+        self.unproven.retain(|epoch, _| *epoch >= frontier);
+        if let Some(newest) = released
+            .iter()
+            .map(|(_, checkpoint)| *checkpoint)
+            .max_by_key(|checkpoint| checkpoint.slot)
+            && self.last_final.is_none_or(|last| last.slot < newest.slot)
+        {
+            self.last_final = Some(newest);
+        }
+        OwnCertified::Final(released)
+    }
+
+    /// The own rooted checkpoint of interval `interval_index` kept for an
+    /// epoch without a proof, if any.
+    pub fn unproven_checkpoint(&self, interval_index: u64) -> Option<(Epoch, ProgressCheckpoint)> {
+        self.unproven.iter().find_map(|(epoch, kept)| {
+            kept.iter()
+                .find(|held| held.interval_index == interval_index)
+                .map(|held| (*epoch, *held))
+        })
+    }
+
+    /// The intervals of the own checkpoints kept for epochs without a proof.
+    pub fn unproven_intervals(&self) -> Vec<u64> {
+        self.unproven
+            .values()
+            .flatten()
+            .map(|held| held.interval_index)
+            .collect()
+    }
+
+    /// The oldest epoch without a proof that holds `finalized` back (a later
+    /// epoch has a proof or an own checkpoint), and its newest own
+    /// checkpoint: what catch-up asks for first.
+    pub fn oldest_gap(&self) -> Option<(Epoch, ProgressCheckpoint)> {
+        let (epoch, kept) = self.unproven.first_key_value()?;
+        let later = self.pending.keys().any(|e| e > epoch)
+            || self.unproven.keys().any(|e| e > epoch);
+        later
+            .then(|| kept.last().map(|held| (*epoch, *held)))
+            .flatten()
+    }
+
+    /// The slot `finalized` stands at by this progress: the latest PQ-final
+    /// checkpoint, or the start root.
+    pub fn finalized_slot(&self) -> Slot {
+        self.last_final
+            .map_or(self.start_slot, |last| last.slot.max(self.start_slot))
+    }
+}
+
+/// Write `contents` to `path`: a temporary file, synced, then renamed
+/// (and the directory synced, best effort).
+fn write_synced(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// The saved epoch progress of the ledger at `ledger_path`, if it belongs to
+/// (`genesis_hash`, `shred_version`).
+pub fn load_epoch_progress(
+    ledger_path: &Path,
+    genesis_hash: &[u8; 32],
+    shred_version: u16,
+) -> Option<EpochProgress> {
+    let path = ledger_path.join(EPOCH_PROGRESS_FILE);
+    let bytes = std::fs::read(&path).ok()?;
+    match serde_json::from_slice::<EpochProgress>(&bytes) {
+        Ok(progress)
+            if progress.version == EPOCH_PROGRESS_VERSION
+                && progress.genesis_hash == *genesis_hash
+                && progress.shred_version == shred_version =>
+        {
+            Some(progress)
+        }
+        Ok(progress) => {
+            warn!(
+                "X1 PQ finality: {} belongs to another cluster restart (shred version {}, ours \
+                 {shred_version}) or version: ignored, PQ finality starts again at the new root",
+                path.display(),
+                progress.shred_version,
+            );
+            None
+        }
+        Err(err) => {
+            error!(
+                "X1 PQ finality: {} is unreadable ({err}): ignored, PQ finality starts again at \
+                 the new root",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// See the module documentation. Off (not enforced) by default: every
 /// consumer then behaves as upstream.
 #[derive(Debug, Default)]
@@ -191,6 +484,25 @@ pub struct PqFinalityStatus {
     /// Review 15 M6: the bank forks, to find the certified block when a
     /// candidate precedes it (weak: the status outlives nothing).
     bank_forks: RwLock<Option<Weak<RwLock<BankForks>>>>,
+    /// SIMD-0772: the cluster restart (genesis hash, shred version) the
+    /// epoch-gap rule runs under; `None`: the rule is off (legacy tests).
+    progress_key: Option<([u8; 32], u16)>,
+    /// SIMD-0772: whether the progress is saved in the ledger directory.
+    progress_saved: bool,
+    /// SIMD-0772: the epoch-gap state, from the start of enforcement (or
+    /// restored from the ledger directory).
+    progress: Mutex<Option<EpochProgress>>,
+    /// SIMD-0772: the banks of the pending checkpoints (memory only).
+    pending_banks: Mutex<BTreeMap<Epoch, Arc<Bank>>>,
+    /// SIMD-0772: the newest certificate of each proven epoch (slot,
+    /// encoded), also in [`EPOCH_CERTIFICATES_DIR`].
+    epoch_certificates: Mutex<BTreeMap<Epoch, (Slot, Vec<u8>)>>,
+    /// SIMD-0772: certified checkpoints of epochs not trusted yet, the
+    /// newest per epoch: recorded for fork choice once trusted.
+    deferred_certified: Mutex<BTreeMap<Epoch, (Slot, [u8; 32])>>,
+    /// SIMD-0772: after a restart, the saved `finalized` slot whose bank is
+    /// gone (0: none). Cleared once `finalized` moves to a held bank.
+    saved_finalized: AtomicU64,
 }
 
 impl PqFinalityStatus {
@@ -202,9 +514,319 @@ impl PqFinalityStatus {
         }
     }
 
+    /// SIMD-0772: a status for the ledger at `ledger_path` (halt marker, epoch
+    /// progress saved there) of the cluster restart (`genesis_hash`,
+    /// `shred_version`). Progress saved by an earlier run of this restart is
+    /// restored: enforcement resumes with `finalized` at the saved slot (its
+    /// bank is gone: [`Self::finalized_unavailable`]) until a newer
+    /// checkpoint is PQ-final. Nothing is written until enforcement starts
+    /// (the gate off: no file).
+    pub fn with_ledger(ledger_path: &Path, genesis_hash: [u8; 32], shred_version: u16) -> Self {
+        let status = Self {
+            halt_marker: Some(halt_marker_path(ledger_path)),
+            progress_key: Some((genesis_hash, shred_version)),
+            progress_saved: true,
+            ..Self::default()
+        };
+        if let Some(progress) = load_epoch_progress(ledger_path, &genesis_hash, shred_version) {
+            status.restore(progress);
+        }
+        status
+    }
+
+    /// SIMD-0772: a status that applies the epoch-gap rule without saving it
+    /// (tests).
+    pub fn with_epoch_rule(genesis_hash: [u8; 32], shred_version: u16) -> Self {
+        Self {
+            progress_key: Some((genesis_hash, shred_version)),
+            ..Self::default()
+        }
+    }
+
+    fn restore(&self, progress: EpochProgress) {
+        let finalized = progress.finalized_slot();
+        if let Some(last) = progress.last_final {
+            self.pq_finalized_slot.store(last.slot, Ordering::Release);
+        }
+        info!(
+            "X1 PQ finality: epoch progress restored (base epoch {:?}, proven through {:?}, {}              pending, {} unproven epochs): finalized stays at slot {finalized}",
+            progress.base_epoch,
+            progress.proven_through,
+            progress.pending.len(),
+            progress.unproven.len(),
+        );
+        self.saved_finalized
+            .store(finalized.max(1), Ordering::Release);
+        *self.progress.lock().unwrap() = Some(progress);
+        self.enforced.store(true, Ordering::Release);
+    }
+
     /// The ledger directory (the halt marker's), if this status has one.
     fn ledger_dir(&self) -> Option<&Path> {
         self.halt_marker.as_deref().and_then(Path::parent)
+    }
+
+    fn save_progress(&self, progress: &EpochProgress) {
+        if !self.progress_saved {
+            return;
+        }
+        let Some(dir) = self.ledger_dir() else {
+            return;
+        };
+        let result = serde_json::to_vec(progress)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| write_synced(&dir.join(EPOCH_PROGRESS_FILE), &bytes));
+        if let Err(err) = result {
+            error!("X1 PQ finality: epoch progress not saved: {err}");
+            solana_metrics::datapoint_error!(
+                "x1-pq-epoch-progress-unsaved",
+                ("error", err.to_string(), String),
+            );
+        }
+    }
+
+    fn remove_progress_files(&self) {
+        if !self.progress_saved {
+            return;
+        }
+        if let Some(dir) = self.ledger_dir() {
+            let _ = std::fs::remove_file(dir.join(EPOCH_PROGRESS_FILE));
+            let _ = std::fs::remove_dir_all(dir.join(EPOCH_CERTIFICATES_DIR));
+        }
+    }
+
+    /// SIMD-0772: the epoch progress (a copy), while the epoch-gap rule runs.
+    pub fn epoch_progress(&self) -> Option<EpochProgress> {
+        self.progress.lock().unwrap().clone()
+    }
+
+    /// SIMD-0772: the certificate kept for proven `epoch` (the newest
+    /// certified checkpoint of the own chain in it), from memory or the
+    /// ledger directory.
+    pub fn epoch_certificate(&self, epoch: Epoch) -> Option<Vec<u8>> {
+        if let Some((_, encoded)) = self.epoch_certificates.lock().unwrap().get(&epoch) {
+            return Some(encoded.clone());
+        }
+        if !self.progress_saved {
+            return None;
+        }
+        std::fs::read(
+            self.ledger_dir()?
+                .join(EPOCH_CERTIFICATES_DIR)
+                .join(format!("{epoch}.bin")),
+        )
+        .ok()
+    }
+
+    fn keep_epoch_certificate(&self, epoch: Epoch, slot: Slot, encoded: &[u8]) {
+        let mut kept = self.epoch_certificates.lock().unwrap();
+        if kept.get(&epoch).is_some_and(|(held, _)| *held >= slot) {
+            return;
+        }
+        kept.insert(epoch, (slot, encoded.to_vec()));
+        while kept.len() > MAX_EPOCH_CERTIFICATES {
+            kept.pop_first();
+        }
+        let oldest = kept.keys().next().copied().unwrap_or_default();
+        drop(kept);
+        if !self.progress_saved {
+            return;
+        }
+        let Some(dir) = self.ledger_dir().map(|dir| dir.join(EPOCH_CERTIFICATES_DIR)) else {
+            return;
+        };
+        let result = std::fs::create_dir_all(&dir)
+            .and_then(|()| write_synced(&dir.join(format!("{epoch}.bin")), encoded));
+        if let Err(err) = result {
+            warn!("X1 PQ finality: certificate of epoch {epoch} not written: {err}");
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let old = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".bin"))
+                    .and_then(|epoch| epoch.parse::<Epoch>().ok())
+                    .is_some_and(|epoch| epoch < oldest);
+                if old {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    /// SIMD-0772: this node rooted `checkpoint` in `epoch`: kept while its
+    /// epoch has no proof (a late certificate can then still be matched).
+    pub fn on_own_rooted(&self, checkpoint: ProgressCheckpoint, epoch: Epoch) {
+        let mut progress = self.progress.lock().unwrap();
+        if let Some(progress) = progress.as_mut()
+            && progress.on_own_rooted(checkpoint, epoch)
+        {
+            self.save_progress(progress);
+        }
+    }
+
+    /// SIMD-0772: the own rooted checkpoint of `interval_index` kept for an
+    /// epoch without a proof.
+    pub fn unproven_checkpoint(&self, interval_index: u64) -> Option<(Epoch, ProgressCheckpoint)> {
+        self.progress
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .unproven_checkpoint(interval_index)
+    }
+
+    /// SIMD-0772: the intervals kept for epochs without a proof (the
+    /// aggregator accepts their votes).
+    pub fn unproven_intervals(&self) -> Vec<u64> {
+        self.progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(EpochProgress::unproven_intervals)
+            .unwrap_or_default()
+    }
+
+    /// SIMD-0772: the oldest epoch without a proof that holds `finalized`
+    /// back, and its newest own checkpoint (catch-up asks for it first).
+    pub fn oldest_gap(&self) -> Option<(Epoch, ProgressCheckpoint)> {
+        self.progress.lock().unwrap().as_ref()?.oldest_gap()
+    }
+
+    /// SIMD-0772, the single choke point: a certified checkpoint that is the
+    /// node's own rooted one, in `epoch`, with its bank (if held) and
+    /// encoded certificate. Without the epoch-gap rule (not configured, or
+    /// enforcement not started) it is PQ-final at once, as before. With it,
+    /// it is PQ-final only if every epoch from the base to `epoch - 1` has a
+    /// proof; otherwise it waits, and a late proof releases the waiting
+    /// ones in ascending order. Each PQ-final checkpoint moves the
+    /// PQ-finalized slot, the served certificate and `finalized`. Returns
+    /// the checkpoints that became PQ-final (ascending).
+    pub fn on_own_certified(
+        &self,
+        checkpoint: ProgressCheckpoint,
+        epoch: Epoch,
+        bank: Option<Arc<Bank>>,
+        certificate: &[u8],
+    ) -> Vec<ProgressCheckpoint> {
+        if self.is_halted() {
+            return Vec::new();
+        }
+        let outcome = {
+            let mut progress = self.progress.lock().unwrap();
+            match progress.as_mut() {
+                None => None,
+                Some(progress) => {
+                    let outcome = progress.on_own_certified(checkpoint, epoch);
+                    if outcome != OwnCertified::Ignored {
+                        self.save_progress(progress);
+                    }
+                    Some(outcome)
+                }
+            }
+        };
+        let Some(outcome) = outcome else {
+            // No epoch-gap rule: as before.
+            if self.record_pq_final(checkpoint.slot) {
+                self.write_latest_certificate(certificate);
+            }
+            if let Some(bank) = bank {
+                self.advance(bank);
+            }
+            return vec![checkpoint];
+        };
+        match outcome {
+            OwnCertified::Ignored => Vec::new(),
+            OwnCertified::Pending => {
+                self.keep_epoch_certificate(epoch, checkpoint.slot, certificate);
+                if let Some(bank) = bank {
+                    let mut banks = self.pending_banks.lock().unwrap();
+                    if banks
+                        .get(&epoch)
+                        .is_none_or(|held| held.slot() < bank.slot())
+                    {
+                        banks.insert(epoch, bank);
+                    }
+                }
+                Vec::new()
+            }
+            OwnCertified::Final(released) => {
+                self.keep_epoch_certificate(epoch, checkpoint.slot, certificate);
+                let mut banks = self.pending_banks.lock().unwrap();
+                let mut finalized = Vec::with_capacity(released.len());
+                for (i, (released_epoch, released_checkpoint)) in released.into_iter().enumerate() {
+                    let (bank, encoded) = if i == 0 {
+                        (bank.clone(), Some(certificate.to_vec()))
+                    } else {
+                        (
+                            banks
+                                .remove(&released_epoch)
+                                .filter(|bank| bank.slot() == released_checkpoint.slot),
+                            self.epoch_certificate(released_epoch),
+                        )
+                    };
+                    if self.record_pq_final(released_checkpoint.slot)
+                        && let Some(encoded) = encoded
+                    {
+                        self.write_latest_certificate(&encoded);
+                    }
+                    if let Some(bank) = bank {
+                        self.advance(bank);
+                    }
+                    finalized.push(released_checkpoint);
+                }
+                drop(banks);
+                self.apply_deferred_certified();
+                finalized
+            }
+        }
+    }
+
+    /// SIMD-0772: [`Self::record_certified`] for a checkpoint of a block in
+    /// `epoch`, only if that epoch's records are trusted (every earlier epoch
+    /// has a proof); otherwise kept and recorded once they are. Without the
+    /// epoch-gap rule: recorded at once, as before.
+    pub fn record_certified_in_epoch(&self, slot: Slot, block_id: [u8; 32], epoch: Epoch) {
+        let trusted = self
+            .progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|progress| progress.is_trusted(epoch));
+        if trusted {
+            self.record_certified(slot, block_id);
+            return;
+        }
+        let mut deferred = self.deferred_certified.lock().unwrap();
+        if deferred
+            .get(&epoch)
+            .is_none_or(|(held, _)| *held < slot)
+        {
+            deferred.insert(epoch, (slot, block_id));
+        }
+        while deferred.len() > MAX_UNPROVEN_EPOCHS {
+            deferred.pop_last();
+        }
+    }
+
+    fn apply_deferred_certified(&self) {
+        let Some(frontier) = self
+            .progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(EpochProgress::frontier)
+        else {
+            return;
+        };
+        let trusted: Vec<_> = {
+            let mut deferred = self.deferred_certified.lock().unwrap();
+            let later = deferred.split_off(&frontier.saturating_add(1));
+            std::mem::replace(&mut *deferred, later).into_values().collect()
+        };
+        for (slot, block_id) in trusted {
+            self.record_certified(slot, block_id);
+        }
     }
 
     /// SIGAUDIT NC3: record the encoded certificate of a new PQ-final
@@ -302,9 +924,27 @@ impl PqFinalityStatus {
             .map(|pin| pin.slot())
     }
 
-    /// While enforced: the slot `finalized` stands at.
+    /// While enforced: the slot `finalized` stands at (SIMD-0772: after a
+    /// restart, the saved slot until a newer checkpoint is PQ-final).
     pub fn finalized_slot(&self) -> Option<Slot> {
-        self.finalized_bank().map(|bank| bank.slot())
+        if !self.is_enforced() {
+            return None;
+        }
+        self.finalized_bank()
+            .map(|bank| bank.slot())
+            .or_else(|| self.finalized_unavailable())
+    }
+
+    /// SIMD-0772: while enforced after a restart, the saved `finalized` slot
+    /// whose bank this node no longer holds: RPC refuses `finalized` reads
+    /// there (it must not fall back to the root bank).
+    pub fn finalized_unavailable(&self) -> Option<Slot> {
+        if !self.is_enforced() {
+            return None;
+        }
+        Some(self.saved_finalized.load(Ordering::Acquire))
+            .filter(|slot| *slot != 0)
+            .filter(|_| self.finalized_bank.read().unwrap().is_none())
     }
 
     /// The `finalized` slot to report once `root` is rooted: `root` while
@@ -319,6 +959,11 @@ impl PqFinalityStatus {
     /// `root_bank`, which must be the current root (its account state is
     /// then still complete and is pinned). Returns whether enforcement
     /// started now.
+    ///
+    /// SIMD-0772: with the epoch-gap rule configured, the epoch progress
+    /// starts here too (trusted start: `root_bank`), and is saved. A status
+    /// restored from the ledger directory is already enforced: nothing
+    /// changes.
     pub fn start_enforcing(&self, root_bank: &Arc<Bank>) -> bool {
         if self.is_enforced() {
             return false;
@@ -328,17 +973,35 @@ impl PqFinalityStatus {
             *finalized_bank = Some(root_bank.clone());
             *self.state_pin.lock().unwrap() = pin_state(root_bank);
         }
+        if let Some((genesis_hash, shred_version)) = self.progress_key {
+            let mut progress = self.progress.lock().unwrap();
+            if progress.is_none() {
+                self.remove_progress_files();
+                let started =
+                    EpochProgress::new(genesis_hash, shred_version, root_bank.slot(), root_bank.epoch());
+                self.save_progress(&started);
+                *progress = Some(started);
+            }
+        }
         self.enforced.store(true, Ordering::Release);
         true
     }
 
     /// Stop enforcing (the gate is no longer active): `finalized` follows
-    /// the root again, and cleaning is no longer held.
+    /// the root again, and cleaning is no longer held. SIMD-0772: the epoch
+    /// progress ends too, and its files are removed.
     pub fn stop_enforcing(&self) {
         self.enforced.store(false, Ordering::Release);
         self.remove_latest_certificate();
         *self.finalized_bank.write().unwrap() = None;
         *self.state_pin.lock().unwrap() = None;
+        self.saved_finalized.store(0, Ordering::Release);
+        if self.progress.lock().unwrap().take().is_some() {
+            self.remove_progress_files();
+        }
+        self.pending_banks.lock().unwrap().clear();
+        self.epoch_certificates.lock().unwrap().clear();
+        self.deferred_certified.lock().unwrap().clear();
     }
 
     /// The node rooted `root_bank`: bound how long cleaning is held. Once
@@ -381,12 +1044,16 @@ impl PqFinalityStatus {
             return false;
         }
         let mut finalized_bank = self.finalized_bank.write().unwrap();
+        let saved = Some(self.saved_finalized.load(Ordering::Acquire)).filter(|slot| *slot != 0);
         if finalized_bank
             .as_ref()
-            .is_some_and(|held| held.slot() >= bank.slot())
+            .map(|held| held.slot())
+            .or(saved)
+            .is_some_and(|held| held >= bank.slot())
         {
             return false;
         }
+        self.saved_finalized.store(0, Ordering::Release);
         // Pinning succeeds while no clean has passed the slot, which the
         // previous pin (at or below it) guarantees.
         if let Some(pin) = pin_state(&bank) {
@@ -1157,6 +1824,201 @@ mod tests {
         assert_eq!(pq.cap_finalized(40), 40);
         pq.add_evidence();
         assert_eq!(pq.evidence_count(), 1);
+    }
+
+    fn progress_checkpoint(interval_index: u64, slot: Slot) -> ProgressCheckpoint {
+        ProgressCheckpoint {
+            interval_index,
+            slot,
+            block_id: [slot as u8; 32],
+            bank_hash: [slot as u8 ^ 0xff; 32],
+        }
+    }
+
+    /// SIMD-0772 epoch-gap rule, on the state alone: a proof for E + 2
+    /// while E + 1 has none waits; the late E + 1 proof releases E + 1 and
+    /// E + 2 in order. Before the base epoch nothing counts.
+    #[test]
+    fn epoch_progress_gap_rule() {
+        let c = progress_checkpoint;
+        // Started at root 50 in epoch 5 (100-slot epochs in this example).
+        let mut p = EpochProgress::new([1; 32], 7, 50, 5);
+        assert_eq!(p.frontier(), 5);
+        assert!(p.is_trusted(5) && !p.is_trusted(6));
+        // A checkpoint carried from before the start, in an older epoch.
+        assert_eq!(p.on_own_certified(c(4, 40), 4), OwnCertified::Ignored);
+        // Own rooted checkpoints after the start set the base epoch.
+        assert!(p.on_own_rooted(c(6, 60), 5));
+        assert_eq!(p.base_epoch, Some(5));
+        assert_eq!(p.on_own_certified(c(6, 60), 5), OwnCertified::Final(vec![(5, c(6, 60))]));
+        assert_eq!(p.proven_through, Some(5));
+        assert!(p.unproven.is_empty());
+        // Epoch 6: rooted, never certified (a gap).
+        assert!(p.on_own_rooted(c(11, 110), 6));
+        assert!(p.on_own_rooted(c(12, 120), 6));
+        assert_eq!(p.oldest_gap(), None, "no later epoch yet");
+        // Epoch 7: rooted and certified: pending, not final.
+        assert!(p.on_own_rooted(c(16, 160), 7));
+        assert_eq!(p.oldest_gap(), Some((6, c(12, 120))));
+        assert_eq!(p.on_own_certified(c(16, 160), 7), OwnCertified::Pending);
+        assert_eq!(p.last_final, Some(c(6, 60)));
+        assert!(!p.is_trusted(7));
+        assert_eq!(p.unproven_intervals(), vec![11, 12]);
+        assert_eq!(p.unproven_checkpoint(12), Some((6, c(12, 120))));
+        // Later own checkpoints of the proven-pending epoch are not kept.
+        assert!(!p.on_own_rooted(c(17, 170), 7));
+        // The late proof for epoch 6 releases 6 and then 7.
+        assert_eq!(
+            p.on_own_certified(c(11, 110), 6),
+            OwnCertified::Final(vec![(6, c(11, 110)), (7, c(16, 160))])
+        );
+        assert_eq!(p.proven_through, Some(7));
+        assert_eq!(p.last_final, Some(c(16, 160)));
+        assert!(p.pending.is_empty() && p.unproven.is_empty());
+        assert_eq!(p.finalized_slot(), 160);
+        // Same epoch again, or an older one: final (nothing behind it).
+        assert_eq!(
+            p.on_own_certified(c(17, 170), 7),
+            OwnCertified::Final(vec![(7, c(17, 170))])
+        );
+
+        // A node that starts after the last checkpoint of its epoch: the
+        // base is the next epoch (its records are trusted from the start).
+        let mut late = EpochProgress::new([1; 32], 7, 98, 5);
+        assert!(late.on_own_rooted(c(10, 100), 6));
+        assert_eq!(late.base_epoch, Some(6));
+        // ... never further than that.
+        let mut later = EpochProgress::new([1; 32], 7, 98, 5);
+        later.on_own_rooted(c(20, 200), 7);
+        assert_eq!(later.base_epoch, Some(6));
+        assert_eq!(later.on_own_certified(c(20, 200), 7), OwnCertified::Pending);
+    }
+
+    /// SIMD-0772: the status as the single choke point. Without the
+    /// epoch-gap rule everything is as before; with it, finalized, the
+    /// PQ-finalized slot, the served certificate and the certified
+    /// checkpoint for fork choice wait for the gap, and follow in order once
+    /// it is filled. Saved, a restart keeps `finalized` at the saved slot
+    /// (bank gone: reported unavailable). Gate off: no file.
+    #[test]
+    fn epoch_gap_choke_point_and_persistence() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let child = |parent: &Arc<Bank>, slot| {
+            Arc::new(Bank::new_from_parent(
+                parent.clone(),
+                SlotLeader::default(),
+                slot,
+            ))
+        };
+        let epoch_of = |bank: &Bank| bank.epoch_schedule().get_epoch(bank.slot());
+        let schedule = bank0.epoch_schedule().clone();
+        let first = |epoch| schedule.get_first_slot_in_epoch(epoch);
+        let checkpoint_of =
+            |bank: &Bank| progress_checkpoint(bank.slot() / 4, bank.slot());
+        let genesis_hash = bank0.genesis_hash().to_bytes();
+
+        // Gate off: never enforced, nothing written.
+        let ledger = tempfile::tempdir().unwrap();
+        let off = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        let b = child(&bank0, first(1) + 8);
+        assert_eq!(off.on_own_certified(checkpoint_of(&b), 1, Some(b.clone()), b"c"), vec![
+            checkpoint_of(&b)
+        ]);
+        assert_eq!(off.pq_finalized_slot(), Some(b.slot()));
+        assert_eq!(off.cap_finalized(1_000), 1_000);
+        assert!(off.epoch_progress().is_none());
+        assert!(!ledger.path().join(EPOCH_PROGRESS_FILE).exists());
+        assert!(!ledger.path().join(EPOCH_CERTIFICATES_DIR).exists());
+
+        // Enforced from a root in epoch 1.
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        let start = child(&bank0, first(1) + 1);
+        assert!(status.start_enforcing(&start));
+        assert!(ledger.path().join(EPOCH_PROGRESS_FILE).exists());
+        let in_1 = child(&start, first(1) + 8);
+        let in_2 = child(&in_1, first(2) + 8);
+        let in_3 = child(&in_2, first(3) + 8);
+        for bank in [&in_1, &in_2, &in_3] {
+            status.on_own_rooted(checkpoint_of(bank), epoch_of(bank));
+        }
+        let certify = |bank: &Arc<Bank>, certificate: &[u8]| {
+            status.on_own_certified(
+                checkpoint_of(bank),
+                epoch_of(bank),
+                Some(bank.clone()),
+                certificate,
+            )
+        };
+        assert_eq!(certify(&in_1, b"one"), vec![checkpoint_of(&in_1)]);
+        assert_eq!(status.cap_finalized(u64::MAX), in_1.slot());
+        // Epoch 3 is certified while epoch 2 has no proof: nothing moves,
+        // and its checkpoint does not steer fork choice yet.
+        assert!(certify(&in_3, b"three").is_empty());
+        status.record_certified_in_epoch(in_3.slot(), [3; 32], 3);
+        assert_eq!(status.certified_checkpoint(), None);
+        status.record_certified_in_epoch(in_1.slot(), [1; 32], 1);
+        assert_eq!(status.certified_checkpoint(), Some((in_1.slot(), [1; 32])));
+        assert_eq!(status.cap_finalized(u64::MAX), in_1.slot());
+        assert_eq!(status.pq_finalized_slot(), Some(in_1.slot()));
+        assert_eq!(status.oldest_gap(), Some((2, checkpoint_of(&in_2))));
+        assert_eq!(status.unproven_intervals(), vec![checkpoint_of(&in_2).interval_index]);
+        let latest = ledger.path().join(LATEST_CERTIFICATE_FILE);
+        assert_eq!(std::fs::read(&latest).unwrap(), b"one");
+        // One certificate per proven epoch is kept.
+        assert_eq!(status.epoch_certificate(3).as_deref(), Some(&b"three"[..]));
+
+        // Restart now (the gap still open): the saved progress comes back,
+        // `finalized` stays at the saved slot without its bank.
+        let restarted = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert!(restarted.is_enforced());
+        assert_eq!(restarted.finalized_slot(), Some(in_1.slot()));
+        assert_eq!(restarted.finalized_unavailable(), Some(in_1.slot()));
+        assert!(restarted.finalized_bank().is_none());
+        assert_eq!(restarted.cap_finalized(u64::MAX), in_1.slot());
+        assert_eq!(restarted.pq_finalized_slot(), Some(in_1.slot()));
+        assert_eq!(restarted.epoch_progress(), status.epoch_progress());
+        assert_eq!(restarted.epoch_certificate(3).as_deref(), Some(&b"three"[..]));
+        // A new root does not move it (already enforced).
+        assert!(!restarted.start_enforcing(&in_3));
+        assert_eq!(restarted.cap_finalized(u64::MAX), in_1.slot());
+        // Another cluster restart (shred version): not restored.
+        let other = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 4);
+        assert!(!other.is_enforced());
+        drop(other);
+
+        // The late proof for epoch 2: 2 and then 3 are PQ-final.
+        assert_eq!(
+            certify(&in_2, b"two"),
+            vec![checkpoint_of(&in_2), checkpoint_of(&in_3)]
+        );
+        assert_eq!(status.cap_finalized(u64::MAX), in_3.slot());
+        assert_eq!(status.pq_finalized_slot(), Some(in_3.slot()));
+        assert_eq!(status.certified_checkpoint(), Some((in_3.slot(), [3; 32])));
+        assert_eq!(std::fs::read(&latest).unwrap(), b"three");
+        assert_eq!(status.oldest_gap(), None);
+        // The restarted node, given the same proof, follows too (epoch 3's
+        // proof was saved): its saved slot is left for the bank. Epoch 3's
+        // bank was in the other process, so `finalized` moves to epoch 2's
+        // and the PQ-finalized slot to epoch 3's checkpoint.
+        assert_eq!(
+            restarted.on_own_certified(checkpoint_of(&in_2), 2, Some(in_2.clone()), b"two"),
+            vec![checkpoint_of(&in_2), checkpoint_of(&in_3)]
+        );
+        assert_eq!(restarted.finalized_unavailable(), None);
+        assert_eq!(restarted.finalized_slot(), Some(in_2.slot()));
+        assert_eq!(restarted.pq_finalized_slot(), Some(in_3.slot()));
+
+        // Halted: nothing moves.
+        assert!(status.halt());
+        let in_4 = child(&in_3, first(4) + 8);
+        assert!(certify(&in_4, b"four").is_empty());
+
+        // Gate off again: the progress and its files go.
+        status.stop_enforcing();
+        assert!(!ledger.path().join(EPOCH_PROGRESS_FILE).exists());
+        assert!(!ledger.path().join(EPOCH_CERTIFICATES_DIR).exists());
+        assert!(status.epoch_progress().is_none());
     }
 
     /// Review 3 S1: the first halt writes the ledger's halt marker, and the
