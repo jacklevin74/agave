@@ -494,6 +494,27 @@ impl CheckpointCertificate {
         Ok(signed)
     }
 
+    /// Review r1 S8: this certificate without the signatures [`Self::verify`]
+    /// did not check (no known key of their level in `committee`): what a
+    /// node stores and serves after verifying it, so a bootstrapping node
+    /// that pins such a signer is not handed an unchecked signature.
+    pub fn checked_only(&self, committee: &CheckpointCommittee) -> Self {
+        Self {
+            checkpoint: self.checkpoint,
+            signatures: self
+                .signatures
+                .iter()
+                .filter(|(voter, level, _)| {
+                    committee
+                        .signer_keys(voter)
+                        .iter()
+                        .any(|key| key.level == *level)
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Owner decision 4: [`Self::verify`] at the consensus level only: the
     /// weighed signatures reach 60 % of `E`'s admitted stake in `E`'s own
     /// record ([`CheckpointCommittee::reaches_current`]), whatever `E + 1`
@@ -655,7 +676,9 @@ impl CheckpointAggregator {
         self.retain_accepted();
     }
 
-    fn accepts(&self, interval_index: u64) -> bool {
+    /// Whether a vote for `interval_index` is in the window or an extra
+    /// interval.
+    pub fn accepts(&self, interval_index: u64) -> bool {
         (interval_index >= self.lowest && interval_index < self.lowest.saturating_add(self.window))
             || self.extra.contains(&interval_index)
     }
@@ -729,6 +752,14 @@ impl CheckpointAggregator {
     pub fn purge_below(&mut self, interval_index: u64) {
         self.lowest = self.lowest.max(interval_index);
         self.retain_accepted();
+    }
+
+    /// [`Self::purge_below`] `lowest` and [`Self::set_extra_intervals`]
+    /// `extra` at once: an interval that leaves the window and is listed in
+    /// `extra` keeps its votes.
+    pub fn move_window(&mut self, lowest: u64, extra: impl IntoIterator<Item = u64>) {
+        self.lowest = self.lowest.max(lowest);
+        self.set_extra_intervals(extra);
     }
 }
 
