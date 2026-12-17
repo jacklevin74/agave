@@ -467,12 +467,21 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     off for that epoch: `finalized` follows the root, as with the gate off; there is no silent fallback while they
     are on. While PQ finality trails the root by more than `STALL_ALERT_INTERVALS` = 4 intervals the service logs an
     error and emits `x1-pq-finality-stalled` (once per interval).
-    * **The margin decides only when enforcement starts** (SIMD-0772, owner decision 3). Once PQ finality is enforced,
-      the checkpoints keep running while the gates are on (`pq_checkpoint::is_running`), even if anchored stake falls
-      below 80 % at a later boundary; only the gate turning off stops them. Before this change a boundary below the
-      margin switched checkpoints off for that epoch, so `finalized` followed the root again: an epoch without a
-      certificate, past which a forger could move `finalized`. The consensus binding (item 10) still reads the margin
-      every epoch (unchanged; KNOWN-LIMITS).
+    * **Below the margin, an explicit fallback to BLS finality** (SIMD-0772, owner decision 3 of 2026-12-16). If the
+      keyed stake of the root's epoch is below 80 % after PQ finality has started, `finalized` falls back to BLS
+      finality on purpose, and says so: the service logs an error and emits `x1-pq-bls-fallback` (`fallback` = true,
+      epoch, root), `PqFinalityStatus::is_bls_fallback` is set and RPC `getX1PqFinality` reports
+      `blsFallback: true` (with `enforced`, `halted`, `pqFinalizedSlot`, `finalizedSlot`). Enforcement ends
+      (`PqFinalityStatus::enter_bls_fallback`); `finalized` moves on with the root, never back. The fallback is
+      saved in place of the epoch progress (`bls_fallback_epoch`), so a restart during it does not cap `finalized` at
+      the old PQ-final slot again. Once a root in an epoch at or above the margin is reported, capping re-engages by
+      itself (`start_enforcing` at that root: `finalized` holds there until PQ finality passes it; `x1-pq-bls-fallback`
+      with `fallback` = false). **Epochs below the margin and the epoch-gap rule:** the margin is read from the epoch's
+      frozen stakes (`Bank::x1_epoch_anchored_stake_bps`), so every node agrees which epochs are BLS-only. A BLS-only
+      epoch needs no proof: the gap chain re-bases at the recovery root (a new epoch progress whose base is the
+      recovery epoch, or the next one), so a recovery never meets a permanent stall. Not while halted: a halt keeps
+      `finalized` where it is. A restart above the margin with saved progress keeps the saved PQ-final cap (item 13).
+      The consensus binding (item 10) is off in BLS-only epochs as before.
 
 12. **Certificates for bootstrapping nodes (SIGAUDIT NC3).** When a checkpoint becomes PQ-final, the service writes
     its certificate to `<ledger>/x1-pq-checkpoint-certificate.bin` (whole, then renamed); every node with checkpoints
@@ -486,7 +495,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     committee (every 30 s, for 10 minutes from the first active iteration; then an error and
     `x1-pq-boot-certificate-unverified`). The file is removed once both are settled (doc 07 §7).
 
-13. **SIMD-0772 safety rules.** Three rules from SIMD-0772 (PQ consensus safety), all under
+13. **SIMD-0772 safety rules.** The rules of SIMD-0772 (PQ consensus safety) and the owner decisions of 2026-12-16, all under
     `enable_mldsa_finality_checkpoints`; with the gate off nothing here runs, no file is written, and no bank,
     account, genesis or signed message changes.
     * **Frozen per-epoch records** (`x1_mldsa_pq::checkpoint_committee::EpochRecord`, built by
@@ -524,7 +533,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       is kept *pending* and `finalized`, the PQ-finalized slot, the latest certificate file and `advance` do not move.
       When the gap is filled, the pending epochs become PQ-final in ascending order. `PqFinalityStatus::on_own_certified`
       is the one choke point in front of `record_pq_final`, `write_latest_certificate` and `advance`;
-      `record_certified_in_epoch` defers the fork-choice record (item 10) of an epoch that is not trusted yet.
+      The fork-choice record of item 10 is not held back (owner decision 4, below): the checkpoint service records
+      every verified certificate at once (`record_certified`; `record_certified_in_epoch`, which defers it for an
+      untrusted epoch, is kept for callers that want the stricter rule but is not used by the service).
     * **Late proofs can fill a gap.** The node keeps its own rooted checkpoints of every unproven epoch (at most 8
       per epoch, 32 epochs), and the aggregator keeps accepting votes for them (`set_extra_intervals`, at most 64
       intervals below its window). Catch-up asks for the oldest gap first (item 9). Each node keeps, besides its
@@ -543,7 +554,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       this node holds, so it then moves at the next checkpoint whose bank it holds.
     * **An epoch that is never proven stalls `finalized` (owner decision 2, by design).** Nothing moves past it
       automatically. The service logs an error and emits `x1-pq-epoch-gap` (once per root epoch) while a gap exists.
-      Rooting is unaffected unless the consensus binding is on (its cap counts from the PQ-final slot). **Operator
+      Rooting is unaffected, also under the consensus binding (decision 4, below). **Operator
       reset (deliberate):** after checking that the chain this node rooted is the cluster's, stop the validator,
       delete `<ledger>/x1-pq-epoch-progress.json` and `<ledger>/x1-pq-epoch-certificates/`, and restart: PQ finality
       then starts again at the restart root, trusted as the starting state, with the gap behind it. A cluster restart
@@ -554,6 +565,39 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       clusters with short epochs are not. The interval is in the signed domain, so each warmup epoch has a domain of
       its own. A bootstrapping node accepts every interval its genesis epoch schedule can produce
       (`possible_checkpoint_intervals`).
+    * **The two-epoch and epoch-gap rules never stop rooting** (owner decision 4 of 2026-12-16). They only hold back
+      PQ finality. For the consensus binding (item 10) a certificate also counts at the *consensus level*: its
+      weighed signatures reach 60 % of the epoch's stake in that epoch's own record, whatever E+1 says
+      (`SignerKey::current`, `CheckpointCommittee::reaches_current`, `CheckpointCertificate::verify_consensus`; the
+      aggregator emits `AggregatorEvent::ConsensusCertificate`). Such a certificate is recorded for fork choice
+      (`record_certified`, at once, whatever the epoch-gap rule says) and, once it matches the own rooted checkpoint,
+      moves the rooting cap's base (`PqFinalityStatus::record_consensus_final`; `root_limit` counts from the highest of
+      the PQ-finalized slot, this slot and the binding's start root). A consensus-level certificate that conflicts with
+      the rooted chain or another certificate of the interval halts, as any certificate does. So if less than 60 %
+      carries over from E to E+1 with the same key, rooting goes on and only `finalized` waits.
+    * **Durable last PQ vote (SIMD-0772 rule 3, GAPS 3b).** Each node keeps its last checkpoint vote per identity
+      (slot, block id, bank hash) in `<ledger>/x1-pq-last-vote.json`, keyed by genesis hash and shred version, not by
+      interval (it holds across the 900 to 64 switch). The record is written, synced and renamed **before** the vote
+      is sent; if the write fails the vote is not sent (`x1-pq-last-vote-unsaved`). Before signing (`on_rooted`):
+      PQ finality is not halted (a checkpoint that halts it is not signed), and the checkpoint is the last voted block
+      or a descendant of it. Within one process the rooted chain gives this; after a restart (a snapshot change
+      included) the first checkpoint is linked to the last vote by committed parent block ids in the blockstore
+      (`x1_committed_parent`, up to `MAX_VOTE_ANCESTRY_STEPS`; not SlotHashes, which covers 512 slots). Undecided: no
+      vote. Another fork: no vote, an error and `x1-pq-vote-off-record`, until the operator resets the record. A
+      record that is missing while the gate is active, or unreadable (`x1-pq-last-vote-lost`), means no vote until
+      this node sees a PQ-certified checkpoint (two-epoch certificate) of its own chain; it then resumes from that
+      checkpoint (the same for an undecided link). After set-identity the new identity uses its own record: without
+      one on this node it waits the same way. A node that sees the gate activate (a root without it, then one with
+      it) writes an empty record for its identity then, so activation does not deadlock. A new cluster restart
+      (another shred version) gives the node's identity an empty record (its old votes are of another domain).
+      Gate off: nothing is read or written.
+      * **Upgrade with the gate already active:** no node has a record, so no node votes and no certificate comes.
+        After checking that the node cast no checkpoint vote it could contradict (none before the upgrade can be
+        verified here), the operator creates `<ledger>/x1-pq-last-vote.reset` (empty) and restarts: the next identity
+        to vote starts from an empty record, and the file is removed.
+      * **Failover:** instances of one validator (hot spare, set-identity) must share or copy
+        `x1-pq-last-vote.json` with the identity, as with the vote history (`tower-*.bin`); otherwise the spare waits
+        for a certificate (safe, costs its votes until then). Copying an old file is not safe: always the newest.
     * **Upgrade all nodes before activation.** Checkpoints of this version and older ones verify the same signed
       messages, but an older node counts a single epoch and per identity: it can certify what this version does not
       (and fall back to the root below the margin). Every validator must run this version before
@@ -644,8 +688,21 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   * `solana-runtime` `x1_pq_finality::tests::epoch_progress_gap_rule` and
     `epoch_gap_choke_point_and_persistence` (the choke point, the progress file round trip, a restart keeps the
     saved `finalized`, gate off writes nothing);
-  * `solana-core` `test_x1_alpenglow_finalized_restored_without_bank` and
-    `x1_starting_snapshot_held_at_restored_cap`.
+  * `solana-core` `test_x1_mldsa_pq_finalized_restored_without_bank` and
+    `x1_starting_snapshot_held_at_restored_cap`;
+  * owner decision 3: `solana-runtime` `x1_pq_finality::tests::bls_fallback_and_reengage` (below the margin:
+    fallback, flag and report, saved across a restart; back at the margin: capping re-engages at the root, no
+    backward move; a restart above the margin keeps the cap; halted: no fallback), `solana-rpc`
+    `test_rpc_get_x1_pq_finality`;
+  * owner decision 4: `agave-votor` `pq_checkpoint::tests::rooting_continues_when_carry_over_is_short` (50 % carry-over:
+    no PQ finality, the rooting cap moves on), `solana-runtime` `rooting_cap_counts_from_consensus_final`,
+    `x1-mldsa-pq` `two_epoch_threshold` (`verify_consensus`, `ConsensusCertificate`);
+  * rule 3: `solana-runtime` `x1_pq_finality::tests::last_vote_record` (round trip, missing, corrupt, new shred
+    version, reset file, failed write); `agave-votor` `pq_checkpoint::tests::last_vote_record_across_restarts`
+    (same block and descendant signed after a restart, another fork and an unlinkable chain refused),
+    `lost_or_corrupt_last_vote_record_waits_for_a_certificate`, `set_identity_uses_the_new_identity_record`,
+    `last_vote_write_failure_sends_nothing`, and `forged_bls_finality_halts_pq_finality` (a halted node signs
+    nothing).
 
 **Not done (later work).**
 * Certificates are not stored in blockstore or snapshots. Since SIMD-0772 the epoch progress, with the PQ-finalized
@@ -654,9 +711,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   next checkpoint it roots (§6, item 9). The halt is persisted (marker file, review 3 S1).
 * SIMD-0772 follow-ups (item 13): the epoch records and the key side store are kept in memory only, so after a
   restart a node can verify only epochs its banks still hold stakes for (the current one, the previous ones up to
-  three back, and the next); the per-epoch certificates are kept on disk but not served over RPC; a durable record
-  of the last PQ vote (GAPS 3b) is not built (the ancestry rule and halt are unchanged); the wire format is
-  unchanged (no v2 envelope, per-block votes or on-chain key accounts).
+  three back, and the next); the per-epoch certificates are kept on disk but not served over RPC; the wire format
+  is unchanged (no v2 envelope, per-block votes or on-chain key accounts).
 * There is no separate "PQ-finalized" RPC commitment level: `finalized` itself is capped while the gate is active.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
 * **Evidence across a restart.** After a cluster restart that rolls back past a checkpoint, honest validators sign a

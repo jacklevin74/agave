@@ -219,7 +219,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 ## PQ finality checkpoints (SIMD-0772)
 
 The SIMD-0772 rules (doc 01 §6 item 13: frozen per-epoch records, a 60 % threshold in two epochs with the same key,
-tallied per vote account, and the epoch-gap rule) are built under `enable_mldsa_finality_checkpoints`. What is left:
+tallied per vote account, the epoch-gap rule, and the durable last PQ vote) and the owner decisions of 2026-12-16
+([`DECISIONS.md`](DECISIONS.md)) are built under `enable_mldsa_finality_checkpoints`. What is left, and what they
+cost:
 
 * **Upgrade every node before activation.** The rules are not gated separately: they change which certificates
   count and when `finalized` moves, not the signed messages. Nodes of this version and older ones can disagree on PQ
@@ -231,13 +233,19 @@ tallied per vote account, and the epoch-gap rule) are built under `enable_mldsa_
   Recovery is a deliberate **operator reset**: after checking that the node's rooted chain is the cluster's, stop it,
   delete `<ledger>/x1-pq-epoch-progress.json` and `<ledger>/x1-pq-epoch-certificates/`, restart; PQ finality starts
   again at the restart root. A cluster restart (new shred version) has the same effect on every node.
-* **The 80 % keyed-stake margin decides only when enforcement starts** (owner decision 3). Once started, losing
-  keyed stake stalls `finalized` instead of quietly returning it to BLS; only the gate turning off ends it.
-* **Rooting under `enable_mldsa_checkpoint_consensus` (decision 4, open, behaviour kept).** Committee members root at
-  most 512 slots past the last PQ-final checkpoint. If less than 60 % of the stake carries over from E to E+1 with
-  the same key, no checkpoint of E can be certified, and **rooting stops** on those nodes until certification is
-  restored (doc 01 §6 item 10, recovery from a cap stall). The binding still reads the margin each epoch. Whether
-  to exempt this case is an owner decision.
+* **Below the 80 % keyed-stake margin `finalized` is BLS-only** (owner decision 3). When the keyed stake of the
+  root's epoch drops below the margin after PQ finality has started, `finalized` falls back to BLS finality, with
+  an error, the `x1-pq-bls-fallback` datapoint and `blsFallback: true` in RPC `getX1PqFinality`. In those epochs a
+  BLS forger can move `finalized` (as before PQ finality started). Capping re-engages by itself at the first root
+  of an epoch back at the margin, holding `finalized` there; BLS-only epochs need no proof (the epoch-gap chain
+  re-bases at the recovery root). Lowering the keyed share (adding unanchored stake, retiring anchors) is
+  therefore a way to switch PQ capping off for an epoch; watch `x1_epoch_anchored_stake_bps` and the alert. A
+  restart above the margin keeps the saved PQ-final cap; a halt is never turned into a fallback.
+* **Rooting never stops for the two-epoch or epoch-gap rule** (owner decision 4). Under
+  `enable_mldsa_checkpoint_consensus` the rooting cap counts from checkpoints certified by 60 % of their own epoch's
+  record (consensus level); if less than 60 % carries over from E to E+1 with the same key, rooting goes on and
+  only `finalized` waits. The cap still stops rooting when certification itself stalls (fewer than 60 % of an
+  epoch's stake voting; doc 01 §6 item 10, recovery from a cap stall), and the binding is off in BLS-only epochs.
 * **Key rotation.** A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
   key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
   that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those
@@ -248,9 +256,16 @@ tallied per vote account, and the epoch-gap rule) are built under `enable_mldsa_
 * **Per-epoch certificates are kept, not served over RPC.** Each node keeps the certificate of each of the last 32
   proven epochs in its ledger directory and answers catch-up for them with its own vote; serving them to
   bootstrapping nodes is a follow-up.
-* **No durable last-PQ-vote record (GAPS 3b).** The rule "vote only on descendants of the last PQ vote" holds within
-  one process; the last vote is not saved across a restart, snapshot change or set-identity. The existing ancestry
-  rule and halt are unchanged.
+* **Durable last PQ vote: operator duties** (SIMD-0772 rule 3, doc 01 §6 item 13). `<ledger>/x1-pq-last-vote.json`
+  holds each identity's last checkpoint vote. **Failover:** instances of one validator must share or copy the
+  newest file with the identity, like the vote history; a spare without it does not vote checkpoints until it
+  sees a PQ-certified checkpoint of its chain (an older copy is unsafe). **Upgrade with the gate already active:**
+  no node has a record and none would vote; after checking that the node cast no checkpoint vote it could
+  contradict, the operator creates `<ledger>/x1-pq-last-vote.reset` and restarts. A node whose rooted chain does not
+  descend from its last vote stops voting checkpoints (`x1-pq-vote-off-record`) until the operator investigates and
+  resets the record the same way. A restart from a downloaded snapshot cannot link the chain through the blockstore:
+  the node waits for a PQ-certified checkpoint (liveness only). Restarting from a lost record resumes from a
+  certified checkpoint without proof that the earlier vote was an ancestor, as SIMD-0772 allows for a lost record.
 * **Wire format unchanged.** No v2 envelope, no per-block votes, no on-chain (PDA) key accounts.
 * **Short epochs** (test clusters, warmup epochs): the interval is a quarter of the epoch when that is shorter, so
   each warmup epoch has its own checkpoint domain. Default 432,000-slot epochs are unaffected.
