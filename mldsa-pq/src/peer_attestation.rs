@@ -52,7 +52,7 @@ use {
         net::SocketAddr,
         sync::{
             Arc, RwLock,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::Duration,
     },
@@ -282,6 +282,16 @@ pub struct MlDsaPeerAttestation {
     /// too) of anchored peers whose key is not known here.
     pub num_refused_key_unknown: AtomicU64,
     pub num_server_refused_key_unknown: AtomicU64,
+    /// Section 3 item 2 (R2-M3): set while the stake that shows it can
+    /// attest (a verified CRDS attestation) is under the readiness
+    /// threshold the ML-DSA identity service measures. A refusal is then
+    /// counted (in `num_refused` / `num_server_refused` too) and the
+    /// connection goes on as upstream (`NotRequired`). Not set (the
+    /// default): refusals are enforced.
+    readiness_pending: AtomicBool,
+    /// Refusals let through while the readiness is pending.
+    pub num_not_enforced: AtomicU64,
+    pub num_server_not_enforced: AtomicU64,
 }
 
 impl MlDsaPeerAttestation {
@@ -335,6 +345,33 @@ impl MlDsaPeerAttestation {
             self.num_identity_mismatch.fetch_add(1, Ordering::Relaxed);
         }
         ok
+    }
+
+    /// Section 3 item 2: whether refusals wait for readiness (see
+    /// [`Self::is_readiness_pending`]). Set before [`Self::set`].
+    pub fn set_readiness_pending(&self, pending: bool) {
+        self.readiness_pending.store(pending, Ordering::Relaxed);
+    }
+
+    /// Section 3 item 2: whether a refusal is let through (counted, the
+    /// connection served as upstream) because too little stake shows it can
+    /// attest.
+    pub fn is_readiness_pending(&self) -> bool {
+        self.readiness_pending.load(Ordering::Relaxed)
+    }
+
+    /// Section 3 item 2: `outcome`, or `NotRequired` for a refusal while the
+    /// readiness is pending (counted in `not_enforced`).
+    pub fn enforced(
+        &self,
+        outcome: PeerAttestationOutcome,
+        not_enforced: &AtomicU64,
+    ) -> PeerAttestationOutcome {
+        if outcome.is_refused() && self.is_readiness_pending() {
+            not_enforced.fetch_add(1, Ordering::Relaxed);
+            return PeerAttestationOutcome::NotRequired;
+        }
+        outcome
     }
 
     /// Set the state; `None` while the gate is off.
@@ -468,7 +505,8 @@ pub mod quic {
     ) -> PeerAttestationOutcome {
         let outcome = receive(handle, connection, client, grant_stream).await;
         handle.count(&outcome);
-        outcome
+        // Section 3 item 2: the stream was read either way.
+        handle.enforced(outcome, &handle.num_not_enforced)
     }
 
     /// Server side (phase 3), right after the handshake and spawned off the
@@ -520,7 +558,7 @@ pub mod quic {
     ) -> PeerAttestationOutcome {
         let outcome = receive_server(handle, connection, server).await;
         handle.count_server(&outcome);
-        outcome
+        handle.enforced(outcome, &handle.num_server_not_enforced)
     }
 
     async fn receive_server(
@@ -610,6 +648,38 @@ mod tests {
     use {super::*, crate::committee::tests::make_committee};
 
     const G: [u8; 32] = [0x6e; 32];
+
+    /// Section 3 item 2: while the readiness is pending a refusal is let
+    /// through (counted), other outcomes are unchanged; by default, and
+    /// once ready, refusals are enforced.
+    #[test]
+    fn refusals_wait_for_readiness() {
+        let handle = MlDsaPeerAttestation::default();
+        let refused = PeerAttestationOutcome::Refused("missing");
+        assert!(!handle.is_readiness_pending());
+        assert_eq!(
+            handle.enforced(refused.clone(), &handle.num_not_enforced),
+            refused
+        );
+        handle.set_readiness_pending(true);
+        for counter in [&handle.num_not_enforced, &handle.num_server_not_enforced] {
+            assert_eq!(
+                handle.enforced(refused.clone(), counter),
+                PeerAttestationOutcome::NotRequired
+            );
+            assert_eq!(
+                handle.enforced(PeerAttestationOutcome::Verified, counter),
+                PeerAttestationOutcome::Verified
+            );
+        }
+        assert_eq!(handle.num_not_enforced.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.num_server_not_enforced.load(Ordering::Relaxed), 1);
+        handle.set_readiness_pending(false);
+        assert_eq!(
+            handle.enforced(refused.clone(), &handle.num_not_enforced),
+            refused
+        );
+    }
 
     /// SIGAUDIT GD7: a pinned address takes only its identity; an address
     /// two identities claim, or an unknown one, is not pinned; the gate

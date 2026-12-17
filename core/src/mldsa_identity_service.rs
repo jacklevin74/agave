@@ -221,12 +221,92 @@ fn log_readiness((keyed, unkeyed): (u64, u64)) {
     }
 }
 
+/// Section 3 item 2 (R2-M3): peer attestation refusals (gap 8, client and
+/// server attestations) are enforced only once at least this share of the
+/// epoch's stake, in basis points, shows it can attest: a verified CRDS
+/// attestation of its ContactInfo (gap 7), made with the key anchored on
+/// chain, the key a peer attestation is checked against. Until then a
+/// refusal is counted and the connection is served as upstream.
+pub const PEER_ATTESTATION_READY_BPS: u64 = 9_500;
+/// Once enforced, refusals stop being enforced again when the attesting
+/// share falls under this (hysteresis: a node leaving and coming back at
+/// the threshold does not flip it each pass).
+pub const PEER_ATTESTATION_UNREADY_BPS: u64 = 9_000;
+/// The attesting share must stay at or above
+/// [`PEER_ATTESTATION_READY_BPS`] this long before refusals are enforced
+/// (measured every [`POLL_INTERVAL`]).
+pub const PEER_ATTESTATION_READY_HOLD: Duration = Duration::from_secs(30);
+
+/// Section 3 item 2: the share, in basis points, of the stake in
+/// `staked_nodes` (identity, stake: the root bank's current epoch) whose
+/// identity `attests`.
+fn attesting_stake_bps<'a>(
+    staked_nodes: impl IntoIterator<Item = (&'a Pubkey, &'a u64)>,
+    attests: impl Fn(&Pubkey) -> bool,
+) -> u64 {
+    let (attesting, total) =
+        staked_nodes
+            .into_iter()
+            .fold((0u128, 0u128), |(attesting, total), (identity, stake)| {
+                let stake = u128::from(*stake);
+                (
+                    attesting.saturating_add(if attests(identity) { stake } else { 0 }),
+                    total.saturating_add(stake),
+                )
+            });
+    attesting
+        .saturating_mul(10_000)
+        .checked_div(total)
+        .map_or(0, |bps| bps.min(10_000) as u64)
+}
+
+/// Section 3 item 2: whether peer attestation refusals are enforced, from
+/// the attesting share measured each pass (see
+/// [`PEER_ATTESTATION_READY_BPS`], [`PEER_ATTESTATION_UNREADY_BPS`],
+/// [`PEER_ATTESTATION_READY_HOLD`]). Starts not ready (also after the gate
+/// goes off and on again).
+#[derive(Debug, Default)]
+struct PeerAttestationReadiness {
+    ready: bool,
+    /// Since when the share has been at or above the threshold (not ready).
+    above_since: Option<Instant>,
+    /// The last share measured.
+    bps: u64,
+}
+
+impl PeerAttestationReadiness {
+    /// Take the share measured at `now`; `Some(ready)` when it changes.
+    fn update(&mut self, bps: u64, now: Instant) -> Option<bool> {
+        self.bps = bps;
+        if self.ready {
+            if bps < PEER_ATTESTATION_UNREADY_BPS {
+                self.ready = false;
+                self.above_since = None;
+                return Some(false);
+            }
+            return None;
+        }
+        if bps < PEER_ATTESTATION_READY_BPS {
+            self.above_since = None;
+            return None;
+        }
+        let since = *self.above_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= PEER_ATTESTATION_READY_HOLD {
+            self.ready = true;
+            self.above_since = None;
+            return Some(true);
+        }
+        None
+    }
+}
+
 /// Report the gap 7 (gossip), 8 (QUIC) and 9 (repair) counters.
 fn report_counters(
     cluster_info: &ClusterInfo,
     peer_attestation: &MlDsaPeerAttestation,
     repair_sessions: &MlDsaRepairSessions,
     readiness: (u64, u64),
+    peer_readiness: &PeerAttestationReadiness,
 ) {
     let load = |counter: &std::sync::atomic::AtomicU64| {
         counter.load(std::sync::atomic::Ordering::Relaxed) as i64
@@ -280,6 +360,21 @@ fn report_counters(
         // votes).
         ("readiness_keyed_stake_bps", readiness.0 as i64, i64),
         ("readiness_unkeyed_stake_bps", readiness.1 as i64, i64),
+        // Section 3 item 2: the share of this epoch's stake with a verified
+        // CRDS attestation (basis points), whether peer attestation
+        // refusals are enforced, and the refusals let through until then.
+        ("peer_attesting_stake_bps", peer_readiness.bps as i64, i64),
+        ("peer_refusals_enforced", peer_readiness.ready, bool),
+        (
+            "peer_not_enforced",
+            load(&peer_attestation.num_not_enforced),
+            i64
+        ),
+        (
+            "server_not_enforced",
+            load(&peer_attestation.num_server_not_enforced),
+            i64
+        ),
         ("server_sent", load(&peer_attestation.num_server_sent), i64),
         (
             "server_verified",
@@ -1273,6 +1368,7 @@ impl MlDsaIdentityService {
         let mut anchors_slot = u64::MAX;
         let mut pins_slot = u64::MAX;
         let mut last_report = Instant::now();
+        let mut peer_readiness = PeerAttestationReadiness::default();
         let thread_hdl = Builder::new()
             .name("solMlDsaIdent".to_string())
             .spawn(move || {
@@ -1363,8 +1459,62 @@ impl MlDsaIdentityService {
                             .is_active(&feature_set::enable_mldsa_peer_attestation::id());
                     if peer_active != peer_attestation.is_active() {
                         info!("enable_mldsa_peer_attestation active: {peer_active}");
+                        if peer_active && !attestation_active {
+                            warn!(
+                                "X1 peer attestation readiness: enable_mldsa_crds_attestation is \
+                                 not active, so no stake shows it can attest: peer attestation \
+                                 refusals are not enforced (counted, served as upstream)"
+                            );
+                        }
                     }
                     let staked_nodes = root_bank.current_epoch_staked_nodes();
+                    // Section 3 item 2: refusals are enforced only once
+                    // enough stake shows it can attest (gap 7). Without the
+                    // CRDS attestation gate nothing shows it: never.
+                    let server_gate = active
+                        && root_bank
+                            .feature_set
+                            .is_active(&feature_set::enable_mldsa_server_attestation::id());
+                    if peer_active || server_gate {
+                        let me = cluster_info.id();
+                        let attests_own = attestation_active && state.attests_own(&me);
+                        let bps = if attestation_active {
+                            attesting_stake_bps(staked_nodes.iter(), |identity| {
+                                if *identity == me {
+                                    attests_own
+                                } else {
+                                    cluster_info
+                                        .mldsa_crds_attestation(identity, CrdsKind::ContactInfo)
+                                        .is_some()
+                                }
+                            })
+                        } else {
+                            0
+                        };
+                        match peer_readiness.update(bps, Instant::now()) {
+                            Some(true) => info!(
+                                "X1 peer attestation readiness: {}.{:02}% of the stake attests \
+                                 (CRDS), at least {}% for {}s: peer attestation refusals are \
+                                 enforced",
+                                bps / 100,
+                                bps % 100,
+                                PEER_ATTESTATION_READY_BPS / 100,
+                                PEER_ATTESTATION_READY_HOLD.as_secs(),
+                            ),
+                            Some(false) => warn!(
+                                "X1 peer attestation readiness: {}.{:02}% of the stake attests \
+                                 (CRDS), under {}%: peer attestation refusals are no longer \
+                                 enforced (counted, served as upstream)",
+                                bps / 100,
+                                bps % 100,
+                                PEER_ATTESTATION_UNREADY_BPS / 100,
+                            ),
+                            None => (),
+                        }
+                    } else {
+                        peer_readiness = PeerAttestationReadiness::default();
+                    }
+                    peer_attestation.set_readiness_pending(!peer_readiness.ready);
                     peer_attestation.set(
                         state.peer_attestation_config(
                             peer_active,
@@ -1512,6 +1662,7 @@ impl MlDsaIdentityService {
                             &peer_attestation,
                             &repair_sessions,
                             readiness,
+                            &peer_readiness,
                         );
                     }
                     thread::sleep(POLL_INTERVAL);
@@ -2392,6 +2543,51 @@ mod tests {
     /// contents change, not at every new root (each bank builds its own
     /// `Arc` of them), so missing bindings are not applied again, and a
     /// refused one not warned about, on every pass.
+    /// Section 3 item 2: the attesting share is of the whole epoch stake;
+    /// refusals are enforced once it holds at or above 95% for 30 s, and
+    /// stop being enforced only under 90%.
+    #[test]
+    fn peer_attestation_readiness_below_and_above_95_percent() {
+        let nodes: Vec<(Pubkey, u64)> = (0..20).map(|_| (Pubkey::new_unique(), 50)).collect();
+        let staked: HashMap<Pubkey, u64> = nodes.iter().copied().collect();
+        let attesting = |n: usize| {
+            let set: HashSet<Pubkey> = nodes.iter().take(n).map(|(id, _)| *id).collect();
+            attesting_stake_bps(staked.iter(), |id| set.contains(id))
+        };
+        assert_eq!(attesting(20), 10_000);
+        assert_eq!(attesting(19), 9_500);
+        assert_eq!(attesting(18), 9_000);
+        assert_eq!(attesting(17), 8_500);
+        assert_eq!(attesting(0), 0);
+        assert_eq!(attesting_stake_bps(HashMap::new().iter(), |_| true), 0);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut readiness = PeerAttestationReadiness::default();
+        // Below 95%: never enforced.
+        for secs in 0..100 {
+            assert_eq!(readiness.update(9_499, at(secs)), None);
+        }
+        assert!(!readiness.ready);
+        // At 95%: enforced after holding 30 s; a dip restarts the hold.
+        assert_eq!(readiness.update(9_500, at(100)), None);
+        assert_eq!(readiness.update(9_600, at(120)), None);
+        assert_eq!(readiness.update(9_400, at(125)), None);
+        assert_eq!(readiness.update(9_500, at(126)), None);
+        assert_eq!(readiness.update(9_500, at(155)), None);
+        assert!(!readiness.ready);
+        assert_eq!(readiness.update(9_500, at(156)), Some(true));
+        assert!(readiness.ready);
+        // Between 90% and 95%: still enforced; under 90%: not.
+        assert_eq!(readiness.update(9_000, at(157)), None);
+        assert!(readiness.ready);
+        assert_eq!(readiness.update(8_999, at(158)), Some(false));
+        assert!(!readiness.ready);
+        assert_eq!(readiness.bps, 8_999);
+        // Back at 95%: the hold starts again.
+        assert_eq!(readiness.update(10_000, at(159)), None);
+        assert_eq!(readiness.update(10_000, at(189)), Some(true));
+    }
+
     #[test]
     fn staked_nodes_are_compared_by_value() {
         let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));

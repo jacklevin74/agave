@@ -301,6 +301,39 @@ warning at start. Without the feature the hooks are constant no-ops, whatever th
   unstaked, its Votor connections are closed (`INVALID_IDENTITY`), its repair requests are unauthenticated
   (`repair_requests_key_unknown`). Without the fix the attacker would be staked and admitted.
 
+### 5.2 Readiness before refusals are enforced (section 3 item 2, R2-M3)
+
+**What was open** (external audit R2-M3). Once the gate is active, every anchored committee member must attest, and
+the Votor server closes the connection of one that does not (TPU and TPU-forward serve it as unstaked). A member
+whose node cannot attest yet (an older build, a key not loaded) loses its Votor link and the cluster can lose
+liveness.
+
+**Now:** a readiness check, not a protocol change. No new message, and no self-declared "I can attest" flag over
+Ed25519 gossip.
+* **Measure.** Each pass of the ML-DSA identity service (every second, on the root bank), it takes the current epoch's
+  staked identities and their stake (`Bank::current_epoch_staked_nodes`, the stake the committee uses). An identity
+  counts as attesting when this node holds a verified gap 7 CRDS attestation of its ContactInfo
+  (`ClusterInfo::mldsa_crds_attestation(.., ContactInfo)`). That attestation is signed with the key anchored on chain,
+  the key the peer attestation is checked against, so it shows the node runs a build that attests, with its key
+  loaded. This node counts itself when it attests its own ContactInfo. The share is attesting stake over the whole
+  epoch stake, unanchored stake included (`attesting_stake_bps`).
+* **Hysteresis** (`PeerAttestationReadiness`). Refusals are enforced once the share has been at least 95 %
+  (`PEER_ATTESTATION_READY_BPS`) for 30 s (`PEER_ATTESTATION_READY_HOLD`, about 30 measurements). They stop being
+  enforced when it falls under 90 % (`PEER_ATTESTATION_UNREADY_BPS`). It starts not enforced, and starts over when
+  both gates go off. Each node measures on its own; the decision is local and changes no bank state.
+* **Until then** (`MlDsaPeerAttestation::set_readiness_pending`). Every attestation is still requested, read and
+  checked, and a refusal is counted as before (`peer_refused`, `server_refused`). The connection then goes on as with
+  the gate off (`NotRequired`): stake from the certificate identity, as upstream. It is counted in
+  `peer_not_enforced` / `server_not_enforced`. This covers the client attestation (gap 8) and the server attestation
+  (phase 3), MF-2's `key unknown` refusals included.
+* **Without `enable_mldsa_crds_attestation`** no stake shows that it can attest, so refusals are never enforced. The
+  node warns when the peer gate turns on without it. Activate the CRDS attestation gate first.
+* **Logs and metrics.** Transitions are logged (`X1 peer attestation readiness: ...`, info when enforced, warn when no
+  longer). The `x1_mldsa_network_attestations` datapoint has `peer_attesting_stake_bps`, `peer_refusals_enforced`,
+  `peer_not_enforced` and `server_not_enforced`.
+* Tests: `solana-core` `mldsa_identity_service::tests::peer_attestation_readiness_below_and_above_95_percent`;
+  `x1-mldsa-pq` `peer_attestation::tests::refusals_wait_for_readiness`.
+
 ## 6. Server attestation (phase 3)
 
 Gate `enable_mldsa_server_attestation`, opt-in, read on the root bank with the binding gate.
