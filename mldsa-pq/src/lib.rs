@@ -33,6 +33,7 @@
 //! contexts (`x1_mldsa_identity::PQ_PROTOCOL_CONTEXTS`).
 
 pub mod attestation;
+pub mod checkpoint_committee;
 pub mod committee;
 pub mod fec_signature;
 pub mod finality;

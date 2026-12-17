@@ -18,8 +18,10 @@
 //!   validator signs it ([`Checkpoint`]: interval, slot, block id, bank hash)
 //!   with its anchored ML-DSA identity key ([`CheckpointVote`]);
 //! * a [`CheckpointCertificate`] is the sorted list of those signatures,
-//!   valid for a [`Committee`] once the signers hold at least
-//!   [`CHECKPOINT_THRESHOLD_BPS`] of all the epoch stake;
+//!   valid for a [`CheckpointCommittee`] once the signers present with the
+//!   same key in the records of the block's epoch `E` and of `E + 1` hold at
+//!   least 60 % of all the admitted stake of **both** epochs (SIMD-0772;
+//!   [`crate::checkpoint_committee`]);
 //! * a node treats a BLS finalization as final against a quantum attacker
 //!   only once a checkpoint certificate covers it ([`PqFinalityTracker`]),
 //!   and two certificates for different checkpoints of one interval, or
@@ -32,7 +34,7 @@
 //! the votes.
 
 use {
-    crate::committee::Committee,
+    crate::checkpoint_committee::{CheckpointCommittee, add_weights},
     solana_pubkey::Pubkey,
     std::collections::{BTreeMap, HashMap, HashSet},
     x1_mldsa_identity::{
@@ -46,10 +48,12 @@ use {
 pub const CHECKPOINT_VERSION: u8 = 2;
 /// Slots between two checkpoints (900 slots: 6 minutes at 400 ms).
 pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 900;
-/// Stake a certificate needs, in basis points of all the epoch stake: the
+/// Stake a certificate needs, in basis points of all the admitted stake of
+/// the block's epoch and, separately, of the next one (SIMD-0772): the
 /// Votor finalization threshold (60 %), so that two conflicting checkpoint
 /// certificates need the same 20 % of equivocating stake as two conflicting
-/// BLS finalizations.
+/// BLS finalizations. [`CheckpointCommittee::reaches`] applies it as
+/// `5 * stake >= 3 * total` in each epoch.
 pub const CHECKPOINT_THRESHOLD_BPS: u16 = 6_000;
 /// Size of the signed message.
 pub const MESSAGE_SIZE: usize = 1 + DOMAIN_SIZE + CHECKPOINT_SIZE;
@@ -148,13 +152,20 @@ pub enum FinalityError {
     Malformed(&'static str),
     /// The signer is not in the committee (no anchored key, or no stake).
     UnknownSigner(Pubkey),
+    /// SIMD-0772: the record of the checkpoint's epoch or of the next one is
+    /// not available on this node yet. Not the sender's failure: the object
+    /// is kept or asked for again once the record exists.
+    AwaitingEpoch {
+        epoch: u64,
+    },
     /// The signature's level is not the anchored key's level.
     LevelMismatch(Pubkey),
     InvalidSignature(Pubkey),
-    /// The signers hold less than the threshold.
+    /// The signers hold less than the threshold in the block's epoch or in
+    /// the next (`[E, E + 1]`).
     InsufficientStake {
-        signed: u64,
-        total: u64,
+        signed: [u64; 2],
+        total: [u64; 2],
     },
     /// Votes for more than one checkpoint.
     MixedCheckpoints,
@@ -238,45 +249,69 @@ impl CheckpointVote {
     }
 
     /// Verify against the voter's anchored key in `committee`; returns its
-    /// stake.
+    /// weights in the block's epoch and the next (zero outside the
+    /// two-epoch intersection). A voter without a known key of its level is
+    /// refused (a vote that cannot be checked is not kept).
     pub fn verify(
         &self,
         domain: &CheckpointDomain,
-        committee: &Committee,
-    ) -> Result<u64, FinalityError> {
-        verify_signature(
+        committee: &CheckpointCommittee,
+    ) -> Result<[u64; 2], FinalityError> {
+        match verify_signature(
             &self.checkpoint.message(domain),
             &self.voter,
             self.level,
             &self.signature,
             committee,
-        )
+        )? {
+            Some(weights) => Ok(weights),
+            None if committee.contains(&self.voter) => Err(FinalityError::LevelMismatch(self.voter)),
+            None => Err(FinalityError::UnknownSigner(self.voter)),
+        }
     }
 }
 
+/// The weights of `voter`'s signature: `None` if `committee` holds no key of
+/// `level` for it (nothing to check against: it weighs zero), the weights of
+/// the key it verifies under, or an error if it verifies under none.
 fn verify_signature(
     message: &[u8],
     voter: &Pubkey,
     level: Level,
     signature: &[u8],
-    committee: &Committee,
-) -> Result<u64, FinalityError> {
-    let member = committee
-        .get(voter)
-        .ok_or(FinalityError::UnknownSigner(*voter))?;
-    if member.level != level {
-        return Err(FinalityError::LevelMismatch(*voter));
+    committee: &CheckpointCommittee,
+) -> Result<Option<[u64; 2]>, FinalityError> {
+    let mut keys = committee
+        .signer_keys(voter)
+        .iter()
+        .filter(|key| key.level == level)
+        .peekable();
+    if keys.peek().is_none() {
+        return Ok(None);
     }
-    if !verify_protocol_message(
-        level,
-        &member.public_key,
-        message,
-        PQ_FINALITY_CONTEXT,
-        signature,
-    ) {
-        return Err(FinalityError::InvalidSignature(*voter));
-    }
-    Ok(member.stake)
+    keys.find(|key| {
+        verify_protocol_message(
+            level,
+            &key.public_key,
+            message,
+            PQ_FINALITY_CONTEXT,
+            signature,
+        )
+    })
+    .map(|key| Some(key.weights))
+    .ok_or(FinalityError::InvalidSignature(*voter))
+}
+
+/// The most `voter` can weigh at `level` (component-wise, over its keys):
+/// the cheap bound checked before any ML-DSA verification.
+fn weight_bound(committee: &CheckpointCommittee, voter: &Pubkey, level: Level) -> [u64; 2] {
+    committee
+        .signer_keys(voter)
+        .iter()
+        .filter(|key| key.level == level)
+        .fold([0, 0], |bound, key| {
+            [bound[0].max(key.weights[0]), bound[1].max(key.weights[1])]
+        })
 }
 
 /// A checkpoint certificate: the votes of one checkpoint, sorted by voter,
@@ -381,35 +416,56 @@ impl CheckpointCertificate {
         })
     }
 
-    /// Verify every signature against `committee` and the stake threshold
-    /// (`threshold_bps` of all the epoch stake). Returns the signed stake.
-    /// Cheap checks (membership, levels, stake) run before any ML-DSA
-    /// verification, so an under-threshold certificate costs no verify.
+    /// SIMD-0772: verify the certificate against the two-epoch
+    /// `committee` of its block's epoch. Every signature this node can check
+    /// (a known key of its level) must verify; it then weighs what its key
+    /// weighs: zero outside the intersection of the two records, which does
+    /// not fail the certificate. A signature without a known key is not
+    /// checked and weighs zero. The weighed signatures must reach 60 % of all
+    /// the admitted stake of both epochs ([`CheckpointCommittee::reaches`]).
+    /// Voters must be strictly increasing (unique), whatever built the
+    /// certificate. Returns the signed stake (`[E, E + 1]`). Cheap checks
+    /// (order, the stake bound) run before any ML-DSA verification, so an
+    /// under-threshold certificate costs no verify.
     pub fn verify(
         &self,
         domain: &CheckpointDomain,
-        committee: &Committee,
-        threshold_bps: u16,
-    ) -> Result<u64, FinalityError> {
-        let mut signed = 0u64;
-        for (voter, level, _) in &self.signatures {
-            let member = committee
-                .get(voter)
-                .ok_or(FinalityError::UnknownSigner(*voter))?;
-            if member.level != *level {
-                return Err(FinalityError::LevelMismatch(*voter));
-            }
-            signed = signed.saturating_add(member.stake);
+        committee: &CheckpointCommittee,
+    ) -> Result<[u64; 2], FinalityError> {
+        if self.signatures.is_empty() {
+            return Err(FinalityError::Malformed("no signatures"));
         }
-        if !committee.reaches(signed, threshold_bps) {
+        if self
+            .signatures
+            .windows(2)
+            .any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(FinalityError::Malformed("voters not strictly increasing"));
+        }
+        let bound = self
+            .signatures
+            .iter()
+            .fold([0, 0], |bound, (voter, level, _)| {
+                add_weights(bound, weight_bound(committee, voter, *level))
+            });
+        if !committee.reaches(bound) {
             return Err(FinalityError::InsufficientStake {
-                signed,
-                total: committee.total_stake(),
+                signed: bound,
+                total: committee.totals(),
             });
         }
         let message = self.checkpoint.message(domain);
+        let mut signed = [0, 0];
         for (voter, level, signature) in &self.signatures {
-            verify_signature(&message, voter, *level, signature, committee)?;
+            if let Some(weights) = verify_signature(&message, voter, *level, signature, committee)? {
+                signed = add_weights(signed, weights);
+            }
+        }
+        if !committee.reaches(signed) {
+            return Err(FinalityError::InsufficientStake {
+                signed,
+                total: committee.totals(),
+            });
         }
         Ok(signed)
     }
@@ -450,16 +506,25 @@ impl CheckpointCertificate {
     }
 }
 
+/// At most this many intervals outside the window are accepted
+/// ([`CheckpointAggregator::set_extra_intervals`]).
+pub const MAX_EXTRA_INTERVALS: usize = 64;
+
 /// Collects checkpoint votes into certificates. Bounded: it only accepts
 /// votes for well-formed checkpoints of the intervals in its window
-/// (`lowest ..= lowest + window - 1`).
+/// (`lowest ..= lowest + window - 1`), and of at most
+/// [`MAX_EXTRA_INTERVALS`] older intervals the caller still needs
+/// (SIMD-0772 epoch gaps: the checkpoints of epochs without a proof yet).
 #[derive(Debug)]
 pub struct CheckpointAggregator {
     interval: u64,
     window: u64,
     /// The lowest interval accepted (everything below is purged).
     lowest: u64,
-    votes: HashMap<Checkpoint, (u64, Vec<CheckpointVote>)>,
+    /// Intervals below the window still accepted.
+    extra: std::collections::BTreeSet<u64>,
+    /// Checkpoint -> the signed stake (`[E, E + 1]`) and its votes.
+    votes: HashMap<Checkpoint, ([u64; 2], Vec<CheckpointVote>)>,
     /// voter -> checkpoint it voted for, per interval (equivocation
     /// detection).
     voted: HashMap<(u64, Pubkey), CheckpointVote>,
@@ -490,18 +555,47 @@ impl CheckpointAggregator {
             interval,
             window,
             lowest: 1,
+            extra: std::collections::BTreeSet::new(),
             votes: HashMap::new(),
             voted: HashMap::new(),
             equivocated: HashSet::new(),
         }
     }
 
+    /// Accept votes for `intervals` (below the window) too, until the next
+    /// call replaces them; at most [`MAX_EXTRA_INTERVALS`], the newest.
+    /// Votes held for intervals no longer accepted are dropped.
+    pub fn set_extra_intervals(&mut self, intervals: impl IntoIterator<Item = u64>) {
+        let mut extra: std::collections::BTreeSet<u64> = intervals
+            .into_iter()
+            .filter(|k| *k < self.lowest)
+            .collect();
+        while extra.len() > MAX_EXTRA_INTERVALS {
+            extra.pop_first();
+        }
+        self.extra = extra;
+        self.retain_accepted();
+    }
+
+    fn accepts(&self, interval_index: u64) -> bool {
+        (interval_index >= self.lowest
+            && interval_index < self.lowest.saturating_add(self.window))
+            || self.extra.contains(&interval_index)
+    }
+
+    fn retain_accepted(&mut self) {
+        let (lowest, extra) = (self.lowest, &self.extra);
+        let keep = |k: u64| k >= lowest || extra.contains(&k);
+        self.votes.retain(|c, _| keep(c.interval_index));
+        self.voted.retain(|(k, _), _| keep(*k));
+        self.equivocated.retain(|(k, _)| keep(*k));
+    }
+
     pub fn add_vote(
         &mut self,
         vote: CheckpointVote,
         domain: &CheckpointDomain,
-        committee: &Committee,
-        threshold_bps: u16,
+        committee: &CheckpointCommittee,
     ) -> Result<AggregatorEvent, FinalityError> {
         // Cheap checks first: shape, window, then a vote already held for
         // this interval and voter (no ML-DSA verify for a replayed vote).
@@ -509,8 +603,7 @@ impl CheckpointAggregator {
             return Err(FinalityError::NotACheckpoint);
         }
         let interval_index = vote.checkpoint.interval_index;
-        if interval_index < self.lowest || interval_index >= self.lowest.saturating_add(self.window)
-        {
+        if !self.accepts(interval_index) {
             return Err(FinalityError::OutOfWindow { interval_index });
         }
         let key = (interval_index, vote.voter);
@@ -532,13 +625,13 @@ impl CheckpointAggregator {
                 },
             )));
         }
-        let stake = vote.verify(domain, committee)?;
+        let weights = vote.verify(domain, committee)?;
         self.voted.insert(key, vote.clone());
         let entry = self.votes.entry(vote.checkpoint).or_default();
-        let was_complete = committee.reaches(entry.0, threshold_bps);
-        entry.0 = entry.0.saturating_add(stake);
+        let was_complete = committee.reaches(entry.0);
+        entry.0 = add_weights(entry.0, weights);
         entry.1.push(vote);
-        if !was_complete && committee.reaches(entry.0, threshold_bps) {
+        if !was_complete && committee.reaches(entry.0) {
             return CheckpointCertificate::from_votes(entry.1.iter().cloned())
                 .map(AggregatorEvent::Certificate);
         }
@@ -549,10 +642,7 @@ impl CheckpointAggregator {
     /// (call with the interval of the latest PQ-certified checkpoint).
     pub fn purge_below(&mut self, interval_index: u64) {
         self.lowest = self.lowest.max(interval_index);
-        let lowest = self.lowest;
-        self.votes.retain(|c, _| c.interval_index >= lowest);
-        self.voted.retain(|(k, _), _| *k >= lowest);
-        self.equivocated.retain(|(k, _)| *k >= lowest);
+        self.retain_accepted();
     }
 }
 
@@ -568,7 +658,7 @@ impl CheckpointEquivocation {
     pub fn verify(
         &self,
         domain: &CheckpointDomain,
-        committee: &Committee,
+        committee: &CheckpointCommittee,
     ) -> Result<Pubkey, FinalityError> {
         if self.first.voter != self.second.voter
             || self.first.checkpoint.interval_index != self.second.checkpoint.interval_index
@@ -648,7 +738,7 @@ impl PqFinalityTracker {
 mod tests {
     use {
         super::*,
-        crate::{committee::tests::make_committee, fragment},
+        crate::{checkpoint_committee::tests::make_checkpoint_committee as make_committee, fragment},
     };
 
     const GENESIS: CheckpointDomain = CheckpointDomain {
@@ -699,7 +789,7 @@ mod tests {
             // datagram (1,280).
             assert!(size > 1_280);
             assert_eq!(CheckpointVote::decode(&bytes).unwrap(), vote);
-            assert_eq!(vote.verify(&GENESIS, &committee), Ok(10));
+            assert_eq!(vote.verify(&GENESIS, &committee), Ok([10, 10]));
             // Another cluster, another restart of this one (external audit
             // M4: shred version), another interval length.
             for other in [
@@ -743,7 +833,7 @@ mod tests {
             out = reassembler.insert(packet).unwrap();
         }
         let vote2 = CheckpointVote::decode(&out.unwrap()).unwrap();
-        assert_eq!(vote2.verify(&GENESIS, &committee), Ok(10));
+        assert_eq!(vote2.verify(&GENESIS, &committee), Ok([10, 10]));
     }
 
     #[test]
@@ -757,18 +847,15 @@ mod tests {
         // 30 + 25 = 55 % < 60 %.
         let cert = CheckpointCertificate::from_votes(votes[..2].iter().cloned()).unwrap();
         assert_eq!(
-            cert.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS),
+            cert.verify(&GENESIS, &committee),
             Err(FinalityError::InsufficientStake {
-                signed: 55,
-                total: 100
+                signed: [55, 55],
+                total: [100, 100]
             })
         );
         // + 20 = 75 %.
         let cert = CheckpointCertificate::from_votes(votes[..3].iter().cloned()).unwrap();
-        assert_eq!(
-            cert.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS),
-            Ok(75)
-        );
+        assert_eq!(cert.verify(&GENESIS, &committee), Ok([75, 75]));
         let bytes = cert.encode();
         assert_eq!(
             bytes.len(),
@@ -779,21 +866,42 @@ mod tests {
         let mut forged = cert.clone();
         forged.signatures[1].2[100] ^= 1;
         assert!(matches!(
-            forged.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS),
+            forged.verify(&GENESIS, &committee),
             Err(FinalityError::InvalidSignature(_))
         ));
-        // Unknown signer.
-        let mut unknown = cert.clone();
-        unknown.signatures[0].0 = Pubkey::new_unique();
+        // SIMD-0772: an unknown signer (no key for it here) is not checked
+        // and weighs zero: it does not fail the certificate, nor count.
+        let mut unknown = CheckpointCertificate::from_votes(votes[..4].iter().cloned()).unwrap();
+        let position = unknown
+            .signatures
+            .iter()
+            .position(|(voter, _, _)| *voter == keys[3].0)
+            .unwrap();
+        unknown.signatures[position].0 = Pubkey::new_unique();
         unknown.signatures.sort_by_key(|s| s.0);
+        assert_eq!(unknown.verify(&GENESIS, &committee), Ok([75, 75]));
+        unknown.signatures.retain(|(voter, _, _)| *voter != keys[2].0);
         assert!(matches!(
-            unknown.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS),
-            Err(FinalityError::UnknownSigner(_))
+            unknown.verify(&GENESIS, &committee),
+            Err(FinalityError::InsufficientStake { .. })
         ));
-        // Duplicate voters are refused on decode.
+        // Duplicate voters are refused on decode, and by `verify` itself
+        // (a certificate built some other way).
         let mut dup = cert.clone();
         dup.signatures[1] = dup.signatures[0].clone();
         assert!(CheckpointCertificate::decode(&dup.encode()).is_err());
+        assert_eq!(
+            dup.verify(&GENESIS, &committee),
+            Err(FinalityError::Malformed("voters not strictly increasing"))
+        );
+        let mut unsorted = cert.clone();
+        unsorted.signatures.swap(0, 2);
+        assert!(unsorted.verify(&GENESIS, &committee).is_err());
+        let empty = CheckpointCertificate {
+            checkpoint: cp,
+            signatures: vec![],
+        };
+        assert!(empty.verify(&GENESIS, &committee).is_err());
         // Mixed checkpoints.
         let other = CheckpointVote::sign(&keys[4].1, &GENESIS, checkpoint(1_800, 8), keys[4].0);
         assert_eq!(
@@ -854,7 +962,7 @@ mod tests {
         let vote =
             |i: usize, c: Checkpoint| CheckpointVote::sign(&keys[i].1, &GENESIS, c, keys[i].0);
         let add = |agg: &mut CheckpointAggregator, v| {
-            agg.add_vote(v, &GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS)
+            agg.add_vote(v, &GENESIS, &committee)
         };
         assert_eq!(add(&mut agg, vote(0, cp)), Ok(AggregatorEvent::Counted));
         assert_eq!(add(&mut agg, vote(0, cp)), Ok(AggregatorEvent::Duplicate));
@@ -862,10 +970,7 @@ mod tests {
         let Ok(AggregatorEvent::Certificate(cert)) = add(&mut agg, vote(2, cp)) else {
             panic!("expected a certificate");
         };
-        assert_eq!(
-            cert.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS),
-            Ok(75)
-        );
+        assert_eq!(cert.verify(&GENESIS, &committee), Ok([75, 75]));
         // Later votes do not produce a second certificate.
         assert_eq!(add(&mut agg, vote(3, cp)), Ok(AggregatorEvent::Counted));
         // Equivocation.
@@ -914,7 +1019,7 @@ mod tests {
         let vote =
             |i: usize, c: Checkpoint| CheckpointVote::sign(&keys[i].1, &GENESIS, c, keys[i].0);
         let add = |agg: &mut CheckpointAggregator, v| {
-            agg.add_vote(v, &GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS)
+            agg.add_vote(v, &GENESIS, &committee)
         };
         // Not a checkpoint: block before its interval's first slot.
         let mut early = checkpoint(900, 1);
@@ -971,8 +1076,7 @@ mod tests {
             .unwrap()
         };
         let a = sign_all(checkpoint(900, 1), &[0, 1]);
-        a.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS)
-            .unwrap();
+        a.verify(&GENESIS, &committee).unwrap();
         let mut tracker = PqFinalityTracker::default();
         tracker.apply(&a).unwrap();
         tracker.apply(&a).unwrap();
@@ -983,8 +1087,7 @@ mod tests {
         // Conflicting finality at a checkpoint (needs 20 % double signers:
         // validator 1 signs both).
         let b = sign_all(checkpoint(900, 2), &[1, 2]);
-        b.verify(&GENESIS, &committee, CHECKPOINT_THRESHOLD_BPS)
-            .unwrap();
+        b.verify(&GENESIS, &committee).unwrap();
         assert_eq!(
             tracker.apply(&b),
             Err(FinalityError::ConflictingCertificate { interval_index: 1 })
@@ -1002,6 +1105,157 @@ mod tests {
         assert!(tracker.covers(900, &[9; 32]));
         tracker.purge_below(5);
         assert_eq!(tracker.latest(), Some(&checkpoint(1_800, 3)));
+    }
+
+    /// SIMD-0772: the signers present with the same key in both records
+    /// must hold 60 % of all the admitted stake of the block's epoch **and**
+    /// of the next. Exactly 60 passes and 59 fails, in each epoch; stake
+    /// churn or a key change between the epochs takes accounts out of the
+    /// tally; a valid signature outside the intersection weighs zero and
+    /// does not fail the certificate.
+    #[test]
+    fn two_epoch_threshold() {
+        use crate::checkpoint_committee::{
+            CheckpointCommittee, EpochRecord,
+            tests::{account, signer},
+        };
+        use std::sync::Arc;
+        let v: Vec<_> = (0..5).map(|i| signer(i, Level::MlDsa44)).collect();
+        let rotated = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[77; 32]).unwrap();
+        let record = |epoch, stakes: &[(usize, u64)], total| {
+            let mut record = EpochRecord::new(epoch, total);
+            for (i, stake) in stakes {
+                record.insert(v[*i].vote, account(&v[*i], &v[*i].key, *stake));
+            }
+            record
+        };
+        let committee = |current: &EpochRecord, next: &EpochRecord| {
+            CheckpointCommittee::from_records(current, next, |identity| {
+                v.iter()
+                    .filter(|s| s.identity == *identity)
+                    .flat_map(|s| [&s.key, &rotated])
+                    .map(|k| (k.level(), Arc::new(k.public_key().to_vec())))
+                    .collect()
+            })
+        };
+        let cp = checkpoint(900, 1);
+        let cert = |who: &[usize]| {
+            CheckpointCertificate::from_votes(
+                who.iter()
+                    .map(|i| CheckpointVote::sign(&v[*i].key, &GENESIS, cp, v[*i].identity)),
+            )
+            .unwrap()
+        };
+        let insufficient = |result: Result<[u64; 2], FinalityError>| {
+            matches!(result, Err(FinalityError::InsufficientStake { .. }))
+        };
+
+        // Exactly 60 of 100 in both epochs (stake 4 has no key at all and
+        // still counts in the totals).
+        let e = record(5, &[(0, 30), (1, 30), (2, 20), (3, 10)], 100);
+        let next = record(6, &[(0, 30), (1, 30), (2, 20), (3, 10)], 100);
+        assert_eq!(cert(&[0, 1]).verify(&GENESIS, &committee(&e, &next)), Ok([60, 60]));
+        // 59 in E + 1 (60 in E): fails.
+        let next59 = record(6, &[(0, 30), (1, 29), (2, 21), (3, 10)], 100);
+        assert!(insufficient(cert(&[0, 1]).verify(&GENESIS, &committee(&e, &next59))));
+        // 59 in E (60 in E + 1): fails.
+        let e59 = record(5, &[(0, 30), (1, 29), (2, 21), (3, 10)], 100);
+        assert!(insufficient(cert(&[0, 1]).verify(&GENESIS, &committee(&e59, &next))));
+        // 60 in each with different weights: passes.
+        let next_other = record(6, &[(0, 40), (1, 20), (2, 30), (3, 10)], 100);
+        assert_eq!(
+            cert(&[0, 1]).verify(&GENESIS, &committee(&e, &next_other)),
+            Ok([60, 60])
+        );
+
+        // Stake churn: 1 leaves the set at E + 1 (4 joins). E alone would
+        // pass with 0 and 1; the intersection holds 0 only.
+        let churned = record(6, &[(0, 30), (2, 20), (3, 10), (4, 40)], 100);
+        assert_eq!(cert(&[0, 1]).verify(&GENESIS, &committee(&e, &e)), Ok([60, 60]));
+        let result = cert(&[0, 1]).verify(&GENESIS, &committee(&e, &churned));
+        assert_eq!(
+            result,
+            Err(FinalityError::InsufficientStake {
+                signed: [30, 30],
+                total: [100, 100]
+            })
+        );
+
+        // A key change between the epochs: 1's account anchors another key
+        // in E + 1, so 1 is outside the intersection. Its signature (by its
+        // E key) is valid: checked, weighs zero, and does not fail a
+        // certificate the others carry.
+        let mut rekeyed = next.clone();
+        rekeyed.insert(v[1].vote, account(&v[1], &rotated, 30));
+        let rekeyed_committee = committee(&e, &rekeyed);
+        assert!(insufficient(cert(&[0, 1]).verify(&GENESIS, &rekeyed_committee)));
+        assert_eq!(
+            cert(&[0, 1, 2, 3]).verify(&GENESIS, &rekeyed_committee),
+            Ok([60, 60])
+        );
+        // But a forged signature by it still fails the certificate.
+        let mut forged = cert(&[0, 1, 2, 3]);
+        let position = forged
+            .signatures
+            .iter()
+            .position(|(voter, _, _)| *voter == v[1].identity)
+            .unwrap();
+        forged.signatures[position].2[7] ^= 1;
+        assert_eq!(
+            forged.verify(&GENESIS, &rekeyed_committee),
+            Err(FinalityError::InvalidSignature(v[1].identity))
+        );
+        // A vote outside the intersection is counted with zero weight.
+        let vote = CheckpointVote::sign(&v[1].key, &GENESIS, cp, v[1].identity);
+        assert_eq!(vote.verify(&GENESIS, &rekeyed_committee), Ok([0, 0]));
+        let mut agg = CheckpointAggregator::new(DEFAULT_CHECKPOINT_INTERVAL, 4);
+        for i in [1, 0, 2] {
+            assert_eq!(
+                agg.add_vote(
+                    CheckpointVote::sign(&v[i].key, &GENESIS, cp, v[i].identity),
+                    &GENESIS,
+                    &rekeyed_committee
+                ),
+                Ok(AggregatorEvent::Counted)
+            );
+        }
+        let Ok(AggregatorEvent::Certificate(built)) = agg.add_vote(
+            CheckpointVote::sign(&v[3].key, &GENESIS, cp, v[3].identity),
+            &GENESIS,
+            &rekeyed_committee,
+        ) else {
+            panic!("expected a certificate");
+        };
+        assert_eq!(built.verify(&GENESIS, &rekeyed_committee), Ok([60, 60]));
+    }
+
+    /// Epoch gaps: the aggregator accepts the intervals the caller still
+    /// needs below its window, at most MAX_EXTRA_INTERVALS of them.
+    #[test]
+    fn aggregator_extra_intervals() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[30, 25, 20, 15, 10]);
+        let mut agg = CheckpointAggregator::new(DEFAULT_CHECKPOINT_INTERVAL, 2);
+        let vote =
+            |i: usize, c: Checkpoint| CheckpointVote::sign(&keys[i].1, &GENESIS, c, keys[i].0);
+        agg.purge_below(5);
+        assert_eq!(
+            agg.add_vote(vote(0, checkpoint(1_800, 1)), &GENESIS, &committee),
+            Err(FinalityError::OutOfWindow { interval_index: 2 })
+        );
+        agg.set_extra_intervals([2, 9]);
+        assert_eq!(agg.extra.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            agg.add_vote(vote(0, checkpoint(1_800, 1)), &GENESIS, &committee),
+            Ok(AggregatorEvent::Counted)
+        );
+        agg.purge_below(6);
+        assert_eq!(agg.votes.len(), 1);
+        agg.set_extra_intervals([]);
+        assert!(agg.votes.is_empty() && agg.voted.is_empty());
+        agg.purge_below(500);
+        agg.set_extra_intervals(0..1_000);
+        assert_eq!(agg.extra.len(), MAX_EXTRA_INTERVALS);
+        assert_eq!(agg.extra.last(), Some(&499));
     }
 
     #[test]
