@@ -675,6 +675,7 @@ impl Tvu {
             datagram_receiver: x1_pq_datagram_receiver,
             status: tvu_config.x1_pq_finality.clone(),
             mldsa_fec_roots: Some(blockstore.mldsa_shred_guard().fec_roots().clone()),
+            blockstore: Some(blockstore.clone()),
         });
 
         let bls_voting_service = BLSVotingService::new(

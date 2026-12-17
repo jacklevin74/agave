@@ -69,17 +69,27 @@
 //! the trusted start) to `e - 1` has a verified proof (a certified checkpoint
 //! of the own chain); otherwise it waits, and a late proof for the missing
 //! epoch releases the waiting ones in ascending order. The same test guards
-//! the PQ-finalized slot, the certificate served to bootstrapping nodes,
-//! `finalized` (hence RPC and SnapshotHashes) and, under the consensus
-//! binding, the certified checkpoint fork choice follows
-//! ([`PqFinalityStatus::on_own_certified`],
-//! [`PqFinalityStatus::record_certified_in_epoch`]). An epoch that never
+//! the PQ-finalized slot, the certificate served to bootstrapping nodes and
+//! `finalized` (hence RPC and SnapshotHashes)
+//! ([`PqFinalityStatus::on_own_certified`]). Owner decision 4: neither this
+//! rule nor the two-epoch threshold ever stops rooting: the consensus
+//! binding's fork choice and rooting cap count checkpoints certified by
+//! their own epoch's stake ([`PqFinalityStatus::record_consensus_final`]).
+//! Owner decision 3: below the keyed-stake margin `finalized` falls back to
+//! BLS finality explicitly ([`PqFinalityStatus::enter_bls_fallback`]) and
+//! the gap chain re-bases when capping re-engages. An epoch that never
 //! gets a proof stops `finalized` for good (by design); the operator's
 //! deliberate reset is to delete [`EPOCH_PROGRESS_FILE`]. The progress is
 //! saved in the ledger directory ([`PqFinalityStatus::with_ledger`]), so a
 //! restart keeps `finalized` at the saved slot instead of the new root;
 //! while that slot's bank is gone, [`PqFinalityStatus::finalized_unavailable`]
 //! makes RPC refuse `finalized` reads instead of serving the root.
+//!
+//! **Last PQ vote** (SIMD-0772 rule 3, [`LAST_VOTE_FILE`]). Each identity's
+//! last checkpoint vote is synced to the ledger directory before the vote is
+//! sent ([`PqFinalityStatus::save_last_pq_vote`]); the checkpoint service
+//! signs only that block or a descendant, and a lost record waits for a
+//! PQ-certified checkpoint of the own chain ([`LastPqVote::Lost`]).
 
 pub use solana_accounts_db::accounts_db::CleanRootPin;
 use {
@@ -191,6 +201,75 @@ pub const MAX_UNPROVEN_PER_EPOCH: usize = 8;
 pub const MAX_UNPROVEN_EPOCHS: usize = 32;
 const EPOCH_PROGRESS_VERSION: u32 = 1;
 
+/// SIMD-0772 rule 3 (GAPS 3b): this node's last checkpoint vote per
+/// identity, in the ledger directory next to the epoch progress, keyed by
+/// genesis hash and shred version but not by interval (the rule holds across
+/// the interval switch). Written whole, synced and renamed before a vote is
+/// sent. Instances of one validator must share or copy it, like the vote
+/// history.
+pub const LAST_VOTE_FILE: &str = "x1-pq-last-vote.json";
+/// SIMD-0772 rule 3: an operator's assertion that this node cast no
+/// checkpoint vote that the next one could conflict with (an upgrade with
+/// the gate already active, or a lost record): the next identity to vote
+/// starts from an empty record, and the file is removed.
+pub const LAST_VOTE_RESET_FILE: &str = "x1-pq-last-vote.reset";
+const LAST_VOTE_VERSION: u32 = 1;
+
+/// SIMD-0772 rule 3: a checkpoint vote as the last-vote record keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastVote {
+    pub slot: Slot,
+    pub block_id: [u8; 32],
+    pub bank_hash: [u8; 32],
+}
+
+/// SIMD-0772 rule 3: what the record says about an identity's last vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastPqVote {
+    /// No record for it (missing or unreadable while the gate is active):
+    /// no vote until a PQ-certified checkpoint of the own chain is seen.
+    Lost,
+    /// An empty record: it has not voted (any block may be voted on).
+    NoVote,
+    /// Its last vote: only that block or a descendant may be voted on.
+    Voted(LastVote),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LastVoteFile {
+    version: u32,
+    genesis_hash: [u8; 32],
+    shred_version: u16,
+    /// identity (base58) -> its last vote (`None`: an empty record).
+    votes: BTreeMap<String, Option<LastVote>>,
+}
+
+#[derive(Debug, Default)]
+struct LastVotes {
+    votes: BTreeMap<solana_pubkey::Pubkey, Option<LastVote>>,
+    /// The next identity without a record starts from an empty one (once):
+    /// a new cluster restart (its votes are of another domain), or the
+    /// operator's reset file.
+    fresh_grant: bool,
+}
+
+/// SIMD-0772 (owner decision 3): what the PQ finality status reports
+/// (RPC `getX1PqFinality`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PqStatusReport {
+    /// `finalized` is capped at PQ finality.
+    pub enforced: bool,
+    /// `finalized` is BLS-only right now: the checkpoints gate is active
+    /// but the keyed stake of the root epoch is below the margin.
+    pub bls_fallback: bool,
+    pub halted: bool,
+    /// The latest PQ-final checkpoint slot (0: none).
+    pub pq_finalized_slot: Slot,
+    /// The slot `finalized` stands at while enforced.
+    pub finalized_slot: Option<Slot>,
+}
+
 /// A checkpoint as the epoch progress keeps it (the fields of
 /// `x1_mldsa_pq::finality::Checkpoint`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +307,12 @@ pub struct EpochProgress {
     /// [`MAX_UNPROVEN_PER_EPOCH`] per epoch), so a late certificate for one
     /// of them can still be matched with the own chain.
     pub unproven: BTreeMap<Epoch, Vec<ProgressCheckpoint>>,
+    /// SIMD-0772 (owner decision 3): PQ finality fell back to BLS finality
+    /// in this epoch (keyed stake below the margin). The file then only
+    /// marks the fallback: a restart does not cap `finalized` at a slot it
+    /// has since passed.
+    #[serde(default)]
+    pub bls_fallback_epoch: Option<Epoch>,
 }
 
 /// What [`EpochProgress::on_own_certified`] did with a checkpoint.
@@ -242,7 +327,12 @@ pub enum OwnCertified {
 }
 
 impl EpochProgress {
-    pub fn new(genesis_hash: [u8; 32], shred_version: u16, start_slot: Slot, start_epoch: Epoch) -> Self {
+    pub fn new(
+        genesis_hash: [u8; 32],
+        shred_version: u16,
+        start_slot: Slot,
+        start_epoch: Epoch,
+    ) -> Self {
         Self {
             version: EPOCH_PROGRESS_VERSION,
             genesis_hash,
@@ -254,6 +344,7 @@ impl EpochProgress {
             last_final: None,
             pending: BTreeMap::new(),
             unproven: BTreeMap::new(),
+            bls_fallback_epoch: None,
         }
     }
 
@@ -313,7 +404,11 @@ impl EpochProgress {
 
     /// A certified checkpoint of the own rooted chain (in `epoch`): PQ-final
     /// if every epoch from the base to `epoch - 1` is proven, else pending.
-    pub fn on_own_certified(&mut self, checkpoint: ProgressCheckpoint, epoch: Epoch) -> OwnCertified {
+    pub fn on_own_certified(
+        &mut self,
+        checkpoint: ProgressCheckpoint,
+        epoch: Epoch,
+    ) -> OwnCertified {
         self.ensure_base(epoch);
         let Some(base) = self.base_epoch.filter(|base| epoch >= *base) else {
             return OwnCertified::Ignored;
@@ -377,8 +472,8 @@ impl EpochProgress {
     /// checkpoint: what catch-up asks for first.
     pub fn oldest_gap(&self) -> Option<(Epoch, ProgressCheckpoint)> {
         let (epoch, kept) = self.unproven.first_key_value()?;
-        let later = self.pending.keys().any(|e| e > epoch)
-            || self.unproven.keys().any(|e| e > epoch);
+        let later =
+            self.pending.keys().any(|e| e > epoch) || self.unproven.keys().any(|e| e > epoch);
         later
             .then(|| kept.last().map(|held| (*epoch, *held)))
             .flatten()
@@ -410,7 +505,12 @@ pub fn for_each_epoch_vote_account(
             continue;
         }
         if let Some(account) = vote_accounts.get(vote) {
-            f(*vote, *account.node_pubkey(), stake, account.account().data());
+            f(
+                *vote,
+                *account.node_pubkey(),
+                stake,
+                account.account().data(),
+            );
         }
     }
     Some(stakes.total_stake())
@@ -527,6 +627,16 @@ pub struct PqFinalityStatus {
     /// SIMD-0772: after a restart, the saved `finalized` slot whose bank is
     /// gone (0: none). Cleared once `finalized` moves to a held bank.
     saved_finalized: AtomicU64,
+    /// SIMD-0772 (owner decision 3): `finalized` follows BLS finality
+    /// because the root epoch's keyed stake is below the margin.
+    bls_fallback: AtomicBool,
+    /// SIMD-0772 (owner decision 4): the newest checkpoint of the own chain
+    /// certified by 60 % of its epoch's stake alone (two-epoch rule and
+    /// epoch-gap rule not applied): the consensus binding's cap counts
+    /// from it, so those rules never stop rooting.
+    consensus_final_slot: AtomicU64,
+    /// SIMD-0772 rule 3: the last-vote record (loaded on first use).
+    last_votes: Mutex<Option<LastVotes>>,
 }
 
 impl PqFinalityStatus {
@@ -568,6 +678,14 @@ impl PqFinalityStatus {
     }
 
     fn restore(&self, progress: EpochProgress) {
+        if let Some(epoch) = progress.bls_fallback_epoch {
+            info!(
+                "X1 PQ finality: fell back to BLS finality in epoch {epoch} before the restart; \
+                 PQ capping re-engages once the keyed stake is back at the margin"
+            );
+            self.bls_fallback.store(true, Ordering::Release);
+            return;
+        }
         let finalized = progress.finalized_slot();
         if let Some(last) = progress.last_final {
             self.pq_finalized_slot.store(last.slot, Ordering::Release);
@@ -657,7 +775,10 @@ impl PqFinalityStatus {
         if !self.progress_saved {
             return;
         }
-        let Some(dir) = self.ledger_dir().map(|dir| dir.join(EPOCH_CERTIFICATES_DIR)) else {
+        let Some(dir) = self
+            .ledger_dir()
+            .map(|dir| dir.join(EPOCH_CERTIFICATES_DIR))
+        else {
             return;
         };
         let result = std::fs::create_dir_all(&dir)
@@ -807,6 +928,10 @@ impl PqFinalityStatus {
         }
     }
 
+    /// Not used by the checkpoint service (owner decision 4: fork choice is
+    /// never held back by the epoch-gap rule; it records every verified
+    /// certificate with [`Self::record_certified`]).
+    ///
     /// SIMD-0772: [`Self::record_certified`] for a checkpoint of a block in
     /// `epoch`, only if that epoch's records are trusted (every earlier epoch
     /// has a proof); otherwise kept and recorded once they are. Without the
@@ -823,10 +948,7 @@ impl PqFinalityStatus {
             return;
         }
         let mut deferred = self.deferred_certified.lock().unwrap();
-        if deferred
-            .get(&epoch)
-            .is_none_or(|(held, _)| *held < slot)
-        {
+        if deferred.get(&epoch).is_none_or(|(held, _)| *held < slot) {
             deferred.insert(epoch, (slot, block_id));
         }
         while deferred.len() > MAX_UNPROVEN_EPOCHS {
@@ -847,7 +969,9 @@ impl PqFinalityStatus {
         let trusted: Vec<_> = {
             let mut deferred = self.deferred_certified.lock().unwrap();
             let later = deferred.split_off(&frontier.saturating_add(1));
-            std::mem::replace(&mut *deferred, later).into_values().collect()
+            std::mem::replace(&mut *deferred, later)
+                .into_values()
+                .collect()
         };
         for (slot, block_id) in trusted {
             self.record_certified(slot, block_id);
@@ -1002,14 +1126,263 @@ impl PqFinalityStatus {
             let mut progress = self.progress.lock().unwrap();
             if progress.is_none() {
                 self.remove_progress_files();
-                let started =
-                    EpochProgress::new(genesis_hash, shred_version, root_bank.slot(), root_bank.epoch());
+                let started = EpochProgress::new(
+                    genesis_hash,
+                    shred_version,
+                    root_bank.slot(),
+                    root_bank.epoch(),
+                );
                 self.save_progress(&started);
                 *progress = Some(started);
             }
         }
         self.enforced.store(true, Ordering::Release);
+        if self.bls_fallback.swap(false, Ordering::AcqRel) {
+            info!(
+                "X1 PQ finality: keyed stake back at the margin: PQ capping re-engaged, finalized \
+                 held at root {} until PQ finality passes it",
+                root_bank.slot()
+            );
+            solana_metrics::datapoint_info!(
+                "x1-pq-bls-fallback",
+                ("fallback", false, bool),
+                ("slot", root_bank.slot(), i64),
+                ("epoch", root_bank.epoch(), i64),
+            );
+        }
         true
+    }
+
+    /// SIMD-0772 (owner decision 3): the checkpoints gate is active but the
+    /// keyed stake of `epoch` (the root's) is below the margin: `finalized`
+    /// falls back to BLS finality (it moves on with the root, never back).
+    /// While enforced, enforcement ends (the epoch-gap chain re-bases when
+    /// it re-engages) and the fallback is saved, so a restart does not cap
+    /// `finalized` at the old PQ-final slot again. Not while halted: a halt
+    /// keeps `finalized` where it is. Returns whether enforcement ended now.
+    pub fn enter_bls_fallback(&self, epoch: Epoch) -> bool {
+        if self.is_halted() {
+            return false;
+        }
+        let was_enforced = self.is_enforced();
+        self.bls_fallback.store(true, Ordering::Release);
+        if !was_enforced {
+            return false;
+        }
+        self.stop_enforcing();
+        self.bls_fallback.store(true, Ordering::Release);
+        if let Some((genesis_hash, shred_version)) = self.progress_key {
+            let mut marker = EpochProgress::new(genesis_hash, shred_version, 0, epoch);
+            marker.bls_fallback_epoch = Some(epoch);
+            self.save_progress(&marker);
+        }
+        true
+    }
+
+    /// SIMD-0772 (owner decision 3): whether `finalized` is BLS-only right
+    /// now because of the keyed-stake margin.
+    pub fn is_bls_fallback(&self) -> bool {
+        self.bls_fallback.load(Ordering::Acquire)
+    }
+
+    /// The gate is off: no fallback to report (and its marker goes).
+    pub fn clear_bls_fallback(&self) {
+        if self.bls_fallback.swap(false, Ordering::AcqRel) && !self.is_enforced() {
+            self.remove_progress_files();
+        }
+    }
+
+    /// What this status reports (RPC `getX1PqFinality`).
+    pub fn report(&self) -> PqStatusReport {
+        PqStatusReport {
+            enforced: self.is_enforced(),
+            bls_fallback: self.is_bls_fallback(),
+            halted: self.is_halted(),
+            pq_finalized_slot: self.pq_finalized_slot().unwrap_or_default(),
+            finalized_slot: self.finalized_slot(),
+        }
+    }
+
+    /// SIMD-0772 (owner decision 4): a checkpoint of the own chain at `slot`
+    /// is certified by 60 % of its epoch's stake (whatever the next epoch's
+    /// record and the epoch-gap rule say): the consensus binding's cap
+    /// counts from it.
+    pub fn record_consensus_final(&self, slot: Slot) {
+        if self.is_halted() {
+            return;
+        }
+        self.consensus_final_slot.fetch_max(slot, Ordering::AcqRel);
+    }
+
+    /// SIMD-0772 (owner decision 4): see [`Self::record_consensus_final`]
+    /// (0: none).
+    pub fn consensus_final_slot(&self) -> Slot {
+        self.consensus_final_slot.load(Ordering::Acquire)
+    }
+
+    fn load_last_votes(&self) -> LastVotes {
+        let Some(dir) = self.ledger_dir().filter(|_| self.progress_saved) else {
+            return LastVotes::default();
+        };
+        let Some((genesis_hash, shred_version)) = self.progress_key else {
+            return LastVotes::default();
+        };
+        let reset = dir.join(LAST_VOTE_RESET_FILE);
+        if reset.exists() {
+            warn!(
+                "X1 PQ finality: {} found: the last-vote record starts empty for the next \
+                 identity to vote (operator reset)",
+                reset.display()
+            );
+            let _ = std::fs::remove_file(&reset);
+            return LastVotes {
+                votes: BTreeMap::new(),
+                fresh_grant: true,
+            };
+        }
+        let path = dir.join(LAST_VOTE_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warn!(
+                    "X1 PQ finality: no last-vote record ({}: {err}): no checkpoint vote until a \
+                     PQ-certified checkpoint of this node's chain is seen",
+                    path.display()
+                );
+                return LastVotes::default();
+            }
+        };
+        match serde_json::from_slice::<LastVoteFile>(&bytes) {
+            Ok(file)
+                if file.version == LAST_VOTE_VERSION
+                    && file.genesis_hash == genesis_hash
+                    && file.shred_version == shred_version =>
+            {
+                let votes = file
+                    .votes
+                    .into_iter()
+                    .filter_map(|(identity, vote)| Some((identity.parse().ok()?, vote)))
+                    .collect();
+                LastVotes {
+                    votes,
+                    fresh_grant: false,
+                }
+            }
+            Ok(file) if file.version == LAST_VOTE_VERSION && file.genesis_hash == genesis_hash => {
+                info!(
+                    "X1 PQ finality: last-vote record of shred version {} (ours {shred_version}): \
+                     a new cluster restart, its votes are of another domain",
+                    file.shred_version
+                );
+                LastVotes {
+                    votes: BTreeMap::new(),
+                    fresh_grant: true,
+                }
+            }
+            Ok(_) | Err(_) => {
+                error!(
+                    "X1 PQ finality: last-vote record {} is unreadable: no checkpoint vote until \
+                     a PQ-certified checkpoint of this node's chain is seen",
+                    path.display()
+                );
+                solana_metrics::datapoint_error!(
+                    "x1-pq-last-vote-lost",
+                    ("unreadable", true, bool)
+                );
+                LastVotes::default()
+            }
+        }
+    }
+
+    fn write_last_votes(
+        &self,
+        votes: &BTreeMap<solana_pubkey::Pubkey, Option<LastVote>>,
+    ) -> std::io::Result<()> {
+        let Some(dir) = self.ledger_dir().filter(|_| self.progress_saved) else {
+            return Ok(());
+        };
+        let Some((genesis_hash, shred_version)) = self.progress_key else {
+            return Ok(());
+        };
+        let file = LastVoteFile {
+            version: LAST_VOTE_VERSION,
+            genesis_hash,
+            shred_version,
+            votes: votes
+                .iter()
+                .map(|(identity, vote)| (identity.to_string(), *vote))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
+        write_synced(&dir.join(LAST_VOTE_FILE), &bytes)
+    }
+
+    /// Whether the record is kept on disk (else in memory, where an identity
+    /// without a record has not voted: tests).
+    fn last_votes_saved(&self) -> bool {
+        self.progress_saved && self.progress_key.is_some() && self.ledger_dir().is_some()
+    }
+
+    /// SIMD-0772 rule 3: `identity`'s last checkpoint vote, from the record.
+    pub fn last_pq_vote(&self, identity: &solana_pubkey::Pubkey) -> LastPqVote {
+        let mut guard = self.last_votes.lock().unwrap();
+        let last_votes = guard.get_or_insert_with(|| self.load_last_votes());
+        match last_votes.votes.get(identity) {
+            Some(Some(vote)) => return LastPqVote::Voted(*vote),
+            Some(None) => return LastPqVote::NoVote,
+            None => {}
+        }
+        if !self.last_votes_saved() {
+            return LastPqVote::NoVote;
+        }
+        if !last_votes.fresh_grant {
+            return LastPqVote::Lost;
+        }
+        let mut votes = last_votes.votes.clone();
+        votes.insert(*identity, None);
+        match self.write_last_votes(&votes) {
+            Ok(()) => {
+                last_votes.votes = votes;
+                last_votes.fresh_grant = false;
+                LastPqVote::NoVote
+            }
+            Err(err) => {
+                error!("X1 PQ finality: last-vote record not written: {err}");
+                LastPqVote::Lost
+            }
+        }
+    }
+
+    /// SIMD-0772 rule 3: record `vote` as `identity`'s last checkpoint vote
+    /// (`None`: an empty record), synced to disk. A vote is sent only if
+    /// this succeeds.
+    pub fn save_last_pq_vote(
+        &self,
+        identity: &solana_pubkey::Pubkey,
+        vote: Option<LastVote>,
+    ) -> std::io::Result<()> {
+        let mut guard = self.last_votes.lock().unwrap();
+        let last_votes = guard.get_or_insert_with(|| self.load_last_votes());
+        let mut votes = last_votes.votes.clone();
+        votes.insert(*identity, vote);
+        self.write_last_votes(&votes).inspect_err(|err| {
+            error!("X1 PQ finality: last-vote record not written, vote not sent: {err}");
+            solana_metrics::datapoint_error!(
+                "x1-pq-last-vote-unsaved",
+                ("error", err.to_string(), String),
+            );
+        })?;
+        last_votes.votes = votes;
+        Ok(())
+    }
+
+    /// SIMD-0772 rule 3: this node saw the checkpoints gate activate: it has
+    /// cast no checkpoint vote yet, so `identity` starts from an empty record
+    /// (if it has none), and activation does not wait for a certificate.
+    pub fn note_gate_activation(&self, identity: &solana_pubkey::Pubkey) {
+        if self.last_pq_vote(identity) == LastPqVote::Lost {
+            let _ = self.save_last_pq_vote(identity, None);
+        }
     }
 
     /// Stop enforcing (the gate is no longer active): `finalized` follows
@@ -1190,9 +1563,13 @@ impl PqFinalityStatus {
         if !self.is_consensus_bound() || !self.consensus_member.load(Ordering::Acquire) {
             return None;
         }
+        // SIMD-0772 (owner decision 4): the two-epoch and epoch-gap rules
+        // hold back PQ finality, never rooting: the cap also counts from
+        // the newest checkpoint certified by its own epoch's stake.
         let base = self
             .pq_finalized_slot()
             .unwrap_or_default()
+            .max(self.consensus_final_slot())
             .max(self.consensus_base_slot.load(Ordering::Acquire));
         let interval = self.consensus_interval.load(Ordering::Acquire);
         Some(base.saturating_add(MAX_ROOT_INTERVALS_PAST_PQ_FINAL.saturating_mul(interval)))
@@ -1875,7 +2252,10 @@ mod tests {
         // Own rooted checkpoints after the start set the base epoch.
         assert!(p.on_own_rooted(c(6, 60), 5));
         assert_eq!(p.base_epoch, Some(5));
-        assert_eq!(p.on_own_certified(c(6, 60), 5), OwnCertified::Final(vec![(5, c(6, 60))]));
+        assert_eq!(
+            p.on_own_certified(c(6, 60), 5),
+            OwnCertified::Final(vec![(5, c(6, 60))])
+        );
         assert_eq!(p.proven_through, Some(5));
         assert!(p.unproven.is_empty());
         // Epoch 6: rooted, never certified (a gap).
@@ -1925,6 +2305,161 @@ mod tests {
     /// checkpoint for fork choice wait for the gap, and follow in order once
     /// it is filled. Saved, a restart keeps `finalized` at the saved slot
     /// (bank gone: reported unavailable). Gate off: no file.
+    /// SIMD-0772 (owner decision 3): below the keyed-stake margin after PQ
+    /// finality started, `finalized` falls back to BLS finality (reported,
+    /// and saved so a restart does not cap it at the old slot); back at the
+    /// margin, capping re-engages at the root, never moving `finalized`
+    /// back; a restart while enforced keeps the cap.
+    #[test]
+    fn bls_fallback_and_reengage() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let child = |slot| {
+            Arc::new(Bank::new_from_parent(
+                bank0.clone(),
+                SlotLeader::default(),
+                slot,
+            ))
+        };
+        let genesis_hash = bank0.genesis_hash().to_bytes();
+        let ledger = tempfile::tempdir().unwrap();
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert_eq!(status.report(), PqStatusReport::default());
+        let certify = |status: &PqFinalityStatus, slot: Slot| {
+            let bank = child(slot);
+            let epoch = bank.epoch();
+            status.on_own_certified(progress_checkpoint(slot / 4, slot), epoch, Some(bank), b"c")
+        };
+        assert!(status.start_enforcing(&child(10)));
+        assert_eq!(certify(&status, 20).len(), 1);
+        assert_eq!(status.cap_finalized(100), 20);
+        // Restart above the margin: the cap is kept (not the BLS root).
+        drop(status);
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert!(status.is_enforced());
+        assert_eq!(status.cap_finalized(120), 20);
+        assert!(!status.is_bls_fallback());
+        // Below the margin: BLS finality, reported.
+        assert!(status.enter_bls_fallback(0));
+        assert!(!status.enter_bls_fallback(0));
+        assert!(status.is_bls_fallback());
+        assert!(!status.is_enforced());
+        assert_eq!(status.cap_finalized(130), 130);
+        let report = status.report();
+        assert!(report.bls_fallback && !report.enforced);
+        assert_eq!(report.pq_finalized_slot, 20);
+        // A restart during the fallback does not cap at 20 again.
+        drop(status);
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert!(!status.is_enforced());
+        assert!(status.is_bls_fallback());
+        assert_eq!(status.cap_finalized(140), 140);
+        // Back at the margin: capping re-engages at the root (140): held
+        // there, not moved back, until PQ finality passes it.
+        assert!(status.start_enforcing(&child(140)));
+        assert!(!status.is_bls_fallback());
+        assert_eq!(status.cap_finalized(200), 140);
+        // The epoch-gap chain re-bases at the recovery root.
+        let progress = status.epoch_progress().unwrap();
+        assert_eq!(progress.start_slot, 140);
+        assert_eq!(progress.bls_fallback_epoch, None);
+        assert!(!status.advance(child(100)));
+        assert_eq!(certify(&status, 150).len(), 1);
+        assert_eq!(status.cap_finalized(200), 150);
+        drop(status);
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert_eq!(status.cap_finalized(220), 150);
+        // Halted: no fallback, `finalized` stays.
+        status.halt();
+        assert!(!status.enter_bls_fallback(0));
+        assert!(status.is_enforced());
+        assert_eq!(status.cap_finalized(300), 150);
+        // Gate off: the fallback is over and its file goes.
+        let off = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 4);
+        assert!(!off.enter_bls_fallback(0));
+        assert!(off.is_bls_fallback());
+        off.clear_bls_fallback();
+        assert!(!off.is_bls_fallback());
+    }
+
+    /// SIMD-0772 rule 3: the last-vote record: per identity, synced, keyed by
+    /// genesis hash and shred version (not by interval). A missing or
+    /// unreadable record is lost; a new cluster restart (another shred
+    /// version) or the operator's reset file gives one identity an empty
+    /// record. Without a ledger (tests) an identity starts empty.
+    #[test]
+    fn last_vote_record() {
+        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let vote = |slot| LastVote {
+            slot,
+            block_id: [slot as u8; 32],
+            bank_hash: [slot as u8 + 1; 32],
+        };
+        let memory = PqFinalityStatus::default();
+        assert_eq!(memory.last_pq_vote(&a), LastPqVote::NoVote);
+        memory.save_last_pq_vote(&a, Some(vote(5))).unwrap();
+        assert_eq!(memory.last_pq_vote(&a), LastPqVote::Voted(vote(5)));
+
+        let ledger = tempfile::tempdir().unwrap();
+        let open =
+            |shred_version| PqFinalityStatus::with_ledger(ledger.path(), [7; 32], shred_version);
+        // Missing (the gate already active): lost, and nothing is written.
+        let status = open(3);
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::Lost);
+        assert!(!ledger.path().join(LAST_VOTE_FILE).exists());
+        // Activation seen: an empty record; then a vote; round trip.
+        status.note_gate_activation(&a);
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::NoVote);
+        status.save_last_pq_vote(&a, Some(vote(9))).unwrap();
+        drop(status);
+        let status = open(3);
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::Voted(vote(9)));
+        assert_eq!(status.last_pq_vote(&b), LastPqVote::Lost);
+        // Activation does not overwrite a vote.
+        status.note_gate_activation(&a);
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::Voted(vote(9)));
+        drop(status);
+        // A new cluster restart: its votes are of another domain; the first
+        // identity starts empty, the next one has no record.
+        let status = open(4);
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::NoVote);
+        assert_eq!(status.last_pq_vote(&b), LastPqVote::Lost);
+        drop(status);
+        assert_eq!(open(4).last_pq_vote(&a), LastPqVote::NoVote);
+        // Corrupt: lost.
+        std::fs::write(ledger.path().join(LAST_VOTE_FILE), b"\x00garbage").unwrap();
+        assert_eq!(open(4).last_pq_vote(&a), LastPqVote::Lost);
+        // The operator's reset: one identity starts empty, the file goes.
+        std::fs::write(ledger.path().join(LAST_VOTE_RESET_FILE), b"").unwrap();
+        let status = open(4);
+        assert_eq!(status.last_pq_vote(&b), LastPqVote::NoVote);
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::Lost);
+        assert!(!ledger.path().join(LAST_VOTE_RESET_FILE).exists());
+        // A failed write leaves the record as it was.
+        std::fs::create_dir(ledger.path().join(LAST_VOTE_FILE).with_extension("tmp")).unwrap();
+        assert!(status.save_last_pq_vote(&b, Some(vote(3))).is_err());
+        assert_eq!(status.last_pq_vote(&b), LastPqVote::NoVote);
+    }
+
+    /// SIMD-0772 (owner decision 4): the binding's rooting cap counts from a
+    /// checkpoint certified by its own epoch's stake, whatever PQ finality
+    /// (two epochs, epoch gaps) says.
+    #[test]
+    fn rooting_cap_counts_from_consensus_final() {
+        let status = PqFinalityStatus::default();
+        assert!(status.start_consensus(0, 64));
+        status.set_consensus_member(true);
+        assert_eq!(status.root_limit(), Some(8 * 64));
+        status.record_consensus_final(100);
+        assert_eq!(status.pq_finalized_slot(), None);
+        assert_eq!(status.root_limit(), Some(100 + 8 * 64));
+        status.record_consensus_final(50);
+        assert_eq!(status.root_limit(), Some(100 + 8 * 64));
+        status.halt();
+        status.record_consensus_final(1_000);
+        assert_eq!(status.consensus_final_slot(), 100);
+    }
+
     #[test]
     fn epoch_gap_choke_point_and_persistence() {
         let genesis = create_genesis_config(1_000_000_000);
@@ -1939,17 +2474,17 @@ mod tests {
         let epoch_of = |bank: &Bank| bank.epoch_schedule().get_epoch(bank.slot());
         let schedule = bank0.epoch_schedule().clone();
         let first = |epoch| schedule.get_first_slot_in_epoch(epoch);
-        let checkpoint_of =
-            |bank: &Bank| progress_checkpoint(bank.slot() / 4, bank.slot());
+        let checkpoint_of = |bank: &Bank| progress_checkpoint(bank.slot() / 4, bank.slot());
         let genesis_hash = bank0.genesis_hash().to_bytes();
 
         // Gate off: never enforced, nothing written.
         let ledger = tempfile::tempdir().unwrap();
         let off = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
         let b = child(&bank0, first(1) + 8);
-        assert_eq!(off.on_own_certified(checkpoint_of(&b), 1, Some(b.clone()), b"c"), vec![
-            checkpoint_of(&b)
-        ]);
+        assert_eq!(
+            off.on_own_certified(checkpoint_of(&b), 1, Some(b.clone()), b"c"),
+            vec![checkpoint_of(&b)]
+        );
         assert_eq!(off.pq_finalized_slot(), Some(b.slot()));
         assert_eq!(off.cap_finalized(1_000), 1_000);
         assert!(off.epoch_progress().is_none());
@@ -1987,7 +2522,10 @@ mod tests {
         assert_eq!(status.cap_finalized(u64::MAX), in_1.slot());
         assert_eq!(status.pq_finalized_slot(), Some(in_1.slot()));
         assert_eq!(status.oldest_gap(), Some((2, checkpoint_of(&in_2))));
-        assert_eq!(status.unproven_intervals(), vec![checkpoint_of(&in_2).interval_index]);
+        assert_eq!(
+            status.unproven_intervals(),
+            vec![checkpoint_of(&in_2).interval_index]
+        );
         let latest = ledger.path().join(LATEST_CERTIFICATE_FILE);
         assert_eq!(std::fs::read(&latest).unwrap(), b"one");
         // One certificate per proven epoch is kept.
@@ -2003,7 +2541,10 @@ mod tests {
         assert_eq!(restarted.cap_finalized(u64::MAX), in_1.slot());
         assert_eq!(restarted.pq_finalized_slot(), Some(in_1.slot()));
         assert_eq!(restarted.epoch_progress(), status.epoch_progress());
-        assert_eq!(restarted.epoch_certificate(3).as_deref(), Some(&b"three"[..]));
+        assert_eq!(
+            restarted.epoch_certificate(3).as_deref(),
+            Some(&b"three"[..])
+        );
         // A new root does not move it (already enforced).
         assert!(!restarted.start_enforcing(&in_3));
         assert_eq!(restarted.cap_finalized(u64::MAX), in_1.slot());
