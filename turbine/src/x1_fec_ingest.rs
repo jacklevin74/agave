@@ -301,6 +301,9 @@ pub trait FecIngestContext {
 
 type ReassemblyKey = (Slot, u32, [u8; 32], [u8; 32], u8);
 
+/// A sender's turns are counted per (sender, class, tier).
+type SourceRoundKey = (Option<IpAddr>, u8, u8);
+
 struct Reassembly {
     count: usize,
     packets: Vec<Option<Bytes>>,
@@ -321,13 +324,13 @@ struct Candidate {
     tier: u8,
 }
 
-/// A queue entry's place, in this order: the priority class (see
-/// `FecSignatureIngest::priority`), the sender's tier (section 3 items 3
-/// and 18: staked nodes' addresses first), the sender's round (fair
-/// queueing: a sender's `n`-th queued signature gets round `n` past the
-/// round being served, so one sender's flood cannot keep another
-/// sender's signature behind it), then arrival.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A queue entry: its priority class (see `FecSignatureIngest::priority`),
+/// its sender's tier (section 3 items 3 and 18: 0 for a staked node's
+/// address), its sender's round (fair queueing: a sender's `n`-th queued
+/// signature gets round `n` past the round being served in its class and
+/// tier, so one sender's flood cannot keep another sender's signature
+/// behind it), and its arrival. Ordered by [`PendingEntry::rank`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PendingEntry {
     class: u8,
     tier: u8,
@@ -336,8 +339,30 @@ struct PendingEntry {
 }
 
 impl PendingEntry {
-    fn with_class(self, class: u8) -> Self {
-        Self { class, ..self }
+    /// The queue order (section 3 review r1 M1): roots past their failure
+    /// cap (classes 2 and 3) last; before them, the tier first, so a staked
+    /// node's class 0 or 1 signature goes before any unstaked sender's
+    /// (class 0 is open to anyone: the next expected set of a slot); then
+    /// the class, the round and the arrival.
+    fn rank(&self) -> (bool, u8, u8, u64, u64) {
+        (self.class >= 2, self.tier, self.class, self.round, self.seq)
+    }
+
+    /// The rank's prefix before the round: entries of one band take turns.
+    fn band(&self) -> (bool, u8, u8) {
+        (self.class >= 2, self.tier, self.class)
+    }
+}
+
+impl Ord for PendingEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for PendingEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -678,7 +703,9 @@ pub struct FecSignatureIngest {
     /// Section 3 items 3 and 18: the round of each sender's last queued
     /// signature per (class, tier) (at most [`MAX_QUEUE_SOURCES`] entries;
     /// `None`: senders not known or not kept).
-    source_rounds: HashMap<(Option<IpAddr>, u8, u8), u64>,
+    source_rounds: HashMap<SourceRoundKey, u64>,
+    /// Whether `source_rounds` was pruned in this call (review r1 N3).
+    source_rounds_pruned: bool,
     /// The highest round taken from the queue, per (class, tier).
     served_rounds: [[u64; 2]; 4],
     /// External audit L11: where the ML-DSA verifications of a call run in
@@ -765,6 +792,7 @@ impl Default for FecSignatureIngest {
             pending_seq: 0,
             source_rounds: HashMap::new(),
             served_rounds: [[0; 2]; 4],
+            source_rounds_pruned: false,
             verify_pool: None,
             verified: HashSet::new(),
             verified_order: VecDeque::new(),
@@ -835,6 +863,7 @@ impl FecSignatureIngest {
     ) -> Vec<Bytes> {
         self.slot_duration = context.slot_duration();
         self.required = fec_roots.is_required();
+        self.source_rounds_pruned = false;
         // Review r2 N2: GD6 went off with the FEC gate still on: nothing
         // looks at parked signatures any more (and the key check would stay
         // overdue, waking the loop).
@@ -1007,23 +1036,29 @@ impl FecSignatureIngest {
     /// round being served there (a sender that sent nothing for a while
     /// gets no backlog of turns, and a busy honest sender, such as a
     /// turbine parent relaying every set, loses no place for the
-    /// signatures already verified). At most [`MAX_QUEUE_SOURCES`] entries
-    /// are kept; past it, those behind their served round are forgotten
-    /// (they would get the served round anyway), and a newcomer shares the
-    /// `None` sender's round.
-    fn next_round(&mut self, source: Option<IpAddr>, class: u8, tier: u8) -> u64 {
+    /// signatures already verified), with the key it is kept under. Not
+    /// kept here: [`Self::record_round`] keeps it once the signature is
+    /// queued (review r1 S2: a refused signature costs its sender no
+    /// round). At most [`MAX_QUEUE_SOURCES`] entries are kept; past it,
+    /// those behind their served round are forgotten (they would get the
+    /// served round anyway; at most once per call, review r1 N3), and a
+    /// newcomer shares the `None` sender's round.
+    fn next_round(&mut self, source: Option<IpAddr>, class: u8, tier: u8) -> (SourceRoundKey, u64) {
         let served = self.served_round(class, tier);
         let mut key = (source, class, tier);
         if !self.source_rounds.contains_key(&key) && self.source_rounds.len() >= MAX_QUEUE_SOURCES {
-            let served_rounds = self.served_rounds;
-            self.source_rounds.retain(|(_, class, tier), round| {
-                let served = served_rounds
-                    .get(usize::from(*class))
-                    .and_then(|tiers| tiers.get(usize::from(*tier)))
-                    .copied()
-                    .unwrap_or_default();
-                *round >= served
-            });
+            if !self.source_rounds_pruned {
+                self.source_rounds_pruned = true;
+                let served_rounds = self.served_rounds;
+                self.source_rounds.retain(|(_, class, tier), round| {
+                    let served = served_rounds
+                        .get(usize::from(*class))
+                        .and_then(|tiers| tiers.get(usize::from(*tier)))
+                        .copied()
+                        .unwrap_or_default();
+                    *round >= served
+                });
+            }
             if self.source_rounds.len() >= MAX_QUEUE_SOURCES {
                 key.0 = None;
             }
@@ -1032,8 +1067,23 @@ impl FecSignatureIngest {
             .source_rounds
             .get(&key)
             .map_or(served, |last| last.saturating_add(1).max(served));
-        self.source_rounds.insert(key, round);
-        round
+        (key, round)
+    }
+
+    /// Keep `round` as the last of `key` (a signature was queued in it).
+    fn record_round(&mut self, key: SourceRoundKey, round: u64) {
+        let last = self.source_rounds.entry(key).or_insert(round);
+        *last = (*last).max(round);
+    }
+
+    /// `entry` moved to `class` (review r1 S1): its round is counted per
+    /// class, so it takes the round being served in the new class.
+    fn reclassed(&self, entry: PendingEntry, class: u8) -> PendingEntry {
+        PendingEntry {
+            class,
+            round: self.served_round(class, entry.tier),
+            ..entry
+        }
     }
 
     /// Starts reassembling `key`: at most [`MAX_REASSEMBLIES_PER_SET`] per FEC
@@ -1253,17 +1303,19 @@ impl FecSignatureIngest {
 
     /// What a full queue gives up for a newcomer `entry` of FEC set `set`
     /// (external audit M7, R2-M5; review r1 MF1, review r2 SF1), if
-    /// anything. First the queue's worst, if it ranks below the newcomer:
-    /// of a worse class (review 6 S1: the lowest class first), or of the
-    /// newcomer's class from an unstaked sender, or a later round of a
-    /// sender with more queued (section 3 items 3 and 18). Otherwise, within
-    /// the newcomer's class: a newcomer of a set with [`MAX_PENDING_PER_SET`]
-    /// or more queued is refused; else the set with the most queued, past
-    /// [`MAX_PENDING_PER_SET`], gives up its worst (one set's junk cannot
-    /// keep other sets' signatures out). Else the newcomer is refused.
+    /// anything. First the queue's worst, if it ranks below the newcomer
+    /// ([`PendingEntry::rank`]): a root past its failure cap (review 6 S1),
+    /// an unstaked sender's entry for a staked sender's newcomer, a worse
+    /// class of the newcomer's tier, or a later round of a sender with more
+    /// queued (section 3 items 3 and 18). Otherwise, within the newcomer's
+    /// band (failure cap, tier, class): a newcomer of a set with
+    /// [`MAX_PENDING_PER_SET`] or more queued is refused; else the set with
+    /// the most queued, past [`MAX_PENDING_PER_SET`], gives up its worst if
+    /// that is not of a better band (one set's junk cannot keep other sets'
+    /// signatures out). Else the newcomer is refused.
     fn eviction_victim(&self, set: (Slot, u32), entry: PendingEntry) -> Option<PendingEntry> {
         // The newcomer's sequence number is the newest, so an entry ranks
-        // below it only if of a worse class, tier or later round.
+        // below it only if of a worse band or a later round.
         if let Some(worst) = self
             .pending
             .last_key_value()
@@ -1286,7 +1338,7 @@ impl FecSignatureIngest {
             .filter(|(size, _)| *size > MAX_PENDING_PER_SET)
             .and_then(|(_, crowded)| self.pending_per_set.get(crowded))
             .and_then(|entries| entries.last().copied())
-            .filter(|worst| worst.class >= entry.class)
+            .filter(|worst| worst.band() >= entry.band())
     }
 
     fn queue_candidate(&mut self, candidate: Candidate) {
@@ -1299,10 +1351,11 @@ impl FecSignatureIngest {
         // newcomer's class a crowded set's worst (review r2 SF1), or refuses
         // the newcomer.
         let class = self.priority(slot, fec_set_index, &root);
+        let (round_key, round) = self.next_round(candidate.source, class, candidate.tier);
         let entry = PendingEntry {
             class,
             tier: candidate.tier,
-            round: self.next_round(candidate.source, class, candidate.tier),
+            round,
             seq: self.pending_seq,
         };
         self.pending_seq = self.pending_seq.wrapping_add(1);
@@ -1323,6 +1376,7 @@ impl FecSignatureIngest {
                 self.park(victim, false);
             }
         }
+        self.record_round(round_key, round);
         self.insert_pending(entry, candidate);
     }
 
@@ -1466,9 +1520,10 @@ impl FecSignatureIngest {
     /// SIGAUDIT GD6 (artifact T4, review T7): shreds of a new `root` of FEC
     /// set `fec_set_index` of `slot` are held. Its queued signatures move up
     /// to the class they have now (a root that took the set's shared
-    /// failure count before its shreds came was queued last); its parked
-    /// ones are queued again if a full queue had refused them, and kept
-    /// ahead of eviction if they wait for the leader's key.
+    /// failure count before its shreds came was queued last; section 3
+    /// review r1 M1: with or without GD6); its parked ones (GD6 only) are
+    /// queued again if a full queue had refused them, and kept ahead of
+    /// eviction if they wait for the leader's key.
     fn on_root_held(&mut self, slot: Slot, fec_set_index: u32, root: [u8; 32]) {
         let queued: Vec<PendingEntry> = self
             .pending_per_set
@@ -1490,7 +1545,8 @@ impl FecSignatureIngest {
             if priority < entry.class
                 && let Some(candidate) = self.remove_pending(&entry)
             {
-                self.insert_pending(entry.with_class(priority), candidate);
+                let entry = self.reclassed(entry, priority);
+                self.insert_pending(entry, candidate);
                 self.stats.num_signatures_promoted += 1;
             }
         }
@@ -1607,7 +1663,8 @@ impl FecSignatureIngest {
                 return Some(candidate);
             }
             // Classes only go up (at most three times per candidate).
-            self.insert_pending(entry.with_class(priority), candidate);
+            let entry = self.reclassed(entry, priority);
+            self.insert_pending(entry, candidate);
         }
     }
 
@@ -2257,7 +2314,9 @@ impl FecSignatureIngest {
         }
         self.stats.num_held += 1;
         self.stats.max_held_shreds = self.stats.max_held_shreds.max(self.num_held);
-        if new_root && self.required {
+        // Review r1 M1: also without GD6, queued signatures of the root
+        // move up to its class now (nothing is parked then).
+        if new_root {
             self.on_root_held(check.slot, check.fec_set_index, check.root.to_bytes());
         }
     }
@@ -6903,5 +6962,181 @@ mod tests {
         // Within it: parsed, and the chunk fails its hash.
         ingest.on_packets(corrupt(SLOT), &context, &roots, t0);
         assert_eq!(ingest.take_stats().num_bad_packets, 3);
+    }
+
+    /// A queue full (`MAX_PENDING_VERIFICATIONS`) of class 0 junk from one
+    /// unstaked address: signatures naming the leader for the first FEC set
+    /// (the next expected set) of many slots after `SLOT`.
+    fn full_of_unstaked_class_0_junk(leader: &Leader) -> FecSignatureIngest {
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let base = candidate(&impostor, leader.identity.pubkey(), 0, 1);
+        let junk_ip: IpAddr = [10, 0, 0, 66].into();
+        let mut ingest = FecSignatureIngest::default();
+        for n in 0..MAX_PENDING_VERIFICATIONS as u64 {
+            let mut root = [0; 32];
+            root[..8].copy_from_slice(&n.to_le_bytes());
+            let slot = SLOT + 1 + n / MAX_PENDING_PER_SET as u64;
+            ingest.queue_candidate(Candidate {
+                key: (slot, 0, root, base.key.3, TREE_DATA),
+                packets: base.packets.clone(),
+                signature: base.signature.clone(),
+                source: Some(junk_ip),
+                tier: 1,
+            });
+        }
+        assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
+        assert!(ingest.pending.keys().all(|entry| entry.class == 0));
+        ingest
+    }
+
+    /// Section 3 review r1 M1: class 0 is open to anyone (the next expected
+    /// set of any slot), so a queue full of class 0 junk from one unstaked
+    /// address must neither refuse nor delay a staked node's class 1
+    /// signature: staked senders' class 0 and 1 go before unstaked ones'.
+    #[test]
+    fn unstaked_class_0_flood_does_not_refuse_a_staked_class_1_signature() {
+        let leader = Leader::new();
+        let roots = active_roots();
+        let staked: IpAddr = [10, 0, 0, 1].into();
+        let context = StakedContext(&leader, staked);
+        let (sets, _) = make_slot(&leader.identity, 2, 0);
+        let index = sets[1][0].fec_set_index();
+        let mut ingest = full_of_unstaked_class_0_junk(&leader);
+        assert_eq!(ingest.priority(SLOT, index, &[0; 32]), 1);
+        let packets = leader
+            .signature(&sets[1])
+            .into_iter()
+            .map(|packet| (packet, Some(staked)));
+        ingest.on_packets_from(packets, &context, &roots, Instant::now());
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_signatures_verified, 1);
+        assert_eq!(
+            roots.verified_root(SLOT, index),
+            sets[1][0].merkle_root().ok()
+        );
+        // Room was made by evicting the unstaked junk.
+        assert!(stats.num_signatures_refused >= 1);
+        assert_eq!(stats.num_signatures_staked_source, 2);
+    }
+
+    /// Section 3 review r1 M1 and S1: without GD6, a staked node's class 1
+    /// signature queued behind a class 0 flood moves up to class 0 when its
+    /// shreds are held, with the round being served in class 0 (not its
+    /// class 1 round), and is verified first.
+    #[test]
+    fn held_shreds_promote_a_queued_signature_without_gd6() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let t0 = Instant::now();
+        let (sets, _) = make_slot(&leader.identity, 3, 0);
+        let mut ingest = full_of_unstaked_class_0_junk(&leader);
+        // Set 0 verified: the leader signs, set 32 is next expected (class
+        // 0), set 64 is class 1.
+        deliver_at(
+            &mut ingest,
+            leader.signature(&sets[0]),
+            &context,
+            &roots,
+            t0,
+        );
+        assert!(roots.verified_root(SLOT, 0).is_some());
+        let index = sets[2][0].fec_set_index();
+        // Class 1 has served many more rounds than class 0 (S1).
+        ingest.served_rounds[1][0] = 1_000;
+        let staked: IpAddr = [10, 0, 0, 1].into();
+        let other_staked: IpAddr = [10, 0, 0, 2].into();
+        let mut honest = honest_candidates(&leader, &sets[2]).remove(0);
+        honest.source = Some(staked);
+        honest.tier = 0;
+        let root = honest.key.2;
+        ingest.queue_candidate(honest);
+        let entry_of_root = |ingest: &FecSignatureIngest| {
+            ingest
+                .pending
+                .iter()
+                .find(|(_, candidate)| candidate.key.2 == root)
+                .map(|(entry, _)| *entry)
+        };
+        let entry = entry_of_root(&ingest).unwrap();
+        assert_eq!((entry.class, entry.round), (1, 1_000));
+        // A class 0 flood from another staked address.
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        for n in 0..50u8 {
+            let mut flood = candidate(&impostor, leader.identity.pubkey(), 32, n);
+            flood.source = Some(other_staked);
+            flood.tier = 0;
+            ingest.queue_candidate(flood);
+        }
+        // Its shreds are held (GD6 off): class 0, at the round served
+        // there, so at most the flood's first entry goes before it.
+        assert!(!roots.is_required());
+        ingest.admit(payloads(&sets[2]), &context, &roots, t0);
+        let entry = entry_of_root(&ingest).unwrap();
+        assert_eq!((entry.class, entry.round), (0, 0));
+        let position = ingest
+            .pending
+            .values()
+            .position(|candidate| candidate.key.2 == root)
+            .unwrap();
+        assert!(position <= 1, "{position}");
+        assert_eq!(ingest.take_stats().num_signatures_promoted, 1);
+        ingest.on_packets([], &context, &roots, t0);
+        assert_eq!(
+            roots.verified_root(SLOT, index),
+            sets[2][0].merkle_root().ok()
+        );
+    }
+
+    /// Section 3 review r1 S2: a refused signature costs its sender no
+    /// round: after many refusals the sender's next signature still gets the
+    /// round being served.
+    #[test]
+    fn refused_signatures_cost_their_sender_no_round() {
+        let leader = Leader::new();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let pubkey = leader.identity.pubkey();
+        let staked: IpAddr = [10, 0, 0, 1].into();
+        let refused: IpAddr = [10, 0, 0, 2].into();
+        // A full queue of staked class 0 entries.
+        let mut ingest = FecSignatureIngest::default();
+        let base = candidate(&impostor, pubkey, 0, 1);
+        for n in 0..MAX_PENDING_VERIFICATIONS as u64 {
+            let mut root = [0; 32];
+            root[..8].copy_from_slice(&n.to_le_bytes());
+            ingest.queue_candidate(Candidate {
+                key: (SLOT + 1 + n / 4, 0, root, base.key.3, TREE_DATA),
+                packets: base.packets.clone(),
+                signature: base.signature.clone(),
+                source: Some(staked),
+                tier: 0,
+            });
+        }
+        // 100 unstaked class 1 signatures: all refused.
+        for n in 0..100u8 {
+            let mut c = candidate(&impostor, pubkey, 32, n);
+            c.source = Some(refused);
+            ingest.queue_candidate(c);
+        }
+        assert_eq!(ingest.take_stats().num_signatures_refused, 100);
+        assert!(
+            ingest
+                .source_rounds
+                .keys()
+                .all(|(source, ..)| *source != Some(refused))
+        );
+        assert_eq!(ingest.next_round(Some(refused), 1, 1).1, 0);
+        // Once there is room, its next one is queued at the served round.
+        ingest.next_pending().unwrap();
+        let mut c = candidate(&impostor, pubkey, 32, 200);
+        c.source = Some(refused);
+        ingest.queue_candidate(c);
+        let rounds: Vec<u64> = ingest
+            .pending
+            .iter()
+            .filter(|(_, c)| c.source == Some(refused))
+            .map(|(entry, _)| entry.round)
+            .collect();
+        assert_eq!(rounds, vec![0]);
     }
 }

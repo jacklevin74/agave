@@ -837,13 +837,13 @@ impl ShredSigVerifyStats {
 /// External audit L11: threads of the FEC set signature verify pool.
 const X1_FEC_VERIFY_THREADS: usize = 2;
 
-/// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
-/// what it looks leaders and committees up in.
 /// Section 3 items 3 and 18: how often the addresses of staked nodes (whose
 /// FEC set signature packets are queued ahead of other senders') are read
 /// again from gossip and the root bank.
 const X1_STAKED_IPS_REFRESH: Duration = Duration::from_secs(10);
 
+/// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
+/// what it looks leaders and committees up in.
 struct X1Ingest {
     ingest: FecSignatureIngest,
     bank_forks: Arc<RwLock<BankForks>>,
