@@ -232,7 +232,19 @@ cost:
   old archives are purged the advertised ones are withdrawn, so new nodes may be unable to bootstrap from this node.
   Recovery is a deliberate **operator reset**: after checking that the node's rooted chain is the cluster's, stop it,
   delete `<ledger>/x1-pq-epoch-progress.json` and `<ledger>/x1-pq-epoch-certificates/`, restart; PQ finality starts
-  again at the restart root. A cluster restart (new shred version) has the same effect on every node.
+  again at the restart root. A cluster restart (new shred version) has the same effect on every node. A BLS
+  fallback (below) also clears an unproven gap without a reset, since capping re-engages with a new chain at the
+  recovery root: it bypasses the stall of decision 2, so operators should know it happened (`x1-pq-bls-fallback`).
+* **A node down for longer than an epoch stalls on its own** (review r1 M5). Restarted from a newer snapshot with
+  its saved progress, it holds no own checkpoint of the epoch it missed, so no proof can match there: its
+  `finalized` stops for good (RPC `-32090` at `finalized` while its bank is gone) while the cluster's moves on. It
+  logs the gap with `x1-pq-epoch-gap` (`own_checkpoint` = false) and `x1-pq-finality-stalled`. This is an ordinary
+  event, unlike a cluster-wide gap: after a long outage, apply the operator reset above (or delete the two files
+  before restarting).
+* **An epoch unproven at an interval change** (the 900 to 64 switch when `enable_mldsa_checkpoint_consensus`
+  activates, warmup epochs) can be proven only by a checkpoint of the new interval in it; if it ended with
+  old-interval checkpoints only, it can no longer be proven (their votes are of the old domain): a permanent gap,
+  cleared by the operator reset.
 * **Below the 80 % keyed-stake margin `finalized` is BLS-only** (owner decision 3). When the keyed stake of the
   root's epoch drops below the margin after PQ finality has started, `finalized` falls back to BLS finality, with
   an error, the `x1-pq-bls-fallback` datapoint and `blsFallback: true` in RPC `getX1PqFinality`. In those epochs a
@@ -257,15 +269,19 @@ cost:
   proven epochs in its ledger directory and answers catch-up for them with its own vote; serving them to
   bootstrapping nodes is a follow-up.
 * **Durable last PQ vote: operator duties** (SIMD-0772 rule 3, doc 01 §6 item 13). `<ledger>/x1-pq-last-vote.json`
-  holds each identity's last checkpoint vote. **Failover:** instances of one validator must share or copy the
-  newest file with the identity, like the vote history; a spare without it does not vote checkpoints until it
-  sees a PQ-certified checkpoint of its chain (an older copy is unsafe). **Upgrade with the gate already active:**
+  holds each identity's last checkpoint vote. **Failover:** copy the newest file from the instance the identity ran
+  on to the one taking it over, like the vote history, **then** set-identity there (the record is read again at
+  every identity change); two live instances must not share one file. A spare without it does not vote checkpoints
+  until it sees a PQ-finalized checkpoint of its chain (an older copy is unsafe). **A cluster created with the gate
+  active** (`--activate-x1-pq-features`): a node starting at the genesis root without a record file starts from an
+  empty record; a node joining later from a snapshot has none and waits for a PQ-finalized checkpoint. **Upgrade with the gate already active:**
   no node has a record and none would vote; after checking that the node cast no checkpoint vote it could
   contradict, the operator creates `<ledger>/x1-pq-last-vote.reset` and restarts. A node whose rooted chain does not
   descend from its last vote stops voting checkpoints (`x1-pq-vote-off-record`) until the operator investigates and
   resets the record the same way. A restart from a downloaded snapshot cannot link the chain through the blockstore:
-  the node waits for a PQ-certified checkpoint (liveness only). Restarting from a lost record resumes from a
-  certified checkpoint without proof that the earlier vote was an ancestor, as SIMD-0772 allows for a lost record.
+  the node waits for a PQ-finalized checkpoint (liveness only). Restarting from a lost record resumes from a
+  PQ-finalized checkpoint (every earlier epoch proven) without proof that the earlier vote was an ancestor, as
+  SIMD-0772 allows for a lost record.
 * **Wire format unchanged.** No v2 envelope, no per-block votes, no on-chain (PDA) key accounts.
 * **Short epochs** (test clusters, warmup epochs): the interval is a quarter of the epoch when that is shorter, so
   each warmup epoch has its own checkpoint domain. Default 432,000-slot epochs are unaffected.
