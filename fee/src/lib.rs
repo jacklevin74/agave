@@ -72,7 +72,9 @@ pub struct FeeFeatures {
     ///   non-builtin default, and
     /// * every non-vote transaction is charged at least [`MINIMUM_BASE_FEE`],
     ///   as with `enforce_minimum_transaction_fee`, and
-    /// * v1 messages follow the [v1 fee rules](FeeFeatures::v1_fee_rules).
+    /// * v1 messages follow the [v1 fee rules](FeeFeatures::v1_fee_rules), and
+    /// * the vote fee exemption is for legacy messages only (section 3 item
+    ///   6, see [`is_vote_fee_exempt`]).
     ///
     /// For legacy / v0 messages this gate is the only switch; for v1 messages
     /// the same rules also apply under `enable_x1_tx_v1_fees`.
@@ -404,8 +406,17 @@ fn is_vote_transaction(
 /// v1) pays the normal fee. During the migration (`alpenglow` active, genesis
 /// not reached) votes keep the exemption, because the migration needs them to
 /// land, including in vote-only blocks where an identity cannot be refilled.
+///
+/// X1 section 3 item 6 (external audit M1): while `enable_mldsa_fee_model` is
+/// active, only a legacy message is exempt. Validators build their vote
+/// transactions as legacy messages, and upstream's simple-vote rule (the
+/// banking stage's vote path) admits only legacy messages, so honest votes are
+/// unchanged; a vote-shaped v0 or v1 transaction (no lookup tables, one
+/// vote-program instruction) pays the normal fee instead of landing for free.
 pub fn is_vote_fee_exempt(message: &impl SVMStaticMessage, fee_features: FeeFeatures) -> bool {
     !(fee_features.alpenglow && fee_features.alpenglow_genesis_reached)
+        && !(fee_features.enable_mldsa_fee_model
+            && !matches!(message.version(), TransactionVersion::Legacy(_)))
         && is_vote_transaction(
             message,
             fee_features.validate_fee_vote_transaction_instructions,
@@ -2393,6 +2404,50 @@ mod tests {
         assert_eq!(v0.version(), TransactionVersion::Number(0));
         assert_eq!(v1.version(), TransactionVersion::Number(1));
         [("legacy", legacy), ("v0", v0), ("v1", v1)]
+    }
+
+    /// X1 section 3 item 6 (external audit M1): under `enable_mldsa_fee_model`
+    /// a vote-shaped v0 or v1 transaction pays the normal fee before the
+    /// Alpenglow genesis certificate too (the vote builtin's fee-model price
+    /// plus its prioritization fee); a legacy vote (what validators send)
+    /// stays free. With the gate off every version is exempt, as before.
+    #[test_case(true; "tower_sync")]
+    #[test_case(false; "vote")]
+    fn test_vote_fee_exemption_is_legacy_only_under_the_fee_model(tower_sync: bool) {
+        const VOTE_FEE: u64 = 2_100 * BASE_FEE_MULTIPLIER;
+        const PRIORITY: u64 = 7;
+        let model = |enable_mldsa_fee_model, alpenglow| FeeFeatures {
+            enable_mldsa_fee_model,
+            enable_x1_tx_v1_fees: true,
+            alpenglow,
+            alpenglow_genesis_reached: false,
+            ..fee_features(true, true, true)
+        };
+        for alpenglow in [false, true] {
+            for (version, message) in vote_messages(tower_sync) {
+                // Gate off: exempt, whatever the version.
+                let off = model(false, alpenglow);
+                assert!(is_vote_fee_exempt(&message, off), "{version}");
+                assert_eq!(
+                    calculate_fee_details(&message, 5000, PRIORITY, off),
+                    FeeDetails::default(),
+                    "{version}"
+                );
+                // Gate on: legacy exempt, v0 and v1 pay.
+                let on = model(true, alpenglow);
+                let legacy = version == "legacy";
+                assert_eq!(is_vote_fee_exempt(&message, on), legacy, "{version}");
+                for limit in [None, Some(0), Some(200_000)] {
+                    let fee =
+                        calculate_fee_with_compute_unit_limit(&message, 5000, PRIORITY, limit, on);
+                    if legacy {
+                        assert_eq!(fee, 0, "{version} {limit:?}");
+                    } else {
+                        assert_eq!(fee, VOTE_FEE + PRIORITY, "{version} {limit:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test_case(true; "tower_sync")]

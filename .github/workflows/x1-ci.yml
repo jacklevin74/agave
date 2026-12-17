@@ -129,6 +129,14 @@ jobs:
             run: |
               cargo test -p solana-gossip --lib -- mldsa attestation_chunk_count_is_capped
 
+          # Whole lib suite: the X1 fee model (ML-DSA pricing, v1 fee rules,
+          # the vote fee exemption: legacy only under the fee model, ended at
+          # the Alpenglow genesis certificate).
+          - name: solana-fee
+            timeout: 90
+            run: |
+              cargo test -p solana-fee --features agave-unstable-api --lib
+
           # ML-DSA slot signatures / FEC roots / anchors in replay and the
           # blockstore.
           - name: solana-ledger-x1
