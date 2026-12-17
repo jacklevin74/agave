@@ -397,7 +397,8 @@ impl JsonRpcRequestProcessor {
     /// X1 gap 1: the bank for a blockhash method (`getLatestBlockhash`,
     /// `isBlockhashValid`). Called without a commitment while `finalized` is
     /// the kept bank below the root, whose blockhash is usually past the
-    /// maximum age: the root bank instead. Otherwise as upstream.
+    /// maximum age, or has no bank after a restart: the root bank instead
+    /// ([`Self::x1_root_bank_for_default`]). Otherwise as upstream.
     fn get_blockhash_bank_with_config(&self, config: RpcContextConfig) -> Result<Arc<Bank>> {
         if let Some(root_bank) = self.x1_root_bank_for_default(config.commitment) {
             Self::check_min_context_slot(&root_bank, config.min_context_slot)?;
@@ -409,7 +410,8 @@ impl JsonRpcRequestProcessor {
     /// X1 gap 1: the bank for a method that runs or prices a transaction
     /// (`simulateTransaction`, `sendTransaction` preflight,
     /// `getFeeForMessage`): the root bank when called without a commitment
-    /// while `finalized` is the kept bank below the root (see
+    /// while `finalized` is the kept bank below the root or has no bank
+    /// after a restart (see
     /// [`Self::get_blockhash_bank_with_config`]); otherwise
     /// [`Self::get_account_bank_with_config`] for point reads.
     fn get_transaction_bank_with_config(
@@ -443,10 +445,17 @@ impl JsonRpcRequestProcessor {
     }
 
     /// The root bank when `commitment` is unspecified and the default
-    /// (`finalized`) bank is the kept finalized bank below the root.
+    /// (`finalized`) bank is the kept finalized bank below the root, or
+    /// `finalized` stands at a restored slot without a bank (after a
+    /// restart, SIMD-0772; review item #3): a blockhash or fee is not a
+    /// finality claim, so default clients still land transactions. An
+    /// explicit `finalized` is still refused.
     fn x1_root_bank_for_default(&self, commitment: Option<CommitmentConfig>) -> Option<Arc<Bank>> {
         if commitment.is_some() {
             return None;
+        }
+        if self.x1_finalized_unavailable(None).is_some() {
+            return Some(self.bank_forks.read().unwrap().root_bank());
         }
         let (_, x1_finalized) = self.bank_and_x1_finalized(None);
         x1_finalized.map(|_| self.bank_forks.read().unwrap().root_bank())
@@ -8847,6 +8856,98 @@ pub mod tests {
             Some(json!([address, {"commitment": "confirmed"}])),
         );
         let _: Value = parse_success_result(rpc.handle_request_sync(request));
+        // Review item #3: the blockhash and transaction methods answer from
+        // the root bank without a commitment (a blockhash or fee is not a
+        // finality claim), and still refuse an explicit `finalized`.
+        rpc.meta
+            .health
+            .stub_set_health_status(Some(RpcHealthStatus::Ok));
+        let root = rpc.bank_forks.read().unwrap().root_bank();
+        root.freeze();
+        let blockhash = root.last_blockhash();
+        let rent_exempt = root.get_minimum_balance_for_rent_exemption(0);
+        let transaction = |lamports| {
+            let tx = solana_system_transaction::transfer(
+                &rpc.mint_keypair,
+                &Pubkey::new_unique(),
+                rent_exempt + lamports,
+                blockhash,
+            );
+            BASE64_STANDARD.encode(wincode::serialize(&tx).unwrap())
+        };
+        let message = VersionedMessage::Legacy(Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                ..MessageHeader::default()
+            },
+            recent_blockhash: blockhash,
+            account_keys: vec![rpc.mint_keypair.pubkey()],
+            ..Message::default()
+        });
+        let message = BASE64_STANDARD.encode(wincode::serialize(&message).unwrap());
+        let base64 = json!({"encoding": "base64"});
+        let base64_finalized = json!({"encoding": "base64", "preflightCommitment": "finalized"});
+        let cases = |default: bool| {
+            let with = |config: Value| {
+                if default {
+                    config
+                } else {
+                    let mut config = config;
+                    config["commitment"] = json!("finalized");
+                    config
+                }
+            };
+            [
+                ("getLatestBlockhash", json!([with(json!({}))])),
+                (
+                    "isBlockhashValid",
+                    json!([blockhash.to_string(), with(json!({}))]),
+                ),
+                (
+                    "simulateTransaction",
+                    json!([transaction(1), with(base64.clone())]),
+                ),
+                (
+                    "sendTransaction",
+                    json!([
+                        transaction(2),
+                        if default {
+                            base64.clone()
+                        } else {
+                            base64_finalized.clone()
+                        }
+                    ]),
+                ),
+                (
+                    "getFeeForMessage",
+                    json!([message.clone(), with(json!({}))]),
+                ),
+            ]
+        };
+        for (method, params) in cases(true) {
+            let request = create_test_request(method, Some(params));
+            if method == "sendTransaction" {
+                let _: String = parse_success_result(rpc.handle_request_sync(request));
+                continue;
+            }
+            let response: RpcResponse<Value> =
+                parse_success_result(rpc.handle_request_sync(request));
+            assert_eq!(response.context.slot, root.slot(), "{method}");
+            match method {
+                "isBlockhashValid" => assert_eq!(response.value, json!(true)),
+                "simulateTransaction" => assert_eq!(response.value["err"], Value::Null),
+                "getFeeForMessage" => assert_eq!(response.value, json!(TEST_SIGNATURE_FEE)),
+                _ => {}
+            }
+        }
+        for (method, params) in cases(false) {
+            let request = create_test_request(method, Some(params));
+            let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+            assert_eq!(
+                code, X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE,
+                "{method}: {message}"
+            );
+        }
         // A slot `finalized` holds a bank at again: answered.
         rpc.block_commitment_cache
             .write()

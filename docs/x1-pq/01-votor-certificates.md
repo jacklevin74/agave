@@ -566,10 +566,14 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       checkpoint moves `finalized` to a held bank (also `getLeaderSchedule`, `getBlockProduction`, `requestAirdrop`,
       `getInflationGovernor` and `getInflationRate` at `finalized`, review r1 S6; deliberate exceptions, answered from
       the root bank: `getEpochSchedule`, the genesis creation time and Alpenglow genesis certificate, and
-      `getMinimumBalanceForRentExemption`, values fixed at genesis), and the starting snapshot is held like any other snapshot, not
-      advertised past the saved slot. The file is removed when enforcement stops (gate off). Pending checkpoints
-      saved before a restart still become PQ-final once the gap is filled, but `finalized` can only move to a bank
-      this node holds, so it then moves at the next checkpoint whose bank it holds.
+      `getMinimumBalanceForRentExemption`, values fixed at genesis). `getLatestBlockhash`, `isBlockhashValid`,
+      `simulateTransaction`, `sendTransaction` preflight and `getFeeForMessage` called *without* a commitment are
+      served from the root bank meanwhile, as while `finalized` is the kept bank (review item #3: a blockhash is not
+      a finality claim, so default clients still land transactions); with an explicit `finalized` they return
+      `-32090`. The starting snapshot is held like any other snapshot, not advertised past the saved slot. The file is
+      removed when enforcement stops (gate off). Pending checkpoints saved before a restart still become PQ-final once
+      the gap is filled, but `finalized` can only move to a bank this node holds, so it then moves at the next
+      checkpoint whose bank it holds.
     * **An epoch that is never proven stalls `finalized` (owner decision 2, by design).** Nothing moves past it
       automatically. The service logs an error and emits `x1-pq-epoch-gap` (once per root epoch) while a gap exists.
       Rooting is unaffected, also under the consensus binding (decision 4, below). **Operator
