@@ -1491,6 +1491,18 @@ impl PqFinalityStatus {
         }
     }
 
+    /// Review r3 S1: whether `identity`'s record is lost, read only: an
+    /// unused grant (an operator reset, a new cluster restart) counts as not
+    /// lost and is left for the identity that votes first.
+    pub fn last_pq_vote_lost(&self, identity: &solana_pubkey::Pubkey) -> bool {
+        if !self.last_votes_saved() {
+            return false;
+        }
+        let mut guard = self.last_votes.lock().unwrap();
+        let last_votes = guard.get_or_insert_with(|| self.load_last_votes());
+        !last_votes.votes.contains_key(identity) && !last_votes.fresh_grant
+    }
+
     /// SIMD-0772 rule 3: record `vote` as `identity`'s last checkpoint vote
     /// (`None`: an empty record), synced to disk. A vote is sent only if
     /// this succeeds.

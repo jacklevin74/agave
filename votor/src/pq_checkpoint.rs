@@ -887,8 +887,11 @@ impl PqCheckpointState {
     /// cannot because of its last-vote record: `lost` (missing or unreadable),
     /// `undecided` (the rooted chain cannot be linked to its last vote) or
     /// `off-record` (another fork). `None` while halted (alerted on its own).
+    /// Review r3 S2: `None` until a root was handled as `identity` (after a
+    /// set-identity the record is read again only then). Review r3 S1: read
+    /// only, an unused grant is left for the identity that votes first.
     pub fn vote_blocked(&self, identity: &Pubkey) -> Option<&'static str> {
-        if self.status.is_halted() {
+        if self.status.is_halted() || self.me != Some(*identity) {
             return None;
         }
         match self.vote_chain.get(identity) {
@@ -896,7 +899,7 @@ impl PqCheckpointState {
             Some(VoteChain::Conflict) => return Some("off-record"),
             _ => {}
         }
-        (self.status.last_pq_vote(identity) == LastPqVote::Lost).then_some("lost")
+        self.status.last_pq_vote_lost(identity).then_some("lost")
     }
 
     /// SIMD-0772 rule 3: a PQ-finalized checkpoint of the own rooted chain:
@@ -1987,9 +1990,9 @@ impl PqCheckpointService {
         // for: after a set-identity it is rebuilt at once.
         let mut checkpoint_committees: HashMap<Epoch, (Instant, Pubkey, Arc<CheckpointCommittee>)> =
             HashMap::new();
-        // Review r2 S2: the root epoch a blocked last-vote record was last
-        // reported at.
-        let mut reported_vote_blocked: Option<Epoch> = None;
+        // Review r2 S2: the root epoch (and identity, review r3 S2) a
+        // blocked last-vote record was last reported at.
+        let mut reported_vote_blocked: Option<(Epoch, Pubkey)> = None;
         // SIMD-0772: the root epoch an epoch gap was last reported at.
         let mut reported_gap: Option<Epoch> = None;
         // SIMD-0772 (owner decision 3): the root epoch the BLS fallback was
@@ -2329,31 +2332,52 @@ impl PqCheckpointService {
             }
             // Review r2 S2: a committee member whose last-vote record is lost,
             // undecided or off its rooted chain casts no checkpoint vote
-            // until a PQ-final checkpoint of its own chain (never behind an
-            // epoch gap): alert once per root epoch while it lasts.
+            // (lost, undecided: until a PQ-finalized checkpoint of its own
+            // chain; off-record: until the operator resets the record):
+            // alert once per root epoch and identity while it lasts.
             if active
-                && reported_vote_blocked != Some(root_bank.epoch())
+                && reported_vote_blocked != Some((root_bank.epoch(), me))
                 && let Some(reason) = state.vote_blocked(&me)
                 && checkpoint_committee_for(root_bank.slot()).is_ok_and(|c| c.contains(&me))
             {
-                reported_vote_blocked = Some(root_bank.epoch());
-                let gap = status.oldest_gap(domain.interval).map(|(epoch, _)| epoch);
+                reported_vote_blocked = Some((root_bank.epoch(), me));
+                let gap = status.oldest_gap(domain.interval);
+                let way_back = if reason == "off-record" {
+                    "it votes again only after the operator investigates and resets the record \
+                     (x1-pq-last-vote.reset)"
+                        .to_string()
+                } else {
+                    match gap {
+                        Some((epoch, None)) => format!(
+                            "it waits for a PQ-finalized checkpoint of its own chain, which \
+                             cannot come before the operator reset of the epoch progress: epoch \
+                             {epoch} is unproven and this node holds no own checkpoint of it"
+                        ),
+                        Some((epoch, Some(_))) => format!(
+                            "it waits for a PQ-finalized checkpoint of its own chain, which needs \
+                             a late proof of the unproven epoch {epoch} first"
+                        ),
+                        None => {
+                            "it waits for a PQ-finalized checkpoint of its own chain".to_string()
+                        }
+                    }
+                };
                 error!(
-                    "X1 PQ finality: {me} is a checkpoint committee member but casts no                      checkpoint vote: its last-vote record is {reason} (SIMD-0772 rule 3); it                      waits for a PQ-finalized checkpoint of its own chain (root {}){}",
+                    "X1 PQ finality: {me} is a checkpoint committee member but casts no \
+                     checkpoint vote: its last-vote record is {reason} (SIMD-0772 rule 3); \
+                     {way_back} (root {}; docs/x1-pq/01-votor-certificates.md section 6 item 13)",
                     root_bank.slot(),
-                    if let Some(epoch) = gap {
-                        format!(
-                            "; epoch {epoch} is unproven, so none can come before the operator                              reset of the epoch progress: docs/x1-pq/01-votor-certificates.md                              section 6 item 13"
-                        )
-                    } else {
-                        String::new()
-                    },
                 );
                 datapoint_error!(
                     "x1-pq-vote-blocked",
                     ("reason", reason, String),
                     ("root", root_bank.slot(), i64),
-                    ("gap_epoch", gap.map_or(-1, |epoch| epoch as i64), i64),
+                    ("gap_epoch", gap.map_or(-1, |(epoch, _)| epoch as i64), i64),
+                    (
+                        "own_checkpoint",
+                        gap.is_some_and(|(_, held)| held.is_some()),
+                        bool
+                    ),
                 );
             }
             if active
@@ -4838,6 +4862,82 @@ mod tests {
             LastPqVote::Voted(last_vote(&c0))
         );
         assert_eq!(net.states[0].vote_blocked(&me), None);
+    }
+
+    /// Review r3 S1: the alert check reads the record without using an
+    /// operator reset: the grant is left for the identity that votes first
+    /// (a validator set after starting under an unstaked identity).
+    #[test]
+    fn vote_blocked_check_leaves_the_reset_for_the_voting_identity() {
+        let ledger = tempfile::tempdir().unwrap();
+        std::fs::write(ledger.path().join(LAST_VOTE_RESET_FILE), b"").unwrap();
+        let mut net = Network::new(4);
+        let committee = net.committee.clone();
+        let unstaked = Validator::new(50, Level::MlDsa44);
+        let v = net.validators[0].identity;
+        net.states[0] = ledger_state(ledger.path(), &[]);
+        assert!(!signs(&root_as(
+            &mut net.states[0],
+            &unstaked,
+            &committee,
+            6,
+            vec![checkpoint(1, 5, 3)],
+        )));
+        assert_eq!(net.states[0].vote_blocked(&unstaked.identity), None);
+        // set-identity to V: V starts from the empty record and signs.
+        assert!(signs(&root_as(
+            &mut net.states[0],
+            &net.validators[0],
+            &committee,
+            10,
+            vec![checkpoint(2, 9, 5)],
+        )));
+        assert_eq!(
+            net.states[0].status().last_pq_vote(&v),
+            LastPqVote::Voted(last_vote(&checkpoint(2, 9, 5)))
+        );
+    }
+
+    /// Review r3 S2: no `x1-pq-vote-blocked` between a failover copy and the
+    /// root that reads it (the state has not handled a root as V yet); once
+    /// it has and V has no record, it is reported.
+    #[test]
+    fn vote_blocked_only_after_a_root_as_that_identity() {
+        let ledger = tempfile::tempdir().unwrap();
+        let mut net = Network::new(4);
+        let committee = net.committee.clone();
+        let unstaked = Validator::new(50, Level::MlDsa44);
+        let v = net.validators[0].identity;
+        net.states[0] = ledger_state(ledger.path(), &[]);
+        root_as(&mut net.states[0], &unstaked, &committee, 6, vec![]);
+        assert!(net.states[0].status().last_pq_vote_lost(&v));
+        // The operator copies V's record in, then sets the identity: before
+        // the next root nothing is reported for V.
+        PqFinalityStatus::with_ledger(ledger.path(), GENESIS.genesis_hash, GENESIS.shred_version)
+            .save_last_pq_vote(&v, None)
+            .unwrap();
+        assert_eq!(net.states[0].vote_blocked(&v), None);
+        assert!(signs(&root_as(
+            &mut net.states[0],
+            &net.validators[0],
+            &committee,
+            10,
+            vec![checkpoint(2, 9, 5)],
+        )));
+        assert_eq!(net.states[0].vote_blocked(&v), None);
+
+        // Without any record: reported once a root was handled as V.
+        let empty = tempfile::tempdir().unwrap();
+        let mut state = ledger_state(empty.path(), &[]);
+        assert_eq!(state.vote_blocked(&v), None);
+        assert!(!signs(&root_as(
+            &mut state,
+            &net.validators[0],
+            &committee,
+            10,
+            vec![checkpoint(2, 9, 5)],
+        )));
+        assert_eq!(state.vote_blocked(&v), Some("lost"));
     }
 
     /// Review r1 S8: a certificate is stored (and served) without the
