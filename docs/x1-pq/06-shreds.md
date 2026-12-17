@@ -314,32 +314,60 @@ each FEC set before its shreds are retransmitted or inserted.
     * `num_x1_fec_invalid_bad_signature`: the ML-DSA verification ran and failed. Only this counts against the FEC
       set and root (the demotion after 4 failures below).
 
-    LIVE31 (binary `e317704217`, before these counters) counted 3–5 % of its FEC signatures invalid. Every one came
-    in the first 25–45 s after start, before the nodes were healthy and before load. Example: live31-1-B node0, 152
-    between 03:48:39Z and 03:49:03Z, while the peers' bindings arrived at 03:47:42Z and 03:48:35Z. In that build an
-    unknown leader key was counted as invalid, and the committee is republished every 5 s. The likely cause is that
+    LIVE31 (binary `e317704217`, before these counters) counted 3–5 % of its FEC signatures invalid. In each run they
+    all fall in one window of 25–45 s, before the nodes were healthy and before load, about three minutes after the
+    validators started. Example, live31-1-B: the validators started at 03:45:30Z, and the invalid signatures ran from
+    03:48:39Z to 03:49:26Z across the nodes (node0 152 up to 03:49:03Z, node1 110, node2 243). node0 got its peers'
+    bindings at 03:47:42Z and 03:48:35Z. In `e317704217` an unknown leader key was counted as invalid, and an unkeyed
+    committee was rebuilt only every 30 s (`COMMITTEE_REFRESH`; HEAD rebuilds an unkeyed one every 5 s,
+    `COMMITTEE_REFRESH_UNKEYED`). That fits node0's tail of 28 s after its last binding. The likely cause is that
     startup race (`unknown_leader`), not forged or corrupt signatures; this is not proven. The per-reason counters
     show it in the next live run.
   * A complete signature goes into a bounded verification queue (2,048). Nothing is refused while it has room,
     however many signatures one FEC set has queued (gap-status review r1 MF1: a refusal there let junk queued just
     ahead of the leader's signature keep it out, as review 5 M1 had excluded). Signatures for a FEC set with held
-    shreds of their root, or for the next set the leader is expected to sign, come first. A full queue gives up
-    first its lowest-priority entry, if of a worse class than the newcomer (review 6 S1; gap-status review r2 SF1:
-    before any per-set rule). Otherwise, within the newcomer's class (`MAX_PENDING_PER_SET`, M7 / R2-M5): a newcomer
-    of a set with 8 or more queued is refused; otherwise the set with the most queued, if it has more than 8, gives
-    up its worst (so one set's junk cannot keep other sets' signatures out); else the newcomer is refused (test
-    `full_queue_gives_up_a_worse_class_first`). **Fair queueing** (section 3 items 3 and 18). Each signature packet
-    keeps its sender's IP address. Within a class, signatures from staked nodes' addresses come first. Staked nodes'
-    addresses are the TVU and gossip addresses gossip has for the nodes staked in the root bank's epoch, read again
-    every 10 s. Then senders take turns: a sender's n-th queued signature in a class goes n rounds after the round
-    being served there. A sender that sent nothing for a while starts at the round being served; it gets no backlog.
-    A full queue gives up the latest round of the busiest sender first. So a flood from one address (or one
-    unstaked sender) delays a staked leader's or relay's signature by at most one verification per round, not by its
-    whole length (test `flood_from_one_sender_does_not_delay_a_staked_leaders_set`: 1,500 junk signatures queued
-    ahead, the leader's verified in the first call). At most 1,024 senders are kept (`MAX_QUEUE_SOURCES`); past that,
-    newcomers share one round (test `senders_take_turns_in_the_queue`). A spoofed source address gets a sender its
-    own turns but not a staked node's, unless it spoofs a staked node's address. That is UDP's limit; the leader
-    check and the per-root failure counts stay as they were. At most 32 verifications run per call of the sigverify loop, as one
+    shreds of their root, or for the next set the leader is expected to sign, come first (class 0; class 1 for other
+    sets). **Fair queueing** (section 3 items 3 and 18, review r1 M1). Each signature keeps the IP address of the
+    packet that completed it (the sender of its last missing packet; review r1 N5), and is in tier 0 if that is a
+    staked node's address (the TVU and gossip addresses gossip has for the nodes staked in the root bank's epoch,
+    read again every 10 s), else tier 1. The queue is ordered by (past the failure cap, tier, class, round,
+    arrival):
+    * roots past 4 failures (classes 2 and 3) go last;
+    * before them, a staked node's class 0 or 1 signature goes before any unstaked sender's. Class 0 is open to
+      anyone (the next expected set of any slot), so an unstaked flood of it cannot hold back a staked node's
+      signature of another set (tests `unstaked_class_0_flood_does_not_refuse_a_staked_class_1_signature`,
+      `held_shreds_promote_a_queued_signature_without_gd6`);
+    * within a tier and class, senders take turns: a sender's n-th queued signature goes n rounds after the round
+      being served there. A sender that sent nothing for a while starts at the round being served (no backlog); a
+      refused signature costs its sender no round (review r1 S2); a signature that changes class takes the round
+      served in its new class (review r1 S1).
+
+    A full queue gives up first its worst entry if that ranks below the newcomer: past the failure cap, an unstaked
+    entry for a staked newcomer, a worse class, or the latest round of the busiest sender (review 6 S1; gap-status
+    review r2 SF1: before any per-set rule). Otherwise, within the newcomer's band (failure cap, tier, class;
+    `MAX_PENDING_PER_SET`, M7 / R2-M5): a newcomer of a set with 8 or more queued is refused; otherwise the set with
+    the most queued, if it has more than 8, gives up its worst if that is not of a better band (so one set's junk
+    cannot keep other sets' signatures out); else the newcomer is refused (test
+    `full_queue_gives_up_a_worse_class_first`). When shreds of a root are held, its queued signatures move up to
+    class 0 with or without `require_mldsa_fec_signatures` (review r1 M1).
+
+    What this gives: a flood from one unstaked address delays a staked leader's or relay's signature by nothing, and
+    an unstaked sender's signature by one verification per round of its tier and class, not by the flood's length
+    (test `flood_from_one_sender_does_not_delay_a_staked_leaders_set`: 1,500 junk signatures queued ahead, the
+    leader's verified in the first call). At most 1,024 senders are kept (`MAX_QUEUE_SOURCES`); past that, newcomers
+    share one round (test `senders_take_turns_in_the_queue`). Limits:
+    * a spoofed source address gets a sender its own turns, and a staked node's place only if it spoofs a staked
+      node's address (UDP's limit). The leader check and the per-root failure counts stay as they were;
+    * fairness is keyed by IP address: validators behind one address share their turns. Every live run so far had
+      all nodes on one machine, so none exercised fairness between senders (review r1 N6);
+    * the reassembly stage before the queue is not fair per sender (review r1 S8). The ninth partial signature of a
+      FEC set (`MAX_REASSEMBLIES_PER_SET`) evicts the set's oldest partial, whoever sent it, and likewise per slot and
+      in all. The set index is predictable, so single junk packets from an unstaked address can evict a staked
+      leader's half-received signature before it reaches the queue. They must land between that signature's own
+      packets (which arrive within milliseconds), so this takes a high rate or good timing; the signature's other
+      tree copy and later relays are separate chances.
+
+    At most 32 verifications run per call of the sigverify loop, as one
     batch on a pool of 2 threads of their own (L11). The sigverify coordinator still waits for the batch
     (`ThreadPool::install`), so this about halves the time it spends on them rather than taking them off it
     (gap-status review r1 SF6: L11 / item 18 reduced, not closed). After 4 ML-DSA
@@ -528,9 +556,11 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    leader cost none and count for nothing, M7 / R2-M5). At most 32 run per sigverify loop iteration, and signatures
    for held sets and the next expected set go first, then the rest, then roots past 4 failures. A flood that
    outruns the budget (about 32,000 signatures, 96,000 packets, a second at ML-DSA-44) in the first class delays
-   honest signatures there, but (section 3 items 3 and 18) by turns: staked nodes' addresses first, then one
-   signature per sender per round, so a flood from few addresses costs a staked leader's signature at most a few
-   turns. Junk queued for the honest signature's own set only delays it while the queue has room
+   honest signatures there, but (section 3 items 3 and 18, review r1 M1) by tiers and turns: a staked node's
+   signature of class 0 or 1 goes before every unstaked sender's, whatever their class, and within a tier one
+   signature per sender per round. So a flood from unstaked addresses does not delay a staked leader's or relay's
+   signature (unless it spoofs a staked node's address), and a flood from few addresses costs an unstaked sender's
+   signature a few turns. The reassembly stage before the queue is not fair per sender (§7, review r1 S8). Junk queued for the honest signature's own set only delays it while the queue has room
    (nothing is refused then, review r1 MF1). Failures are counted per root, so garbage naming the leader for up to
    8 forged roots does not demote the honest root's signature; past 8 forged roots, 4 more failures demote any
    further root of the set whose shreds are not held (review r2 N2), the honest one included until its shreds

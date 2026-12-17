@@ -80,8 +80,11 @@ like the binding.
   previous, the current or the next epoch, which the ML-DSA identity service hands gossip at every pass
   (`ClusterInfo::set_mldsa_chunk_origins`), whatever the number of staked nodes. Before, `retain_if_staked` kept every
   origin's chunks below 500 staked nodes, so unstaked nodes could fill the table with chunk values. Until the service's
-  first pass (or with an empty set) the old rule applies, so a starting node still takes the chunks it needs.
-  Tests: `chunks_only_from_staked_origins_once_set` (gossip), `update_staked_nodes` in `mldsa_identity_service`.
+  first pass (or with an empty set), section 3 item 12: a chunk is kept only from an origin with stake in the stake
+  map gossip filters by, whatever the number of staked nodes; while that map is empty (a cold start, no bank yet)
+  every origin's chunks are kept, so a starting node still takes the chunks it needs. Tests:
+  `chunks_only_from_staked_origins_once_set`, `mldsa_chunks_need_stake_below_500_nodes_but_not_at_cold_start`
+  (gossip), `update_staked_nodes` in `mldsa_identity_service`.
 * External audit L4: an attestation chunk that claims more than 5 chunks (an ML-DSA-87 attestation's count) fails
   sanitize (`MAX_CRDS_ATTESTATION_CHUNKS`; test `attestation_chunk_count_is_capped`); binding chunks keep the binding
   limit of 16.

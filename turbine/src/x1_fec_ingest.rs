@@ -49,12 +49,15 @@
 //! Verification is not refused for a FEC set because others failed: past
 //! [`MAX_INVALID_PER_SET`] failures its signatures are verified last
 //! (review 5 M1); a full queue still evicts or refuses the lowest class.
-//! Section 3 items 3 and 18: within a class, signatures from staked nodes'
-//! addresses go first, then senders take turns (one round per queued
-//! signature of a sender, [`MAX_QUEUE_SOURCES`] senders kept), so one
-//! sender's flood cannot hold back another sender's signature; signatures
-//! that cannot verify (no key, or another level, for their leader) are
-//! dropped at intake, and invalid ones are counted per reason.
+//! Section 3 items 3 and 18 (review r1 M1): before the roots past their
+//! failure cap, signatures from staked nodes' addresses (of the packet that
+//! completed them) go first, whatever their class; within a tier and class
+//! senders take turns (one round per queued signature of a sender,
+//! [`MAX_QUEUE_SOURCES`] senders kept), so one sender's flood cannot hold
+//! back another sender's signature; signatures that cannot verify (no key,
+//! or another level, for their leader) are dropped at intake, and invalid
+//! ones are counted per reason. The reassembly stage before the queue is not
+//! fair per sender (doc 06).
 //! A slot past the lead limit is not verified, and a signing leader's
 //! turbine shreds for it are dropped (review 7 M1), as are those for a
 //! slot `MlDsaFecRoots` does not track (past its 4,096-slot window, or no

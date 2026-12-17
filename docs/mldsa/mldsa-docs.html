@@ -5801,9 +5801,12 @@ cases).</p>
   <a href="../x1-pq/09-repair.md">docs/x1-pq/09</a> §6).</li>
 <li>Peer attestation (<code>enable_mldsa_peer_attestation</code>, <code>enable_mldsa_server_attestation</code>) is enforced only once at least
   95 % of the epoch's stake has a verified CRDS attestation (<code>enable_mldsa_crds_attestation</code>) for 30 s, and no longer
-  below 90 % (item 2; <a href="../x1-pq/08-quic-tls.md">docs/x1-pq/08</a>). Activate the CRDS attestation gate first: without it
-  peer attestation refusals are never enforced. Check the <code>x1_mldsa_network_attestations</code> datapoint fields
-  <code>peer_attesting_stake_bps</code> and <code>peer_refusals_enforced</code>.</li>
+  below 90 % (item 2; <a href="../x1-pq/08-quic-tls.md">docs/x1-pq/08</a> §5.2). Activate the CRDS attestation gate first:
+  without it peer attestation refusals are never enforced. Before activating the peer gates, check the
+  <code>x1_mldsa_network_attestations</code> datapoint field <code>peer_attesting_stake_bps</code> (measured while the CRDS attestation gate
+  is active), and after it <code>peer_refusals_enforced</code>. Verified attestations are kept whatever their age, so once
+  enforced, refusals do not lift when attesting nodes later go offline or lose their keys: those nodes are refused.
+  After a restart a node does not enforce until it is ready again (at least 30 s).</li>
 </ul>
 <h2 id="rollout-alpenglow-vote-fees-during-and-after-the-migration">Alpenglow: vote fees during and after the migration</h2>
 <p>Vote-program transactions keep the vote fee exemption while <code>alpenglow</code> is active <strong>until the Alpenglow genesis certificate is reached</strong>; after that they pay the normal fee (2,100 CU x 10 = 21,000 lamports plus any priority fee). With <code>alpenglow</code> inactive nothing changes. The rule (<code>solana_fee::is_vote_fee_exempt</code>, <code>FeeFeatures::alpenglow_genesis_reached</code>) is fixed per bank when the bank is created, from its parent's frozen state: the first Alpenglow block, which writes the certificate, still has free votes, and its children do not.</p>

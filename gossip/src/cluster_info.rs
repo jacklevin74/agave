@@ -1029,8 +1029,10 @@ impl ClusterInfo {
 
     /// External audit L4: set the origins whose ML-DSA binding and
     /// attestation chunks are accepted and forwarded (the nodes staked in
-    /// the previous, current or next epoch). An empty set falls back to the
-    /// staked-gossip rule.
+    /// the previous, current or next epoch). Without a set, or with an empty
+    /// one, a chunk is kept only from an origin with stake in the stake map
+    /// gossip filters by, whatever the number of staked nodes, and every
+    /// origin's while that map is empty (section 3 item 12).
     pub fn set_mldsa_chunk_origins(&self, origins: HashSet<Pubkey>) {
         *self.mldsa_chunk_origins.write() = Some(Arc::new(origins));
     }

@@ -109,9 +109,12 @@ Not decided yet: the human reviewer before mainnet is still to be named.
   [docs/x1-pq/09](../x1-pq/09-repair.md) §6).
 * Peer attestation (`enable_mldsa_peer_attestation`, `enable_mldsa_server_attestation`) is enforced only once at least
   95 % of the epoch's stake has a verified CRDS attestation (`enable_mldsa_crds_attestation`) for 30 s, and no longer
-  below 90 % (item 2; [docs/x1-pq/08](../x1-pq/08-quic-tls.md)). Activate the CRDS attestation gate first: without it
-  peer attestation refusals are never enforced. Check the `x1_mldsa_network_attestations` datapoint fields
-  `peer_attesting_stake_bps` and `peer_refusals_enforced`.
+  below 90 % (item 2; [docs/x1-pq/08](../x1-pq/08-quic-tls.md) §5.2). Activate the CRDS attestation gate first:
+  without it peer attestation refusals are never enforced. Before activating the peer gates, check the
+  `x1_mldsa_network_attestations` datapoint field `peer_attesting_stake_bps` (measured while the CRDS attestation gate
+  is active), and after it `peer_refusals_enforced`. Verified attestations are kept whatever their age, so once
+  enforced, refusals do not lift when attesting nodes later go offline or lose their keys: those nodes are refused.
+  After a restart a node does not enforce until it is ready again (at least 30 s).
 
 ## Alpenglow: vote fees during and after the migration
 

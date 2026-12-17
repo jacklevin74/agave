@@ -317,10 +317,27 @@ Ed25519 gossip.
   the key the peer attestation is checked against, so it shows the node runs a build that attests, with its key
   loaded. This node counts itself when it attests its own ContactInfo. The share is attesting stake over the whole
   epoch stake, unanchored stake included (`attesting_stake_bps`).
-* **Hysteresis** (`PeerAttestationReadiness`). Refusals are enforced once the share has been at least 95 %
+* The share is measured whenever `enable_mldsa_crds_attestation` is active, also before the peer gates are (review r1
+  S5), so operators can read `peer_attesting_stake_bps` before activating them.
+* **Hysteresis** (`PeerAttestationReadiness`, under `enable_mldsa_peer_attestation` or
+  `enable_mldsa_server_attestation`). Refusals are enforced once the share has been at least 95 %
   (`PEER_ATTESTATION_READY_BPS`) for 30 s (`PEER_ATTESTATION_READY_HOLD`, about 30 measurements). They stop being
   enforced when it falls under 90 % (`PEER_ATTESTATION_UNREADY_BPS`). It starts not enforced, and starts over when
   both gates go off. Each node measures on its own; the decision is local and changes no bank state.
+* **What moves the share** (review r1 S4). A verified CRDS attestation is kept whatever its age; it goes only when its
+  origin loses its anchor or its stake here, or the gate goes off. So, once a node enforces, the share falls only
+  through stake or anchor changes (a new epoch's stake, unattested stake joining). It does **not** fall when an
+  attesting node goes offline or later loses its key, and enforcement does not lift for that: such a node's
+  connections are refused as before. Ageing the records out was not done on purpose: an Ed25519 forger can keep fresh
+  attestation chunks from assembling (doc 07), and could then switch a running node's refusals off.
+* **After a restart** (review r1 S3; owner question). Readiness is not persisted. A restarted node starts not
+  enforcing and needs fresh verified CRDS attestations for 95 % of the stake, held for 30 s. So refusals are off for
+  at least 30 s after every restart. An Ed25519 forger who keeps the attestation chunks of just over 5 % of the stake
+  from assembling at that node (doc 07) keeps it there. Meanwhile it accepts Ed25519 identities on Votor and TPU
+  without an attestation, where MF-2 failed closed before, and `require_mldsa_tpu_identity` is weakened in the same
+  window. A node that already enforces is not affected (records are sticky, above). Persisting "was enforcing" (next
+  to the bindings file, tied to the genesis hash) would close this, but needs a stated way out for a stuck cluster.
+  It is an owner question, not implemented.
 * **Until then** (`MlDsaPeerAttestation::set_readiness_pending`). Every attestation is still requested, read and
   checked, and a refusal is counted as before (`peer_refused`, `server_refused`). The connection then goes on as with
   the gate off (`NotRequired`): stake from the certificate identity, as upstream. It is counted in
