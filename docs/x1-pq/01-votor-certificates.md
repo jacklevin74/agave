@@ -193,7 +193,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
    * Votes go through `CheckpointAggregator`. Its window runs from the interval below the root's plus 3 more, and it
      makes cheap checks before any ML-DSA verify.
    * Certificates received whole are verified with `CheckpointCertificate::verify` (stake threshold first, then
-     signatures). A certificate already held for its interval is not re-verified.
+     signatures). A certificate already held for its interval is not re-verified. Since SIMD-0772 (item 13) the
+     threshold is checked in two epochs, over frozen per-epoch records; the paragraph on the committee below now
+     describes the FEC set (shred) committee only.
    * A peer whose objects fail 8 times is ignored until the next rooted checkpoint. Objects for a slot this node has
      no committee for yet are not counted, and FEC set signatures (gap 6 step 2) have counters of their own
      (review 3 S4).
@@ -327,7 +329,10 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      one per peer per 2 s (`ANSWER_INTERVAL_PER_SOURCE`) and 64 per second in all (`MAX_ANSWERS_PER_SECOND`), and the
      request is unsigned because its only effect is that bounded answer;
    * the requester aggregates the answers like live votes, builds the certificate and becomes PQ-final. Only the
-     newest uncertified checkpoint is requested: certifying it moves `finalized` past every older one.
+     newest uncertified checkpoint is requested: certifying it moves `finalized` past every older one. Since
+     SIMD-0772 (item 13) that is no longer true across epochs: while an older epoch has no proof, the node asks for
+     its newest own checkpoint of the oldest such epoch first, and keeps asking (60 s apart after each 30 requests)
+     until it is proven.
    * A restarted node starts enforcing at its restart root (above) and catches up from the next checkpoint it roots.
    * Restart equivocation: votes are kept in memory only, so after a cluster restart that rolls back past a checkpoint
      no node can serve a vote it signed before the restart. Nodes that did not restart could; the aggregator then logs
@@ -462,6 +467,12 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     off for that epoch: `finalized` follows the root, as with the gate off; there is no silent fallback while they
     are on. While PQ finality trails the root by more than `STALL_ALERT_INTERVALS` = 4 intervals the service logs an
     error and emits `x1-pq-finality-stalled` (once per interval).
+    * **The margin decides only when enforcement starts** (SIMD-0772, owner decision 3). Once PQ finality is enforced,
+      the checkpoints keep running while the gates are on (`pq_checkpoint::is_running`), even if anchored stake falls
+      below 80 % at a later boundary; only the gate turning off stops them. Before this change a boundary below the
+      margin switched checkpoints off for that epoch, so `finalized` followed the root again: an epoch without a
+      certificate, past which a forger could move `finalized`. The consensus binding (item 10) still reads the margin
+      every epoch (unchanged; KNOWN-LIMITS).
 
 12. **Certificates for bootstrapping nodes (SIGAUDIT NC3).** When a checkpoint becomes PQ-final, the service writes
     its certificate to `<ledger>/x1-pq-checkpoint-certificate.bin` (whole, then renamed); every node with checkpoints
@@ -474,6 +485,79 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     SlotHashes), and halts PQ finality on a mismatch; separately it verifies the certificate against the full
     committee (every 30 s, for 10 minutes from the first active iteration; then an error and
     `x1-pq-boot-certificate-unverified`). The file is removed once both are settled (doc 07 §7).
+
+13. **SIMD-0772 safety rules.** Three rules from SIMD-0772 (PQ consensus safety), all under
+    `enable_mldsa_finality_checkpoints`; with the gate off nothing here runs, no file is written, and no bank,
+    account, genesis or signed message changes.
+    * **Frozen per-epoch records** (`x1_mldsa_pq::checkpoint_committee::EpochRecord`, built by
+      `pq_checkpoint::epoch_record` from `bank.epoch_stakes(epoch)` only). For each staked vote account the epoch's
+      stakes hold: its node identity, its own stake, and the level and commitment of the anchor its data holds for
+      that identity (`AnchorRecord::for_identity`). The total is all the admitted stake
+      (`EpochStakes::total_stake`), keyed or not. A record never changes once taken: a later change of a live vote
+      account (an anchor rotated, an identity changed) shows up only in the next epoch's record. Records are cached
+      in memory (`MAX_RECORDS` = 16).
+    * **Keys from the records, not the live cache.** A key counts for a vote account when it opens that account's
+      commitment in the record. The keys are those seen in the gossip identity cache and this node's own, remembered
+      in a side store (`CheckpointKeys`, at most 8 per identity) as long as a record in use names them, so a key the
+      live cache has since dropped (its anchor rotated) still verifies the epochs it was anchored in.
+    * **Tally per vote account.** A signer's weight is the stake of the vote accounts its key opens, not the sum of
+      its identity's accounts: a second vote account set to the same identity and anchored with another key no
+      longer lends its stake to the identity's own key (KNOWN-LIMITS, the identity-keyed rule).
+    * **Two-epoch threshold.** The committee of a checkpoint in epoch E (`CheckpointCommittee::from_records`) is
+      taken from the records of E and E+1. A key weighs, in each epoch, the stake of the accounts it opens in **both**
+      records with the same identity, level and commitment. A certificate counts only if
+      `5 · s_E ≥ 3 · t_E` **and** `5 · s_E+1 ≥ 3 · t_E+1` (u128), t being all the admitted stake of that epoch. A valid
+      signature by a key outside the intersection (it opens E only, or E+1 only) is checked and weighs zero; it does
+      not fail the certificate. A signature by a key this node does not know weighs zero and is not checked. Votes
+      still need a known key (unknown signer or level: refused). Received certificates, the ones the aggregator builds
+      and the boot certificate (item 12) all go through the same `CheckpointCertificate::verify`, which also requires
+      strictly increasing voters (no duplicate).
+    * **Waiting for E+1.** The stakes of E+1 exist from the first block of E, so a node that has rooted into E holds
+      both records. A checkpoint object whose E+1 record this node does not have yet (it is behind) gets the
+      distinct outcome `FinalityError::AwaitingEpoch`: not certified, not recorded for fork choice, not counted
+      against the sending peer. It waits in a bounded buffer (`MAX_AWAITING` = 64, newest kept) and is retried every
+      loop iteration and at every root; catch-up brings it again if it was dropped.
+    * **Epoch-gap rule** (`solana_runtime::x1_pq_finality::EpochProgress`). The base epoch is the epoch of the first
+      checkpoint this node roots after enforcement starts (the activation epoch, or for a node that starts later, the
+      epoch after its trusted starting root at most). A certified checkpoint of the node's own rooted chain in epoch
+      e becomes PQ-final only if every epoch from the base to e−1 is proven (has a PQ-final checkpoint); otherwise it
+      is kept *pending* and `finalized`, the PQ-finalized slot, the latest certificate file and `advance` do not move.
+      When the gap is filled, the pending epochs become PQ-final in ascending order. `PqFinalityStatus::on_own_certified`
+      is the one choke point in front of `record_pq_final`, `write_latest_certificate` and `advance`;
+      `record_certified_in_epoch` defers the fork-choice record (item 10) of an epoch that is not trusted yet.
+    * **Late proofs can fill a gap.** The node keeps its own rooted checkpoints of every unproven epoch (at most 8
+      per epoch, 32 epochs), and the aggregator keeps accepting votes for them (`set_extra_intervals`, at most 64
+      intervals below its window). Catch-up asks for the oldest gap first (item 9). Each node keeps, besides its
+      votes of the last ~16 hours, its own vote of the newest checkpoint of each of the last 64 epochs, and the
+      certificate of the newest PQ-final checkpoint of each of the last 32 proven epochs
+      (`<ledger>/x1-pq-epoch-certificates/`), so it can answer for an older epoch.
+    * **Persistence** (`<ledger>/x1-pq-epoch-progress.json`, outside `PqCheckpointState`; written to a temporary
+      file, synced, renamed, directory synced). It holds the genesis hash and shred version (a cluster restart, with
+      a new shred version, starts afresh), the start slot and epoch, base, proven-through, the last PQ-final
+      checkpoint and the pending and unproven checkpoints. A node restarted with the file resumes enforcing at once,
+      with `finalized` at the saved slot, never at the BLS root. Its bank is gone, so RPC reads at `finalized` return
+      `-32090` (`X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE`, scans a `ScanError`) until the next PQ-final
+      checkpoint moves `finalized` to a held bank, and the starting snapshot is held like any other snapshot, not
+      advertised past the saved slot. The file is removed when enforcement stops (gate off). Pending checkpoints
+      saved before a restart still become PQ-final once the gap is filled, but `finalized` can only move to a bank
+      this node holds, so it then moves at the next checkpoint whose bank it holds.
+    * **An epoch that is never proven stalls `finalized` (owner decision 2, by design).** Nothing moves past it
+      automatically. The service logs an error and emits `x1-pq-epoch-gap` (once per root epoch) while a gap exists.
+      Rooting is unaffected unless the consensus binding is on (its cap counts from the PQ-final slot). **Operator
+      reset (deliberate):** after checking that the chain this node rooted is the cluster's, stop the validator,
+      delete `<ledger>/x1-pq-epoch-progress.json` and `<ledger>/x1-pq-epoch-certificates/`, and restart: PQ finality
+      then starts again at the restart root, trusted as the starting state, with the gap behind it. A cluster restart
+      (new shred version) resets every node the same way.
+    * **Short epochs.** Every epoch needs a checkpoint, so in an epoch shorter than four intervals the interval is a
+      quarter of the epoch, at least 1 slot (`pq_checkpoint::short_epoch_interval`, applied by `checkpoint_interval`
+      to the root bank's epoch). Default 432,000-slot epochs are unaffected (900 or 64); warmup epochs and test
+      clusters with short epochs are not. The interval is in the signed domain, so each warmup epoch has a domain of
+      its own. A bootstrapping node accepts every interval its genesis epoch schedule can produce
+      (`possible_checkpoint_intervals`).
+    * **Upgrade all nodes before activation.** Checkpoints of this version and older ones verify the same signed
+      messages, but an older node counts a single epoch and per identity: it can certify what this version does not
+      (and fall back to the root below the margin). Every validator must run this version before
+      `enable_mldsa_finality_checkpoints` is activated (Upgrade order, below). No new genesis is needed.
 
 **Tests (phase 3).**
 * `agave-votor`, `pq_checkpoint`:
@@ -547,11 +631,32 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 * `solana-core` `x1_withdraws_snapshot_hashes_whose_archive_is_gone` (M5): the advertised full snapshot's archive
   purged with none at or below the finalized slot on disk: withdrawn from CRDS; advertised again once PQ finality
   covers a retained one.
+* SIMD-0772 (item 13):
+  * `x1-mldsa-pq` `finality::tests::two_epoch_threshold`: 60 % and 59 % in E and in E+1, each side; stake churn
+    between E and E+1; a key changed between the epochs; a valid signer outside the intersection weighs zero and
+    does not fail the certificate; a forged signature fails it; the aggregator certifies at 60 % in both only;
+    `aggregator_extra_intervals`; `checkpoint_committee::tests` (weights, threshold in both epochs);
+  * `agave-votor` `pq_checkpoint::tests::awaiting_epoch_record_then_accepted` (certificate and votes wait, not a peer
+    failure, then accepted; bounded buffer), `epoch_gap_filled_by_a_late_proof` (epoch 2 certified while epoch 1 is
+    unproven: no move; catch-up asks for epoch 1; the late proof makes 1 then 2 PQ-final),
+    `epoch_record_is_frozen_and_keys_outlive_the_live_cache`, `short_epoch_interval_rule`, and
+    `activation_needs_anchor_gate_and_keyed_stake` (the margin starts enforcement only);
+  * `solana-runtime` `x1_pq_finality::tests::epoch_progress_gap_rule` and
+    `epoch_gap_choke_point_and_persistence` (the choke point, the progress file round trip, a restart keeps the
+    saved `finalized`, gate off writes nothing);
+  * `solana-core` `test_x1_alpenglow_finalized_restored_without_bank` and
+    `x1_starting_snapshot_held_at_restored_cap`.
 
 **Not done (later work).**
-* Certificates are not stored in blockstore or snapshots. A restarted node starts enforcing at its restart root and
-  becomes PQ-final again from the next checkpoint it roots (§6, item 9). The halt is persisted (marker file, review
-  3 S1); the PQ-finalized slot itself is not.
+* Certificates are not stored in blockstore or snapshots. Since SIMD-0772 the epoch progress, with the PQ-finalized
+  checkpoint, is kept in the ledger directory and a restarted node resumes from it (item 13); without that file
+  (first start, or an operator reset) it starts enforcing at its restart root and becomes PQ-final again from the
+  next checkpoint it roots (§6, item 9). The halt is persisted (marker file, review 3 S1).
+* SIMD-0772 follow-ups (item 13): the epoch records and the key side store are kept in memory only, so after a
+  restart a node can verify only epochs its banks still hold stakes for (the current one, the previous ones up to
+  three back, and the next); the per-epoch certificates are kept on disk but not served over RPC; a durable record
+  of the last PQ vote (GAPS 3b) is not built (the ancestry rule and halt are unchanged); the wire format is
+  unchanged (no v2 envelope, per-block votes or on-chain key accounts).
 * There is no separate "PQ-finalized" RPC commitment level: `finalized` itself is capped while the gate is active.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
 * **Evidence across a restart.** After a cluster restart that rolls back past a checkpoint, honest validators sign a
@@ -564,7 +669,10 @@ gated: on a cluster already running `enable_mldsa_finality_checkpoints`, nodes o
 cannot form certificates together, so `finalized` and advertised snapshots stall while between about 40 % and 60 %
 of the stake has upgraded, and upgraded nodes may switch checkpoints off (below the margin) while older ones enforce.
 Upgrade every node before `enable_mldsa_finality_checkpoints` is activated; on a cluster where it is already active,
-upgrade as quickly as possible and expect `finalized` to stall during the mixed period.
+upgrade as quickly as possible and expect `finalized` to stall during the mixed period. The SIMD-0772 rules (item 13)
+are not gated either: they change which certificates count (two epochs, per vote account) and when `finalized`
+moves (the epoch-gap rule), not the signed messages, so old and new nodes can disagree on PQ finality; the same rule
+applies.
 
 **Activation.** Gates 2, 4 and A come first, so that ≥ 80 % of stake has protected anchors and gossip bindings (item
 11). Then `enable_mldsa_finality_checkpoints`, and only once PQ finality has run without stalls,

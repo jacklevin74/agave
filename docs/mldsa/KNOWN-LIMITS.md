@@ -102,11 +102,13 @@ lost-key and anchor-first lockouts are kept as they are (decided).
     (its broadcast signs only with the committee key, and every node holds an anchored leader's unsigned sets until
     the deadline, then drops them, repaired ones too), its Votor connections are refused and its TPU connections
     lose their stake priority, or are refused by clients under `enable_mldsa_server_attestation` (it cannot attest
-    with the attacker's key), and the attacker's key votes PQ checkpoints with the identity's **whole** stake, the
-    validator's included (the committee credits an identity with the sum of its vote accounts' stake). Since the
-    attacker's account needs only a little more stake than the validator's, a little over 30 % of real stake can
-    control 60 % of the checkpoint committee, and a little over 10 % can supply the 20 % needed for two conflicting
-    checkpoint certificates (with the node keys of validators holding the rest).
+    with the attacker's key). Before SIMD-0772 the attacker's key also voted PQ checkpoints with the identity's
+    **whole** stake, the validator's included (the committee credited an identity with the sum of its vote accounts'
+    stake), so a little over 30 % of real stake could control 60 % of the checkpoint committee, and a little over
+    10 % could supply the 20 % needed for two conflicting checkpoint certificates. Checkpoints now tally per vote
+    account (doc 01 §6 item 13): the attacker's key weighs only the stake of the accounts whose own record it
+    opens, and the validator's account, whose key the other nodes no longer hold, weighs nothing but still counts in
+    the total (a liveness cost, as below). The amplification remains for FEC, QUIC and repair.
   * **If it does not anchor the account**, or ends its record after the snapshot (without
     `require_mldsa_identity_anchor` it need never anchor it; under the gate it anchors the account for the snapshot,
     then ends that record by closing the account, or by changing its node identity and anchoring it for the new
@@ -213,6 +215,45 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   (consensus gates; release rule). No mixed-binary cluster test, as for the other gates.
 * **Validators are x86_64 only** (owner decision). Other architectures are not supported validator targets; the
   optional qemu aarch64 differential run is an extra check, not a validation of aarch64.
+
+## PQ finality checkpoints (SIMD-0772)
+
+The SIMD-0772 rules (doc 01 §6 item 13: frozen per-epoch records, a 60 % threshold in two epochs with the same key,
+tallied per vote account, and the epoch-gap rule) are built under `enable_mldsa_finality_checkpoints`. What is left:
+
+* **Upgrade every node before activation.** The rules are not gated separately: they change which certificates
+  count and when `finalized` moves, not the signed messages. Nodes of this version and older ones can disagree on PQ
+  finality. Every validator runs this version before `enable_mldsa_finality_checkpoints` is activated. No new
+  genesis is needed.
+* **A never-proven epoch stalls `finalized` for good** (owner decision 2, by design). Nothing moves past it on its
+  own: the node logs an error and emits `x1-pq-epoch-gap`. A long stall also stops new SnapshotHashes, and once the
+  old archives are purged the advertised ones are withdrawn, so new nodes may be unable to bootstrap from this node.
+  Recovery is a deliberate **operator reset**: after checking that the node's rooted chain is the cluster's, stop it,
+  delete `<ledger>/x1-pq-epoch-progress.json` and `<ledger>/x1-pq-epoch-certificates/`, restart; PQ finality starts
+  again at the restart root. A cluster restart (new shred version) has the same effect on every node.
+* **The 80 % keyed-stake margin decides only when enforcement starts** (owner decision 3). Once started, losing
+  keyed stake stalls `finalized` instead of quietly returning it to BLS; only the gate turning off ends it.
+* **Rooting under `enable_mldsa_checkpoint_consensus` (decision 4, open, behaviour kept).** Committee members root at
+  most 512 slots past the last PQ-final checkpoint. If less than 60 % of the stake carries over from E to E+1 with
+  the same key, no checkpoint of E can be certified, and **rooting stops** on those nodes until certification is
+  restored (doc 01 §6 item 10, recovery from a cap stall). The binding still reads the margin each epoch. Whether
+  to exempt this case is an owner decision.
+* **Key rotation.** A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
+  key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
+  that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those
+  epochs (liveness only).
+* **Memory-only records and key store.** The epoch records and the key side store are not saved: after a restart a
+  node can verify only epochs whose stakes its banks still hold (up to three epochs back and the next). Saving them
+  like the bindings file is a follow-up.
+* **Per-epoch certificates are kept, not served over RPC.** Each node keeps the certificate of each of the last 32
+  proven epochs in its ledger directory and answers catch-up for them with its own vote; serving them to
+  bootstrapping nodes is a follow-up.
+* **No durable last-PQ-vote record (GAPS 3b).** The rule "vote only on descendants of the last PQ vote" holds within
+  one process; the last vote is not saved across a restart, snapshot change or set-identity. The existing ancestry
+  rule and halt are unchanged.
+* **Wire format unchanged.** No v2 envelope, no per-block votes, no on-chain (PDA) key accounts.
+* **Short epochs** (test clusters, warmup epochs): the interval is a quarter of the epoch when that is shorter, so
+  each warmup epoch has its own checkpoint domain. Default 432,000-slot epochs are unaffected.
 
 ## Economic follow-ups
 
