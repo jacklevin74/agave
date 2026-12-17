@@ -327,7 +327,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      the requester does not give up after the 30 requests: it pauses 60 s and asks again, since its root may be held
      at the cap until that checkpoint is certified. Answers are limited to
      one per peer per 2 s (`ANSWER_INTERVAL_PER_SOURCE`) and 64 per second in all (`MAX_ANSWERS_PER_SECOND`), and the
-     request is unsigned because its only effect is that bounded answer;
+     request is unsigned because its only effect is that bounded answer. Both limits are charged before the lookup,
+     a request for a vote this node does not have included (PR4 e2e S3), and the lookup reads memory only: besides
+     the recent own votes, the node keeps its own vote of each kept epoch certificate (taken from the certificate
+     when its own checkpoint is certified, and read from the kept certificates once per identity at the first root
+     advance after a restart or `set-identity`), so answering never decodes a certificate;
    * the requester aggregates the answers like live votes, builds the certificate and becomes PQ-final. Only the
      newest uncertified checkpoint is requested: certifying it moves `finalized` past every older one. Since
      SIMD-0772 (item 13) that is no longer true across epochs: while an older epoch has no proof, the node asks for
@@ -686,6 +690,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     becomes PQ-final; no further requests;
   * `catch_up_is_rate_limited`: per-peer and global answer limits, requests per checkpoint, newer checkpoint replaces
     the older, none after a halt;
+  * `catch_up_misses_are_charged_and_certificates_are_not_decoded` (PR4 e2e S3): misses use up the per-peer and
+    global limits; after a restart an own vote held only in a kept epoch certificate is served from the vote kept at
+    the root advance, not by decoding the certificate for the request;
   * `service_end_to_end`: the services enforce from the first root advance.
 * `solana-runtime`, `x1_pq_finality::caps_finalized_only_while_enforced`, and
   `finalized_state_readable_after_clean` (review 3 M1): with later rooted writes, a flush and a clean on the root,

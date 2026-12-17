@@ -96,7 +96,7 @@ use {
     solana_runtime::{
         bank::Bank,
         bank_forks::SharableBanks,
-        x1_pq_finality::{LastPqVote, LastVote, ProgressCheckpoint},
+        x1_pq_finality::{LastPqVote, LastVote, MAX_EPOCH_CERTIFICATES, ProgressCheckpoint},
     },
     std::{
         cell::Cell,
@@ -667,6 +667,15 @@ pub struct PqCheckpointState {
     /// This node's identity at the last root advance (to find its own
     /// signature in a kept epoch certificate).
     me: Option<Pubkey>,
+    /// PR4 e2e S3: this node's own vote in each epoch's certificate (epoch
+    /// -> certificate slot and, if `me` signed it, interval and vote), so
+    /// that a catch-up answer never decodes a certificate. Taken from the
+    /// certificate in hand when an own checkpoint is certified, and once per
+    /// identity (after a restart or set-identity, at the root advance)
+    /// from the certificates the status keeps.
+    certificate_votes: BTreeMap<Epoch, (Slot, Option<(u64, PqObject)>)>,
+    /// The identity `certificate_votes` was loaded for.
+    certificate_votes_for: Option<Pubkey>,
     /// Owner decision 4: checkpoints certified at the consensus level only
     /// (60 % of their epoch's own record; not PQ finality).
     consensus_certified: BTreeMap<u64, Checkpoint>,
@@ -750,6 +759,8 @@ impl PqCheckpointState {
             awaiting: VecDeque::new(),
             served_epochs: BTreeMap::new(),
             me: None,
+            certificate_votes: BTreeMap::new(),
+            certificate_votes_for: None,
             consensus_certified: BTreeMap::new(),
             parent_of: None,
             vote_chain: HashMap::new(),
@@ -978,6 +989,9 @@ impl PqCheckpointState {
             self.vote_chain.remove(identity);
         }
         self.me = Some(*identity);
+        if self.certificate_votes_for != Some(*identity) {
+            self.load_certificate_votes(*identity);
+        }
         self.observe_root_epoch(self.epoch_schedule.get_epoch(rooted.root));
         let lowest = rooted
             .root
@@ -1255,8 +1269,9 @@ impl PqCheckpointState {
 
     /// Catch-up, answering side: this node's own vote for `interval_index`,
     /// for `source` only, within the per-peer and global rate limits.
+    /// PR4 e2e S3: both limits are charged before the lookup, a miss
+    /// included, and the lookup decodes nothing ([`Self::served_vote`]).
     fn answer(&mut self, source: Pubkey, interval_index: u64, now: Instant) -> Option<PqSend> {
-        let vote = self.served_vote(interval_index)?;
         if self
             .answered
             .get(&source)
@@ -1272,7 +1287,6 @@ impl PqCheckpointState {
         if *count >= MAX_ANSWERS_PER_SECOND {
             return None;
         }
-        *count = count.saturating_add(1);
         if self.answered.len() >= MAX_SOURCES {
             self.answered
                 .retain(|_, at| now.saturating_duration_since(*at) < ANSWER_INTERVAL_PER_SOURCE);
@@ -1280,44 +1294,85 @@ impl PqCheckpointState {
         if self.answered.len() >= MAX_SOURCES {
             return None;
         }
+        *count = count.saturating_add(1);
         self.answered.insert(source, now);
+        let vote = self.served_vote(interval_index)?;
         Some(PqSend::To(source, vote))
     }
 
     /// This node's own vote for `interval_index`: a recent one, the newest
     /// of its epoch (SIMD-0772), or its signature in the certificate kept
-    /// for a proven epoch (which survives a restart).
+    /// for a proven epoch (which survives a restart). PR4 e2e S3: from
+    /// memory only (`certificate_votes`), no certificate is decoded here.
     fn served_vote(&self, interval_index: u64) -> Option<PqObject> {
-        if let Some(vote) = self.served.get(&interval_index).or_else(|| {
-            self.served_epochs
-                .values()
-                .find(|(k, _)| *k == interval_index)
-                .map(|(_, vote)| vote)
-        }) {
-            return Some(vote.clone());
-        }
-        let me = self.me?;
-        let start = interval_index.checked_mul(self.interval)?;
-        let epoch = self.epoch_schedule.get_epoch(start);
-        [epoch, epoch.saturating_add(1)]
-            .into_iter()
-            .find_map(|epoch| {
-                let certificate =
-                    CheckpointCertificate::decode(&self.status.epoch_certificate(epoch)?).ok()?;
-                if certificate.checkpoint.interval_index != interval_index {
-                    return None;
-                }
-                let (_, level, signature) = certificate
-                    .signatures
-                    .into_iter()
-                    .find(|(voter, _, _)| *voter == me)?;
-                Some(PqObject::Vote(CheckpointVote {
-                    checkpoint: certificate.checkpoint,
-                    voter: me,
-                    level,
-                    signature,
-                }))
+        self.served
+            .get(&interval_index)
+            .or_else(|| {
+                self.served_epochs
+                    .values()
+                    .chain(
+                        self.certificate_votes
+                            .values()
+                            .filter_map(|(_, vote)| vote.as_ref()),
+                    )
+                    .find(|(k, _)| *k == interval_index)
+                    .map(|(_, vote)| vote)
             })
+            .cloned()
+    }
+
+    /// PR4 e2e S3: `me`'s vote in `certificate`, if it signed it.
+    fn own_vote_in(certificate: &CheckpointCertificate, me: &Pubkey) -> Option<(u64, PqObject)> {
+        let (_, level, signature) = certificate
+            .signatures
+            .iter()
+            .find(|(voter, _, _)| voter == me)?;
+        Some((
+            certificate.checkpoint.interval_index,
+            PqObject::Vote(CheckpointVote {
+                checkpoint: certificate.checkpoint,
+                voter: *me,
+                level: *level,
+                signature: signature.clone(),
+            }),
+        ))
+    }
+
+    /// PR4 e2e S3: keeps `me`'s vote in the certificate of `epoch` for the
+    /// checkpoint at `slot` (`vote`, [`Self::own_vote_in`]) unless a newer
+    /// certificate of the epoch is held; the newest `MAX_EPOCH_CERTIFICATES`
+    /// epochs.
+    fn keep_certificate_vote(&mut self, epoch: Epoch, slot: Slot, vote: Option<(u64, PqObject)>) {
+        if self
+            .certificate_votes
+            .get(&epoch)
+            .is_some_and(|(held, _)| *held >= slot)
+        {
+            return;
+        }
+        self.certificate_votes.insert(epoch, (slot, vote));
+        while self.certificate_votes.len() > MAX_EPOCH_CERTIFICATES {
+            self.certificate_votes.pop_first();
+        }
+    }
+
+    /// PR4 e2e S3: (re)loads `certificate_votes` for `identity` from the
+    /// certificates the status keeps (each decoded once here, at a root
+    /// advance, not per request).
+    fn load_certificate_votes(&mut self, identity: Pubkey) {
+        self.certificate_votes.clear();
+        self.certificate_votes_for = Some(identity);
+        for epoch in self.status.epoch_certificate_epochs() {
+            let Some(certificate) = self
+                .status
+                .epoch_certificate(epoch)
+                .and_then(|encoded| CheckpointCertificate::decode(&encoded).ok())
+            else {
+                continue;
+            };
+            let vote = Self::own_vote_in(&certificate, &identity);
+            self.keep_certificate_vote(epoch, certificate.checkpoint.slot, vote);
+        }
     }
 
     /// Catch-up, asking side: a request for the votes of the newest rooted
@@ -1646,6 +1701,15 @@ impl PqCheckpointState {
                     .get(&k)
                     .map(CheckpointCertificate::encode)
                     .unwrap_or_default();
+                // PR4 e2e S3: its own vote, for catch-up after the vote
+                // itself left `served`.
+                if let Some(me) = self.me
+                    && let Some(certificate) = self.certificates.get(&k)
+                {
+                    let vote = Self::own_vote_in(certificate, &me);
+                    let slot = certificate.checkpoint.slot;
+                    self.keep_certificate_vote(self.epoch_of(&certified), slot, vote);
+                }
                 let finalized = self.status.on_own_certified(
                     progress_checkpoint(&certified, self.interval),
                     self.epoch_of(&certified),
@@ -3533,8 +3597,11 @@ mod tests {
         let requester = Pubkey::new_unique();
         let now = Instant::now();
         let state = &mut net.states[0];
-        // Unknown interval: nothing to answer.
-        assert!(state.answer(requester, 2, now).is_none());
+        // Unknown interval: nothing to answer, and (PR4 e2e S3) the miss is
+        // charged to the peer's limit.
+        let prober = Pubkey::new_unique();
+        assert!(state.answer(prober, 2, now).is_none());
+        assert!(state.answer(prober, 1, now).is_none());
         assert!(matches!(
             state.answer(requester, 1, now),
             Some(PqSend::To(to, PqObject::Vote(_))) if to == requester
@@ -3602,6 +3669,78 @@ mod tests {
         assert_eq!(retained_votes(900), 64);
         assert_eq!(retained_votes(64), 900);
         assert_eq!(retained_votes(0), 64);
+    }
+
+    /// PR4 e2e S3: catch-up requests are charged before the lookup, so
+    /// misses use up the per-peer and the global limits; and an own vote
+    /// that is only in a kept epoch certificate (after a restart) is served
+    /// from the vote kept at the root advance, never by decoding the
+    /// certificate for a request.
+    #[test]
+    fn catch_up_misses_are_charged_and_certificates_are_not_decoded() {
+        let mut net = Network::new(4);
+        let c = checkpoint(1, 5, 3);
+        net.root(0, 6, c);
+        let state = &mut net.states[0];
+        let now = Instant::now();
+        // The global limit, used up by misses alone.
+        for _ in 0..MAX_ANSWERS_PER_SECOND {
+            assert!(state.answer(Pubkey::new_unique(), 7, now).is_none());
+        }
+        assert!(state.answer(Pubkey::new_unique(), 1, now).is_none());
+        let next = now + Duration::from_secs(1);
+        assert!(state.answer(Pubkey::new_unique(), 1, next).is_some());
+        // The per-peer limit, used up by a miss.
+        let peer = Pubkey::new_unique();
+        let later = now + Duration::from_secs(10);
+        assert!(state.answer(peer, 7, later).is_none());
+        assert!(state.answer(peer, 1, later).is_none());
+        assert!(
+            state
+                .answer(peer, 1, later + ANSWER_INTERVAL_PER_SOURCE)
+                .is_some()
+        );
+
+        // Epochs 0 and 1 certified everywhere: each status keeps its epoch
+        // certificates.
+        let schedule = EpochSchedule::custom(32, 32, false);
+        let banks = bank_chain(&[4, 36]);
+        let mut net = Network::with_epoch_rule(4, &schedule);
+        for state in &net.states {
+            assert!(state.status().start_enforcing(&banks[0]));
+        }
+        let (c0, c1) = (checkpoint(1, 4, 1), checkpoint(9, 36, 2));
+        for (root, c, bank) in [(5, c0, &banks[1]), (37, c1, &banks[2])] {
+            for i in 0..4 {
+                let objects = net.root_bank(i, root, c, Some(bank.clone()));
+                net.deliver(i, objects);
+            }
+        }
+        assert_eq!(net.pq_finalized(1), Some(36));
+        let me = net.validators[1].identity;
+        let status = net.states[1].status().clone();
+        assert!(status.epoch_certificate(1).is_some());
+        let own_vote = net.states[1].served.get(&9).cloned().unwrap();
+        // A restart: a fresh state over the same status. The request path
+        // does not decode the kept certificate.
+        let mut restarted =
+            PqCheckpointState::with_status(GENESIS, status).with_epoch_schedule(schedule);
+        restarted.me = Some(me);
+        assert!(restarted.served.is_empty() && restarted.served_epochs.is_empty());
+        assert_eq!(restarted.served_vote(9), None);
+        assert!(restarted.answer(Pubkey::new_unique(), 9, now).is_none());
+        // The root advance keeps the own vote of each kept certificate.
+        restarted.load_certificate_votes(me);
+        assert_eq!(restarted.certificate_votes.len(), 2);
+        assert_eq!(restarted.served_vote(9), Some(own_vote.clone()));
+        let source = Pubkey::new_unique();
+        assert_eq!(
+            restarted.answer(source, 9, now),
+            Some(PqSend::To(source, own_vote))
+        );
+        // Another identity did not sign: nothing to serve.
+        restarted.load_certificate_votes(Pubkey::new_unique());
+        assert_eq!(restarted.served_vote(9), None);
     }
 
     #[test]

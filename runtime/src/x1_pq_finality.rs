@@ -815,6 +815,35 @@ impl PqFinalityStatus {
         self.epoch_certificate_file(epoch)
     }
 
+    /// PR4 e2e S3: the epochs whose certificate is kept, in memory or in
+    /// the ledger directory (ascending). The Votor checkpoint state reads
+    /// them once per identity to keep its own vote of each, so that a
+    /// catch-up answer never decodes a certificate.
+    pub fn epoch_certificate_epochs(&self) -> Vec<Epoch> {
+        let mut epochs: std::collections::BTreeSet<Epoch> = self
+            .epoch_certificates
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        if self.progress_saved
+            && let Some(entries) = self
+                .ledger_dir()
+                .and_then(|dir| std::fs::read_dir(dir.join(EPOCH_CERTIFICATES_DIR)).ok())
+        {
+            epochs.extend(entries.flatten().filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix(".bin")?
+                    .parse::<Epoch>()
+                    .ok()
+            }));
+        }
+        epochs.into_iter().collect()
+    }
+
     /// The certificate of `epoch` in [`EPOCH_CERTIFICATES_DIR`], if any.
     fn epoch_certificate_file(&self, epoch: Epoch) -> Option<Vec<u8>> {
         if !self.progress_saved {
