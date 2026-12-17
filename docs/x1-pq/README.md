@@ -67,9 +67,12 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
 
 * **Governance key.** An ML-DSA-44 key whose native ML-DSA address (`x1_feature_governance::GOVERNANCE`, off-curve)
   only an ML-DSA signature can act for. **Phase 16:** `GOVERNANCE` is `3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL`,
-  the address of an ML-DSA-44 key generated for this branch; every governance-derived id below was re-derived for it.
-  **The key file is held on the build box (outside the repository) and must move to offline or HSM custody before any
-  real activation.** Whoever holds this one key can activate every governance-derived gate on any chain running this
+  the address of an ML-DSA-44 key generated for this branch (the key file is held on the build box, outside the
+  repository); every governance-derived id below was re-derived for it. **This address is a placeholder for test
+  clusters and must be replaced before a real genesis** (owner decision D4, [rollout](../mldsa/rollout.md)): the owner
+  generates a fresh governance key offline, its address goes into `GOVERNANCE`, every governance-derived id is
+  re-derived for it (below) and `GOVERNANCE_IS_PLACEHOLDER` is set to false. Moving the branch key to offline or HSM
+  custody does not replace it. Whoever holds this one key can activate every governance-derived gate on any chain running this
   code, `require_mldsa_feature_governance` included (one epoch at a time, as `X1_GATE_PREREQUISITES` allow; the
   governance transactions need `enable_mldsa_accounts` and `enable_tx_v1_8k`). Once that gate is active they also
   decide every other activation: nothing else activates unless they approve it, upstream or X1. One governance
@@ -81,8 +84,10 @@ the id's Ed25519 signature, which a quantum attacker can forge: anyone who can d
   the address for a new chain, put it in `GOVERNANCE` and re-derive the ids
   (`cargo test -p solana-runtime --lib print_governance_feature_ids -- --ignored` with
   `X1_GOVERNANCE_ADDRESS=<address>`, or `mldsa-cli governance ids --address <address>`; both need the address only).
-  `GOVERNANCE_IS_PLACEHOLDER` (Review 15 S1) is now false; `solana-genesis --activate-x1-pq-features` refuses to run
-  while it is true, and the ignored test `governance_address_is_set` checks it before a release. The governance
+  `GOVERNANCE_IS_PLACEHOLDER` (Review 15 S1) is true until that replacement (PR4 e2e S1): `solana-genesis
+  --activate-x1-pq-features` refuses to run while it is true, unless `--x1-allow-placeholder-governance` is also
+  passed, which test clusters do (with a warning); the ignored test `governance_address_is_set` checks it before a
+  release. The governance
   transactions are built with `mldsa-cli governance activate` (a governance-derived gate) and `mldsa-cli governance
   approve` (any other feature id; it refuses unless the feature account exists and is pending). Each is about 4.1 KB
   (ML-DSA-44 auth entry plus `create_account_with_seed`), over the 4096-byte v1 limit, so `enable_tx_v1_8k` is a

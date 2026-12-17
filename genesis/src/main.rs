@@ -648,6 +648,19 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 ),
         )
         .arg(
+            Arg::with_name("x1_allow_placeholder_governance")
+                .long("x1-allow-placeholder-governance")
+                .takes_value(false)
+                .requires("activate_x1_pq_features")
+                .help(
+                    "X1, test clusters only: let --activate-x1-pq-features use the placeholder \
+                     governance address x1_feature_governance::GOVERNANCE of this branch. \
+                     Without it such a genesis is refused: a real genesis needs the address of a \
+                     governance key generated offline for the chain, and the governance ids \
+                     re-derived for it",
+                ),
+        )
+        .arg(
             Arg::with_name("max_genesis_archive_unpacked_size")
                 .long("max-genesis-archive-unpacked-size")
                 .value_name("NUMBER")
@@ -910,6 +923,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     if matches.is_present("activate_x1_pq_features") {
         solana_genesis::mldsa_anchors::check_x1_governance_address(
             agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER,
+            matches.is_present("x1_allow_placeholder_governance"),
         )
         .map_err(io::Error::other)?;
         solana_genesis::mldsa_anchors::check_x1_pq_genesis_features(

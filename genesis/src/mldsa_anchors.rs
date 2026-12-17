@@ -81,13 +81,30 @@ pub fn x1_pq_genesis_features() -> impl Iterator<Item = Pubkey> {
 /// Review 15 S1: `--activate-x1-pq-features` needs the real governance
 /// address (it activates `require_mldsa_feature_governance`, and the
 /// governance-derived ids change when the address is set).
-pub fn check_x1_governance_address(is_placeholder: bool) -> Result<(), String> {
-    if is_placeholder {
+///
+/// PR4 e2e S1: the branch's address is marked a placeholder until it is
+/// replaced with the address of a key generated offline for the chain, so a
+/// real genesis refuses it by default. A test cluster passes
+/// `--x1-allow-placeholder-governance` (`allow_placeholder`) to build one
+/// with it anyway, and gets a warning instead.
+pub fn check_x1_governance_address(
+    is_placeholder: bool,
+    allow_placeholder: bool,
+) -> Result<(), String> {
+    if is_placeholder && !allow_placeholder {
         return Err(String::from(
             "--activate-x1-pq-features: x1_feature_governance::GOVERNANCE is still the \
-             placeholder (no governance key is known for it); set the governance key's ML-DSA \
-             address and re-derive the governance ids first",
+             placeholder address of this branch; before a real genesis set the address of a \
+             governance key generated offline for the chain and re-derive the governance ids. \
+             A test cluster can pass --x1-allow-placeholder-governance",
         ));
+    }
+    if is_placeholder {
+        eprintln!(
+            "Warning: --x1-allow-placeholder-governance: this genesis uses the placeholder \
+             governance address {} (test clusters only)",
+            agave_feature_set::x1_feature_governance::GOVERNANCE
+        );
     }
     Ok(())
 }
@@ -242,16 +259,20 @@ mod tests {
         let mut genesis = GenesisConfig::default();
         solana_runtime::genesis_utils::activate_all_features(&mut genesis);
         assert_eq!(check_x1_pq_genesis_features(&genesis, &[]), Ok(()));
-        // Review 15 S1: refused while the governance address is a placeholder.
-        assert!(check_x1_governance_address(true).is_err());
-        assert_eq!(check_x1_governance_address(false), Ok(()));
+        // Review 15 S1: refused while the governance address is a placeholder,
+        // unless a test cluster allows it (PR4 e2e S1).
+        assert!(check_x1_governance_address(true, false).is_err());
+        assert_eq!(check_x1_governance_address(true, true), Ok(()));
+        assert_eq!(check_x1_governance_address(false, false), Ok(()));
+        assert_eq!(check_x1_governance_address(false, true), Ok(()));
+        // The branch's address is a placeholder: a genesis without the
+        // override refuses it, a test cluster's genesis accepts it.
+        let placeholder = agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER;
         assert_eq!(
-            check_x1_governance_address(
-                agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER
-            )
-            .is_err(),
-            agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER
+            check_x1_governance_address(placeholder, false).is_err(),
+            placeholder
         );
+        assert_eq!(check_x1_governance_address(placeholder, true), Ok(()));
         // A gate on the deactivation list (as the mainnet-beta cluster type
         // would put it) conflicts.
         let gate = agave_feature_set::require_mldsa_stake_authority::id();

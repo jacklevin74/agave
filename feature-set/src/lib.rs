@@ -2577,27 +2577,36 @@ pub mod x1_feature_governance {
     //!
     //! **Key** (phase 16): the native ML-DSA-44 address of the X1 governance
     //! key generated for this branch. Only the address is in the repository;
-    //! the key file is held on the build box and must move to offline or HSM
-    //! custody before any real activation. Whoever holds it can activate
+    //! the key file is held on the build box. Whoever holds it can activate
     //! every governance-derived gate on any chain running this code,
     //! `require_mldsa_feature_governance` included; once that gate is active
-    //! they also decide every other activation. Every governance-derived id
-    //! is derived from this address, so the key can be replaced only before
-    //! a chain uses it (for a PQ genesis: before genesis): set the new
-    //! address here and re-derive the ids (`cargo test -p solana-runtime
-    //! --lib print_governance_feature_ids -- --ignored` with
-    //! `X1_GOVERNANCE_ADDRESS` set).
+    //! they also decide every other activation.
+    //!
+    //! **This address is a placeholder for test clusters and must be
+    //! replaced before a real genesis** (owner decision D4,
+    //! `docs/mldsa/rollout.md`): generate a fresh governance key offline,
+    //! set its address here, re-derive every governance-derived id
+    //! (`cargo test -p solana-runtime --lib print_governance_feature_ids --
+    //! --ignored` with `X1_GOVERNANCE_ADDRESS` set, or `mldsa-cli governance
+    //! ids --address <address>`) and set [`GOVERNANCE_IS_PLACEHOLDER`] to
+    //! false. Every governance-derived id is derived from this address, so
+    //! it can be replaced only before a chain uses it (for a PQ genesis:
+    //! before genesis); moving the branch key to offline custody does not
+    //! replace it.
     solana_pubkey::declare_id!("3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL");
 
     /// The governance key's native ML-DSA address.
     pub const GOVERNANCE: solana_pubkey::Pubkey = ID;
 
-    /// Review 15 S1: whether [`GOVERNANCE`] is a placeholder (no key known).
-    /// While true, `solana-genesis --activate-x1-pq-features` refuses to run:
+    /// Review 15 S1: whether [`GOVERNANCE`] is a placeholder. While true,
+    /// `solana-genesis --activate-x1-pq-features` refuses to run unless
+    /// `--x1-allow-placeholder-governance` is passed (test clusters only):
     /// such a genesis would activate `require_mldsa_feature_governance`
-    /// against an address nobody controls. False since phase 16 (the
-    /// address of a generated key).
-    pub const GOVERNANCE_IS_PLACEHOLDER: bool = false;
+    /// against an address that is not the chain's governance key.
+    /// PR4 e2e S1: true until the branch address is replaced with the
+    /// address of a key generated offline for the chain (see the module
+    /// doc); set it to false together with that replacement.
+    pub const GOVERNANCE_IS_PLACEHOLDER: bool = true;
 
     #[cfg(test)]
     mod tests {
