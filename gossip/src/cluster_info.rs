@@ -5574,8 +5574,9 @@ mod mldsa_identity_tests {
 
     /// External audit L4: with the staked origins set (any of the three
     /// epochs), an ML-DSA chunk of another origin is dropped in every
-    /// direction even below 500 staked nodes; other values are unaffected,
-    /// and an empty set keeps the staked-gossip rule.
+    /// direction even below 500 staked nodes; other values are unaffected.
+    /// Section 3 item 12: without the set (or an empty one), a chunk of an
+    /// origin without stake is dropped too, below 500 staked nodes.
     #[test]
     fn chunks_only_from_staked_origins_once_set() {
         let peer = Keypair::new();
@@ -5594,7 +5595,7 @@ mod mldsa_identity_tests {
                 1 => GossipFilterDirection::EgressPush,
                 _ => GossipFilterDirection::EgressPullResponse,
             };
-            assert!(should_retain_crds_value(&chunk, &stakes, direction()));
+            assert!(!should_retain_crds_value(&chunk, &stakes, direction()));
             assert!(!should_retain_crds_value_with_origins(
                 &chunk,
                 &stakes,
@@ -5607,7 +5608,7 @@ mod mldsa_identity_tests {
                 direction(),
                 Some(&with_peer)
             ));
-            assert!(should_retain_crds_value_with_origins(
+            assert!(!should_retain_crds_value_with_origins(
                 &chunk,
                 &stakes,
                 direction(),
@@ -5640,6 +5641,78 @@ mod mldsa_identity_tests {
             cluster_info.mldsa_chunk_origins().as_deref(),
             Some(&with_peer)
         );
+    }
+
+    /// Section 3 item 12: below 500 staked nodes (X1 has fewer), without the
+    /// identity service's origins, an ML-DSA chunk of an unstaked origin is
+    /// dropped in every direction and a staked origin's is kept; while the
+    /// stake map is empty (cold start: no bank yet) every origin's chunks
+    /// are kept, so the bindings a starting node needs are not lost. Other
+    /// values keep the staked-gossip rule (an unstaked origin's
+    /// `LowestSlot` is kept below 500 staked nodes).
+    #[test]
+    fn mldsa_chunks_need_stake_below_500_nodes_but_not_at_cold_start() {
+        let peer = Keypair::new();
+        let staked = Keypair::new();
+        let encoded = MlDsaIdentityBinding::new(peer.pubkey(), &key(Level::MlDsa44, 1), 1).encode();
+        let chunk = chunk_values(&peer, &encoded).remove(0);
+        let staked_chunk = chunk_values(&staked, &encoded).remove(0);
+        let attestation = CrdsValue::new(
+            CrdsData::MlDsaCrdsAttestationChunk(crate::crds_data::MlDsaCrdsAttestationChunk {
+                from: peer.pubkey(),
+                wallclock: 1,
+                kind: 0,
+                attestation_hash: solana_hash::Hash::default(),
+                index: 0,
+                num_chunks: 1,
+                bytes: vec![1; 16],
+            }),
+            &peer,
+        );
+        let lowest_slot = CrdsValue::new(
+            CrdsData::LowestSlot(0, crate::crds_data::LowestSlot::new(peer.pubkey(), 1, 0)),
+            &peer,
+        );
+        let stakes: HashMap<Pubkey, u64> = (0..360)
+            .map(|_| (Pubkey::new_unique(), 10))
+            .chain([(staked.pubkey(), 10)])
+            .collect();
+        let cold: HashMap<Pubkey, u64> = HashMap::new();
+        for direction in [
+            || GossipFilterDirection::Ingress,
+            || GossipFilterDirection::EgressPush,
+            || GossipFilterDirection::EgressPullResponse,
+        ] {
+            for origins in [None, Some(HashSet::new())] {
+                let origins = origins.as_ref();
+                for value in [&chunk, &attestation] {
+                    assert!(!should_retain_crds_value_with_origins(
+                        value,
+                        &stakes,
+                        direction(),
+                        origins
+                    ));
+                    // Cold start: kept.
+                    assert!(should_retain_crds_value_with_origins(
+                        value,
+                        &cold,
+                        direction(),
+                        origins
+                    ));
+                }
+                assert!(should_retain_crds_value_with_origins(
+                    &staked_chunk,
+                    &stakes,
+                    direction(),
+                    origins
+                ));
+            }
+        }
+        assert!(should_retain_crds_value(
+            &lowest_slot,
+            &stakes,
+            GossipFilterDirection::Ingress
+        ));
     }
 
     #[test]

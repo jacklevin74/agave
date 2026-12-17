@@ -35,8 +35,12 @@ pub(crate) fn should_retain_crds_value(
 /// ML-DSA chunks (identity bindings, CRDS attestations) are kept: the nodes
 /// staked in the previous, current or next epoch, as the ML-DSA identity
 /// service sets them. Without them (before the service's first pass, or an
-/// empty set), chunks follow the staked-gossip rule, which keeps every
-/// origin below [`MIN_NUM_STAKED_NODES`] staked nodes.
+/// empty set), section 3 item 12: chunks are kept only from origins with
+/// stake in `stakes`, whatever the number of staked nodes (the
+/// staked-gossip rule, which keeps every origin below
+/// [`MIN_NUM_STAKED_NODES`] staked nodes, does not apply to them); every
+/// origin's while `stakes` is empty (no bank yet: a cold start must not
+/// drop the bindings it needs).
 #[inline]
 #[must_use]
 pub(crate) fn should_retain_crds_value_with_origins(
@@ -54,7 +58,7 @@ pub(crate) fn should_retain_crds_value_with_origins(
 
     let retain_chunk = || match chunk_origins.filter(|origins| !origins.is_empty()) {
         Some(origins) => origins.contains(&value.pubkey()),
-        None => retain_if_staked(),
+        None => stakes.is_empty() || stakes.get(&value.pubkey()).is_some_and(|stake| *stake > 0),
     };
 
     use GossipFilterDirection::*;
