@@ -6,7 +6,7 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender},
     itertools::Itertools,
     solana_clock::Slot,
-    solana_gossip::cluster_info::ClusterInfo,
+    solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
     solana_ledger::{
         blockstore_meta::BlockLocation,
         leader_schedule_cache::LeaderScheduleCache,
@@ -30,6 +30,8 @@ use {
     solana_signature::Signature,
     solana_signer::Signer,
     std::{
+        collections::HashSet,
+        net::IpAddr,
         num::NonZeroUsize,
         sync::{Arc, RwLock},
         thread::{Builder, JoinHandle},
@@ -290,6 +292,9 @@ pub fn spawn_shred_sigverify(
             bank_forks: bank_forks.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             last_root: None,
+            cluster_info: Some(cluster_info.clone()),
+            staked_ips: Arc::default(),
+            staked_ips_at: None,
         };
         // External audit L11: the FEC set signatures' ML-DSA verifications
         // of a call run in parallel on a small pool of their own. This
@@ -434,7 +439,7 @@ fn run_shred_sigverify(
         let context = x1_ingest.context(fec_roots, now);
         x1_relay = x1_ingest
             .ingest
-            .on_packets(x1_signature_packets, &context, fec_roots, now);
+            .on_packets_from(x1_signature_packets, &context, fec_roots, now);
         extracted = x1_ingest.ingest.admit(extracted, &context, fec_roots, now);
         // Each with its location (SIGAUDIT GD6: held repaired shreds go
         // back to the original column).
@@ -702,6 +707,43 @@ impl ShredSigVerifyStats {
                 self.x1_fec.num_signatures_invalid,
                 i64
             ),
+            // Section 3: the reasons, which sum to `num_x1_fec_sigs_invalid`
+            // (docs/x1-pq/06-shreds.md).
+            (
+                "num_x1_fec_invalid_malformed",
+                self.x1_fec.num_invalid_malformed,
+                i64
+            ),
+            (
+                "num_x1_fec_invalid_mismatch",
+                self.x1_fec.num_invalid_mismatch,
+                i64
+            ),
+            (
+                "num_x1_fec_invalid_wrong_leader",
+                self.x1_fec.num_invalid_wrong_leader,
+                i64
+            ),
+            (
+                "num_x1_fec_invalid_unknown_leader",
+                self.x1_fec.num_invalid_unknown_leader,
+                i64
+            ),
+            (
+                "num_x1_fec_invalid_level_mismatch",
+                self.x1_fec.num_invalid_level_mismatch,
+                i64
+            ),
+            (
+                "num_x1_fec_invalid_bad_signature",
+                self.x1_fec.num_invalid_bad_signature,
+                i64
+            ),
+            (
+                "num_x1_fec_sigs_staked_source",
+                self.x1_fec.num_signatures_staked_source,
+                i64
+            ),
             (
                 "num_x1_fec_sig_relayed_packets",
                 self.x1_fec.num_relayed_packets,
@@ -797,11 +839,23 @@ const X1_FEC_VERIFY_THREADS: usize = 2;
 
 /// X1 gap 6 step 2, phase 4: the coordinator's FEC signature ingest and
 /// what it looks leaders and committees up in.
+/// Section 3 items 3 and 18: how often the addresses of staked nodes (whose
+/// FEC set signature packets are queued ahead of other senders') are read
+/// again from gossip and the root bank.
+const X1_STAKED_IPS_REFRESH: Duration = Duration::from_secs(10);
+
 struct X1Ingest {
     ingest: FecSignatureIngest,
     bank_forks: Arc<RwLock<BankForks>>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
     last_root: Option<Slot>,
+    /// Section 3 items 3 and 18: where the staked nodes' addresses come
+    /// from (`None` in tests: no sender is staked).
+    cluster_info: Option<Arc<ClusterInfo>>,
+    /// The TVU and gossip IP addresses of the nodes staked in the root
+    /// bank's epoch, as of `staked_ips_at`.
+    staked_ips: Arc<HashSet<IpAddr>>,
+    staked_ips_at: Option<Instant>,
 }
 
 impl X1Ingest {
@@ -838,18 +892,52 @@ impl X1Ingest {
             self.ingest
                 .set_root_aged(root_bank.slot(), now, root_age, slot_duration);
         }
+        if let Some(cluster_info) = &self.cluster_info
+            && self
+                .staked_ips_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= X1_STAKED_IPS_REFRESH)
+        {
+            self.staked_ips_at = Some(now);
+            self.staked_ips = Arc::new(x1_staked_ips(
+                cluster_info,
+                &root_bank.current_epoch_staked_nodes(),
+            ));
+        }
         X1IngestContext {
             root_bank,
             leader_schedule_cache: self.leader_schedule_cache.clone(),
             fec_roots,
+            staked_ips: self.staked_ips.clone(),
         }
     }
+}
+
+/// Section 3 items 3 and 18: the TVU and gossip IP addresses gossip has for
+/// the nodes with stake in `staked_nodes`.
+fn x1_staked_ips(
+    cluster_info: &ClusterInfo,
+    staked_nodes: &std::collections::HashMap<Pubkey, u64>,
+) -> HashSet<IpAddr> {
+    cluster_info
+        .tvu_peers(|node| {
+            staked_nodes
+                .get(node.pubkey())
+                .is_some_and(|stake| *stake > 0)
+                .then(|| [node.tvu(Protocol::UDP), node.gossip()])
+        })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .map(|addr| addr.ip())
+        .collect()
 }
 
 struct X1IngestContext<'a> {
     root_bank: Arc<Bank>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
     fec_roots: &'a MlDsaFecRoots,
+    staked_ips: Arc<HashSet<IpAddr>>,
 }
 
 impl FecIngestContext for X1IngestContext<'_> {
@@ -880,6 +968,10 @@ impl FecIngestContext for X1IngestContext<'_> {
             self.leader(slot),
             self.committee(slot).as_deref(),
         )
+    }
+
+    fn source_staked(&self, ip: &IpAddr) -> bool {
+        self.staked_ips.contains(ip)
     }
 }
 
@@ -1182,6 +1274,9 @@ mod tests {
             bank_forks: bank_forks.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             last_root: None,
+            cluster_info: None,
+            staked_ips: Arc::default(),
+            staked_ips_at: None,
         };
         let mut stats = ShredSigVerifyStats::new(Instant::now());
         let mut buffer = Vec::new();

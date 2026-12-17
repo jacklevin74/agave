@@ -350,11 +350,45 @@ pub mod shred_path {
         if chunks.len() != usize::from(first.count) {
             return None;
         }
-        let signature = FecSetSignature::decode(&chunks.concat()).ok()?;
-        (signature.slot == first.slot
-            && signature.fec_set_index == first.fec_set_index
-            && signature.merkle_root == first.merkle_root)
-            .then_some(signature)
+        assemble_chunks(first.slot, first.fec_set_index, &first.merkle_root, chunks).ok()
+    }
+
+    /// Why chunks do not make the signature their packets name (section 3
+    /// per-reason counters).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AssembleError {
+        /// The bytes do not decode into a signature.
+        Malformed,
+        /// They decode, but into a signature of another slot, FEC set or
+        /// root than the packet headers name.
+        Mismatch,
+    }
+
+    /// [`assemble`] for chunks whose packets [`parse`] already checked
+    /// (section 3 item 18: the ingest hashes each packet once, when it
+    /// arrives), with the reason when they do not make a signature of
+    /// `slot`, `fec_set_index` and `merkle_root`.
+    pub fn assemble_chunks(
+        slot: u64,
+        fec_set_index: u32,
+        merkle_root: &[u8; 32],
+        chunks: &[&[u8]],
+    ) -> Result<FecSetSignature, AssembleError> {
+        let signature =
+            FecSetSignature::decode(&chunks.concat()).map_err(|_| AssembleError::Malformed)?;
+        if signature.slot != slot
+            || signature.fec_set_index != fec_set_index
+            || signature.merkle_root != *merkle_root
+        {
+            return Err(AssembleError::Mismatch);
+        }
+        Ok(signature)
+    }
+
+    /// The chunk of a packet, read without checking its hash (section 3
+    /// item 18): only for a packet [`parse`] accepted before.
+    pub fn chunk(bytes: &[u8]) -> Option<&[u8]> {
+        is_packet(bytes).then(|| &bytes[CHUNK_OFFSET..])
     }
 }
 
@@ -450,6 +484,23 @@ mod tests {
             let chunks: Vec<Vec<u8>> = b.iter().map(|p| parse(p).unwrap().chunk.to_vec()).collect();
             let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
             assert_eq!(assemble(&lying, &chunks), None);
+            // Section 3: the reason, and the chunks read back without hashing.
+            assert_eq!(
+                assemble_chunks(42, 96, &[5; 32], &chunks),
+                Err(AssembleError::Mismatch)
+            );
+            assert_eq!(
+                assemble_chunks(42, 96, &[6; 32], &chunks),
+                Ok(other.clone())
+            );
+            assert_eq!(
+                assemble_chunks(42, 96, &[6; 32], &chunks[1..]),
+                Err(AssembleError::Malformed)
+            );
+            for (packet, chunk) in b.iter().zip(&chunks) {
+                assert_eq!(shred_path::chunk(packet), Some(*chunk));
+            }
+            assert_eq!(shred_path::chunk(&[0u8; 1_200]), None);
         }
         // Not a packet: a real shred-sized buffer without the magic.
         assert!(!is_packet(&[0u8; 1_200]));

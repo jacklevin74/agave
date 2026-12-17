@@ -126,12 +126,16 @@ use {
     solana_pubkey::Pubkey,
     std::{
         collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+        net::IpAddr,
         sync::Arc,
         time::{Duration, Instant},
     },
     x1_mldsa_pq::{
         committee::Committee,
-        fec_signature::{FecSetSignature, shred_path},
+        fec_signature::{
+            FecSetSignature, FecSignatureError,
+            shred_path::{self, AssembleError},
+        },
     },
 };
 
@@ -259,6 +263,11 @@ pub const KEY_RECHECK_INTERVAL: Duration = Duration::from_millis(200);
 pub const SIGNING_LEADER_MEMORY_SLOTS: Slot = 100_000;
 /// Verified signatures remembered (to verify each once).
 const MAX_VERIFIED: usize = 65_536;
+/// Section 3 items 3 and 18: senders whose queue round is kept (fair
+/// queueing per sender address). Past it, a new sender shares one round
+/// with every other sender not kept (the entries behind the served round
+/// are dropped first).
+pub const MAX_QUEUE_SOURCES: usize = 1_024;
 const SET: u32 = DATA_SHREDS_PER_FEC_BLOCK as u32;
 
 /// What the ingest looks up: the slot's leader, the epoch's committee, the
@@ -272,6 +281,14 @@ pub trait FecIngestContext {
     /// leader must sign (it is anchored: in the slot's committee), whatever
     /// this node has seen of its signatures.
     fn leader_required(&self, _slot: Slot) -> bool {
+        false
+    }
+    /// Section 3 items 3 and 18: whether `ip` is the address of a node
+    /// staked in the root bank's epoch (its signature packets are queued
+    /// ahead of those of other senders of the same class). Unauthenticated
+    /// (UDP): a sender who spoofs a staked node's address shares that
+    /// node's place, nothing more.
+    fn source_staked(&self, _ip: &IpAddr) -> bool {
         false
     }
 }
@@ -291,10 +308,54 @@ struct Candidate {
     /// The decoded signature (external audit M7: decoded, and its leader
     /// field checked, before it is queued).
     signature: FecSetSignature,
+    /// Section 3 items 3 and 18: the address of the packet that completed
+    /// it (`None`: not known), and 0 if that is a staked node's address
+    /// ([`FecIngestContext::source_staked`]), else 1.
+    source: Option<IpAddr>,
+    tier: u8,
 }
 
-/// A queue entry's place: (priority class, arrival).
-type PendingEntry = (u8, u64);
+/// A queue entry's place, in this order: the priority class (see
+/// `FecSignatureIngest::priority`), the sender's tier (section 3 items 3
+/// and 18: staked nodes' addresses first), the sender's round (fair
+/// queueing: a sender's `n`-th queued signature gets round `n` past the
+/// round being served, so one sender's flood cannot keep another
+/// sender's signature behind it), then arrival.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PendingEntry {
+    class: u8,
+    tier: u8,
+    round: u64,
+    seq: u64,
+}
+
+impl PendingEntry {
+    fn with_class(self, class: u8) -> Self {
+        Self { class, ..self }
+    }
+}
+
+/// Section 3 (per-reason counters): why a signature was counted invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvalidReason {
+    /// Its reassembled chunks do not decode into a signature.
+    Malformed,
+    /// They decode, but name another slot, FEC set or root than their
+    /// packets' headers.
+    Mismatch,
+    /// It names another leader than the slot's (at intake, or at dequeue
+    /// once the slot's leader is known).
+    WrongLeader,
+    /// The slot's committee has no key for the leader: it is not anchored
+    /// and staked in the slot's epoch, or (without GD6, which parks these)
+    /// its gossip binding has not reached this node yet.
+    UnknownLeader,
+    /// The leader's anchored key is of another ML-DSA level.
+    LevelMismatch,
+    /// The ML-DSA verification ran and failed (the only reason counted
+    /// against the FEC set, [`MAX_INVALID_PER_SET`]).
+    BadSignature,
+}
 
 /// A parked signature's place: (whether shreds of its root were held when
 /// it was parked, arrival). The last in order is queued again first
@@ -398,7 +459,25 @@ pub struct FecIngestStats {
     pub num_packets: usize,
     pub num_bad_packets: usize,
     pub num_signatures_verified: usize,
+    /// Signatures counted invalid, for any of the reasons below (their
+    /// sum).
     pub num_signatures_invalid: usize,
+    /// Section 3: of `num_signatures_invalid`, chunks that do not decode.
+    pub num_invalid_malformed: usize,
+    /// Section 3: a signature of another slot, FEC set or root than its
+    /// packets name.
+    pub num_invalid_mismatch: usize,
+    /// Section 3: a signature naming another leader than the slot's.
+    pub num_invalid_wrong_leader: usize,
+    /// Section 3: no key for the leader in the slot's committee here.
+    pub num_invalid_unknown_leader: usize,
+    /// Section 3: the leader's anchored key has another level.
+    pub num_invalid_level_mismatch: usize,
+    /// Section 3: the ML-DSA verification failed.
+    pub num_invalid_bad_signature: usize,
+    /// Section 3 items 3 and 18: signatures queued from a staked node's
+    /// address.
+    pub num_signatures_staked_source: usize,
     /// Signatures not verified: a full queue (refused or evicted), a slot
     /// too far ahead, or no committee or leader known for the slot.
     pub num_signatures_refused: usize,
@@ -463,6 +542,13 @@ impl FecIngestStats {
         self.num_bad_packets += other.num_bad_packets;
         self.num_signatures_verified += other.num_signatures_verified;
         self.num_signatures_invalid += other.num_signatures_invalid;
+        self.num_invalid_malformed += other.num_invalid_malformed;
+        self.num_invalid_mismatch += other.num_invalid_mismatch;
+        self.num_invalid_wrong_leader += other.num_invalid_wrong_leader;
+        self.num_invalid_unknown_leader += other.num_invalid_unknown_leader;
+        self.num_invalid_level_mismatch += other.num_invalid_level_mismatch;
+        self.num_invalid_bad_signature += other.num_invalid_bad_signature;
+        self.num_signatures_staked_source += other.num_signatures_staked_source;
         self.num_signatures_refused += other.num_signatures_refused;
         self.num_relayed_packets += other.num_relayed_packets;
         self.num_held += other.num_held;
@@ -498,16 +584,21 @@ enum Outcome {
     Ignored,
 }
 
-/// The signature in `packets` (one reassembled key), if it decodes and names
-/// the slot, FEC set and root of its packets. No ML-DSA verification.
-fn decode_signature(packets: &[Bytes]) -> Option<FecSetSignature> {
-    let parsed: Vec<_> = packets
+/// The signature in `packets` (one reassembled `key`, each packet parsed and
+/// its chunk checked when it arrived: section 3 item 18, nothing is hashed
+/// twice), if it decodes and names the slot, FEC set and root of its
+/// packets. No ML-DSA verification.
+fn decode_signature(
+    key: &ReassemblyKey,
+    packets: &[Bytes],
+) -> Result<FecSetSignature, AssembleError> {
+    let chunks: Vec<&[u8]> = packets
         .iter()
-        .map(|packet| shred_path::parse(packet))
-        .collect::<Option<_>>()?;
-    let first = parsed.first()?;
-    let chunks: Vec<&[u8]> = parsed.iter().map(|packet| packet.chunk).collect();
-    shred_path::assemble(first, &chunks)
+        .map(|packet| shred_path::chunk(packet))
+        .collect::<Option<_>>()
+        .ok_or(AssembleError::Malformed)?;
+    let (slot, fec_set_index, root, ..) = key;
+    shred_path::assemble_chunks(*slot, *fec_set_index, root, &chunks)
 }
 
 /// (index, coding, root) of a held shred: what makes a copy a duplicate
@@ -534,6 +625,16 @@ fn awaits_key(slot_leader: Option<Pubkey>, committee: Option<&Committee>, leader
         || committee.is_none_or(|committee| {
             committee.get(leader).is_none() && committee.is_anchored(leader)
         })
+}
+
+/// Section 3: why `signature` cannot verify against `committee` without an
+/// ML-DSA verification (no key for its leader, or a key of another level).
+fn unverifiable(committee: &Committee, signature: &FecSetSignature) -> Option<InvalidReason> {
+    match committee.get(&signature.leader) {
+        None => Some(InvalidReason::UnknownLeader),
+        Some(member) if member.level != signature.level => Some(InvalidReason::LevelMismatch),
+        Some(_) => None,
+    }
 }
 
 /// `anchor`'s slot plus the slots elapsed since at `duration`.
@@ -568,6 +669,12 @@ pub struct FecSignatureIngest {
     /// (number of queued signatures, set) of every set in `pending_per_set`.
     pending_set_sizes: BTreeSet<(usize, (Slot, u32))>,
     pending_seq: u64,
+    /// Section 3 items 3 and 18: the round of each sender's last queued
+    /// signature per (class, tier) (at most [`MAX_QUEUE_SOURCES`] entries;
+    /// `None`: senders not known or not kept).
+    source_rounds: HashMap<(Option<IpAddr>, u8, u8), u64>,
+    /// The highest round taken from the queue, per (class, tier).
+    served_rounds: [[u64; 2]; 4],
     /// External audit L11: where the ML-DSA verifications of a call run in
     /// parallel (the caller waits for them: review r1 SF6); inline without
     /// one.
@@ -650,6 +757,8 @@ impl Default for FecSignatureIngest {
             pending_per_set: HashMap::new(),
             pending_set_sizes: BTreeSet::new(),
             pending_seq: 0,
+            source_rounds: HashMap::new(),
+            served_rounds: [[0; 2]; 4],
             verify_pool: None,
             verified: HashSet::new(),
             verified_order: VecDeque::new(),
@@ -687,9 +796,33 @@ impl FecSignatureIngest {
     /// at most [`MAX_VERIFICATIONS_PER_CALL`] signatures, those of FEC sets
     /// with held shreds of that root or the next set of a signed slot
     /// first; call again (with no packets) while [`Self::has_work`].
+    /// Every packet from one unknown sender (see [`Self::on_packets_from`]).
     pub fn on_packets(
         &mut self,
         packets: impl IntoIterator<Item = Bytes>,
+        context: &impl FecIngestContext,
+        fec_roots: &MlDsaFecRoots,
+        now: Instant,
+    ) -> Vec<Bytes> {
+        self.on_packets_from(
+            packets.into_iter().map(|packet| (packet, None)),
+            context,
+            fec_roots,
+            now,
+        )
+    }
+
+    /// [`Self::on_packets`], each packet with its sender's address (section
+    /// 3 items 3 and 18): within a priority class, signatures from staked
+    /// nodes' addresses are verified first, and senders take turns (fair
+    /// queueing), so a flood from unknown or unstaked senders cannot keep a
+    /// staked leader's set unverified. Every cheap check (header, room,
+    /// lead limit, relayed; then, after reassembly, decoding, the slot's
+    /// leader and its key in the slot's committee) comes before the queue,
+    /// and the header checks before any hashing.
+    pub fn on_packets_from(
+        &mut self,
+        packets: impl IntoIterator<Item = (Bytes, Option<IpAddr>)>,
         context: &impl FecIngestContext,
         fec_roots: &MlDsaFecRoots,
         now: Instant,
@@ -704,9 +837,9 @@ impl FecSignatureIngest {
         }
         let lead_limit = self.lead_limit(now);
         let mut relay = Vec::new();
-        // The committee per slot, looked up once per call (GD6 only).
+        // The committee per slot, looked up once per call.
         let mut committees: HashMap<Slot, Option<Arc<Committee>>> = HashMap::new();
-        for bytes in packets {
+        for (bytes, source) in packets {
             self.stats.num_packets += 1;
             // External audit L11: the cheap checks read the header only;
             // the chunk and hash-list hashes come after them.
@@ -772,35 +905,59 @@ impl FecSignatureIngest {
             // signature of this slot, set and root, or that name another
             // leader than the slot's, are dropped here: no ML-DSA verify, no
             // place in the queue, and no failure counted against the set.
-            let Some(signature) = decode_signature(&packets) else {
-                self.stats.num_signatures_invalid += 1;
-                continue;
+            let signature = match decode_signature(&key, &packets) {
+                Ok(signature) => signature,
+                Err(AssembleError::Malformed) => {
+                    self.count_invalid(InvalidReason::Malformed);
+                    continue;
+                }
+                Err(AssembleError::Mismatch) => {
+                    self.count_invalid(InvalidReason::Mismatch);
+                    continue;
+                }
             };
             let slot_leader = context.leader(slot);
             if slot_leader.is_some_and(|leader| leader != signature.leader) {
-                self.stats.num_signatures_invalid += 1;
+                self.count_invalid(InvalidReason::WrongLeader);
                 continue;
             }
+            let tier = u8::from(!source.is_some_and(|ip| context.source_staked(&ip)));
             let candidate = Candidate {
                 key,
                 packets,
                 signature,
+                source,
+                tier,
             };
+            let committee = committees
+                .entry(slot)
+                .or_insert_with(|| slot_leader.and_then(|_| context.committee(slot)))
+                .clone();
             // SIGAUDIT GD6 (artifact T4, review r1 S3): no key to verify it
             // against yet: parked at once, so it takes no place in the queue
             // nor in the verification budget.
-            if self.required {
-                let committee = committees
-                    .entry(slot)
-                    .or_insert_with(|| slot_leader.and_then(|_| context.committee(slot)));
-                if awaits_key(
+            if self.required
+                && awaits_key(
                     slot_leader,
                     committee.as_deref(),
                     &candidate.signature.leader,
-                ) {
-                    self.park(candidate, true);
-                    continue;
-                }
+                )
+            {
+                self.park(candidate, true);
+                continue;
+            }
+            // Section 3 items 3 and 18: a leader the slot's committee has
+            // no key for, or a key of another level, cannot verify: dropped
+            // before the queue (no verification budget, no failure counted).
+            if let Some(reason) = committee
+                .as_deref()
+                .and_then(|committee| unverifiable(committee, &candidate.signature))
+            {
+                self.count_invalid(reason);
+                continue;
+            }
+            if tier == 0 {
+                self.stats.num_signatures_staked_source += 1;
             }
             self.queue_candidate(candidate);
         }
@@ -812,6 +969,65 @@ impl FecSignatureIngest {
             self.refill_from_parked();
         }
         relay
+    }
+
+    /// Counts a signature invalid for `reason` (section 3: the total and the
+    /// reason's counter).
+    fn count_invalid(&mut self, reason: InvalidReason) {
+        let stats = &mut self.stats;
+        stats.num_signatures_invalid += 1;
+        *match reason {
+            InvalidReason::Malformed => &mut stats.num_invalid_malformed,
+            InvalidReason::Mismatch => &mut stats.num_invalid_mismatch,
+            InvalidReason::WrongLeader => &mut stats.num_invalid_wrong_leader,
+            InvalidReason::UnknownLeader => &mut stats.num_invalid_unknown_leader,
+            InvalidReason::LevelMismatch => &mut stats.num_invalid_level_mismatch,
+            InvalidReason::BadSignature => &mut stats.num_invalid_bad_signature,
+        } += 1;
+    }
+
+    /// The round being served in `class` and `tier` (the highest taken
+    /// from the queue there).
+    fn served_round(&self, class: u8, tier: u8) -> u64 {
+        self.served_rounds
+            .get(usize::from(class))
+            .and_then(|tiers| tiers.get(usize::from(tier)))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Section 3 items 3 and 18: the round of `source`'s next signature
+    /// queued in `class` and `tier`: one past its last, and never below the
+    /// round being served there (a sender that sent nothing for a while
+    /// gets no backlog of turns, and a busy honest sender, such as a
+    /// turbine parent relaying every set, loses no place for the
+    /// signatures already verified). At most [`MAX_QUEUE_SOURCES`] entries
+    /// are kept; past it, those behind their served round are forgotten
+    /// (they would get the served round anyway), and a newcomer shares the
+    /// `None` sender's round.
+    fn next_round(&mut self, source: Option<IpAddr>, class: u8, tier: u8) -> u64 {
+        let served = self.served_round(class, tier);
+        let mut key = (source, class, tier);
+        if !self.source_rounds.contains_key(&key) && self.source_rounds.len() >= MAX_QUEUE_SOURCES {
+            let served_rounds = self.served_rounds;
+            self.source_rounds.retain(|(_, class, tier), round| {
+                let served = served_rounds
+                    .get(usize::from(*class))
+                    .and_then(|tiers| tiers.get(usize::from(*tier)))
+                    .copied()
+                    .unwrap_or_default();
+                *round >= served
+            });
+            if self.source_rounds.len() >= MAX_QUEUE_SOURCES {
+                key.0 = None;
+            }
+        }
+        let round = self
+            .source_rounds
+            .get(&key)
+            .map_or(served, |last| last.saturating_add(1).max(served));
+        self.source_rounds.insert(key, round);
+        round
     }
 
     /// Starts reassembling `key`: at most [`MAX_REASSEMBLIES_PER_SET`] per FEC
@@ -1031,20 +1247,22 @@ impl FecSignatureIngest {
 
     /// What a full queue gives up for a newcomer `entry` of FEC set `set`
     /// (external audit M7, R2-M5; review r1 MF1, review r2 SF1), if
-    /// anything. First the queue's worst, if of a worse class than the
-    /// newcomer (review 6 S1: the lowest class first). Otherwise, within the
-    /// newcomer's class: a newcomer of a set with [`MAX_PENDING_PER_SET`] or
-    /// more queued is refused; else the set with the most queued, past
+    /// anything. First the queue's worst, if it ranks below the newcomer:
+    /// of a worse class (review 6 S1: the lowest class first), or of the
+    /// newcomer's class from an unstaked sender, or a later round of a
+    /// sender with more queued (section 3 items 3 and 18). Otherwise, within
+    /// the newcomer's class: a newcomer of a set with [`MAX_PENDING_PER_SET`]
+    /// or more queued is refused; else the set with the most queued, past
     /// [`MAX_PENDING_PER_SET`], gives up its worst (one set's junk cannot
     /// keep other sets' signatures out). Else the newcomer is refused.
     fn eviction_victim(&self, set: (Slot, u32), entry: PendingEntry) -> Option<PendingEntry> {
         // The newcomer's sequence number is the newest, so an entry ranks
-        // below it only if of a worse class.
+        // below it only if of a worse class, tier or later round.
         if let Some(worst) = self
             .pending
             .last_key_value()
             .map(|(last, _)| *last)
-            .filter(|last| last.0 > entry.0)
+            .filter(|last| *last > entry)
         {
             return Some(worst);
         }
@@ -1062,7 +1280,7 @@ impl FecSignatureIngest {
             .filter(|(size, _)| *size > MAX_PENDING_PER_SET)
             .and_then(|(_, crowded)| self.pending_per_set.get(crowded))
             .and_then(|entries| entries.last().copied())
-            .filter(|worst| worst.0 >= entry.0)
+            .filter(|worst| worst.class >= entry.class)
     }
 
     fn queue_candidate(&mut self, candidate: Candidate) {
@@ -1074,7 +1292,13 @@ impl FecSignatureIngest {
         // sets without held shreds first (review 6 S1), or within the
         // newcomer's class a crowded set's worst (review r2 SF1), or refuses
         // the newcomer.
-        let entry = (self.priority(slot, fec_set_index, &root), self.pending_seq);
+        let class = self.priority(slot, fec_set_index, &root);
+        let entry = PendingEntry {
+            class,
+            tier: candidate.tier,
+            round: self.next_round(candidate.source, class, candidate.tier),
+            seq: self.pending_seq,
+        };
         self.pending_seq = self.pending_seq.wrapping_add(1);
         if self.pending.len() >= MAX_PENDING_VERIFICATIONS {
             let Some(victim) = self.eviction_victim((slot, fec_set_index), entry) else {
@@ -1257,10 +1481,10 @@ impl FecSignatureIngest {
             .unwrap_or_default();
         for entry in queued {
             let priority = self.priority(slot, fec_set_index, &root);
-            if priority < entry.0
+            if priority < entry.class
                 && let Some(candidate) = self.remove_pending(&entry)
             {
-                self.insert_pending((priority, entry.1), candidate);
+                self.insert_pending(entry.with_class(priority), candidate);
                 self.stats.num_signatures_promoted += 1;
             }
         }
@@ -1366,11 +1590,18 @@ impl FecSignatureIngest {
             let candidate = self.remove_pending(&entry)?;
             let (slot, fec_set_index, root, ..) = candidate.key;
             let priority = self.priority(slot, fec_set_index, &root);
-            if priority <= entry.0 {
+            if priority <= entry.class {
+                if let Some(served) = self
+                    .served_rounds
+                    .get_mut(usize::from(entry.class))
+                    .and_then(|tiers| tiers.get_mut(usize::from(entry.tier)))
+                {
+                    *served = (*served).max(entry.round);
+                }
                 return Some(candidate);
             }
             // Classes only go up (at most three times per candidate).
-            self.insert_pending((priority, entry.1), candidate);
+            self.insert_pending(entry.with_class(priority), candidate);
         }
     }
 
@@ -1386,7 +1617,7 @@ impl FecSignatureIngest {
             // A batch of distinct signatures to verify; copies of one
             // already verified are relayed at once, copies of one in the
             // batch wait for its result.
-            let mut batch: Vec<(Candidate, Option<Arc<Committee>>)> = Vec::new();
+            let mut batch: Vec<(Candidate, Arc<Committee>)> = Vec::new();
             let mut batch_ids = HashSet::new();
             let mut deferred = Vec::new();
             while verifications.saturating_add(batch.len()) < MAX_VERIFICATIONS_PER_CALL {
@@ -1416,7 +1647,7 @@ impl FecSignatureIngest {
                 // The leader may have become known since it was queued.
                 let leader = context.leader(slot);
                 if leader.is_some_and(|leader| leader != candidate.signature.leader) {
-                    self.stats.num_signatures_invalid += 1;
+                    self.count_invalid(InvalidReason::WrongLeader);
                     continue;
                 }
                 let committee = leader.and_then(|_| context.committee(slot));
@@ -1427,6 +1658,19 @@ impl FecSignatureIngest {
                     && awaits_key(leader, committee.as_deref(), &candidate.signature.leader)
                 {
                     self.park(candidate, true);
+                    continue;
+                }
+                // Section 3 items 3 and 18: nothing to verify against (the
+                // node is behind: no committee or leader for the slot; not
+                // the signature's fault, not counted), or no key or another
+                // level for the leader: decided here, outside the
+                // verification budget.
+                let Some(committee) = committee else {
+                    self.stats.num_signatures_refused += 1;
+                    continue;
+                };
+                if let Some(reason) = unverifiable(&committee, &candidate.signature) {
+                    self.count_invalid(reason);
                     continue;
                 }
                 if batch_ids.insert(id) {
@@ -1440,18 +1684,15 @@ impl FecSignatureIngest {
             }
             verifications = verifications.saturating_add(batch.len());
             let genesis_hash = context.genesis_hash();
-            // None: no committee to verify against (under GD6 such a
-            // signature was parked above). A leader without a key in it
-            // fails: under GD6 only one that is not anchored gets here, and
-            // it never gets a key (review r1 S2).
-            let verify = |(candidate, committee): &(Candidate, Option<Arc<Committee>>)| {
-                committee
-                    .as_ref()
-                    .map(|committee| candidate.signature.verify(&genesis_hash, committee).is_ok())
+            // Every candidate here has a committee with a key of its level
+            // for its leader (the rest were decided above): each runs one
+            // ML-DSA verification.
+            let verify = |(candidate, committee): &(Candidate, Arc<Committee>)| {
+                candidate.signature.verify(&genesis_hash, committee)
             };
             // External audit L11: in parallel on the pool when one is set
             // (this thread waits for the batch).
-            let results: Vec<Option<bool>> = match &self.verify_pool {
+            let results: Vec<Result<(), FecSignatureError>> = match &self.verify_pool {
                 Some(pool) if batch.len() > 1 => {
                     use rayon::prelude::*;
                     pool.install(|| batch.par_iter().map(verify).collect())
@@ -1461,14 +1702,22 @@ impl FecSignatureIngest {
             for ((candidate, _), result) in batch.into_iter().zip(results) {
                 let (slot, fec_set_index, root, ..) = candidate.key;
                 match result {
-                    // The node is behind (no committee or leader for the
-                    // slot), or under GD6 has no key for the leader: not the
-                    // signature's fault, not counted. Under GD6 it is
-                    // parked until the key is known (artifact T4).
-                    None if self.required => self.park(candidate, true),
-                    None => self.stats.num_signatures_refused += 1,
-                    Some(false) => {
-                        self.stats.num_signatures_invalid += 1;
+                    // Not reached (checked before the batch); counted, not
+                    // against the set.
+                    Err(FecSignatureError::UnknownLeader(_)) => {
+                        self.count_invalid(InvalidReason::UnknownLeader)
+                    }
+                    Err(FecSignatureError::LevelMismatch(_)) => {
+                        self.count_invalid(InvalidReason::LevelMismatch)
+                    }
+                    Err(FecSignatureError::Malformed(_)) => {
+                        self.count_invalid(InvalidReason::Malformed)
+                    }
+                    // The ML-DSA verification ran and failed: the only
+                    // failure counted against the set (external audit M7,
+                    // R2-M5).
+                    Err(FecSignatureError::InvalidSignature(_)) => {
+                        self.count_invalid(InvalidReason::BadSignature);
                         let held_root = self
                             .held
                             .get(&(slot, fec_set_index))
@@ -1489,7 +1738,7 @@ impl FecSignatureIngest {
                         let key = (fec_set_index, counted_alone.then_some(root));
                         *invalid.entry(key).or_default() += 1;
                     }
-                    Some(true) => match self.on_verified(&candidate, fec_roots, now) {
+                    Ok(()) => match self.on_verified(&candidate, fec_roots, now) {
                         Outcome::Relay => self.relay(candidate, &mut relay),
                         Outcome::Ignored => {}
                     },
@@ -1505,7 +1754,15 @@ impl FecSignatureIngest {
                 if self.verified.contains(&(slot, fec_set_index, root, digest)) {
                     self.relay(candidate, &mut relay);
                 } else {
-                    let entry = (self.priority(slot, fec_set_index, &root), self.pending_seq);
+                    // At the front of its sender's turns (it was taken
+                    // from the queue once).
+                    let class = self.priority(slot, fec_set_index, &root);
+                    let entry = PendingEntry {
+                        class,
+                        tier: candidate.tier,
+                        round: self.served_round(class, candidate.tier),
+                        seq: self.pending_seq,
+                    };
                     self.pending_seq = self.pending_seq.wrapping_add(1);
                     self.insert_pending(entry, candidate);
                 }
@@ -2397,12 +2654,13 @@ impl FecSignatureIngest {
 }
 
 /// Take the signature packets out of `batches` (marked discard, so the
-/// Ed25519 workers skip them). Copied only while `active` (the gate); the
-/// count is of all of them.
+/// Ed25519 workers skip them), each with its sender's address (section 3
+/// items 3 and 18). Copied only while `active` (the gate); the count is of
+/// all of them.
 pub fn take_signature_packets(
     batches: &mut [solana_perf::packet::PacketBatch],
     active: bool,
-) -> (Vec<Bytes>, usize) {
+) -> (Vec<(Bytes, Option<IpAddr>)>, usize) {
     let mut packets = Vec::new();
     let mut count = 0;
     for batch in batches.iter_mut() {
@@ -2416,7 +2674,10 @@ pub fn take_signature_packets(
             if shred_path::is_packet(data) {
                 count += 1;
                 if active {
-                    packets.push(Bytes::copy_from_slice(data));
+                    packets.push((
+                        Bytes::copy_from_slice(data),
+                        Some(packet.meta().socket_addr().ip()),
+                    ));
                 }
                 packet.meta_mut().set_discard(true);
             }
@@ -4987,6 +5248,8 @@ mod tests {
             key: (SLOT, fec_set_index, [root; 32], digest, TREE_DATA),
             packets,
             signature,
+            source: None,
+            tier: 1,
         }
     }
 
@@ -5082,6 +5345,8 @@ mod tests {
                 key: (SLOT, fec_set_index, root, base.key.3, TREE_DATA),
                 packets: base.packets.clone(),
                 signature: base.signature.clone(),
+                source: None,
+                tier: 1,
             }
         };
         // Set 64 is not the next expected set (0): class 1. All queued.
@@ -5112,7 +5377,7 @@ mod tests {
         // The next expected set (class 0) gets in too.
         ingest.queue_candidate(fake(0, 0));
         assert_eq!(ingest.pending_per_set[&(SLOT, 0)].len(), 1);
-        assert_eq!(ingest.pending.first_key_value().unwrap().0.0, 0);
+        assert_eq!(ingest.pending.first_key_value().unwrap().0.class, 0);
         assert_eq!(ingest.take_stats().num_signatures_refused, 3);
         // The indexes follow removals.
         let sizes: usize = ingest.pending_set_sizes.iter().map(|(n, _)| n).sum();
@@ -5140,6 +5405,8 @@ mod tests {
                 key: (slot, fec_set_index, root, base.key.3, TREE_DATA),
                 packets: base.packets.clone(),
                 signature: base.signature.clone(),
+                source: None,
+                tier: 1,
             }
         };
         let fill = |class_0_in_set_0: usize| {
@@ -5173,7 +5440,7 @@ mod tests {
             ingest
                 .pending
                 .keys()
-                .filter(|(class, _)| *class == 1)
+                .filter(|entry| entry.class == 1)
                 .count()
         };
         assert_eq!(
@@ -5348,7 +5615,10 @@ mod tests {
         Candidate {
             key: (slot, fec_set_index, root, digest, tree),
             packets: packets.to_vec(),
-            signature: decode_signature(packets).unwrap(),
+            signature: decode_signature(&(slot, fec_set_index, root, digest, tree), packets)
+                .unwrap(),
+            source: None,
+            tier: 1,
         }
     }
 
@@ -5361,6 +5631,8 @@ mod tests {
             key: (SLOT, fec_set_index, root, base.key.3, TREE_DATA),
             packets: base.packets.clone(),
             signature: base.signature.clone(),
+            source: None,
+            tier: 1,
         }
     }
 
@@ -5891,7 +6163,7 @@ mod tests {
                 .pending
                 .iter()
                 .find(|(_, candidate)| candidate.key.2 == root)
-                .map(|(entry, _)| entry.0)
+                .map(|(entry, _)| entry.class)
         };
         assert_eq!(class_of_root(&ingest), Some(3));
         // Its shreds are held: moved up, first in the queue.
@@ -5966,7 +6238,7 @@ mod tests {
                 .is_empty()
         );
         let (entry, first) = ingest.pending.first_key_value().unwrap();
-        assert_eq!((entry.0, first.key.2), (0, root));
+        assert_eq!((entry.class, first.key.2), (0, root));
         assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
         assert_eq!(ingest.num_parked(), 1);
         assert!(!ingest.parked_index.contains_key(&(SLOT, 32, root)));
@@ -6296,5 +6568,334 @@ mod tests {
         assert_eq!(ingest.take_stats().num_relay_unsent, 1);
         assert_eq!(deliver_at(&mut ingest, packets, &context, &roots, t0), 3);
         assert_eq!(ingest.take_stats().num_signatures_verified, 0);
+    }
+
+    /// Signature packets of a signature by `key` naming `leader`, or (with
+    /// `truncate`) whose encoding is cut short, so it does not decode.
+    fn signed_packets(
+        key: &MlDsaIdentityKeypair,
+        leader: Pubkey,
+        fec_set_index: u32,
+        root: [u8; 32],
+        truncate: bool,
+    ) -> Vec<Bytes> {
+        let mut signature = FecSetSignature::sign(key, &GENESIS, SLOT, fec_set_index, root, leader);
+        if truncate {
+            signature.signature.truncate(10);
+        }
+        shred_path::packets(&signature, TREE_DATA)
+            .into_iter()
+            .map(Bytes::from)
+            .collect()
+    }
+
+    /// A context whose committee has no key for the slot's leader.
+    struct NoKeyContext<'a>(&'a Leader, Arc<Committee>);
+
+    impl FecIngestContext for NoKeyContext<'_> {
+        fn leader(&self, _: Slot) -> Option<Pubkey> {
+            Some(self.0.identity.pubkey())
+        }
+        fn committee(&self, _: Slot) -> Option<Arc<Committee>> {
+            Some(self.1.clone())
+        }
+        fn genesis_hash(&self) -> [u8; 32] {
+            GENESIS
+        }
+        fn slot_duration(&self) -> Duration {
+            Duration::from_millis(200)
+        }
+    }
+
+    /// Section 3 (per-reason counters): every way a signature is counted
+    /// invalid has its own counter, the reasons sum to the old total, and
+    /// only a failed ML-DSA verification counts against its FEC set.
+    #[test]
+    fn invalid_signatures_are_counted_per_reason() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let pubkey = leader.identity.pubkey();
+        let t0 = Instant::now();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let impostor_87 = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[9; 32]).unwrap();
+        let mut ingest = FecSignatureIngest::default();
+        // Malformed: the chunks do not decode.
+        let packets = signed_packets(&impostor, pubkey, 32, [1; 32], true);
+        deliver_at(&mut ingest, packets, &context, &roots, t0);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (stats.num_signatures_invalid, stats.num_invalid_malformed),
+            (1, 1)
+        );
+        // Mismatch: the header names another FEC set and root than the
+        // signature.
+        deliver_at(&mut ingest, garbage(SLOT, 32, 7), &context, &roots, t0);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (stats.num_signatures_invalid, stats.num_invalid_mismatch),
+            (1, 1)
+        );
+        // Wrong leader: names another leader than the slot's.
+        let packets = junk(Pubkey::new_unique(), SLOT, 32, [2; 32], 1);
+        deliver_at(&mut ingest, packets, &context, &roots, t0);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (stats.num_signatures_invalid, stats.num_invalid_wrong_leader),
+            (1, 1)
+        );
+        // Level mismatch: an ML-DSA-87 signature for an ML-DSA-44 leader.
+        let packets = signed_packets(&impostor_87, pubkey, 32, [3; 32], false);
+        deliver_at(&mut ingest, packets, &context, &roots, t0);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (
+                stats.num_signatures_invalid,
+                stats.num_invalid_level_mismatch
+            ),
+            (1, 1)
+        );
+        // Bad signature: the verification ran and failed.
+        deliver_at(
+            &mut ingest,
+            junk(pubkey, SLOT, 32, [4; 32], 2),
+            &context,
+            &roots,
+            t0,
+        );
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (
+                stats.num_signatures_invalid,
+                stats.num_invalid_bad_signature
+            ),
+            (1, 1)
+        );
+        // Unknown leader: this node's committee has no key for the leader
+        // (its binding has not arrived).
+        let no_key = NoKeyContext(&leader, Arc::new(Committee::new(100)));
+        deliver_at(
+            &mut ingest,
+            junk(pubkey, SLOT, 32, [5; 32], 3),
+            &no_key,
+            &roots,
+            t0,
+        );
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (
+                stats.num_signatures_invalid,
+                stats.num_invalid_unknown_leader
+            ),
+            (1, 1)
+        );
+        // None of them took a place in the queue, and only the failed
+        // verification counts against FEC set 32.
+        assert!(ingest.pending.is_empty());
+        let invalid = &ingest.slots[&SLOT].invalid;
+        assert_eq!(invalid.len(), 1);
+        assert_eq!(invalid.get(&(32, Some([4; 32]))), Some(&1));
+        // The total is the sum of the reasons.
+        let mut all = FecSignatureIngest::default();
+        let packets: Vec<Bytes> = [
+            signed_packets(&impostor, pubkey, 32, [1; 32], true),
+            garbage(SLOT, 32, 7),
+            junk(Pubkey::new_unique(), SLOT, 32, [2; 32], 1),
+            signed_packets(&impostor_87, pubkey, 32, [3; 32], false),
+            junk(pubkey, SLOT, 32, [4; 32], 2),
+        ]
+        .concat();
+        deliver_at(&mut all, packets, &context, &roots, t0);
+        let stats = all.take_stats();
+        assert_eq!(stats.num_signatures_invalid, 5);
+        assert_eq!(
+            stats.num_invalid_malformed
+                + stats.num_invalid_mismatch
+                + stats.num_invalid_wrong_leader
+                + stats.num_invalid_unknown_leader
+                + stats.num_invalid_level_mismatch
+                + stats.num_invalid_bad_signature,
+            stats.num_signatures_invalid
+        );
+        let mut accumulated = FecIngestStats::default();
+        accumulated.accumulate(&stats);
+        accumulated.accumulate(&stats);
+        assert_eq!(accumulated.num_invalid_bad_signature, 2);
+        assert_eq!(accumulated.num_invalid_malformed, 2);
+    }
+
+    /// A context whose `staked` address is a staked node's.
+    struct StakedContext<'a>(&'a Leader, IpAddr);
+
+    impl FecIngestContext for StakedContext<'_> {
+        fn leader(&self, _: Slot) -> Option<Pubkey> {
+            Some(self.0.identity.pubkey())
+        }
+        fn committee(&self, _: Slot) -> Option<Arc<Committee>> {
+            Some(self.0.committee.clone())
+        }
+        fn genesis_hash(&self) -> [u8; 32] {
+            GENESIS
+        }
+        fn slot_duration(&self) -> Duration {
+            Duration::from_millis(200)
+        }
+        fn source_staked(&self, ip: &IpAddr) -> bool {
+            *ip == self.1
+        }
+    }
+
+    /// Section 3 items 3 and 18: a flood of unverifiable signatures naming
+    /// the leader (1,500, each a verification that fails), queued before the
+    /// leader's own from an unstaked sender, does not delay the leader's
+    /// signature: from a staked node's address it is verified first, and
+    /// from another unstaked sender it gets its turn in the first call (the
+    /// flood's sender takes one turn per round). Unverifiable signatures
+    /// (no key for their leader) never reach the queue. Before, the queue
+    /// was served in arrival order: about 47 calls.
+    #[test]
+    fn flood_from_one_sender_does_not_delay_a_staked_leaders_set() {
+        const FLOOD: u16 = 1_500;
+        let leader = Leader::new();
+        let roots = active_roots();
+        let pubkey = leader.identity.pubkey();
+        let (sets, _) = make_slot(&leader.identity, 2, 0);
+        let honest = leader.signature(&sets[1]);
+        let flooder: IpAddr = [10, 0, 0, 66].into();
+        let staked: IpAddr = [10, 0, 0, 1].into();
+        let unstaked: IpAddr = [10, 0, 0, 2].into();
+        let context = StakedContext(&leader, staked);
+        let root = sets[1][0].merkle_root().unwrap().to_bytes();
+        let flood: Vec<(Bytes, Option<IpAddr>)> = (0..FLOOD)
+            .flat_map(|v| junk(pubkey, SLOT, 32, if v % 2 == 0 { root } else { [7; 32] }, v))
+            .map(|packet| (packet, Some(flooder)))
+            .collect();
+        for sender in [staked, unstaked] {
+            let mut ingest = FecSignatureIngest::default();
+            let t0 = Instant::now();
+            let packets = flood
+                .iter()
+                .cloned()
+                .chain(honest.iter().cloned().map(|packet| (packet, Some(sender))));
+            let relayed = ingest.on_packets_from(packets, &context, &roots, t0);
+            let stats = ingest.take_stats();
+            assert_eq!(stats.num_signatures_verified, 1, "{sender}");
+            assert!(
+                relayed.iter().any(|packet| honest.contains(packet)),
+                "{sender}"
+            );
+            // One call's budget: the leader's and at most 31 of the flood.
+            assert!(stats.num_signatures_invalid < MAX_VERIFICATIONS_PER_CALL);
+            // Both trees' copies of the leader's signature.
+            assert_eq!(
+                stats.num_signatures_staked_source,
+                if sender == staked { 2 } else { 0 }
+            );
+            assert!(ingest.pending.len() >= usize::from(FLOOD) - MAX_VERIFICATIONS_PER_CALL);
+        }
+        // A flood naming a leader the slot's committee has no key for is
+        // dropped at intake: nothing queued, no verification spent.
+        let mut ingest = FecSignatureIngest::default();
+        let no_key = NoKeyContext(&leader, Arc::new(Committee::new(100)));
+        let packets = flood.iter().take(300).cloned();
+        ingest.on_packets_from(packets, &no_key, &roots, Instant::now());
+        assert!(ingest.pending.is_empty());
+        let stats = ingest.take_stats();
+        assert_eq!(stats.num_invalid_unknown_leader, 100);
+        assert_eq!(stats.num_invalid_bad_signature, 0);
+    }
+
+    /// Section 3 items 3 and 18: senders take turns within a class: each
+    /// sender's `n`-th queued signature is in round `n` past the round
+    /// being served, a sender back after a pause starts at the served
+    /// round, and a full queue gives up the latest round of the busiest
+    /// sender for another sender's newcomer. The senders kept are bounded.
+    #[test]
+    fn senders_take_turns_in_the_queue() {
+        let leader = Leader::new();
+        let impostor = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[9; 32]).unwrap();
+        let base = candidate(&impostor, leader.identity.pubkey(), 64, 0);
+        let from = |n: u32, source: Option<IpAddr>| {
+            let mut candidate = fake_of(&base, 64, n);
+            candidate.source = source;
+            candidate
+        };
+        let (a, b): (IpAddr, IpAddr) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
+        let mut ingest = FecSignatureIngest::default();
+        for n in 0..10 {
+            ingest.queue_candidate(from(n, Some(a)));
+        }
+        ingest.queue_candidate(from(100, Some(b)));
+        // b's first is second in line (after a's first).
+        let order: Vec<Option<IpAddr>> = ingest.pending.values().map(|c| c.source).collect();
+        assert_eq!(&order[..3], &[Some(a), Some(b), Some(a)]);
+        // Serving moves the round; a sender back later starts there.
+        for _ in 0..5 {
+            ingest.next_pending().unwrap();
+        }
+        let served = ingest.served_round(1, 1);
+        assert_eq!(served, 3);
+        ingest.queue_candidate(from(101, Some(b)));
+        let rounds: Vec<u64> = ingest
+            .pending
+            .iter()
+            .filter(|(_, c)| c.source == Some(b))
+            .map(|(entry, _)| entry.round)
+            .collect();
+        assert_eq!(rounds, vec![served]);
+        // A full queue of a's gives up a's latest round for b's newcomer.
+        let mut ingest = FecSignatureIngest::default();
+        for n in 0..MAX_PENDING_VERIFICATIONS as u32 {
+            ingest.queue_candidate(from(n, Some(a)));
+        }
+        let last_round = ingest.pending.last_key_value().unwrap().0.round;
+        ingest.queue_candidate(from(1_000_000, Some(b)));
+        assert_eq!(ingest.pending.len(), MAX_PENDING_VERIFICATIONS);
+        assert!(ingest.pending.values().any(|c| c.source == Some(b)));
+        assert!(ingest.pending.keys().all(|entry| entry.round < last_round));
+        // Bounded: past MAX_QUEUE_SOURCES senders, newcomers share a round.
+        let mut ingest = FecSignatureIngest::default();
+        for n in 0..(MAX_QUEUE_SOURCES as u32 + 100) {
+            let ip: IpAddr = std::net::Ipv4Addr::from(n.to_be_bytes()).into();
+            ingest.queue_candidate(from(n, Some(ip)));
+        }
+        assert!(ingest.source_rounds.len() <= MAX_QUEUE_SOURCES + 1);
+    }
+
+    /// Section 3 item 18: the header checks (FEC set index, filtered slot,
+    /// room, lead limit, relayed) come before any hashing: a packet whose
+    /// chunk fails its hash is refused by them without being parsed (it is
+    /// not counted as a bad packet, which `shred_path::parse` would make
+    /// it).
+    #[test]
+    fn header_checks_come_before_hashing() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let t0 = Instant::now();
+        let mut ingest = FecSignatureIngest::default();
+        ingest.set_root(SLOT - 1, t0);
+        let corrupt = |slot: Slot| -> Vec<Bytes> {
+            junk(leader.identity.pubkey(), slot, 32, [1; 32], 1)
+                .into_iter()
+                .map(|packet| {
+                    let mut packet = packet.to_vec();
+                    *packet.last_mut().unwrap() ^= 1;
+                    assert!(shred_path::parse(&packet).is_none());
+                    Bytes::from(packet)
+                })
+                .collect()
+        };
+        // Past the lead limit: refused, not parsed.
+        let far = SLOT + MAX_SIGNATURE_LEAD + 10;
+        ingest.on_packets(corrupt(far), &context, &roots, t0);
+        let stats = ingest.take_stats();
+        assert_eq!(
+            (stats.num_bad_packets, stats.num_signatures_refused),
+            (0, 3)
+        );
+        // Within it: parsed, and the chunk fails its hash.
+        ingest.on_packets(corrupt(SLOT), &context, &roots, t0);
+        assert_eq!(ingest.take_stats().num_bad_packets, 3);
     }
 }
