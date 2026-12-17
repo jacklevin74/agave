@@ -219,7 +219,7 @@ pub fn x1_committed_parent(
         .then(|| (parent_slot, slot_meta.parent_block_id.to_bytes()))
 }
 
-/// X1 (PR4 first-slot, fable r1 S1 and r2 S1-S2): whether this node's
+/// X1 (PR4 first-slot, review r1 S1 and r2 S1-S2): whether this node's
 /// replay rejected the block (`slot`, `block_id`): the slot is marked dead
 /// and its original-column copy (the one replay works on) has that double
 /// merkle root. Covers a rejection before the bank's block id is set (an

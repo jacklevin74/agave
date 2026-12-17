@@ -1921,7 +1921,7 @@ impl PqFinalityStatus {
             if let Some(bank) = held(slot, &block_id) {
                 // `admits_block`'s rule at or above the certified slot, with
                 // the checkpoint read above: a certificate recorded since
-                // must not be applied to this ancestor alone (fable r1 M1).
+                // must not be applied to this ancestor alone (review r1 M1).
                 return admits_block_at(&bank, certified_slot, &certified_id, |_| None);
             }
             let Some((parent_slot, parent_id)) = parent_of(slot, &block_id) else {
@@ -2234,7 +2234,7 @@ mod tests {
         assert!(!pq.admits_by_ancestry(top + 1, &[(top + 1) as u8; 32], chain));
     }
 
-    /// PR4 first-slot, fable r1 M1: the walk applies one certified
+    /// PR4 first-slot, review r1 M1: the walk applies one certified
     /// checkpoint throughout. A newer certificate recorded while it runs,
     /// above the held ancestor it reaches, must not admit a block off both
     /// certified chains (before the fix: refused, admitted during the
@@ -2276,7 +2276,7 @@ mod tests {
         assert!(!pq.admits_by_ancestry(5, &[5; 32], link));
     }
 
-    /// PR4 first-slot, fable r2 S1: a block the caller names as rejected is
+    /// PR4 first-slot, review r2 S1: a block the caller names as rejected is
     /// refused even when its bank is held (replay set its block id, then
     /// found a bank hash mismatch), and so is a child that has no bank.
     #[test]

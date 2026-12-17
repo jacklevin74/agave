@@ -2195,7 +2195,7 @@ mod tests {
         assert!(state.pending_repair_requests.is_empty());
     }
 
-    /// X1 (PR4 first-slot, fable r1 S3): a held fetch of a block that is
+    /// X1 (PR4 first-slot, review r1 S3): a held fetch of a block that is
     /// already full here queues its parent as a held fetch too
     /// (`QueueParent`), never as `FetchBlock`, which would release FEC root
     /// filtering for the parent's slot. A certified fetch queues a certified

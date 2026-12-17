@@ -627,7 +627,7 @@ impl EventHandler {
                 // X1: a held SafeToNotar block whose bank froze without a
                 // Block event (Review S1).
                 Self::retry_deferred_safe_to_notar(ctx, local_context, vctx, &mut votes)?;
-                // X1 (fable r1 S2): fetch the blocks still not admitted again;
+                // X1 (review r1 S2): fetch the blocks still not admitted again;
                 // block-id repair forgets a block whose request could not be
                 // sent, and drops a repeat of one it is fetching.
                 let not_admitted: Vec<Block> = local_context
@@ -3657,7 +3657,7 @@ mod tests {
         test_context.repair_event_receiver.try_iter().collect()
     }
 
-    /// X1 PR4 first-slot (Fable r1 S2, case a): SafeToNotar for the first
+    /// X1 PR4 first-slot (review r1 S2, case a): SafeToNotar for the first
     /// slot of a window whose block this node has not received. The block is
     /// held and fetched by id without releasing FEC filtering. Once it is
     /// full in the blockstore, the retry tick decides from the parent the
@@ -3711,7 +3711,7 @@ mod tests {
             vec![RepairEvent::FetchHeldBlock { block: block_4 }]
         );
         // Nothing to decide from while the block is missing. Standstill
-        // fetches it again (fable r1 S2).
+        // fetches it again (review r1 S2).
         x1_retry_tick(&mut test_context);
         test_context.send_standstill_event(0);
         assert!(
@@ -3764,7 +3764,7 @@ mod tests {
         );
     }
 
-    /// X1 PR4 first-slot (Fable r1 S2, case b): this node replayed and
+    /// X1 PR4 first-slot (review r1 S2, case b): this node replayed and
     /// notarized another version b' of the slot. SafeToNotar(b) is held and b
     /// is fetched by id; once block-id repair has stored b in the alternate
     /// column, the vote is cast from b's committed parent, with no version
@@ -3877,7 +3877,7 @@ mod tests {
                 .x1_deferred_safe_to_notar
                 .contains(&block_4)
         );
-        // Full, but its parent is missing: fetched (fable r1 S2), so that
+        // Full, but its parent is missing: fetched (review r1 S2), so that
         // block-id repair queues the parent.
         assert_eq!(
             x1_repair_events(&test_context),
@@ -3913,7 +3913,7 @@ mod tests {
         );
     }
 
-    /// X1 PR4 first-slot (fable r1 S1): a block whose local copy replay
+    /// X1 PR4 first-slot (review r1 S1): a block whose local copy replay
     /// marked dead (an invalid or missing ML-DSA slot signature, for
     /// example) is not admitted from its ancestry, nor is a block built on
     /// it. Once the dead flag is cleared (another version switched in, or
@@ -3969,7 +3969,7 @@ mod tests {
         assert!(admits(&test_context, &block_5));
     }
 
-    /// X1 PR4 first-slot (fable r2 S1): replay set the block id and froze
+    /// X1 PR4 first-slot (review r2 S1): replay set the block id and froze
     /// the bank, then marked the slot dead (a bank hash mismatch): the bank
     /// stays held. Neither the block nor its child (no bank) is admitted
     /// from its ancestry while the slot is dead.
@@ -4015,7 +4015,7 @@ mod tests {
         assert!(admits(&block_5));
     }
 
-    /// X1 PR4 first-slot (fable r1 S3): the event loop's receive runs the
+    /// X1 PR4 first-slot (review r1 S3): the event loop's receive runs the
     /// held-block retry tick, and while blocks are held it waits at most
     /// X1_HELD_RETRY_INTERVAL, so a held block is voted on within about one
     /// interval on an idle channel.
@@ -4073,7 +4073,7 @@ mod tests {
         drop(event_sender);
     }
 
-    /// X1 PR4 (Fable r2 nit 2): a SafeToNotar the check admits but that
+    /// X1 PR4 (review r2 nit 2): a SafeToNotar the check admits but that
     /// arrives while voting is halted is held, not dropped, and voted on
     /// once voting is allowed again.
     #[test]
@@ -4127,7 +4127,7 @@ mod tests {
         );
     }
 
-    /// X1 PR4 (Fable r1 nit 5, r2 nit 4): a held block whose slot gets this
+    /// X1 PR4 (review r1 nit 5, r2 nit 4): a held block whose slot gets this
     /// node's finalize vote before the block can be admitted is declined
     /// and dropped: no notarize-fallback vote after a finalize vote.
     #[test]
@@ -4197,7 +4197,7 @@ mod tests {
         );
     }
 
-    /// X1 PR4 (Fable r2 nit 3): `try_notar_fallback` reports a vote only
+    /// X1 PR4 (review r2 nit 3): `try_notar_fallback` reports a vote only
     /// when a vote message was produced. Before the wait-to-vote slot the
     /// vote is recorded in vote history (as upstream) but nothing is sent.
     #[test]
