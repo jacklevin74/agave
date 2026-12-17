@@ -588,7 +588,14 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
         vote either (a downloaded snapshot), and a lost or undecided record resumes only from a PQ-finalized
         checkpoint, which cannot come behind the gap: **it also casts no checkpoint votes until the reset** (review
         r2 S2). A committee member that cannot vote because of its record logs an error and `x1-pq-vote-blocked`
-        (`reason` lost, undecided or off-record; `gap_epoch` when a gap blocks the way back) once per root epoch.
+        (`reason` lost, undecided or off-record; `gap_epoch` and `own_checkpoint` when a gap blocks the way back)
+        once per root epoch and identity. The error names the way back: a PQ-finalized checkpoint (lost,
+        undecided), possible only after a late proof of the gap epoch if this node holds an own checkpoint of it and
+        only after the progress reset if not; the record reset (off-record). The check reads the record without
+        using an operator reset (review r3 S1: the grant stays for the identity that votes first, e.g. a validator
+        set after starting under an unstaked identity), and starts only once a root was handled as the current
+        identity (review r3 S2: after a failover's set-identity the copied record is read at that root, so no false
+        alert comes in between).
       * **A cluster-wide gap under the consensus binding:** every validator that restarts from a downloaded snapshot
         while the gap lasts leaves the voters the same way; once more than 40 % of the stake has, consensus-level
         certificates stop as well and members stop rooting at the cap. While such a gap lasts, a node restarted from
@@ -780,7 +787,9 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     the copy, before the set-identity back), `lost_record_resumes_only_from_a_pq_final_checkpoint` (S2:
     `vote_blocked`), `own_vote_waits_for_its_committee` (N3: a member whose key is not loaded yet votes at the next
     root); `solana-runtime` `last_vote_record` (S1 merge, a newer own vote on disk, an older copy, the
-    reset winning, an unreadable file; N1; N2).
+    reset winning, an unreadable file; N1; N2);
+  * review r3: `agave-votor` `vote_blocked_check_leaves_the_reset_for_the_voting_identity` (S1),
+    `vote_blocked_only_after_a_root_as_that_identity` (S2).
 
 **Not done (later work).**
 * Certificates are not stored in blockstore or snapshots. Since SIMD-0772 the epoch progress, with the PQ-finalized

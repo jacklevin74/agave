@@ -243,7 +243,8 @@ cost:
   before restarting). Restarted from a downloaded snapshot it usually cannot link its chain to its last vote either,
   and a lost or undecided record resumes only from a PQ-finalized checkpoint, which cannot come behind the gap: **it
   also casts no checkpoint votes until the reset** (review r2 S2; alert `x1-pq-vote-blocked`, once per root epoch
-  while a committee member cannot vote). During a **cluster-wide** gap under the consensus binding, each validator
+  and identity while a committee member cannot vote, from the first root handled as that identity: a failover's
+  set-identity raises no false alert before the copied record is read, review r3 S2). During a **cluster-wide** gap under the consensus binding, each validator
   restarted from a downloaded snapshot leaves the voters the same way; past 40 % of the stake, consensus-level
   certificates stop and members stop rooting at the cap. So while such a gap lasts, a node restarted from a
   downloaded snapshot needs the operator reset of the epoch progress.
