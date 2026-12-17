@@ -331,6 +331,11 @@ fn report_counters(
             cluster_info.num_unattested_values_removed() as i64,
             i64
         ),
+        (
+            "crds_own_values_dropped",
+            cluster_info.num_own_values_dropped() as i64,
+            i64
+        ),
         ("peer_sent", load(&peer_attestation.num_sent), i64),
         ("peer_verified", load(&peer_attestation.num_verified), i64),
         ("peer_refused", load(&peer_attestation.num_refused), i64),
@@ -1190,6 +1195,12 @@ impl State {
     /// Gap 7: sign and push this node's ContactInfo and SnapshotHashes
     /// whenever their content changes (and every refresh interval), with
     /// the key anchored for this identity only (peers check the anchor).
+    /// PR4 e2e M3: the content is this node's own (`my_contact_info`, the
+    /// SnapshotHashes it last pushed), and only while gossip holds the same
+    /// (`ClusterInfo::own_mldsa_attested_content`): a value of this identity
+    /// received from the network is never signed, whether or not this
+    /// identity is an attested origin yet (empty set right after a restart;
+    /// staked in the next epoch only).
     fn publish_attestations(
         &mut self,
         cluster_info: &ClusterInfo,
@@ -2295,6 +2306,159 @@ mod tests {
             })
             .collect();
         assert_eq!(receive(&genesis, fake_values), None);
+    }
+
+    /// PR4 e2e M3: `node`'s ML-DSA key anchored for its identity.
+    fn own_anchor(node: &Keypair, key: &MlDsaIdentityKeypair) -> HashMap<Pubkey, Vec<AnchoredKey>> {
+        let vote = Pubkey::new_unique();
+        HashMap::from([(
+            node.pubkey(),
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: key.level().as_u8(),
+                commitment: x1_mldsa_identity::anchor::anchor_commitment(
+                    key,
+                    &node.pubkey(),
+                    &vote,
+                ),
+            }],
+        )])
+    }
+
+    /// PR4 e2e M3: forged ContactInfo and SnapshotHashes of `node`'s identity
+    /// (other content, a later wallclock) in its CRDS table, as if received
+    /// before the fix, are not attested by the pass that follows; once they
+    /// are gone the node's own values are.
+    fn assert_forged_own_values_not_attested(
+        cluster_info: &ClusterInfo,
+        node: &Keypair,
+        state: &mut State,
+        genesis: &[u8; 32],
+        now: Instant,
+    ) {
+        use solana_gossip::{
+            crds_data::SnapshotHashes, crds_value::CrdsValueLabel,
+            mldsa_crds_attestation::attested_content,
+        };
+        cluster_info
+            .push_snapshot_hashes((5, solana_hash::Hash::new_unique()), vec![])
+            .unwrap();
+        cluster_info.flush_push_queue();
+        let wallclock = timestamp() + 10_000;
+        let mut forged_node = cluster_info.my_contact_info();
+        forged_node.set_shred_version(forged_node.shred_version().wrapping_add(1));
+        forged_node.set_wallclock(wallclock);
+        let forged = [
+            CrdsData::SnapshotHashes(SnapshotHashes {
+                from: node.pubkey(),
+                full: (666, solana_hash::Hash::new_unique()),
+                incremental: vec![],
+                wallclock,
+            }),
+            CrdsData::ContactInfo(forged_node),
+        ];
+        {
+            let mut crds = cluster_info.gossip.crds.write();
+            for data in forged {
+                crds.insert(
+                    CrdsValue::new(data, node),
+                    timestamp(),
+                    GossipRoute::PullResponse,
+                )
+                .unwrap();
+            }
+        }
+        state.run_attestations(cluster_info, true, genesis, now);
+        cluster_info.flush_push_queue();
+        for kind in ATTESTED_KINDS {
+            assert!(
+                cluster_info
+                    .get_mldsa_crds_attestation_chunks(&node.pubkey(), kind)
+                    .is_empty()
+            );
+            assert!(!state.attested.contains_key(&kind));
+        }
+        // The forged values gone and the node's own back: those are attested.
+        {
+            let mut crds = cluster_info.gossip.crds.write();
+            crds.remove(&CrdsValueLabel::SnapshotHashes(node.pubkey()), timestamp());
+            crds.remove(&CrdsValueLabel::ContactInfo(node.pubkey()), timestamp());
+            let own = CrdsData::ContactInfo(cluster_info.my_contact_info());
+            crds.insert(
+                CrdsValue::new(own, node),
+                timestamp(),
+                GossipRoute::LocalMessage,
+            )
+            .unwrap();
+        }
+        cluster_info
+            .push_snapshot_hashes((6, solana_hash::Hash::new_unique()), vec![])
+            .unwrap();
+        cluster_info.flush_push_queue();
+        state.run_attestations(cluster_info, true, genesis, now);
+        let own = [
+            CrdsData::ContactInfo(cluster_info.my_contact_info()),
+            CrdsData::SnapshotHashes(
+                cluster_info
+                    .get_snapshot_hashes_for_node(&node.pubkey())
+                    .unwrap(),
+            ),
+        ];
+        for data in own {
+            let (kind, content) = attested_content(&data).unwrap();
+            assert_eq!(
+                state.attested[&kind].value_hash,
+                crds_value_hash(kind, &content)
+            );
+        }
+    }
+
+    /// PR4 e2e M3, the window after a restart: the first pass runs before
+    /// the anchors are loaded (no attested origin); the second sets the
+    /// origins and signs in the same call. A forged value of this node's
+    /// identity in its table then is not signed.
+    #[test]
+    fn pr4_m3_forged_own_values_not_attested_after_restart() {
+        let genesis = [7u8; 32];
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        let key = key(Level::MlDsa44, 1);
+        let t0 = Instant::now();
+        let mut state = State::new(
+            vec![key.clone()],
+            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+        );
+        state.run_once(&cluster_info, true, t0);
+        state.run_attestations(&cluster_info, true, &genesis, t0);
+        assert!(state.attested_origins.is_empty());
+        state.update_anchors(&cluster_info, own_anchor(&node, &key));
+        assert_forged_own_values_not_attested(&cluster_info, &node, &mut state, &genesis, t0);
+        assert!(state.attested_origins.contains(&node.pubkey()));
+    }
+
+    /// PR4 e2e M3, the window of a newly staked validator: its key anchored
+    /// and staked in the next epoch only, so it signs its values while its
+    /// identity is not an attested origin (current-epoch stakers). A forged
+    /// value of its identity in its table is not signed.
+    #[test]
+    fn pr4_m3_forged_own_values_not_attested_while_staked_next_epoch() {
+        let genesis = [7u8; 32];
+        let node = Arc::new(Keypair::new());
+        let cluster_info = new_cluster_info(node.clone());
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        let key = key(Level::MlDsa44, 1);
+        let t0 = Instant::now();
+        let mut state = State::new(
+            vec![key.clone()],
+            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+        );
+        state.set_staked_nodes(Arc::new(HashMap::from([(Pubkey::new_unique(), 10)])));
+        state.set_other_epochs_staked_nodes(vec![Arc::new(HashMap::from([(node.pubkey(), 10)]))]);
+        state.run_once(&cluster_info, true, t0);
+        state.update_anchors(&cluster_info, own_anchor(&node, &key));
+        assert_forged_own_values_not_attested(&cluster_info, &node, &mut state, &genesis, t0);
+        assert!(!state.attested_origins.contains(&node.pubkey()));
     }
 
     /// X1 gap 8: the peer attestation state carries this node's key only

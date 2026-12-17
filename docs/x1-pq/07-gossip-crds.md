@@ -103,9 +103,13 @@ wallclock zeroed. Re-pushing an unchanged value with a new wallclock needs no ne
 its own wallclock, and only a newer one replaces the held one (no rollback).
 
 **Producer** (`core/src/mldsa_identity_service.rs`, `State::run_attestations`; it needs the binding gate too). With the
-key anchored for its identity, a node signs its own ContactInfo and SnapshotHashes from its CRDS table:
+key anchored for its identity, a node signs its own ContactInfo and SnapshotHashes:
 * when their content changes, and every hour;
-* with the cluster's genesis hash, so an attestation from one cluster never verifies on another.
+* with the cluster's genesis hash, so an attestation from one cluster never verifies on another;
+* from local state (PR4 e2e M3): `my_contact_info()` and the SnapshotHashes it last pushed
+  (`ClusterInfo::own_mldsa_attested_content`), and only while its CRDS table holds a value of the same content (what
+  peers check the attestation against). Otherwise nothing is signed until it does: a value of its identity that is
+  not its own is never attested.
 
 **Consumer.**
 * The service hands gossip the attested origins: **every identity anchored on chain** (SIGAUDIT GD5, fail closed).
@@ -139,6 +143,15 @@ key anchored for its identity, a node signs its own ContactInfo and SnapshotHash
     inserted before the origin became attested. This also clears a forged value whose wallclock is ahead of the honest
     one, which would otherwise block it;
   * this node's own values are never removed this way.
+* **Own values from the network** (PR4 e2e M3). With an ML-DSA identity configured (`--mldsa-identity`, or slot keys
+  set at run time), gossip drops every received ContactInfo and SnapshotHashes whose origin is this node (push and
+  pull response; `ClusterInfo::drop_received_own_values`, counter `num_own_values_dropped`, datapoint field
+  `crds_own_values_dropped`), whatever the gate or anchor state. The duplicate-instance check runs first, so a newer
+  instance of this node is still detected (§6, NC2). Without it, an Ed25519 forger's own-origin value with a later
+  wallclock got in whenever this node was not an attested origin (after every restart until the anchors load; for up
+  to an epoch while staked in the next epoch only), the purge skips this node, its own refreshes then lost to the
+  forged wallclock, and its key attested the forged content. Dropped pull responses count as failed inserts, so pull
+  requests stop asking for them. Without an ML-DSA identity, as upstream.
 * **Purge when an origin becomes attested** (SIGAUDIT GD5). `ClusterInfo::set_mldsa_attested_origins` checks the
   values already in the table of every newly attested origin (received before, or restored from `contact-info.bin`,
   which is inserted without the check) and removes and holds the ones no recorded attestation matches, at once rather
@@ -331,6 +344,19 @@ the injector before that line.
   the duplicate is dropped and counted, `Ok`; both fail without the fix. `mf1_existing_behavior_once_the_state_is_known`:
   gate off, the next duplicate stops the node; gate on, a duplicate attested by the node's own key stops it.
   `mf1_without_mldsa_identity_a_duplicate_stops_the_node`: no hold without `--mldsa-identity`.
+  PR4 e2e M3 (through `process_packets` and the push and pull handlers):
+  `pr4_m3_forged_own_values_dropped_after_restart` (gate on, no attested origin; a newer instance still stops the node
+  once the state is known) and
+  `pr4_m3_forged_own_values_dropped_while_not_an_attested_origin`: a forged own SnapshotHashes and ContactInfo (same
+  outset, later wallclock) are dropped, and the node keeps and attests its own; fail without the fix.
+  `pr4_m3_without_mldsa_identity_own_values_as_upstream`. In `mldsa_crds_attestation_tests`,
+  `pr4_m3_own_attested_content_is_local_state`: nothing is attested before the push is flushed, while a forged own
+  value is in the table, or after a withdrawal.
+* `solana-core`, `mldsa_identity_service::tests::pr4_m3_forged_own_values_not_attested_after_restart` (first pass
+  before the anchors load, second pass sets the origins and signs) and
+  `pr4_m3_forged_own_values_not_attested_while_staked_next_epoch` (own key anchored, not an attested origin): a forged
+  own value in the table is not signed (the old code signed whatever the table held); once it is gone the node's own
+  values are.
 * `solana-core`, `mldsa_identity_service::tests::mf1_first_pass_states_the_duplicate_instance_state` (MF-1): the real
   service on a bank with the key anchored; sampled every millisecond for 2.5 s from before the first pass, a duplicate
   is held at every moment with the gate on; with `enable_mldsa_crds_attestation` off the first pass ends the hold.
