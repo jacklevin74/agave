@@ -116,6 +116,14 @@ jobs:
             run: |
               cargo test -p solana-runtime --features agave-unstable-api,dev-context-only-utils --lib -- x1 mldsa
 
+          # PQ finality over RPC: `finalized` reads at a restored slot
+          # without a bank (-32090), the finalized bank kept below the root,
+          # getX1PqFinality.
+          - name: solana-rpc-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-rpc --lib -- test_x1 test_rpc_get_x1_pq_finality
+
           - name: solana-gossip-mldsa
             timeout: 120
             run: |

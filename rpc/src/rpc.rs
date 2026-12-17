@@ -1144,37 +1144,41 @@ impl JsonRpcRequestProcessor {
         Ok(rewards_response)
     }
 
+    /// Review r1 S6: refused at `finalized` while it stands at a restored
+    /// slot without a bank (SIMD-0772), never the root bank's answer.
     pub fn get_inflation_governor(
         &self,
         commitment: Option<CommitmentConfig>,
-    ) -> RpcInflationGovernor {
-        self.bank(commitment).inflation().into()
+    ) -> Result<RpcInflationGovernor> {
+        Ok(self.bank_checked(commitment)?.inflation().into())
     }
 
-    pub fn get_inflation_rate(&self) -> RpcInflationRate {
-        let bank = self.bank(None);
+    /// Review r1 S6: as [`Self::get_inflation_governor`] (the default
+    /// commitment is `finalized`).
+    pub fn get_inflation_rate(&self) -> Result<RpcInflationRate> {
+        let bank = self.bank_checked(None)?;
         let epoch = bank.epoch();
         if bank.feature_set.snapshot().remove_runtime_float_ops {
             let rate = bank
                 .integer_inflation_rate()
                 .expect("inflation rate calculation failed") as f64
                 / agave_math_utils::inflation::RATE_SCALE as f64;
-            return RpcInflationRate {
+            return Ok(RpcInflationRate {
                 total: rate,
                 validator: rate,
                 foundation: 0.0,
                 epoch,
-            };
+            });
         }
         let inflation = bank.inflation();
         let slot_in_year = bank.slot_in_year_for_inflation();
 
-        RpcInflationRate {
+        Ok(RpcInflationRate {
             total: inflation.total(slot_in_year),
             validator: inflation.validator(slot_in_year),
             foundation: inflation.foundation(slot_in_year),
             epoch,
-        }
+        })
     }
 
     pub fn get_epoch_schedule(&self) -> EpochSchedule {
@@ -3539,7 +3543,8 @@ pub mod rpc_minimal {
                 .transpose()?;
             let key_by_vote_account = config.key_by_vote_account.unwrap_or_default();
 
-            let bank = meta.bank(config.commitment);
+            // Review r1 S6: never the root bank for `finalized`.
+            let bank = meta.bank_checked(config.commitment)?;
             let slot = slot.unwrap_or_else(|| bank.slot());
             let epoch = bank.epoch_schedule().get_epoch(slot);
 
@@ -3668,12 +3673,12 @@ pub mod rpc_bank {
             commitment: Option<CommitmentConfig>,
         ) -> Result<RpcInflationGovernor> {
             debug!("get_inflation_governor rpc request received");
-            Ok(meta.get_inflation_governor(commitment))
+            meta.get_inflation_governor(commitment)
         }
 
         fn get_inflation_rate(&self, meta: Self::Metadata) -> Result<RpcInflationRate> {
             debug!("get_inflation_rate rpc request received");
-            Ok(meta.get_inflation_rate())
+            meta.get_inflation_rate()
         }
 
         fn get_epoch_schedule(&self, meta: Self::Metadata) -> Result<EpochSchedule> {
@@ -3748,7 +3753,8 @@ pub mod rpc_bank {
                 None
             };
 
-            let bank = meta.bank(config.commitment);
+            // Review r1 S6: never the root bank for `finalized`.
+            let bank = meta.bank_checked(config.commitment)?;
             let (first_slot, last_slot) = match config.range {
                 None => (
                     bank.epoch_schedule().get_first_slot_in_epoch(bank.epoch()),
@@ -4370,7 +4376,8 @@ pub mod rpc_full {
             let pubkey = verify_pubkey(&pubkey_str)?;
 
             let config = config.unwrap_or_default();
-            let bank = meta.bank(config.commitment);
+            // Review r1 S6: never the root bank for `finalized`.
+            let bank = meta.bank_checked(config.commitment)?;
 
             let blockhash = if let Some(blockhash) = config.recent_blockhash {
                 verify_hash(&blockhash)?
@@ -6701,7 +6708,7 @@ pub mod tests {
                 .unwrap()
                 .set_highest_super_majority_root(slot);
             assert_eq!(
-                meta.get_inflation_rate(),
+                meta.get_inflation_rate().unwrap(),
                 RpcInflationRate {
                     total: expected_rate,
                     validator: expected_rate,
@@ -8799,6 +8806,54 @@ pub mod tests {
                 "finalizedSlot": null,
             })
         );
+    }
+
+    /// Review r1 S7: while `finalized` stands at a restored slot without a
+    /// bank (SIMD-0772), reads at `finalized` are refused with -32090
+    /// (never answered from the root bank); other commitments are not.
+    #[test]
+    fn test_x1_finalized_unavailable_is_refused() {
+        let rpc = RpcHandler::start();
+        let address = rpc.mint_keypair.pubkey().to_string();
+        {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_highest_super_majority_root(7);
+            cache.set_x1_finalized_unavailable(Some(7));
+        }
+        let finalized = json!([{"commitment": "finalized"}]);
+        for (method, params) in [
+            (
+                "getBalance",
+                Some(json!([address, {"commitment": "finalized"}])),
+            ),
+            ("getAccountInfo", Some(json!([address]))),
+            (
+                "getLeaderSchedule",
+                Some(json!([null, {"commitment": "finalized"}])),
+            ),
+            ("getBlockProduction", Some(finalized.clone())),
+            ("getInflationGovernor", Some(finalized)),
+            ("getInflationRate", None),
+        ] {
+            let request = create_test_request(method, params);
+            let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+            assert_eq!(
+                code, X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE,
+                "{method}: {message}"
+            );
+        }
+        let request = create_test_request(
+            "getBalance",
+            Some(json!([address, {"commitment": "confirmed"}])),
+        );
+        let _: Value = parse_success_result(rpc.handle_request_sync(request));
+        // A slot `finalized` holds a bank at again: answered.
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_x1_finalized_unavailable(None);
+        let request = create_test_request("getBalance", Some(json!([address])));
+        let _: Value = parse_success_result(rpc.handle_request_sync(request));
     }
 
     #[test]
