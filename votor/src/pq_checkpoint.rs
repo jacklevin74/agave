@@ -232,6 +232,14 @@ const KIND_CERTIFICATE: u8 = 2;
 const KIND_REQUEST: u8 = 3;
 /// Failures are forgotten this often even without a rooted checkpoint.
 const FAILURE_RESET: Duration = Duration::from_secs(60);
+/// Section 3 item 15: at most this many equivocation reports are logged
+/// (and sent as datapoints) per [`EQUIVOCATION_LOG_WINDOW`]; the rest are
+/// counted (the evidence count stays exact) and the number left out is in
+/// the next report. One proof is reported once (the aggregator keeps the
+/// voters who equivocated in its window), but a window of 4 intervals times
+/// every voter could be a burst.
+const MAX_EQUIVOCATION_LOGS: u32 = 16;
+const EQUIVOCATION_LOG_WINDOW: Duration = Duration::from_secs(60);
 
 pub use solana_runtime::x1_pq_finality::PqFinalityStatus;
 
@@ -642,6 +650,9 @@ pub struct PqCheckpointState {
     catch_up: Option<CatchUp>,
     answered: HashMap<Pubkey, Instant>,
     answer_budget: (Instant, u32),
+    /// Section 3 item 15: equivocation reports (window start, logged in
+    /// it, left out since the last logged).
+    equivocation_logs: (Instant, u32, u64),
     /// Per-peer failures of checkpoint votes, certificates and requests.
     failures: HashMap<Pubkey, u32>,
     status: Arc<PqFinalityStatus>,
@@ -732,6 +743,7 @@ impl PqCheckpointState {
             catch_up: None,
             answered: HashMap::new(),
             answer_budget: (Instant::now(), 0),
+            equivocation_logs: (Instant::now(), 0, 0),
             failures: HashMap::new(),
             status,
             epoch_schedule: EpochSchedule::default(),
@@ -1550,8 +1562,12 @@ impl PqCheckpointState {
             }
             AggregatorEvent::Equivocation(evidence) => {
                 self.status.add_evidence();
+                let Some(left_out) = self.equivocation_log_slot(Instant::now()) else {
+                    return Ok(None);
+                };
                 error!(
-                    "X1 PQ finality: {} signed two checkpoints for interval {}: {:?} and {:?}",
+                    "X1 PQ finality: {} signed two checkpoints for interval {}: {:?} and {:?} \
+                     ({left_out} earlier reports not logged)",
                     evidence.first.voter,
                     evidence.first.checkpoint.interval_index,
                     evidence.first.checkpoint,
@@ -1565,10 +1581,29 @@ impl PqCheckpointState {
                         evidence.first.checkpoint.interval_index,
                         i64
                     ),
+                    ("left_out", left_out, i64),
                 );
                 Ok(None)
             }
         }
+    }
+
+    /// Section 3 item 15: whether an equivocation report may be logged at
+    /// `now` ([`MAX_EQUIVOCATION_LOGS`] per [`EQUIVOCATION_LOG_WINDOW`]):
+    /// `Some(the number left out since the last logged)`, or `None` (left
+    /// out, counted).
+    fn equivocation_log_slot(&mut self, now: Instant) -> Option<u64> {
+        let (window, logged, left_out) = &mut self.equivocation_logs;
+        if now.saturating_duration_since(*window) >= EQUIVOCATION_LOG_WINDOW {
+            *window = now;
+            *logged = 0;
+        }
+        if *logged >= MAX_EQUIVOCATION_LOGS {
+            *left_out = left_out.saturating_add(1);
+            return None;
+        }
+        *logged = logged.saturating_add(1);
+        Some(std::mem::take(left_out))
     }
 
     fn on_certified(&mut self, certificate: &CheckpointCertificate) {
@@ -3010,6 +3045,57 @@ mod tests {
         // External audit L12: replayed, it is not verified and counted again.
         net.deliver(1, vec![second.clone(), second]);
         assert_eq!(net.states[0].status().evidence_count(), 1);
+    }
+
+    /// Section 3 item 15: equivocation reports are logged at most
+    /// `MAX_EQUIVOCATION_LOGS` per window; the next window's first report
+    /// carries the number left out.
+    #[test]
+    fn equivocation_logs_are_rate_limited() {
+        let net = Network::new(4);
+        let mut state = net.states.into_iter().next().unwrap();
+        let t0 = Instant::now();
+        state.equivocation_logs = (t0, 0, 0);
+        assert_eq!(state.equivocation_log_slot(t0), Some(0));
+        for _ in 1..MAX_EQUIVOCATION_LOGS {
+            assert!(state.equivocation_log_slot(t0).is_some());
+        }
+        for _ in 0..1_000 {
+            assert_eq!(state.equivocation_log_slot(t0), None);
+        }
+        let later = t0 + EQUIVOCATION_LOG_WINDOW;
+        assert_eq!(state.equivocation_log_slot(later), Some(1_000));
+        assert_eq!(state.equivocation_log_slot(later), Some(0));
+    }
+
+    /// Section 3 item 15: the reassembly state is bounded: past
+    /// `MAX_SOURCES` peers a new peer's fragments are dropped (the known
+    /// peers' are still taken), and a peer's pending objects are bounded.
+    #[test]
+    fn ingress_sources_are_bounded() {
+        let object = vec![7u8; 2 * VOTOR_FRAGMENT_MTU];
+        let fragments = fragment::fragment(&object, VOTOR_FRAGMENT_MTU).unwrap();
+        let mut ingress = PqIngress::default();
+        let sources: Vec<Pubkey> = (0..MAX_SOURCES + 10)
+            .map(|_| Pubkey::new_unique())
+            .collect();
+        for source in &sources {
+            assert_eq!(ingress.insert(*source, &fragments[0]), None);
+        }
+        assert_eq!(ingress.num_sources(), MAX_SOURCES);
+        // A kept peer completes its object; a peer past the cap does not.
+        let deliver_rest = |ingress: &mut PqIngress, source| {
+            fragments[1..]
+                .iter()
+                .filter_map(|fragment| ingress.insert(source, fragment))
+                .last()
+        };
+        assert!(fragments.len() >= 2);
+        assert_eq!(deliver_rest(&mut ingress, sources[0]), Some(object.clone()));
+        let late = sources[MAX_SOURCES + 1];
+        assert_eq!(ingress.insert(late, &fragments[0]), None);
+        assert_eq!(deliver_rest(&mut ingress, late), None);
+        assert_eq!(ingress.num_sources(), MAX_SOURCES);
     }
 
     /// External audit L12: the reassembly state of peers staked in none of
