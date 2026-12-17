@@ -392,6 +392,30 @@ impl EpochProgress {
     }
 }
 
+/// SIMD-0772: the frozen per-epoch record's input. Calls `f` with each
+/// vote account of `bank`'s stakes for `epoch` that has stake (address, node
+/// identity, stake, account data as the epoch's stakes hold them) and returns
+/// all the admitted stake of the epoch (`EpochStakes::total_stake`); `None`
+/// while `bank` has no stakes for `epoch`.
+pub fn for_each_epoch_vote_account(
+    bank: &Bank,
+    epoch: Epoch,
+    mut f: impl FnMut(solana_pubkey::Pubkey, solana_pubkey::Pubkey, u64, &[u8]),
+) -> Option<u64> {
+    use solana_account::ReadableAccount;
+    let stakes = bank.epoch_stakes(epoch)?;
+    let vote_accounts = stakes.stakes().vote_accounts();
+    for (vote, stake) in vote_accounts.delegated_stakes() {
+        if stake == 0 {
+            continue;
+        }
+        if let Some(account) = vote_accounts.get(vote) {
+            f(*vote, *account.node_pubkey(), stake, account.account().data());
+        }
+    }
+    Some(stakes.total_stake())
+}
+
 /// Write `contents` to `path`: a temporary file, synced, then renamed
 /// (and the directory synced, best effort).
 fn write_synced(path: &Path, contents: &[u8]) -> std::io::Result<()> {
