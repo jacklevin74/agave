@@ -20,14 +20,24 @@
 //! 3. **Reassembly** is per sending peer ([`PqIngress`], one bounded
 //!    [`Reassembler`] per authenticated QUIC identity), so a peer can only
 //!    evict its own partial objects.
-//! 4. **Verification.** Votes go through [`CheckpointAggregator`] (cheap
-//!    checks before any ML-DSA verify) against the epoch's
-//!    [`Committee`] of anchored keys; certificates received whole are
-//!    verified with [`CheckpointCertificate::verify`]. A peer whose objects
+//! 4. **Verification** (SIMD-0772). Votes go through [`CheckpointAggregator`]
+//!    (cheap checks before any ML-DSA verify), and certificates received
+//!    whole, built by the aggregator, or left by a pinned bootstrap all go
+//!    through [`CheckpointCertificate::verify`], against the two-epoch
+//!    [`CheckpointCommittee`] of the checkpoint's epoch `E`: built only from
+//!    the frozen records of `E` and `E + 1` ([`epoch_record`], from each
+//!    epoch's stakes, never from the live anchors), tallied per vote
+//!    account, the same key required in both. While `E + 1`'s record is not
+//!    available here the object waits ([`FinalityError::AwaitingEpoch`]: not
+//!    the peer's failure; a small buffer retries it). A peer whose objects
 //!    keep failing is ignored until the next rooted checkpoint.
 //! 5. **PQ finality.** A checkpoint is PQ-final once a certificate (at least
-//!    60 % of all the epoch stake) certifies it **and** it is the checkpoint
-//!    of this node's own rooted chain. [`PqFinalityStatus`] then advances the
+//!    60 % of all the admitted stake of its epoch **and** of the next, by
+//!    the signers present with the same key in both) certifies it, it is
+//!    the checkpoint of this node's own rooted chain, **and** (epoch-gap
+//!    rule) every epoch since the trusted start has a proof
+//!    ([`PqFinalityStatus::on_own_certified`]: otherwise it waits for the
+//!    gap). [`PqFinalityStatus`] then advances the
 //!    PQ-finalized slot. A certified checkpoint that differs from the rooted
 //!    one, or two certificates for one interval, mean BLS finality was
 //!    forged on one side (or 20 % of the stake equivocated): the PQ-finalized
@@ -45,7 +55,10 @@
 //!    of more than a handful of signers are not transported), asks its Votor
 //!    peers for the newest rooted checkpoint it has no certificate for with a
 //!    one-datagram request ([`PqObject::Request`]); each peer answers with its
-//!    own signed vote for that interval, unicast. Both sides are rate-limited
+//!    own signed vote for that interval, unicast. SIMD-0772: an older epoch
+//!    without a proof is asked for first (its newest own checkpoint, kept
+//!    with the epoch progress); peers keep their newest vote of each epoch
+//!    and one certificate per proven epoch to answer it. Both sides are rate-limited
 //!    ([`CATCH_UP_RETRY`], [`MAX_CATCH_UP_REQUESTS`],
 //!    [`ANSWER_INTERVAL_PER_SOURCE`], [`MAX_ANSWERS_PER_SECOND`]).
 //! 8. **FEC set signature committees** (gap 6 step 2,
@@ -82,13 +95,17 @@ use {
         time::{Duration, Instant},
     },
     tokio::sync::mpsc,
-    x1_mldsa_identity::{MlDsaIdentityCache, MlDsaIdentityKeypair},
+    solana_epoch_schedule::EpochSchedule,
+    solana_runtime::x1_pq_finality::ProgressCheckpoint,
+    std::collections::VecDeque,
+    x1_mldsa_identity::{Level, MlDsaIdentityCache, MlDsaIdentityKeypair},
     x1_mldsa_pq::{
+        checkpoint_committee::{CheckpointCommittee, EpochRecord, MAX_KEYS_PER_SIGNER},
         committee::Committee,
         finality::{
-            AggregatorEvent, CHECKPOINT_THRESHOLD_BPS, Checkpoint, CheckpointAggregator,
-            CheckpointCertificate, CheckpointDomain, CheckpointVote, DEFAULT_CHECKPOINT_INTERVAL,
-            FinalityError, PqFinalityTracker,
+            AggregatorEvent, Checkpoint, CheckpointAggregator, CheckpointCertificate,
+            CheckpointDomain, CheckpointVote, DEFAULT_CHECKPOINT_INTERVAL, FinalityError,
+            PqFinalityTracker,
         },
         fragment::{self, Reassembler, VOTOR_FRAGMENT_MTU},
     },
@@ -159,6 +176,16 @@ fn committee_is_fresh(age: Duration, committee: &Committee) -> bool {
 /// Capacity of the datagram channel from the BLS sigverifier.
 pub const PQ_DATAGRAM_CHANNEL_SIZE: usize = 4_096;
 
+/// SIMD-0772: objects kept while the record of their epoch or of the next
+/// is not available here ([`FinalityError::AwaitingEpoch`]), the newest.
+const MAX_AWAITING: usize = 64;
+/// SIMD-0772: epochs whose newest own vote is kept to answer catch-up for
+/// an epoch gap.
+const MAX_SERVED_EPOCHS: usize = 64;
+/// SIMD-0772: epoch records kept (the root's epoch and the next, and older
+/// epochs still without a proof).
+const MAX_RECORDS: usize = 16;
+
 /// Own votes kept to answer catch-up requests, in slots (about 16 hours):
 /// Review 15 M5, so a node that restarts that far behind can still collect
 /// the certificates that move its rooting cap, whatever the interval.
@@ -192,22 +219,39 @@ const FAILURE_RESET: Duration = Duration::from_secs(60);
 
 pub use solana_runtime::x1_pq_finality::PqFinalityStatus;
 
-/// Whether checkpoints are on for `bank` (read on the root bank by every
-/// caller): `enable_mldsa_finality_checkpoints` and, external audit M5, its
-/// prerequisite `enable_mldsa_identity_anchor`, with at least
+/// Whether checkpoints may start on `bank` (read on the root bank by every
+/// caller): [`gates_on`] with, external audit M5, at least
 /// [`MIN_KEYED_STAKE_BPS`] of the epoch's stake anchored at the epoch
-/// boundary. There is no fallback to BLS finality: below the margin
-/// checkpoints are simply off (and `finalized` follows the root, as
-/// upstream).
+/// boundary. SIMD-0772 (owner decision 3): the margin only decides when
+/// enforcement *starts*; once started ([`PqFinalityStatus::is_enforced`])
+/// checkpoints continue while [`gates_on`] holds ([`is_running`]), so losing
+/// keyed stake stalls `finalized` instead of returning it to BLS finality.
 pub fn is_active(bank: &Bank) -> bool {
+    gates_on(bank)
+        && bank
+            .x1_epoch_anchored_stake_bps(bank.epoch())
+            .is_some_and(|bps| bps >= MIN_KEYED_STAKE_BPS)
+}
+
+/// `enable_mldsa_finality_checkpoints` and its prerequisite
+/// `enable_mldsa_identity_anchor` are active on `bank`.
+pub fn gates_on(bank: &Bank) -> bool {
     bank.feature_set
         .is_active(&enable_mldsa_finality_checkpoints::id())
         && bank
             .feature_set
             .is_active(&enable_mldsa_identity_anchor::id())
-        && bank
-            .x1_epoch_anchored_stake_bps(bank.epoch())
-            .is_some_and(|bps| bps >= MIN_KEYED_STAKE_BPS)
+}
+
+/// SIMD-0772 (owner decision 3): whether checkpoints run on `bank`: they may
+/// start there ([`is_active`]), or enforcement has started (`enforced`) and
+/// the gates are still on. Only the gates turning off stop them.
+pub fn is_running(bank: &Bank, enforced: bool) -> bool {
+    if enforced {
+        gates_on(bank)
+    } else {
+        is_active(bank)
+    }
 }
 
 /// NEXT-REVIEW C14: whether the stall alert may fire at `root`: once
@@ -249,15 +293,49 @@ pub fn is_consensus_active(bank: &Bank) -> bool {
 /// [`CONSENSUS_CHECKPOINT_INTERVAL`] once `enable_mldsa_checkpoint_consensus`
 /// is active, `base` otherwise. The event handler and the service both use
 /// it, on the same root bank.
+///
+/// SIMD-0772 epoch-gap rule: every epoch needs a checkpoint, so in an epoch
+/// shorter than four intervals (warmup epochs, test clusters with
+/// `--slots-per-epoch`) it is at most a quarter of the epoch, at least 1
+/// ([`short_epoch_interval`]). A default 432,000-slot epoch is not affected.
 pub fn checkpoint_interval(bank: &Bank, base: u64) -> u64 {
-    if bank
+    let base = if bank
         .feature_set
         .is_active(&enable_mldsa_checkpoint_consensus::id())
     {
         base.min(CONSENSUS_CHECKPOINT_INTERVAL)
     } else {
         base
+    };
+    short_epoch_interval(base, bank.epoch_schedule().get_slots_in_epoch(bank.epoch()))
+}
+
+/// `min(base, slots_in_epoch / 4)`, at least 1 (SIMD-0772: an epoch must be
+/// able to hold a checkpoint).
+pub fn short_epoch_interval(base: u64, slots_in_epoch: u64) -> u64 {
+    base.min(slots_in_epoch / 4).max(1)
+}
+
+/// Every checkpoint interval a node of a cluster with `epoch_schedule` can
+/// cut (the configured interval and the consensus one, each shortened for
+/// every epoch length the schedule has: the warmup epochs and the normal
+/// one): the intervals a bootstrapping node accepts a boot certificate for.
+pub fn possible_checkpoint_intervals(epoch_schedule: &EpochSchedule) -> Vec<u64> {
+    let mut lengths = vec![epoch_schedule.slots_per_epoch];
+    for epoch in 0..epoch_schedule.first_normal_epoch {
+        lengths.push(epoch_schedule.get_slots_in_epoch(epoch));
     }
+    let mut intervals: Vec<u64> = [CHECKPOINT_INTERVAL, CONSENSUS_CHECKPOINT_INTERVAL]
+        .into_iter()
+        .flat_map(|base| {
+            lengths
+                .iter()
+                .map(move |len| short_epoch_interval(base, *len))
+        })
+        .collect();
+    intervals.sort_unstable();
+    intervals.dedup();
+    intervals
 }
 
 /// A root advance, and the checkpoints it finalized (ascending).
@@ -303,10 +381,14 @@ impl PqRooted {
         // Review r1 N5: checkpoints cut with another interval (the consensus
         // gate turned on between the two root advances) are not carried
         // into this one: they would be signed under the new domain.
+        // SIMD-0772: nor across a change of the short-epoch interval.
         let consensus_gate = |rooted: &PqRooted| {
             rooted.root_bank.as_ref().map(|bank| {
-                bank.feature_set
-                    .is_active(&enable_mldsa_checkpoint_consensus::id())
+                (
+                    bank.feature_set
+                        .is_active(&enable_mldsa_checkpoint_consensus::id()),
+                    checkpoint_interval(bank, CHECKPOINT_INTERVAL),
+                )
             })
         };
         let older = if consensus_gate(&older) == consensus_gate(&self) {
@@ -546,6 +628,17 @@ pub struct PqCheckpointState {
     /// Per-peer failures of checkpoint votes, certificates and requests.
     failures: HashMap<Pubkey, u32>,
     status: Arc<PqFinalityStatus>,
+    /// SIMD-0772: the epoch of a checkpoint is the epoch of its slot.
+    epoch_schedule: EpochSchedule,
+    /// SIMD-0772: objects waiting for the record of their epoch or of the
+    /// next (source, encoded object), the newest [`MAX_AWAITING`].
+    awaiting: VecDeque<(Pubkey, Vec<u8>)>,
+    /// SIMD-0772: the newest own vote of each epoch (interval, vote), kept
+    /// to answer catch-up for an epoch gap.
+    served_epochs: BTreeMap<Epoch, (u64, PqObject)>,
+    /// This node's identity at the last root advance (to find its own
+    /// signature in a kept epoch certificate).
+    me: Option<Pubkey>,
 }
 
 impl PqCheckpointState {
@@ -571,7 +664,23 @@ impl PqCheckpointState {
             answer_budget: (Instant::now(), 0),
             failures: HashMap::new(),
             status,
+            epoch_schedule: EpochSchedule::default(),
+            awaiting: VecDeque::new(),
+            served_epochs: BTreeMap::new(),
+            me: None,
         }
+    }
+
+    /// SIMD-0772: the epoch schedule checkpoints are placed in epochs with
+    /// (the cluster's; the default until set).
+    pub fn with_epoch_schedule(mut self, epoch_schedule: EpochSchedule) -> Self {
+        self.epoch_schedule = epoch_schedule;
+        self
+    }
+
+    /// The epoch of `checkpoint` (of its slot).
+    fn epoch_of(&self, checkpoint: &Checkpoint) -> Epoch {
+        self.epoch_schedule.get_epoch(checkpoint.slot)
     }
 
     pub fn status(&self) -> &Arc<PqFinalityStatus> {
@@ -590,8 +699,9 @@ impl PqCheckpointState {
         rooted: &PqRooted,
         identity: &Pubkey,
         keys: &[Arc<MlDsaIdentityKeypair>],
-        mut committee_for: impl FnMut(Slot) -> Option<Arc<Committee>>,
+        mut committee_for: impl FnMut(Slot) -> Result<Arc<CheckpointCommittee>, FinalityError>,
     ) -> Vec<PqObject> {
+        self.me = Some(*identity);
         let lowest = rooted
             .root
             .checked_div(self.interval)
@@ -616,6 +726,10 @@ impl PqCheckpointState {
             if let Some(bank) = rooted.banks.get(i) {
                 self.own_banks.insert(k, bank.clone());
             }
+            // SIMD-0772: kept with the epoch progress while its epoch has no
+            // proof.
+            self.status
+                .on_own_rooted(progress_checkpoint(checkpoint), self.epoch_of(checkpoint));
             if let Some(certified) = self.certified.get(&k).copied() {
                 self.check_against_own(certified);
             } else if self.catch_up.as_ref().is_none_or(|c| c.interval_index < k) {
@@ -627,14 +741,15 @@ impl PqCheckpointState {
                     requests: 0,
                 });
             }
-            let Some(committee) = committee_for(checkpoint.slot) else {
+            let Ok(committee) = committee_for(checkpoint.slot) else {
                 continue;
             };
-            let Some(member) = committee.get(identity) else {
-                continue;
-            };
-            let Some(key) = keys.iter().find(|key| {
-                key.level() == member.level && key.public_key() == member.public_key.as_slice()
+            // SIMD-0772: the key anchored for this identity in the record of
+            // the checkpoint's epoch (a rotation counts two epochs later).
+            let Some(key) = committee.signer_keys(identity).iter().find_map(|member| {
+                keys.iter().find(|key| {
+                    key.level() == member.level && key.public_key() == member.public_key.as_slice()
+                })
             }) else {
                 continue;
             };
@@ -642,12 +757,58 @@ impl PqCheckpointState {
             self.my_votes
                 .insert(k, (PqObject::Vote(vote.clone()), RESENDS));
             self.served.insert(k, PqObject::Vote(vote.clone()));
+            let epoch = self.epoch_of(checkpoint);
+            if self
+                .served_epochs
+                .get(&epoch)
+                .is_none_or(|(held, _)| *held < k)
+            {
+                self.served_epochs
+                    .insert(epoch, (k, PqObject::Vote(vote.clone())));
+                while self.served_epochs.len() > MAX_SERVED_EPOCHS {
+                    self.served_epochs.pop_first();
+                }
+            }
             out.push(PqObject::Vote(vote.clone()));
             if let Ok(Some(certificate)) = self.add_vote(vote, &committee) {
                 out.push(certificate);
             }
         }
+        // SIMD-0772: votes for the own checkpoints of epochs without a proof
+        // are still collected (an epoch gap), and objects that waited for an
+        // epoch record are tried again.
+        self.aggregator
+            .set_extra_intervals(self.status.unproven_intervals());
+        out.extend(
+            self.retry_awaiting(committee_for)
+                .into_iter()
+                .filter_map(|send| match send {
+                    PqSend::All(object) => Some(object),
+                    PqSend::To(..) => None,
+                }),
+        );
         out
+    }
+
+    /// SIMD-0772: try the objects that waited for an epoch record again;
+    /// those still waiting stay. Returns what to send on.
+    pub fn retry_awaiting(
+        &mut self,
+        mut committee_for: impl FnMut(Slot) -> Result<Arc<CheckpointCommittee>, FinalityError>,
+    ) -> Vec<PqSend> {
+        let waiting = std::mem::take(&mut self.awaiting);
+        let mut out = Vec::new();
+        for (source, bytes) in waiting {
+            if let Ok(Some(send)) = self.on_object(source, &bytes, &mut committee_for) {
+                out.push(send);
+            }
+        }
+        out
+    }
+
+    /// SIMD-0772: the number of objects waiting for an epoch record.
+    pub fn num_awaiting(&self) -> usize {
+        self.awaiting.len()
     }
 
     /// A whole object from `source`. Returns what to send on (a certificate
@@ -656,7 +817,7 @@ impl PqCheckpointState {
         &mut self,
         source: Pubkey,
         bytes: &[u8],
-        mut committee_for: impl FnMut(Slot) -> Option<Arc<Committee>>,
+        mut committee_for: impl FnMut(Slot) -> Result<Arc<CheckpointCommittee>, FinalityError>,
     ) -> Result<Option<PqSend>, FinalityError> {
         if self
             .failures
@@ -670,10 +831,9 @@ impl PqCheckpointState {
         let mut no_committee = false;
         let result = PqObject::decode(bytes).and_then(|object| match object {
             PqObject::Vote(vote) => {
-                let Some(committee) = committee_for(vote.checkpoint.slot) else {
+                let committee = committee_for(vote.checkpoint.slot).inspect_err(|_| {
                     no_committee = true;
-                    return Err(FinalityError::UnknownSigner(vote.voter));
-                };
+                })?;
                 Ok(self.add_vote(vote, &committee)?.map(PqSend::All))
             }
             PqObject::Certificate(certificate) => {
@@ -686,6 +846,15 @@ impl PqCheckpointState {
         });
         match &result {
             Ok(_) | Err(FinalityError::OutOfWindow { .. }) => {}
+            // SIMD-0772: the record of the checkpoint's epoch or of the next
+            // is not here yet: kept and tried again (not the peer's
+            // failure, no certification).
+            Err(FinalityError::AwaitingEpoch { .. }) => {
+                if self.awaiting.len() >= MAX_AWAITING {
+                    self.awaiting.pop_front();
+                }
+                self.awaiting.push_back((source, bytes.to_vec()));
+            }
             Err(_) if no_committee => {}
             Err(_) => {
                 let failures = self.failures.entry(source).or_default();
@@ -703,7 +872,7 @@ impl PqCheckpointState {
     /// Catch-up, answering side: this node's own vote for `interval_index`,
     /// for `source` only, within the per-peer and global rate limits.
     fn answer(&mut self, source: Pubkey, interval_index: u64, now: Instant) -> Option<PqSend> {
-        let vote = self.served.get(&interval_index)?;
+        let vote = self.served_vote(interval_index)?;
         if self
             .answered
             .get(&source)
@@ -728,15 +897,70 @@ impl PqCheckpointState {
             return None;
         }
         self.answered.insert(source, now);
-        Some(PqSend::To(source, vote.clone()))
+        Some(PqSend::To(source, vote))
+    }
+
+    /// This node's own vote for `interval_index`: a recent one, the newest
+    /// of its epoch (SIMD-0772), or its signature in the certificate kept
+    /// for a proven epoch (which survives a restart).
+    fn served_vote(&self, interval_index: u64) -> Option<PqObject> {
+        if let Some(vote) = self.served.get(&interval_index).or_else(|| {
+            self.served_epochs
+                .values()
+                .find(|(k, _)| *k == interval_index)
+                .map(|(_, vote)| vote)
+        }) {
+            return Some(vote.clone());
+        }
+        let me = self.me?;
+        let start = interval_index.checked_mul(self.interval)?;
+        let epoch = self.epoch_schedule.get_epoch(start);
+        [epoch, epoch.saturating_add(1)].into_iter().find_map(|epoch| {
+            let certificate =
+                CheckpointCertificate::decode(&self.status.epoch_certificate(epoch)?).ok()?;
+            if certificate.checkpoint.interval_index != interval_index {
+                return None;
+            }
+            let (_, level, signature) = certificate
+                .signatures
+                .into_iter()
+                .find(|(voter, _, _)| *voter == me)?;
+            Some(PqObject::Vote(CheckpointVote {
+                checkpoint: certificate.checkpoint,
+                voter: me,
+                level,
+                signature,
+            }))
+        })
     }
 
     /// Catch-up, asking side: a request for the votes of the newest rooted
     /// checkpoint that has no certificate yet, when one is due at `now`.
     pub fn catch_up(&mut self, now: Instant) -> Option<PqObject> {
+        // SIMD-0772: an older epoch without a proof holds `finalized` back:
+        // ask for its newest own checkpoint first, for as long as it lasts.
+        let gap = self
+            .status
+            .oldest_gap()
+            .map(|(_, checkpoint)| checkpoint.interval_index)
+            .filter(|k| !self.certified.contains_key(k));
+        if let Some(k) = gap
+            && self
+                .catch_up
+                .as_ref()
+                .is_none_or(|catch_up| catch_up.interval_index != k)
+        {
+            self.catch_up = Some(CatchUp {
+                interval_index: k,
+                next_request: now,
+                requests: 0,
+            });
+        }
         let catch_up = self.catch_up.as_mut()?;
         let k = catch_up.interval_index;
-        if catch_up.requests >= MAX_CATCH_UP_REQUESTS && self.status.is_consensus_bound() {
+        if catch_up.requests >= MAX_CATCH_UP_REQUESTS
+            && (self.status.is_consensus_bound() || gap == Some(k))
+        {
             // Review 15 M5: under the binding a member's root may be held at
             // the cap until this checkpoint is certified, and no new rooted
             // checkpoint would ask again: keep asking, more slowly.
@@ -780,17 +1004,21 @@ impl PqCheckpointState {
     pub fn apply_boot_certificate(
         &mut self,
         encoded: &[u8],
-        committee_for: impl FnOnce(Slot) -> Option<Arc<Committee>>,
+        committee_for: impl FnOnce(Slot) -> Result<Arc<CheckpointCommittee>, FinalityError>,
     ) -> Result<Checkpoint, FinalityError> {
         let certificate = CheckpointCertificate::decode(encoded)?;
         self.verify_certificate(&certificate, committee_for)?;
         Ok(certificate.checkpoint)
     }
 
+    /// SIMD-0772: the one check every certificate (received, built by the
+    /// aggregator, or left by a pinned bootstrap) passes before it is
+    /// recorded: [`CheckpointCertificate::verify`] against the two-epoch
+    /// committee of its epoch.
     fn verify_certificate(
         &mut self,
         certificate: &CheckpointCertificate,
-        committee_for: impl FnOnce(Slot) -> Option<Arc<Committee>>,
+        committee_for: impl FnOnce(Slot) -> Result<Arc<CheckpointCommittee>, FinalityError>,
     ) -> Result<(), FinalityError> {
         let checkpoint = certificate.checkpoint;
         if !checkpoint.is_valid_for(self.interval) {
@@ -800,9 +1028,8 @@ impl PqCheckpointState {
         if self.certified.get(&checkpoint.interval_index) == Some(&checkpoint) {
             return Ok(());
         }
-        let committee = committee_for(checkpoint.slot)
-            .ok_or(FinalityError::Malformed("no committee for the checkpoint"))?;
-        certificate.verify(&self.domain, &committee, CHECKPOINT_THRESHOLD_BPS)?;
+        let committee = committee_for(checkpoint.slot)?;
+        certificate.verify(&self.domain, &committee)?;
         self.on_certified(certificate);
         Ok(())
     }
@@ -810,15 +1037,15 @@ impl PqCheckpointState {
     fn add_vote(
         &mut self,
         vote: CheckpointVote,
-        committee: &Committee,
+        committee: &Arc<CheckpointCommittee>,
     ) -> Result<Option<PqObject>, FinalityError> {
-        match self
-            .aggregator
-            .add_vote(vote, &self.domain, committee, CHECKPOINT_THRESHOLD_BPS)?
-        {
+        match self.aggregator.add_vote(vote, &self.domain, committee)? {
             AggregatorEvent::Counted | AggregatorEvent::Duplicate => Ok(None),
             AggregatorEvent::Certificate(certificate) => {
-                self.on_certified(&certificate);
+                // SIMD-0772: the aggregator's certificate goes through the
+                // same check as a received one.
+                let committee = committee.clone();
+                self.verify_certificate(&certificate, |_| Ok(committee))?;
                 let object = PqObject::Certificate(certificate);
                 Ok(object.datagrams().is_some().then_some(object))
             }
@@ -858,40 +1085,67 @@ impl PqCheckpointState {
         self.certificates
             .insert(checkpoint.interval_index, certificate.clone());
         // SIGAUDIT GD1: fork choice and rooting follow the newest certified
-        // checkpoint under the consensus binding.
-        self.status
-            .record_certified(checkpoint.slot, checkpoint.block_id);
+        // checkpoint under the consensus binding. SIMD-0772: only once every
+        // epoch before the checkpoint's has a proof.
+        self.status.record_certified_in_epoch(
+            checkpoint.slot,
+            checkpoint.block_id,
+            self.epoch_of(&checkpoint),
+        );
         self.check_against_own(checkpoint);
     }
 
     /// A certified checkpoint becomes PQ-final once it is this node's own
-    /// rooted checkpoint of the interval; a different one halts.
+    /// rooted checkpoint of the interval (SIMD-0772: and the epoch-gap rule
+    /// allows it, [`PqFinalityStatus::on_own_certified`]); a different one
+    /// halts.
     fn check_against_own(&mut self, certified: Checkpoint) {
-        match self.own.get(&certified.interval_index) {
+        let k = certified.interval_index;
+        // SIMD-0772: an own checkpoint of an epoch without a proof is kept
+        // with the epoch progress after the root has moved on.
+        let own = self.own.get(&k).copied().or_else(|| {
+            self.status
+                .unproven_checkpoint(k)
+                .map(|(_, held)| Checkpoint {
+                    interval_index: held.interval_index,
+                    slot: held.slot,
+                    block_id: held.block_id,
+                    bank_hash: held.bank_hash,
+                })
+        });
+        match own {
             None => {}
-            Some(own) if *own == certified => {
-                if self.status.record_pq_final(certified.slot) {
-                    // SIGAUDIT NC3: served to bootstrapping nodes.
-                    if let Some(certificate) = self.certificates.get(&certified.interval_index) {
-                        self.status.write_latest_certificate(&certificate.encode());
-                    }
+            Some(own) if own == certified => {
+                let encoded = self
+                    .certificates
+                    .get(&k)
+                    .map(CheckpointCertificate::encode)
+                    .unwrap_or_default();
+                let finalized = self.status.on_own_certified(
+                    progress_checkpoint(&certified),
+                    self.epoch_of(&certified),
+                    self.own_banks.get(&k).cloned(),
+                    &encoded,
+                );
+                if finalized.is_empty() && !self.status.is_halted() {
+                    debug!(
+                        "X1 PQ finality: checkpoint {certified:?} certified, waiting for a proof \
+                         of an earlier epoch"
+                    );
+                }
+                for checkpoint in finalized {
                     info!(
                         "X1 PQ finality: slot {} PQ-finalized (interval {})",
-                        certified.slot, certified.interval_index
+                        checkpoint.slot, checkpoint.interval_index
                     );
                     datapoint_info!(
                         "x1-pq-finality",
-                        ("pq_finalized_slot", certified.slot, i64),
-                        ("interval_index", certified.interval_index, i64),
+                        ("pq_finalized_slot", checkpoint.slot, i64),
+                        ("interval_index", checkpoint.interval_index, i64),
                     );
-                }
-                // Enforced: `finalized` moves to the checkpoint's bank.
-                if let Some(bank) = self.own_banks.get(&certified.interval_index) {
-                    self.status.advance(bank.clone());
                 }
             }
             Some(own) => {
-                let own = *own;
                 self.halt(&format!(
                     "certified checkpoint {certified:?} is not the rooted one {own:?}"
                 ));
@@ -910,10 +1164,108 @@ impl PqCheckpointState {
     }
 }
 
-/// The epoch's committee: the stake of every node identity, keyed by the
-/// ML-DSA keys the identity cache holds and the on-chain anchors confirm.
-/// This node's own key is added from `my_keys` when its anchor commits to it
-/// (its own binding is not in the gossip cache).
+/// The epoch progress's form of `checkpoint`.
+fn progress_checkpoint(checkpoint: &Checkpoint) -> ProgressCheckpoint {
+    ProgressCheckpoint {
+        interval_index: checkpoint.interval_index,
+        slot: checkpoint.slot,
+        block_id: checkpoint.block_id,
+        bank_hash: checkpoint.bank_hash,
+    }
+}
+
+/// SIMD-0772: the frozen record of `epoch`, from `bank`'s stakes of that
+/// epoch only (each staked vote account's node identity, stake and anchor
+/// as the epoch's stakes hold them, and all the admitted stake): the same on
+/// every node of the chain, and unaffected by later anchor changes. `None`
+/// while `bank` has no stakes for the epoch.
+pub fn epoch_record(bank: &Bank, epoch: Epoch) -> Option<EpochRecord> {
+    let mut record = EpochRecord::new(epoch, 0);
+    record.total_stake = solana_runtime::x1_pq_finality::for_each_epoch_vote_account(
+        bank,
+        epoch,
+        |vote, node_identity, stake, data| {
+            record.insert_vote_account(vote, node_identity, stake, data)
+        },
+    )?;
+    Some(record)
+}
+
+/// SIMD-0772: public keys seen for node identities (gossip bindings, this
+/// node's own keys), kept while a record in use still has an anchor they
+/// open: the live identity cache drops a key as soon as the live anchor
+/// changes, but the records of the current and next epoch may still name
+/// it. A key counts only where it opens a record's commitment.
+#[derive(Debug, Default)]
+pub struct CheckpointKeys {
+    keys: HashMap<Pubkey, Vec<(Level, Arc<Vec<u8>>)>>,
+}
+
+impl CheckpointKeys {
+    /// Remember `public_key` for `identity` (at most
+    /// [`MAX_KEYS_PER_SIGNER`] per identity, the newest).
+    pub fn observe(&mut self, identity: Pubkey, level: Level, public_key: Arc<Vec<u8>>) {
+        let keys = self.keys.entry(identity).or_default();
+        if keys
+            .iter()
+            .any(|(held_level, held)| *held_level == level && *held == public_key)
+        {
+            return;
+        }
+        if keys.len() >= MAX_KEYS_PER_SIGNER {
+            keys.remove(0);
+        }
+        keys.push((level, public_key));
+    }
+
+    /// The keys known for `identity`.
+    pub fn candidates(&self, identity: &Pubkey) -> Vec<(Level, Arc<Vec<u8>>)> {
+        self.keys.get(identity).cloned().unwrap_or_default()
+    }
+
+    /// Keep only the keys that open an anchor in one of `records`.
+    pub fn retain(&mut self, records: &[&EpochRecord]) {
+        self.keys.retain(|identity, keys| {
+            keys.retain(|(level, public_key)| {
+                records
+                    .iter()
+                    .any(|record| record.identity_opens(identity, *level, public_key))
+            });
+            !keys.is_empty()
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.values().map(Vec::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// SIMD-0772: the two-epoch committee of `current` (the checkpoint's epoch)
+/// and `next`, with the keys of `keys`, the gossip bindings of `cache` and
+/// this node's own `my_keys` (every key seen is remembered in `keys`).
+pub fn build_checkpoint_committee(
+    current: &EpochRecord,
+    next: &EpochRecord,
+    cache: Option<&MlDsaIdentityCache>,
+    keys: &mut CheckpointKeys,
+    me: &Pubkey,
+    my_keys: &[Arc<MlDsaIdentityKeypair>],
+) -> CheckpointCommittee {
+    for identity in current.identities().chain(next.identities()) {
+        if let Some(bound) = cache.and_then(|cache| cache.get(identity)) {
+            keys.observe(*identity, bound.level, bound.public_key.clone());
+        }
+    }
+    for key in my_keys {
+        keys.observe(*me, key.level(), Arc::new(key.public_key().to_vec()));
+    }
+    CheckpointCommittee::from_records(current, next, |identity| keys.candidates(identity))
+}
+
 /// Review 15 M8: whether `root_bank`'s chain holds the boot certificate's
 /// `checkpoint` (by bank hash, which commits to the block and its parent):
 /// `None` while the root has not reached its slot, or when the root is so far
@@ -936,6 +1288,12 @@ pub fn boot_checkpoint_on_chain(checkpoint: &Checkpoint, root_bank: &Bank) -> Op
         .then_some(false)
 }
 
+/// The epoch's committee: the stake of every node identity, keyed by the
+/// ML-DSA keys the identity cache holds and the on-chain anchors confirm.
+/// This node's own key is added from `my_keys` when its anchor commits to it
+/// (its own binding is not in the gossip cache).
+/// SIMD-0772: used for the FEC set (shred) signatures; checkpoints use
+/// [`build_checkpoint_committee`].
 pub fn build_committee(
     bank: &Bank,
     slot: Slot,
@@ -999,14 +1357,12 @@ pub struct PqCheckpointService {
 impl PqCheckpointService {
     pub fn new(config: PqCheckpointServiceConfig) -> Self {
         let status = config.status.clone();
+        let root_bank = config.sharable_banks.root();
         let state = PqCheckpointState::with_status(
-            Self::domain(
-                &config.sharable_banks.root(),
-                &config.cluster_info,
-                config.interval,
-            ),
+            Self::domain(&root_bank, &config.cluster_info, config.interval),
             status.clone(),
-        );
+        )
+        .with_epoch_schedule(root_bank.epoch_schedule().clone());
         let thread = Builder::new()
             .name("solVotorPqCkpt".to_string())
             .spawn(move || Self::run(config, state))
@@ -1056,7 +1412,8 @@ impl PqCheckpointService {
                 "X1 PQ finality: checkpoint domain now {domain:?} (was {:?})",
                 state.domain()
             );
-            *state = PqCheckpointState::with_status(domain, status.clone());
+            *state = PqCheckpointState::with_status(domain, status.clone())
+                .with_epoch_schedule(root_bank.epoch_schedule().clone());
             // Review 15 M7: a certificate of the old domain is not served.
             status.remove_latest_certificate();
         }
@@ -1096,6 +1453,15 @@ impl PqCheckpointService {
         let mut ingress_epoch = None;
         let mut active_cache = ActiveCache::default();
         let mut committees: HashMap<Epoch, (Instant, Arc<Committee>)> = HashMap::new();
+        // SIMD-0772: the frozen record of each epoch in use (built once from
+        // the epoch's stakes), the keys seen for them, and the two-epoch
+        // checkpoint committees (rebuilt as keys arrive).
+        let mut records: BTreeMap<Epoch, Arc<EpochRecord>> = BTreeMap::new();
+        let mut checkpoint_keys = CheckpointKeys::default();
+        let mut checkpoint_committees: HashMap<Epoch, (Instant, Arc<CheckpointCommittee>)> =
+            HashMap::new();
+        // SIMD-0772: the root epoch an epoch gap was last reported at.
+        let mut reported_gap: Option<Epoch> = None;
         let mut last_resend = Instant::now();
         let mut last_committee_publish: Option<(Epoch, Instant)> = None;
         // PR4 combined review S1: a rebuild changed a cached committee
@@ -1226,6 +1592,58 @@ impl PqCheckpointService {
                 committees.insert(epoch, (Instant::now(), committee.clone()));
                 Some(committee)
             };
+            // SIMD-0772: the checkpoint committee of a slot's epoch `E`, from
+            // the records of `E` and `E + 1` (AwaitingEpoch while either is
+            // not available here).
+            let oldest_needed = status
+                .epoch_progress()
+                .and_then(|progress| progress.unproven.keys().next().copied())
+                .unwrap_or(root_bank.epoch())
+                .min(root_bank.epoch().saturating_sub(1));
+            records.retain(|epoch, _| *epoch >= oldest_needed);
+            while records.len() > MAX_RECORDS {
+                records.pop_last();
+            }
+            checkpoint_committees.retain(|epoch, _| *epoch >= oldest_needed);
+            let mut checkpoint_committee_for =
+                |slot: Slot| -> Result<Arc<CheckpointCommittee>, FinalityError> {
+                    let epoch = root_bank.epoch_schedule().get_epoch(slot);
+                    if let Some((built, committee)) = checkpoint_committees.get(&epoch)
+                        && built.elapsed() < COMMITTEE_REFRESH_UNKEYED
+                    {
+                        return Ok(committee.clone());
+                    }
+                    let mut record = |epoch: Epoch| -> Result<Arc<EpochRecord>, FinalityError> {
+                        if let Some(record) = records.get(&epoch) {
+                            return Ok(record.clone());
+                        }
+                        let record = Arc::new(
+                            epoch_record(&root_bank, epoch)
+                                .ok_or(FinalityError::AwaitingEpoch { epoch })?,
+                        );
+                        if records.len() < MAX_RECORDS {
+                            records.insert(epoch, record.clone());
+                        }
+                        Ok(record)
+                    };
+                    let current = record(epoch)?;
+                    let next = record(epoch.saturating_add(1))?;
+                    let cache = mldsa_identity_cache
+                        .as_ref()
+                        .map(|cache| cache.read().unwrap());
+                    let committee = Arc::new(build_checkpoint_committee(
+                        &current,
+                        &next,
+                        cache.as_deref(),
+                        &mut checkpoint_keys,
+                        &me,
+                        &keys,
+                    ));
+                    drop(cache);
+                    checkpoint_keys.retain(&records.values().map(Arc::as_ref).collect::<Vec<_>>());
+                    checkpoint_committees.insert(epoch, (Instant::now(), committee.clone()));
+                    Ok(committee)
+                };
             // Gap 6 step 2: publish the committees of the root's epoch and
             // the next for the shred path's FEC set signatures (every few
             // seconds, and at once after a rebuild changed one; built from
@@ -1251,9 +1669,12 @@ impl PqCheckpointService {
             }
             // Enforcement follows the gate: it starts with the first root
             // advance Votor reports under the gate (at the root then), and
-            // ends if the gate is no longer active on the root bank.
-            let active = active_cache.is_active(&root_bank);
-            if status.is_enforced() && !active {
+            // ends only if the gates are no longer active on the root bank
+            // (SIMD-0772, owner decision 3: the keyed-stake margin decides
+            // only the start; once started, losing it stalls `finalized`).
+            let active = status.is_enforced() && gates_on(&root_bank)
+                || active_cache.is_active(&root_bank);
+            if status.is_enforced() && !gates_on(&root_bank) {
                 status.stop_enforcing();
             }
             if !status.is_enforced() {
@@ -1274,7 +1695,29 @@ impl PqCheckpointService {
             // Review 15 M5: only a committee member's roots are capped.
             if status.is_consensus_bound() {
                 status.set_consensus_member(
-                    committee_for(root_bank.slot()).is_some_and(|c| c.get(&me).is_some()),
+                    checkpoint_committee_for(root_bank.slot()).is_ok_and(|c| c.contains(&me)),
+                );
+            }
+            // SIMD-0772 (owner decision 2): an epoch without a proof stops
+            // `finalized` for good unless a late proof arrives: alert once
+            // per root epoch while it lasts.
+            if let Some((gap_epoch, _)) = status.oldest_gap()
+                && reported_gap != Some(root_bank.epoch())
+            {
+                reported_gap = Some(root_bank.epoch());
+                error!(
+                    "X1 PQ finality: epoch {gap_epoch} has no verified checkpoint proof: \
+                     finalized is withheld for every later epoch (SIMD-0772 epoch-gap rule) \
+                     until one arrives (root {}, finalized {:?}). If the epoch can never be \
+                     proven, the operator reset is deliberate: docs/x1-pq/01-votor-certificates.md \
+                     section 6 item 13",
+                    root_bank.slot(),
+                    status.finalized_slot(),
+                );
+                datapoint_error!(
+                    "x1-pq-epoch-gap",
+                    ("epoch", gap_epoch, i64),
+                    ("root", root_bank.slot(), i64),
                 );
             }
             if active
@@ -1283,7 +1726,7 @@ impl PqCheckpointService {
             {
                 boot_last_attempt = Some(Instant::now());
                 let started = *boot_started.get_or_insert_with(Instant::now);
-                match state.apply_boot_certificate(encoded, &mut committee_for) {
+                match state.apply_boot_certificate(encoded, &mut checkpoint_committee_for) {
                     Ok(checkpoint) => {
                         info!(
                             "X1 PQ finality: boot certificate for slot {} verified against the \
@@ -1379,15 +1822,17 @@ impl PqCheckpointService {
                     }
                     // The event handler cut these checkpoints with the
                     // interval of this bank.
+                    let running = status.is_enforced() && gates_on(&new_root_bank)
+                        || active_cache.is_active(&new_root_bank);
                     Self::sync_domain(
                         &new_root_bank,
-                        active_cache.is_active(&new_root_bank),
+                        running,
                         &cluster_info,
                         base_interval,
                         &mut state,
                         &status,
                     );
-                    send(state.on_rooted(&rooted, &me, &keys, &mut committee_for));
+                    send(state.on_rooted(&rooted, &me, &keys, &mut checkpoint_committee_for));
                 }
                 recv(datagram_receiver) -> datagram => {
                     let Ok(Datagram { peer_pubkey, message, .. }) = datagram else { break };
@@ -1398,7 +1843,7 @@ impl PqCheckpointService {
                         continue;
                     };
                     {
-                        match state.on_object(peer_pubkey, &object, &mut committee_for) {
+                        match state.on_object(peer_pubkey, &object, &mut checkpoint_committee_for) {
                             Ok(Some(out)) => send_one(out),
                             Ok(None) => {}
                             Err(err) => debug!(
@@ -1415,6 +1860,9 @@ impl PqCheckpointService {
             }
             if let Some(request) = state.catch_up(Instant::now()) {
                 send(vec![request]);
+            }
+            for out in state.retry_awaiting(&mut checkpoint_committee_for) {
+                send_one(out);
             }
             if last_failure_reset.elapsed() >= FAILURE_RESET {
                 last_failure_reset = Instant::now();
@@ -1497,21 +1945,49 @@ mod tests {
         }
     }
 
-    /// Equal stakes of 100: 3 of 4 reach 60 %.
-    fn committee(validators: &[Validator]) -> Arc<Committee> {
-        let mut committee = Committee::new(100 * validators.len() as u64);
-        for v in validators {
-            committee
-                .insert_anchored(
-                    v.identity,
-                    100,
-                    &v.anchor(),
-                    v.key.level(),
-                    Arc::new(v.key.public_key().to_vec()),
-                )
-                .unwrap();
+    /// Equal stakes of 100 in the checkpoint's epoch and the next, the same
+    /// keys: 3 of 4 reach 60 %.
+    fn committee(validators: &[Validator]) -> Arc<CheckpointCommittee> {
+        Arc::new(two_epoch_committee(validators, &[100; 16], &[100; 16]))
+    }
+
+    /// The record of an epoch: `validators[i]` anchored with its key and
+    /// `stakes[i]` (0: not in the epoch).
+    fn record_of(epoch: Epoch, validators: &[Validator], stakes: &[u64]) -> EpochRecord {
+        let mut record = EpochRecord::new(epoch, stakes.iter().take(validators.len()).sum());
+        for (v, stake) in validators.iter().zip(stakes) {
+            let anchor = v.anchor();
+            record.insert(
+                v.vote,
+                x1_mldsa_pq::checkpoint_committee::RecordAccount {
+                    node_identity: v.identity,
+                    stake: *stake,
+                    level: anchor.level,
+                    commitment: anchor.commitment,
+                },
+            );
         }
-        Arc::new(committee)
+        record
+    }
+
+    /// The two-epoch committee of `validators` with `current` and `next`
+    /// stakes (each validator's own key).
+    fn two_epoch_committee(
+        validators: &[Validator],
+        current: &[u64],
+        next: &[u64],
+    ) -> CheckpointCommittee {
+        CheckpointCommittee::from_records(
+            &record_of(0, validators, current),
+            &record_of(1, validators, next),
+            |identity| {
+                validators
+                    .iter()
+                    .filter(|v| v.identity == *identity)
+                    .map(|v| (v.key.level(), Arc::new(v.key.public_key().to_vec())))
+                    .collect()
+            },
+        )
     }
 
     fn checkpoint(k: u64, slot: Slot, block: u8) -> Checkpoint {
@@ -1644,7 +2120,7 @@ mod tests {
         validators: Vec<Validator>,
         states: Vec<PqCheckpointState>,
         ingress: Vec<PqIngress>,
-        committee: Arc<Committee>,
+        committee: Arc<CheckpointCommittee>,
         /// Validators that receive nothing (offline, or missed the votes).
         offline: Vec<bool>,
     }
@@ -1659,6 +2135,25 @@ mod tests {
                 offline: vec![false; usize::from(n)],
                 validators,
             }
+        }
+
+        /// SIMD-0772: validators whose statuses apply the epoch-gap rule,
+        /// with `epoch_schedule`.
+        fn with_epoch_rule(n: u8, epoch_schedule: &EpochSchedule) -> Self {
+            let mut net = Self::new(n);
+            net.states = (0..n)
+                .map(|_| {
+                    PqCheckpointState::with_status(
+                        GENESIS,
+                        Arc::new(PqFinalityStatus::with_epoch_rule(
+                            GENESIS.genesis_hash,
+                            GENESIS.shred_version,
+                        )),
+                    )
+                    .with_epoch_schedule(epoch_schedule.clone())
+                })
+                .collect();
+            net
         }
 
         fn root(&mut self, i: usize, root: Slot, checkpoint: Checkpoint) -> Vec<PqObject> {
@@ -1682,7 +2177,7 @@ mod tests {
                 },
                 &self.validators[i].identity,
                 std::slice::from_ref(&self.validators[i].key),
-                |_| Some(committee.clone()),
+                |_| Ok(committee.clone()),
             )
         }
 
@@ -1724,7 +2219,7 @@ mod tests {
                     };
                     let committee = self.committee.clone();
                     if let Ok(Some(out)) =
-                        self.states[to].on_object(source, &object, |_| Some(committee.clone()))
+                        self.states[to].on_object(source, &object, |_| Ok(committee.clone()))
                     {
                         enqueue(&mut queue, to, out);
                     }
@@ -1940,7 +2435,7 @@ mod tests {
         .unwrap();
         let encoded = certificate.encode();
         let committee = net.committee.clone();
-        let committee_for = |_| Some(committee.clone());
+        let committee_for = |_| Ok(committee.clone());
         let rooted = |checkpoint| PqRooted {
             root: 6,
             checkpoints: vec![checkpoint],
@@ -1959,7 +2454,9 @@ mod tests {
         assert_eq!(status.boot_certificate().as_deref(), Some(&encoded[..]));
         let mut node = PqCheckpointState::with_status(GENESIS, status.clone());
         // No committee yet: retried later.
-        assert!(node.apply_boot_certificate(&encoded, |_| None).is_err());
+        assert!(node.apply_boot_certificate(&encoded, |_| {
+                Err(FinalityError::AwaitingEpoch { epoch: 1 })
+            }).is_err());
         assert_eq!(node.apply_boot_certificate(&encoded, committee_for), Ok(c));
         status.remove_boot_certificate();
         assert!(status.boot_certificate().is_none());
@@ -2013,7 +2510,7 @@ mod tests {
         let certificate = CheckpointCertificate::from_votes(votes.clone()).unwrap();
         let mut observer = PqCheckpointState::new(GENESIS);
         let committee = net.committee.clone();
-        let committee_for = |_| Some(committee.clone());
+        let committee_for = |_| Ok(committee.clone());
         let source = Pubkey::new_unique();
 
         // Two signers: under the threshold, refused before any verify.
@@ -2433,6 +2930,9 @@ mod tests {
                 &validators,
                 vec![100; validators.len()],
             );
+            // Default-length epochs (no warmup): the short-epoch interval
+            // does not apply.
+            genesis.genesis_config.epoch_schedule = EpochSchedule::without_warmup();
             for feature in features {
                 activate_feature(&mut genesis.genesis_config, *feature);
             }
@@ -2458,6 +2958,14 @@ mod tests {
         let consensus = enable_mldsa_checkpoint_consensus::id();
         // The checkpoints gate alone, even fully anchored: off.
         assert!(!is_active(&bank_with(&[checkpoints], 5)));
+        // SIMD-0772 (owner decision 3): the margin decides only the start.
+        // Once enforced, only the gates turning off stop the checkpoints.
+        let below_margin = bank_with(&[checkpoints, anchor], 3);
+        assert!(!is_active(&below_margin));
+        assert!(!is_running(&below_margin, false));
+        assert!(is_running(&below_margin, true));
+        assert!(!is_running(&bank_with(&[checkpoints], 5), true));
+        assert!(!is_running(&bank_with(&[], 5), true));
         // Review 15 S5: the cache answers per epoch.
         let mut cache = ActiveCache::default();
         assert!(!cache.is_active(&bank_with(&[checkpoints], 5)));
@@ -2533,6 +3041,308 @@ mod tests {
         assert!(!status.is_consensus_bound());
         assert_eq!(state.domain().interval, CHECKPOINT_INTERVAL);
         status.stop_enforcing();
+    }
+
+
+    /// SIMD-0772: an object whose epoch's next record is not available here
+    /// waits (not certified, not recorded for fork choice, not the peer's
+    /// failure) and is accepted once the record appears.
+    #[test]
+    fn awaiting_epoch_record_then_accepted() {
+        let net = Network::new(4);
+        let c = checkpoint(1, 5, 3);
+        let votes: Vec<_> = net.validators[..3]
+            .iter()
+            .map(|v| CheckpointVote::sign(&v.key, &GENESIS, c, v.identity))
+            .collect();
+        let certificate = CheckpointCertificate::from_votes(votes.clone()).unwrap();
+        let committee = net.committee.clone();
+        let awaiting = |_| Err(FinalityError::AwaitingEpoch { epoch: 1 });
+        let source = Pubkey::new_unique();
+
+        // A whole certificate.
+        let mut node = PqCheckpointState::new(GENESIS);
+        let encoded = PqObject::Certificate(certificate.clone()).encode();
+        for _ in 0..MAX_FAILURES_PER_SOURCE + 1 {
+            assert_eq!(
+                node.on_object(source, &encoded, awaiting),
+                Err(FinalityError::AwaitingEpoch { epoch: 1 })
+            );
+        }
+        assert!(node.failures.is_empty());
+        assert!(node.certified.is_empty());
+        assert_eq!(node.status().certified_checkpoint(), None);
+        assert_eq!(node.num_awaiting(), (MAX_FAILURES_PER_SOURCE + 1) as usize);
+        // Still missing: still waiting.
+        assert!(node.retry_awaiting(awaiting).is_empty());
+        assert_eq!(node.num_awaiting(), (MAX_FAILURES_PER_SOURCE + 1) as usize);
+        // The record appears: accepted (and recorded) once.
+        node.retry_awaiting(|_| Ok(committee.clone()));
+        assert_eq!(node.num_awaiting(), 0);
+        assert_eq!(node.certified.get(&1), Some(&c));
+        assert_eq!(node.status().certified_checkpoint(), Some((5, c.block_id)));
+        node.on_rooted(
+            &PqRooted {
+                root: 6,
+                checkpoints: vec![c],
+                banks: vec![],
+                root_bank: None,
+            },
+            &Pubkey::new_unique(),
+            &[],
+            |_| Ok(committee.clone()),
+        );
+        assert_eq!(node.status().pq_finalized_slot(), Some(5));
+
+        // Votes: kept, and once the record is there they build the
+        // certificate (on the next root advance, or the service's retry).
+        let mut node = PqCheckpointState::new(GENESIS);
+        for vote in &votes {
+            let encoded = PqObject::Vote(vote.clone()).encode();
+            assert_eq!(
+                node.on_object(vote.voter, &encoded, awaiting),
+                Err(FinalityError::AwaitingEpoch { epoch: 1 })
+            );
+        }
+        assert_eq!(node.num_awaiting(), 3);
+        let out = node.retry_awaiting(|_| Ok(committee.clone()));
+        assert!(matches!(
+            out.as_slice(),
+            [PqSend::All(PqObject::Certificate(_))]
+        ));
+        assert_eq!(node.certified.get(&1), Some(&c));
+        // The buffer is bounded (the newest kept).
+        let mut node = PqCheckpointState::new(GENESIS);
+        for _ in 0..MAX_AWAITING + 5 {
+            let _ = node.on_object(source, &encoded, awaiting);
+        }
+        assert_eq!(node.num_awaiting(), MAX_AWAITING);
+    }
+
+    /// SIMD-0772 epoch-gap rule end to end over fragments: validator 0
+    /// misses the votes of epoch 1; epoch 2 is certified while epoch 1 has no
+    /// proof, so neither its PQ-finalized slot nor `finalized` move. Its
+    /// catch-up asks for epoch 1's checkpoint first (below the aggregator's
+    /// window, and below the root); the late proof makes epoch 1 and then
+    /// epoch 2 PQ-final, in order.
+    #[test]
+    fn epoch_gap_filled_by_a_late_proof() {
+        // 32-slot epochs, 4-slot intervals.
+        let schedule = EpochSchedule::custom(32, 32, false);
+        let banks = bank_chain(&[4, 36, 68]);
+        let (bank0, bank4, bank36, bank68) = (&banks[0], &banks[1], &banks[2], &banks[3]);
+        let mut net = Network::with_epoch_rule(4, &schedule);
+        for state in &net.states {
+            assert!(state.status().start_enforcing(bank0));
+        }
+        let finalized = |net: &Network, i: usize| net.states[i].status().cap_finalized(u64::MAX);
+        // Epoch 0 (interval 1, slot 4): everyone.
+        let c0 = checkpoint(1, 4, 1);
+        for i in 0..4 {
+            let objects = net.root_bank(i, 5, c0, Some(bank4.clone()));
+            net.deliver(i, objects);
+        }
+        for i in 0..4 {
+            assert_eq!(net.pq_finalized(i), Some(4), "validator {i}");
+            assert_eq!(finalized(&net, i), 4);
+        }
+        // Epoch 1 (interval 9, slot 36): validator 0 receives nothing, and
+        // its own vote is lost.
+        let c1 = checkpoint(9, 36, 2);
+        net.offline[0] = true;
+        for i in 1..4 {
+            let objects = net.root_bank(i, 37, c1, Some(bank36.clone()));
+            net.deliver(i, objects);
+        }
+        let _lost = net.root_bank(0, 37, c1, Some(bank36.clone()));
+        for i in 1..4 {
+            while !net.states[i].resend().is_empty() {}
+        }
+        net.offline[0] = false;
+        assert_eq!(net.pq_finalized(0), Some(4));
+        // Epoch 2 (interval 17, slot 68): certified everywhere; validator 0
+        // holds it pending behind the gap.
+        let c2 = checkpoint(17, 68, 3);
+        for i in 0..4 {
+            let objects = net.root_bank(i, 69, c2, Some(bank68.clone()));
+            net.deliver(i, objects);
+        }
+        for i in 1..4 {
+            assert_eq!(net.pq_finalized(i), Some(68), "validator {i}");
+            assert_eq!(finalized(&net, i), 68);
+        }
+        assert_eq!(net.states[0].certified.get(&17), Some(&c2));
+        assert_eq!(net.pq_finalized(0), Some(4));
+        assert_eq!(finalized(&net, 0), 4);
+        assert!(!net.states[0].status().is_halted());
+        let progress = net.states[0].status().epoch_progress().unwrap();
+        assert_eq!(progress.proven_through, Some(0));
+        assert_eq!(progress.pending.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(net.states[0].status().oldest_gap().unwrap().0, 1);
+
+        // Catch-up asks for the gap (epoch 1's checkpoint), not the newest.
+        let now = Instant::now();
+        let request = net.states[0].catch_up(now).unwrap();
+        assert_eq!(request, PqObject::Request { interval_index: 9 });
+        net.deliver_sends(0, vec![PqSend::All(request)]);
+        // The late proof: epoch 1, then epoch 2, PQ-final in order.
+        assert_eq!(net.states[0].certified.get(&9), Some(&c1));
+        assert_eq!(net.pq_finalized(0), Some(68));
+        assert_eq!(finalized(&net, 0), 68);
+        let progress = net.states[0].status().epoch_progress().unwrap();
+        assert_eq!(progress.proven_through, Some(2));
+        assert!(progress.pending.is_empty() && progress.unproven.is_empty());
+        assert_eq!(net.states[0].status().oldest_gap(), None);
+        assert!(!net.states[0].status().is_halted());
+    }
+
+    /// SIMD-0772: an epoch's record comes from that epoch's stakes only: the
+    /// anchors as the epoch snapshot holds them, every account's own stake,
+    /// all the admitted stake as the total. A later change of a live vote
+    /// account's anchor does not change it; the next record (taken at the
+    /// next boundary) would. The key store keeps a key the live cache has
+    /// dropped while a record still names it.
+    #[test]
+    fn epoch_record_is_frozen_and_keys_outlive_the_live_cache() {
+        let validators: Vec<_> = (0..3)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect();
+        let mut genesis = create_genesis_config_with_vote_accounts(
+            1_000_000_000,
+            &validators,
+            vec![100, 200, 300],
+        );
+        let keys: Vec<_> = (0..3u8)
+            .map(|i| Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[i; 32]).unwrap()))
+            .collect();
+        // 0 and 1 anchored; 2 not.
+        for i in 0..2 {
+            solana_runtime::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis.genesis_config,
+                &validators[i].vote_keypair.pubkey(),
+                44,
+                keys[i].public_key(),
+            )
+            .unwrap();
+        }
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let id = |i: usize| validators[i].node_keypair.pubkey();
+        let vote = |i: usize| validators[i].vote_keypair.pubkey();
+        let record = epoch_record(&bank, 0).unwrap();
+        assert_eq!(record.epoch, 0);
+        assert_eq!(record.total_stake, bank.epoch_stakes(0).unwrap().total_stake());
+        assert!(record.total_stake >= 600);
+        assert_eq!(record.accounts.len(), 2);
+        assert_eq!(record.accounts[&vote(1)].stake, 200);
+        assert_eq!(record.accounts[&vote(1)].node_identity, id(1));
+        assert!(record.opens(&vote(0), &id(0), Level::MlDsa44, keys[0].public_key()));
+        assert!(!record.opens(&vote(0), &id(0), Level::MlDsa44, keys[1].public_key()));
+        assert!(epoch_record(&bank, 1).is_some());
+        assert!(epoch_record(&bank, 99).is_none());
+
+        // The live account of 0 is re-anchored to another key: the frozen
+        // record does not move.
+        let rotated = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[42; 32]).unwrap();
+        let mut data = vec![];
+        solana_runtime::x1_pq_finality::for_each_epoch_vote_account(&bank, 0, |v, _, _, d| {
+            if v == vote(0) {
+                data = d.to_vec();
+            }
+        });
+        x1_mldsa_program::identity_anchor::AnchorRecord::genesis(
+            44,
+            rotated.public_key(),
+            &id(0),
+            &vote(0),
+        )
+        .unwrap()
+        .write_to_vote_account_data(&mut data)
+        .unwrap();
+        let mut account = bank.get_account(&vote(0)).unwrap();
+        account.set_data_from_slice(&data);
+        bank.store_account(&vote(0), &account);
+        // (The live account now opens to the rotated key.)
+        assert!(
+            x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(&data, &id(0))
+                .is_some_and(|anchor| anchor.commitment
+                    == anchor_of(&id(0), &vote(0), &rotated).commitment)
+        );
+        assert_eq!(epoch_record(&bank, 0).unwrap(), record);
+
+        // The checkpoint committee from the records, with the keys seen in
+        // the cache (gossip bindings) and this node's own key.
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([(id(1), vec![anchor_of(&id(1), &vote(1), &keys[1])])]));
+        cache
+            .insert(&id(1), &MlDsaIdentityBinding::new(id(1), &keys[1], 1))
+            .unwrap();
+        let mut store = CheckpointKeys::default();
+        let committee = build_checkpoint_committee(
+            &record,
+            &record,
+            Some(&cache),
+            &mut store,
+            &id(0),
+            &keys[..1],
+        );
+        assert_eq!(committee.totals(), [record.total_stake, record.total_stake]);
+        assert_eq!(committee.signer_keys(&id(0))[0].weights, [100, 100]);
+        assert_eq!(committee.signer_keys(&id(1))[0].weights, [200, 200]);
+        assert!(!committee.contains(&id(2)));
+        // The live cache drops 1's key (its live anchor changed): the store
+        // still has it for the records that name it.
+        cache.set_onchain_anchors(HashMap::from([(id(1), vec![anchor_of(&id(1), &vote(1), &rotated)])]));
+        assert!(cache.get(&id(1)).is_none());
+        let committee =
+            build_checkpoint_committee(&record, &record, Some(&cache), &mut store, &id(0), &[]);
+        assert_eq!(committee.signer_keys(&id(1))[0].weights, [200, 200]);
+        // Once no record in use names it, it goes.
+        store.retain(&[&EpochRecord::new(5, 1)]);
+        assert!(store.is_empty());
+    }
+
+    /// SIMD-0772: in an epoch shorter than four intervals the interval is a
+    /// quarter of the epoch (at least 1), so every epoch can hold a
+    /// checkpoint; default 432,000-slot epochs are unaffected. A
+    /// bootstrapping node accepts every interval the schedule can produce.
+    #[test]
+    fn short_epoch_interval_rule() {
+        assert_eq!(short_epoch_interval(900, 432_000), 900);
+        assert_eq!(short_epoch_interval(64, 432_000), 64);
+        assert_eq!(short_epoch_interval(900, 32), 8);
+        assert_eq!(short_epoch_interval(900, 3_000), 750);
+        assert_eq!(short_epoch_interval(900, 3), 1);
+        assert_eq!(short_epoch_interval(900, 0), 1);
+        let bank = |schedule: EpochSchedule, consensus: bool| {
+            let mut genesis_config = create_genesis_config(1_000_000).genesis_config;
+            genesis_config.epoch_schedule = schedule;
+            if consensus {
+                activate_feature(&mut genesis_config, enable_mldsa_checkpoint_consensus::id());
+            }
+            Bank::new_for_tests(&genesis_config)
+        };
+        // Default epochs.
+        let default = bank(EpochSchedule::without_warmup(), false);
+        assert_eq!(checkpoint_interval(&default, CHECKPOINT_INTERVAL), 900);
+        let default = bank(EpochSchedule::without_warmup(), true);
+        assert_eq!(checkpoint_interval(&default, CHECKPOINT_INTERVAL), 64);
+        // A test cluster's short epochs, and a warmup epoch.
+        let short = bank(EpochSchedule::custom(400, 400, false), false);
+        assert_eq!(checkpoint_interval(&short, CHECKPOINT_INTERVAL), 100);
+        let short = bank(EpochSchedule::custom(400, 400, false), true);
+        assert_eq!(checkpoint_interval(&short, CHECKPOINT_INTERVAL), 64);
+        let warmup = bank(EpochSchedule::custom(8_192, 8_192, true), false);
+        assert_eq!(warmup.epoch_schedule().get_slots_in_epoch(0), 32);
+        assert_eq!(checkpoint_interval(&warmup, CHECKPOINT_INTERVAL), 8);
+        // Every epoch length of the schedule.
+        assert_eq!(
+            possible_checkpoint_intervals(&EpochSchedule::without_warmup()),
+            vec![64, 900]
+        );
+        assert_eq!(
+            possible_checkpoint_intervals(&EpochSchedule::custom(8_192, 8_192, true)),
+            vec![8, 16, 32, 64, 128, 256, 512, 900]
+        );
     }
 
     /// The service end to end: two validators (half the stake each, so both

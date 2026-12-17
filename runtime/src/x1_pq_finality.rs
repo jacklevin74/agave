@@ -573,7 +573,8 @@ impl PqFinalityStatus {
             self.pq_finalized_slot.store(last.slot, Ordering::Release);
         }
         info!(
-            "X1 PQ finality: epoch progress restored (base epoch {:?}, proven through {:?}, {}              pending, {} unproven epochs): finalized stays at slot {finalized}",
+            "X1 PQ finality: epoch progress restored (base epoch {:?}, proven through {:?}, {} \
+             pending, {} unproven epochs): finalized stays at slot {finalized}",
             progress.base_epoch,
             progress.proven_through,
             progress.pending.len(),
