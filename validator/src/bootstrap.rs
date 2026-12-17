@@ -527,10 +527,23 @@ fn x1_check_boot_certificate(
         validator_config
             .expected_shred_version
             .ok_or_else(|| String::from("no expected shred version"))?,
-        &[
-            agave_votor::pq_checkpoint::CHECKPOINT_INTERVAL,
-            agave_votor::pq_checkpoint::CONSENSUS_CHECKPOINT_INTERVAL,
-        ],
+        // SIMD-0772: every interval the cluster's epoch schedule can cut
+        // (short epochs use a quarter of the epoch).
+        &solana_genesis_utils::open_genesis_config(
+            ledger_path,
+            bootstrap_config.max_genesis_archive_unpacked_size,
+        )
+        .map(|genesis_config| {
+            agave_votor::pq_checkpoint::possible_checkpoint_intervals(
+                &genesis_config.epoch_schedule,
+            )
+        })
+        .unwrap_or_else(|_| {
+            vec![
+                agave_votor::pq_checkpoint::CHECKPOINT_INTERVAL,
+                agave_votor::pq_checkpoint::CONSENSUS_CHECKPOINT_INTERVAL,
+            ]
+        }),
         snapshot_slot,
     ) {
         Ok(certificate) => certificate,

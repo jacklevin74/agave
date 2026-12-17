@@ -352,7 +352,7 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config;
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         Self::check_min_context_slot(&bank, min_context_slot)?;
         Ok(bank)
     }
@@ -380,6 +380,9 @@ impl JsonRpcRequestProcessor {
         config: RpcContextConfig,
         read: X1AccountRead,
     ) -> Result<(Arc<Bank>, Option<Arc<CleanRootPin>>)> {
+        if let Some(slot) = self.x1_finalized_unavailable(config.commitment) {
+            return Err(x1_finalized_state_error(slot, read));
+        }
         let (bank, x1_finalized) = self.bank_and_x1_finalized(config.commitment);
         Self::check_min_context_slot(&bank, config.min_context_slot)?;
         let Some(FinalizedState { state_pin, .. }) = x1_finalized else {
@@ -426,6 +429,11 @@ impl JsonRpcRequestProcessor {
     /// [`Self::get_account_bank_with_config`].
     #[allow(clippy::result_large_err)]
     fn x1_scan_bank(&self, commitment: Option<CommitmentConfig>) -> RpcCustomResult<Arc<Bank>> {
+        if let Some(slot) = self.x1_finalized_unavailable(commitment) {
+            return Err(RpcCustomError::ScanError {
+                message: x1_finalized_state_message(slot, X1AccountRead::Scan),
+            });
+        }
         match self.bank_and_x1_finalized(commitment) {
             (bank, None) => Ok(bank),
             (bank, Some(_)) => Err(RpcCustomError::ScanError {
@@ -504,6 +512,31 @@ impl JsonRpcRequestProcessor {
 
     fn bank(&self, commitment: Option<CommitmentConfig>) -> Arc<Bank> {
         self.bank_and_x1_finalized(commitment).0
+    }
+
+    /// SIMD-0772: the `finalized` slot this node reports while it stands at
+    /// a restored PQ-final slot whose bank is gone (after a restart), if
+    /// `commitment` asks for `finalized`.
+    fn x1_finalized_unavailable(&self, commitment: Option<CommitmentConfig>) -> Option<Slot> {
+        let commitment = commitment.unwrap_or_default();
+        if !commitment.is_finalized() {
+            return None;
+        }
+        let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+        let slot = block_commitment_cache.slot_with_commitment(commitment.commitment);
+        block_commitment_cache
+            .x1_finalized_unavailable(slot)
+            .then_some(slot)
+    }
+
+    /// [`Self::bank`], refusing `finalized` with the "finalized state
+    /// unavailable" error while it stands at a restored slot without a bank
+    /// (SIMD-0772): never the root bank instead.
+    fn bank_checked(&self, commitment: Option<CommitmentConfig>) -> Result<Arc<Bank>> {
+        if let Some(slot) = self.x1_finalized_unavailable(commitment) {
+            return Err(x1_finalized_state_error(slot, X1AccountRead::Point));
+        }
+        Ok(self.bank(commitment))
     }
 
     /// [`Self::bank`], and whether it is the finalized bank kept below the
@@ -1226,7 +1259,7 @@ impl JsonRpcRequestProcessor {
         signature: &Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<bool>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         let status = bank.get_signature_status(signature);
         match status {
             Some(status) => Ok(new_response(&bank, status.is_ok())),
@@ -1273,7 +1306,7 @@ impl JsonRpcRequestProcessor {
         start_slot: Slot,
         limit: usize,
     ) -> Result<Vec<Pubkey>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
 
         let (mut epoch, mut slot_index) =
             bank.epoch_schedule().get_epoch_and_slot_index(start_slot);
@@ -1441,7 +1474,7 @@ impl JsonRpcRequestProcessor {
             None
         };
 
-        let bank = self.bank(config.commitment);
+        let bank = self.bank_checked(config.commitment)?;
         let vote_accounts = bank.vote_accounts();
         let epoch_vote_accounts = bank
             .epoch_vote_accounts(bank.get_epoch_and_slot_index(bank.slot()).0)
@@ -1944,7 +1977,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<RpcSignatureConfirmation>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         Ok(self
             .get_transaction_status(signature, &bank)
             .map(|transaction_status| {
@@ -1963,7 +1996,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<transaction::Result<()>>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         Ok(bank
             .get_signature_status_slot(&signature)
             .map(|(_, status)| status))

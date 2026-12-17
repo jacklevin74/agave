@@ -1160,10 +1160,15 @@ impl Validator {
         // X1 gap 1: the node's PQ finality, enforced while
         // `enable_mldsa_finality_checkpoints` is active and Votor roots. A
         // halt is recorded in the ledger directory (review 3 S1); the start
-        // check above refuses while that marker exists.
+        // check above refuses while that marker exists. SIMD-0772: the
+        // epoch-gap progress is kept there too, for this cluster restart
+        // (genesis hash, shred version); saved progress resumes enforcement
+        // with `finalized` at the saved slot.
         let x1_pq_finality = Arc::new(
-            solana_runtime::x1_pq_finality::PqFinalityStatus::with_halt_marker(
-                solana_runtime::x1_pq_finality::halt_marker_path(ledger_path),
+            solana_runtime::x1_pq_finality::PqFinalityStatus::with_ledger(
+                ledger_path,
+                genesis_config.hash().to_bytes(),
+                shred_version,
             ),
         );
         // Review 15 M6: the consensus binding looks up certified blocks.
@@ -1311,6 +1316,13 @@ impl Validator {
             bank_forks_guard.working_bank().slot(),
             bank_forks_guard.root(),
         );
+        // SIMD-0772: restored PQ finality: `finalized` stays at the saved
+        // slot from the start (its bank is gone: RPC refuses it).
+        if let Some(saved) = x1_pq_finality.finalized_unavailable() {
+            let finalized = saved.min(bank_forks_guard.root());
+            block_commitment_cache.set_highest_super_majority_root(finalized);
+            block_commitment_cache.set_x1_finalized_unavailable(Some(finalized));
+        }
         drop(bank_forks_guard);
         let block_commitment_cache = Arc::new(RwLock::new(block_commitment_cache));
 

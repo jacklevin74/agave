@@ -229,6 +229,14 @@ impl AggregateCommitmentService {
                         .flatten()
                         .filter(|state| state.bank.slot() == finalized),
                 );
+                // SIMD-0772: a restored `finalized` slot whose bank is gone
+                // is refused by RPC, never served from the root bank.
+                w_block_commitment_cache.set_x1_finalized_unavailable(
+                    (finalized < slot)
+                        .then(|| pq_finality.and_then(PqFinalityStatus::finalized_unavailable))
+                        .flatten()
+                        .filter(|unavailable| *unavailable == finalized),
+                );
             }
         }
         w_block_commitment_cache.commitment_slots()
@@ -428,6 +436,49 @@ mod tests {
         pq.stop_enforcing();
         assert_eq!(rooted(21, Some(&pq)).highest_super_majority_root, 21);
         assert!(cache.read().unwrap().x1_finalized_bank(5).is_none());
+    }
+
+    /// SIMD-0772: restored PQ finality (after a restart, no bank at the
+    /// saved slot): `finalized` stays at the saved slot, marked unavailable
+    /// for RPC, until a PQ-final checkpoint's bank moves it.
+    #[test]
+    fn test_x1_alpenglow_finalized_restored_without_bank() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
+        let bank = |slot| {
+            Arc::new(Bank::new_from_parent(
+                bank0.clone(),
+                SlotLeader::default(),
+                slot,
+            ))
+        };
+        let ledger = tempfile::tempdir().unwrap();
+        let genesis_hash = genesis_config.hash().to_bytes();
+        let before = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 1);
+        assert!(before.start_enforcing(&bank(5)));
+        drop(before);
+        let pq = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 1);
+        let cache = RwLock::new(BlockCommitmentCache::default());
+        let rooted = |slot| {
+            AggregateCommitmentService::alpenglow_update_commitment_cache(
+                &cache,
+                AlpenglowCommitmentType::Rooted,
+                slot,
+                Some(&pq),
+            )
+        };
+        assert_eq!(rooted(20).highest_super_majority_root, 5);
+        assert!(cache.read().unwrap().x1_finalized_unavailable(5));
+        assert!(cache.read().unwrap().x1_finalized_bank(5).is_none());
+        // A PQ-final checkpoint's bank: available again.
+        assert!(pq.advance(bank(9)));
+        assert_eq!(rooted(21).highest_super_majority_root, 9);
+        assert!(!cache.read().unwrap().x1_finalized_unavailable(9));
+        assert!(!cache.read().unwrap().x1_finalized_unavailable(5));
+        assert_eq!(
+            cache.read().unwrap().x1_finalized_bank(9).unwrap().slot(),
+            9
+        );
     }
 
     #[test]

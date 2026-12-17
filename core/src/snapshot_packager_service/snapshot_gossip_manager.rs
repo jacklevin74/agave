@@ -70,7 +70,9 @@ impl SnapshotGossipManager {
     ///
     /// X1 gap 1: with `pq_finality`, SnapshotHashes are held at the
     /// PQ-finalized slot while it is enforced. The starting snapshot (the
-    /// node's own) is advertised as before.
+    /// node's own) is advertised as before, unless enforcement is already
+    /// on (SIMD-0772: PQ finality restored from the ledger directory, with
+    /// `finalized` at the saved slot): then it is held like any other.
     #[must_use]
     pub fn new_with_pq_finality(
         cluster_info: Arc<ClusterInfo>,
@@ -97,6 +99,18 @@ impl SnapshotGossipManager {
 
     /// Push starting snapshot hashes to the cluster via CRDS
     fn push_starting_snapshot_hashes(&mut self, starting_snapshot_hashes: StartingSnapshotHashes) {
+        // SIMD-0772: not advertised past the restored cap.
+        if let Some(hold) = self.x1_hold.as_mut()
+            && hold.pq_finality.is_enforced()
+        {
+            hold.full.push_back(starting_snapshot_hashes.full);
+            if let Some(incremental) = starting_snapshot_hashes.incremental {
+                hold.incremental
+                    .push_back((starting_snapshot_hashes.full.0.0, incremental));
+            }
+            self.x1_refresh();
+            return;
+        }
         self.update_latest_full_snapshot_hash(starting_snapshot_hashes.full);
         if let Some(starting_incremental_snapshot_hash) = starting_snapshot_hashes.incremental {
             self.update_latest_incremental_snapshot_hash(
@@ -478,6 +492,101 @@ mod tests {
                 .full
                 .0,
             300
+        );
+    }
+
+    /// SIMD-0772: a node restarted with saved PQ finality progress does not
+    /// advertise its starting snapshot past the restored `finalized` slot;
+    /// gate off, the starting snapshot is advertised at once, as upstream.
+    #[test]
+    fn x1_starting_snapshot_held_at_restored_cap() {
+        let keypair = Arc::new(Keypair::new());
+        let me = keypair.pubkey();
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&me, timestamp()),
+            keypair,
+            SocketAddrSpace::Unspecified,
+        ));
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let bank120 = Arc::new(Bank::new_from_parent(
+            bank0.clone(),
+            solana_runtime::bank::SlotLeader::default(),
+            120,
+        ));
+        let genesis_hash = bank0.genesis_hash().to_bytes();
+        let ledger = tempfile::tempdir().unwrap();
+        // Before the restart: enforcement started at 120 (and saved).
+        let before = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 7);
+        assert!(before.start_enforcing(&bank120));
+        drop(before);
+        let in_crds = || {
+            cluster_info.flush_push_queue();
+            cluster_info
+                .get_snapshot_hashes_for_node(&me)
+                .map(|hashes| hashes.full.0)
+        };
+        let starting = StartingSnapshotHashes {
+            full: FullSnapshotHash(full(300)),
+            incremental: None,
+        };
+        let retained: RetainedArchivesFn = Box::new(|| RetainedArchives {
+            full: HashSet::from([100, 300]),
+            incremental: HashSet::default(),
+        });
+        // Restored: enforced, `finalized` at 120; the starting snapshot at
+        // 300 is held.
+        let pq = Arc::new(PqFinalityStatus::with_ledger(
+            ledger.path(),
+            genesis_hash,
+            7,
+        ));
+        assert!(pq.is_enforced());
+        assert_eq!(pq.finalized_unavailable(), Some(120));
+        assert_eq!(pq.cap_finalized(400), 120);
+        let mut manager = SnapshotGossipManager::new_with_pq_finality(
+            cluster_info.clone(),
+            Some(starting),
+            Some((pq.clone(), retained)),
+        );
+        assert_eq!(in_crds(), None);
+        // Enforcement ends (gate off): advertised.
+        pq.stop_enforcing();
+        manager.x1_refresh();
+        assert_eq!(in_crds(), Some(300));
+
+        // Another cluster restart (shred version) or gate off: no restored
+        // progress, the starting snapshot is advertised at once.
+        let keypair = Arc::new(Keypair::new());
+        let other = keypair.pubkey();
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&other, timestamp()),
+            keypair,
+            SocketAddrSpace::Unspecified,
+        ));
+        let pq = Arc::new(PqFinalityStatus::with_ledger(
+            ledger.path(),
+            genesis_hash,
+            8,
+        ));
+        assert!(!pq.is_enforced());
+        let _manager = SnapshotGossipManager::new_with_pq_finality(
+            cluster_info.clone(),
+            Some(starting),
+            Some((
+                pq,
+                Box::new(|| RetainedArchives {
+                    full: HashSet::from([300]),
+                    incremental: HashSet::default(),
+                }),
+            )),
+        );
+        cluster_info.flush_push_queue();
+        assert_eq!(
+            cluster_info
+                .get_snapshot_hashes_for_node(&other)
+                .map(|hashes| hashes.full.0),
+            Some(300)
         );
     }
 

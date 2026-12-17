@@ -56,6 +56,9 @@ pub struct BlockCommitmentCache {
     /// where `BankForks` no longer holds it, with the pin that keeps its
     /// account state readable. See [`crate::x1_pq_finality`].
     x1_finalized: Option<FinalizedState>,
+    /// SIMD-0772: `highest_super_majority_root` when it is a restored PQ
+    /// finality slot without a bank on this node.
+    x1_finalized_unavailable: Option<Slot>,
 }
 
 impl std::fmt::Debug for BlockCommitmentCache {
@@ -83,6 +86,7 @@ impl BlockCommitmentCache {
             commitment_slots,
             total_stake,
             x1_finalized: None,
+            x1_finalized_unavailable: None,
         }
     }
 
@@ -187,6 +191,7 @@ impl BlockCommitmentCache {
                 highest_super_majority_root: root,
             },
             x1_finalized: None,
+            x1_finalized_unavailable: None,
         }
     }
 
@@ -210,6 +215,18 @@ impl BlockCommitmentCache {
     /// when it is below the node root (`None` otherwise).
     pub fn set_x1_finalized_state(&mut self, state: Option<FinalizedState>) {
         self.x1_finalized = state;
+    }
+
+    /// SIMD-0772: `finalized` stands at this slot, below the node root,
+    /// without a bank (restored PQ finality after a restart): RPC refuses
+    /// `finalized` reads there instead of serving the root bank.
+    pub fn set_x1_finalized_unavailable(&mut self, slot: Option<Slot>) {
+        self.x1_finalized_unavailable = slot;
+    }
+
+    /// SIMD-0772: whether `finalized` at `slot` has no bank on this node.
+    pub fn x1_finalized_unavailable(&self, slot: Slot) -> bool {
+        self.x1_finalized_unavailable == Some(slot)
     }
 
     /// X1 gap 1: the bank at `slot` if it is the finalized bank kept below
