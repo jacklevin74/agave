@@ -5,7 +5,12 @@ This index covers the ten classical-signature gaps found by the PR #3 signature 
 * **A:** the gossip binding is wired into consensus;
 * **B:** an activation plan for the ML-DSA gates.
 
-Every behaviour change sits behind a **new** feature gate. Nothing changes on a cluster until a gate is activated.
+On a **new cluster**, the only target (owner decision of 2026-12-17, [`rollout.md`](../mldsa/rollout.md) "Target
+cluster and release plan"), every new rule sits behind a feature gate and nothing consensus-relevant changes until a
+gate is activated. Against the base binary on an existing cluster this does not hold literally: some changes come
+with the binary (local rules such as the gossip chunk filter and the startup hold of duplicate ContactInfos) or
+change the rule of an existing gate (the anchor pin under `enable_mldsa_slot_signatures`). They are listed in
+[`rollout.md`](../mldsa/rollout.md) "Not gated: what changes with the binary" (review item #12).
 
 Status key:
 * **implemented:** wired into the validator/runtime behind its gate, with tests;

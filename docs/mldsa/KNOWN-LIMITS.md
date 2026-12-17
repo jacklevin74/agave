@@ -64,7 +64,7 @@ decisions of Dec 8: durable anchor yes (built), trailing signature FEC set (buil
 Alpenglow certificate (decided, not built); later on Dec 8: slot-signature bandwidth kept as is (decided), anchored
 keys effective one block after the change (built, section 6a); at 2:08 PM: the primary vote account is pinned to the
 first anchored one (built, section 6a; replaced 2026-12-16 by the pin to the slot's vote account, artifact T1/T2,
-owner sign-off pending) and an anchored account's identity change or close needs the anchored key
+accepted by the owner) and an anchored account's identity change or close needs the anchored key
 (built, section 5). Round R8: a set or rotation also needs the vote account's authorized withdrawer (built); the
 lost-key and anchor-first lockouts are kept as they are (decided).
 
@@ -84,7 +84,7 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 * **Anchor-first lockout (DECIDED R8: kept).** Whoever first anchors a key for an unanchored vote account decides
   the key; if that is not the validator, its slots are dead from the next block, with no recovery but a new identity
   and vote account. Since R8 a set needs the node identity **and the authorized withdrawer** (plus the new key's
-  proof of possession). Since artifact T1/T2 (2026-12-16, owner sign-off pending) only the vote account that holds
+  proof of possession). Since artifact T1/T2 (2026-12-16, accepted by the owner) only the vote account that holds
   the validator's stake counts: a slot's anchor is read from the vote account the leader schedule keyed it by, and
   identity-keyed users take the identity's most staked account. So the hot node identity key alone, stolen or
   misused, can no longer do it for the validator's slots: it lacks the withdrawer of the validator's account, and a
@@ -143,7 +143,7 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   and a rotation revokes the old key at once. A leader that rotates must run with both keys
   (`--mldsa-identity-next` at start, or at run time `agave-validator authorized-voter set-mldsa-identity <key file>
   --next <next key file>`) or it loses its slots from that block on.
-* **The anchor is pinned to the slot's vote account** (artifact T1/T2, 2026-12-16, owner sign-off pending; it replaced
+* **The anchor is pinned to the slot's vote account** (artifact T1/T2, 2026-12-16, accepted by the owner; it replaced
   "the first anchored one" of 2026-12-08). Every staked vote account needs its own anchor: a slot keyed by an
   unanchored account is unanchored (refused under `require_mldsa_identity_anchor`). After an identity change or close
   of that account no other account takes its slots over.

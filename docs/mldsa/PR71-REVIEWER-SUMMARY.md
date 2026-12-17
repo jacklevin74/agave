@@ -92,7 +92,7 @@ The choice is `ConfirmationProgress::mldsa_slot_root_per_fec_set`. It defaults t
 ### 3.6 Parent-bank anchor lookup, pin and rotation timing
 
 * `leader_identity_anchors` (in `ledger/src/blockstore_processor.rs`) reads the slot's **parent bank**. The candidates are the vote accounts naming the leader that hold an active record made for it.
-* **Pin:** of the candidates, the one anchored first wins, meaning the smallest `(anchored slot, address)`. Stake is not an input, so delegating stake to another vote account of the leader, or a later anchor by a forger, cannot switch enforcement off. The pin moves only when its anchored key ends it. **Replaced 2026-12-16 (artifact T1/T2, owner sign-off pending):** the only candidate is the vote account the leader schedule keyed the slot by, because a second account created by a thief of the node key alone could anchor first ([`DECISIONS.md`](DECISIONS.md)).
+* **Pin:** of the candidates, the one anchored first wins, meaning the smallest `(anchored slot, address)`. Stake is not an input, so delegating stake to another vote account of the leader, or a later anchor by a forger, cannot switch enforcement off. The pin moves only when its anchored key ends it. **Replaced 2026-12-16 (artifact T1/T2, accepted by the owner):** the only candidate is the vote account the leader schedule keyed the slot by, because a second account created by a thief of the node key alone could anchor first ([`DECISIONS.md`](DECISIONS.md)).
 * **Activation delay D = 1 block.** A set or rotation in block `a` applies to every block built on `a`. Block `a` itself, and other forks, use the state before it. D = 0 would make the key depend on the block being judged; a larger D would only keep a revoked key valid longer.
 * **Safety argument:** the verdict depends only on the fork (the leader schedule and the parent bank's state). Every honest node replays a slot on the same parent, including after a snapshot restart and in ledger-tool.
 * **Leader side:** the broadcast stage calls the same lookup on the same bank (`select_slot_signing_key`) and signs with the configured key that is anchored.
@@ -106,7 +106,7 @@ The choice is `ConfirmationProgress::mldsa_slot_root_per_fec_set`. It defaults t
 | 4 | **The dev gate keys are rotated at activation**, before any public cluster, not in this PR. | Key custody belongs to activation. |
 | 5 | **A withdrawer-authorized lost-key reset is deferred** until withdrawers can be ML-DSA accounts. | With an Ed25519 withdrawer, a reset would let an Ed25519 forger move the anchor. |
 
-Earlier Dec 8 decisions, all built: durable anchor yes; trailing signature FEC set; anchored keys effective one block after the change; the primary vote account pinned to the first anchored one (replaced 2026-12-16 by the pin to the slot's vote account, artifact T1/T2, owner sign-off pending); identity change or close of an anchored account needs the anchored key; a set or rotation also needs the withdrawer. Votes: wait for a post-quantum Alpenglow certificate (decided, not built).
+Earlier Dec 8 decisions, all built: durable anchor yes; trailing signature FEC set; anchored keys effective one block after the change; the primary vote account pinned to the first anchored one (replaced 2026-12-16 by the pin to the slot's vote account, artifact T1/T2, accepted by the owner); identity change or close of an anchored account needs the anchored key; a set or rotation also needs the withdrawer. Votes: wait for a post-quantum Alpenglow certificate (decided, not built).
 
 ## 5. Where to look (by review priority)
 
@@ -216,7 +216,7 @@ The owner has not yet decided on the LOW wording fix.
 1. **Replay verdict determinism:** `check_mldsa_slot_signature` reads only the parent bank and the slot's stored shreds, never gossip, arrival order or local timing.
 2. **Signed-root recomputation:** replay never trusts the trailer's `chained_merkle_root`; a reused record or broken chain makes the slot dead on every path.
 3. **Walk choice:** only live replay of another leader's slot gets the per-FEC-set walk (every `ConfirmationProgress` creator); assess the coding-shred counter-case (section 7).
-4. **Pin rule:** tie-break (smallest anchored slot, then address); rotations keep the anchored slot; retire and close remove a candidate. (Replaced 2026-12-16, artifact T1/T2, owner sign-off pending: the pin is the vote account the leader schedule keyed the slot by, so there is no tie-break and no candidate list.)
+4. **Pin rule:** tie-break (smallest anchored slot, then address); rotations keep the anchored slot; retire and close remove a candidate. (Replaced 2026-12-16, artifact T1/T2, accepted by the owner: the pin is the vote account the leader schedule keyed the slot by, so there is no tie-break and no candidate list.)
 5. **Vote program signers:** set and rotate need node identity + withdrawer + ML-DSA precompile; identity change and full withdraw of an anchored account need the anchored key; top-level precompile scan (also via CPI).
 6. **Message binding:** genesis hash, sequence and anchored slot in message v3; the first-set exception.
 7. **Record safety:** no vote-state write reaches bytes 3,634 to 3,762, including Alpenglow vote rewards; the release-build size guard.

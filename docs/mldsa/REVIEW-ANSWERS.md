@@ -217,7 +217,7 @@ validator's gossip, its shreds as leader and its votes. The design, with measure
   rotation).
 * **Pin and identity changes** (built, decided 2026-12-08 2:08 PM): the leader's primary vote account is the first
   vote account that anchored a key for its identity (smallest anchored slot, then address), so moving stake does not
-  switch enforcement off. Replaced on 2026-12-16 (artifact T1/T2, owner sign-off pending): the anchor is read from the
+  switch enforcement off. Replaced on 2026-12-16 (artifact T1/T2, accepted by the owner): the anchor is read from the
   vote account the leader schedule keyed the slot by, because a second account created by a thief of the node key
   alone could anchor first. Changing an anchored vote account's node identity, or closing it, needs the anchored
   key's ML-DSA signature as well, so Ed25519 keys alone (node identity, withdrawer) can no longer move an anchor.
@@ -258,7 +258,7 @@ validator's gossip, its shreds as leader and its votes. The design, with measure
 
 The owner decisions (anchor: yes; transport: trailing signature FEC set; votes: wait; bandwidth kept; activation one
 block after the change; pin to the first anchored vote account, replaced on 2026-12-16 by the pin to the slot's
-vote account (artifact T1/T2, owner sign-off pending); identity change needs the anchored key; set and
+vote account (artifact T1/T2, accepted by the owner); identity change needs the anchored key; set and
 rotate need the withdrawer; lockouts kept) are
 recorded in
 [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) and [`DECISIONS.md`](DECISIONS.md).

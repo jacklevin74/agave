@@ -285,7 +285,7 @@ replay, start-up replay and `agave-ledger-tool verify` alike. Leaders without an
   leader) is the slot's anchor. A vote account someone else creates for the leader's identity, anchored before or
   after, earns none of its slots and is never consulted for them. Gossip and the other identity-keyed users take the
   identity's most staked vote account (artifact T1/T2; this replaced "the first anchored account" of 2026-12-08,
-  owner sign-off pending).
+  accepted by the owner).
 * **Rotation without a window.** During a rotation the leader runs with both keys (`--mldsa-identity-next`) and
   signs each slot with whichever is anchored for it.
 

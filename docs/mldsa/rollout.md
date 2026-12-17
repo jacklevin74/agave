@@ -161,9 +161,11 @@ Architectures: **X1 validators are x86_64 only** (owner decision, 2026-12-07: X1
 
 ## Not gated: what changes with the binary
 
-Every consensus change but one is behind a gate: with all gates inactive, this release computes the same bank
-hashes, fees and block costs as v4.1, **except for the vote-fee rule below**. These changes take effect as soon as a
-validator runs the binary:
+The PQ release targets a new cluster ("Target cluster and release plan" above), so the claim that every change is
+gated is made for a new cluster, where every node runs this binary from genesis. Against v4.1 or an older build of
+this work on an existing cluster it holds for bank hashes only: with all gates inactive, this release computes the
+same bank hashes, fees and block costs as v4.1, **except for the vote-fee rule below**. These changes take effect as
+soon as a validator runs the binary (review item #12 of PR #4):
 
 - **The vote-fee rule (PR #3; not gated; external audit I1).** Vote-shaped transactions pay the normal fee in banks
   after the Alpenglow genesis certificate (`solana_fee::is_vote_fee_exempt`, `FeeFeatures::alpenglow_genesis_reached`,
@@ -195,3 +197,31 @@ validator runs the binary:
 - Ed25519 signature checks run through `x1_mldsa_account::check_transaction_signatures`; for transactions without
   an ML-DSA marker slot it performs the same per-signer verification as before.
 - RPC `sendTransaction` / `simulateTransaction` sanitize a transaction before verifying its signatures.
+- **The anchor pin (artifact T1/T2; a consensus rule under an existing gate).** Under `enable_mldsa_slot_signatures`
+  a slot's anchor is read only from the vote account the leader schedule keyed the slot by (under
+  `require_mldsa_identity_anchor` also its retired record), no longer from the leader's first anchored vote
+  account. No new gate: with the gates inactive nothing changes, but nodes with the old and the new rule disagree on
+  which slots are dead once `enable_mldsa_slot_signatures` is active. A cluster that activated that gate under an
+  older build needs every node upgraded together, or a new genesis ([`DECISIONS.md`](DECISIONS.md), accepted by the
+  owner).
+- **Gossip chunk filter (local).** `MlDsaIdentityBindingChunk` and `MlDsaCrdsAttestationChunk` values are kept only
+  from origins staked in the previous, current or next epoch, at any cluster size; before the identity service's
+  first pass, origins with stake in the stake map (all of them while that map is empty)
+  ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)). Not consensus.
+- **Repair responses for the node's own leader slots** are kept if they carry the repair flag and verify against
+  the node's own key (the same shred over turbine is still dropped), so a node restarted from a snapshot older than
+  its last leader slots can catch up ([docs/x1-pq/06](../x1-pq/06-shreds.md)).
+- **TPU sigverify drops an Ed25519-only v1 transaction with an auth instruction** while re-key auth is off (external
+  audit M3; the bank refuses it then anyway). Only reachable once v1 transactions are accepted.
+- **Startup hold of duplicate ContactInfos** (MF-1): with `--mldsa-identity`, a newer ContactInfo of the node's own
+  identity that no attestation verifies is held during the snapshot fetch and until the identity service's first
+  pass, instead of stopping the validator as upstream's duplicate-instance check does
+  ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)). Whatever the gates; a second instance still running is detected
+  after that.
+- **Refusal to start on v4.1-only features**: the validator does not start if one of the v4.1 feature ids this
+  release does not implement is active on the cluster (`--x1-allow-unimplemented-v41-feature ID` overrides it;
+  [docs/x1-pq/README.md](../x1-pq/README.md)). On a new cluster none is.
+- **Genesis certificate layouts**: `decode_genesis_certificate` tries this release's layout first and then the
+  v4.1 layout; undecodable data logs an error instead of panicking.
+- **Two `solX1FecVrfy` threads**: the FEC signature verifier pool is created when shred sigverify starts; idle with
+  the gate off.

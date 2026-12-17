@@ -27,7 +27,7 @@ Owner decisions of 2026-12-08 2:08 PM (both **DECIDED**, BUILT under the existin
 6. **Pin: the leader's primary vote account is the first vote account that anchored a key for its node identity.**
    Once an anchor exists, stake no longer selects it: of the parent bank's vote accounts naming the leader with an
    active record, the one with the smallest (anchored slot, address). **Replaced on 2026-12-16 (artifact T1/T2,
-   owner sign-off pending; see [`DECISIONS.md`](DECISIONS.md))**: a slot's anchor is read only from the vote account
+   accepted by the owner; see [`DECISIONS.md`](DECISIONS.md))**: a slot's anchor is read only from the vote account
    the leader schedule keyed the slot by, the account that holds the leader's stake (section 6a, "The pin").
 7. **Identity change needs the anchored key.** While a vote account holds an active record, every instruction that
    changes its node identity or would remove the record (`UpdateValidatorIdentity`, the full withdraw that closes it,
@@ -1183,8 +1183,8 @@ cases).
    (`--mldsa-identity-next`), so the old "rotation window" question is resolved: there is no window.
 
 6. Primary vote account (2026-12-08 2:08 PM): **the first vote account that anchored a key for the node identity**,
-   per fork, no stake selection once an anchor exists. **Replaced 2026-12-16 (artifact T1/T2, owner sign-off
-   pending)**: the slot's anchor is read only from the vote account the leader schedule keyed the slot by, the one
+   per fork, no stake selection once an anchor exists. **Replaced 2026-12-16 (artifact T1/T2, accepted by
+   the owner)**: the slot's anchor is read only from the vote account the leader schedule keyed the slot by, the one
    that holds the leader's stake; identity-keyed users take the identity's most staked account; unstaked accounts
    never count; no snapshot floor (section 6a, "The pin").
 7. Identity change (2026-12-08 2:08 PM): **an anchored vote account's node identity change, and its close (the reset

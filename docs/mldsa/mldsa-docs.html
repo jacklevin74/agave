@@ -699,7 +699,7 @@ reads the parent bank's vote accounts. With fast leader handover the effective p
 <p><strong>Unchanged.</strong> Of the parent bank's vote accounts whose node identity is the slot leader and that hold an active record
 for it, the one with the smallest (anchored slot, address). The leader schedule under Alpenglow is still derived from
 vote accounts and node identities, so "the leader's vote accounts" has the same meaning. <strong>Replaced 2026-12-16
-(artifact T1/T2, owner sign-off pending):</strong> the anchor is read from the vote account the leader schedule keyed the
+(artifact T1/T2, accepted by the owner):</strong> the anchor is read from the vote account the leader schedule keyed the
 slot by; see <a href="#decisions"><code>DECISIONS.md</code></a> and <a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a> section 6a.</p>
 <h3 id="alpenglow-port-3d-votes-stay-classical-until-a-post-quantum-certificate-exists">3d. Votes stay classical until a post-quantum certificate exists</h3>
 <p><strong>The owner's decision stands, and it now covers BLS.</strong> #71 decided that votes stay Ed25519 until a post-quantum
@@ -1429,7 +1429,7 @@ replay, start-up replay and <code>agave-ledger-tool verify</code> alike. Leaders
   leader) is the slot's anchor. A vote account someone else creates for the leader's identity, anchored before or
   after, earns none of its slots and is never consulted for them. Gossip and the other identity-keyed users take the
   identity's most staked vote account (artifact T1/T2; this replaced "the first anchored account" of 2026-12-08,
-  owner sign-off pending).</li>
+  accepted by the owner).</li>
 <li><strong>Rotation without a window.</strong> During a rotation the leader runs with both keys (<code>--mldsa-identity-next</code>) and
   signs each slot with whichever is anchored for it.</li>
 </ul>
@@ -4074,7 +4074,7 @@ PR builds (<strong>BUILT</strong>, with the tests) and what is left for later (<
 <li><strong>Pin: the leader's primary vote account is the first vote account that anchored a key for its node identity.</strong>
    Once an anchor exists, stake no longer selects it: of the parent bank's vote accounts naming the leader with an
    active record, the one with the smallest (anchored slot, address). <strong>Replaced on 2026-12-16 (artifact T1/T2,
-   owner sign-off pending; see <a href="#decisions"><code>DECISIONS.md</code></a>)</strong>: a slot's anchor is read only from the vote account
+   accepted by the owner; see <a href="#decisions"><code>DECISIONS.md</code></a>)</strong>: a slot's anchor is read only from the vote account
    the leader schedule keyed the slot by, the account that holds the leader's stake (section 6a, "The pin").</li>
 <li><strong>Identity change needs the anchored key.</strong> While a vote account holds an active record, every instruction that
    changes its node identity or would remove the record (<code>UpdateValidatorIdentity</code>, the full withdraw that closes it,
@@ -5561,8 +5561,8 @@ cases).</p>
 </li>
 <li>
 <p>Primary vote account (2026-12-08 2:08 PM): <strong>the first vote account that anchored a key for the node identity</strong>,
-   per fork, no stake selection once an anchor exists. <strong>Replaced 2026-12-16 (artifact T1/T2, owner sign-off
-   pending)</strong>: the slot's anchor is read only from the vote account the leader schedule keyed the slot by, the one
+   per fork, no stake selection once an anchor exists. <strong>Replaced 2026-12-16 (artifact T1/T2, accepted by
+   the owner)</strong>: the slot's anchor is read only from the vote account the leader schedule keyed the slot by, the one
    that holds the leader's stake; identity-keyed users take the identity's most staked account; unstaked accounts
    never count; no snapshot floor (section 6a, "The pin").</p>
 </li>
@@ -5839,9 +5839,11 @@ done   # &quot;value&quot;:null = not activated or pending
 </code></pre>
 <p>Architectures: <strong>X1 validators are x86_64 only</strong> (owner decision, 2026-12-07: X1 will not run ARM / aarch64 validators). The differential tests (AWS-LC against RustCrypto <code>ml-dsa</code>, ACVP, Wycheproof, random and tampered inputs) run in CI on x86_64, on AWS-LC's dispatched SIMD path and, SIMD masked, on its portable C path. As an optional extra check, not a release requirement, <code>ci/test-mldsa-differential.sh --aarch64-qemu</code> runs the same tests for aarch64 under qemu-user (run once for this release: all agree).</p>
 <h2 id="rollout-not-gated-what-changes-with-the-binary">Not gated: what changes with the binary</h2>
-<p>Every consensus change but one is behind a gate: with all gates inactive, this release computes the same bank
-hashes, fees and block costs as v4.1, <strong>except for the vote-fee rule below</strong>. These changes take effect as soon as a
-validator runs the binary:</p>
+<p>The PQ release targets a new cluster ("Target cluster and release plan" above), so the claim that every change is
+gated is made for a new cluster, where every node runs this binary from genesis. Against v4.1 or an older build of
+this work on an existing cluster it holds for bank hashes only: with all gates inactive, this release computes the
+same bank hashes, fees and block costs as v4.1, <strong>except for the vote-fee rule below</strong>. These changes take effect as
+soon as a validator runs the binary (review item #12 of PR #4):</p>
 <ul>
 <li>
 <p><strong>The vote-fee rule (PR #3; not gated; external audit I1).</strong> Vote-shaped transactions pay the normal fee in banks
@@ -5875,7 +5877,35 @@ validator runs the binary:</p>
   regression). With every ML-DSA gate inactive no consensus path calls the verifier.
 - Ed25519 signature checks run through <code>x1_mldsa_account::check_transaction_signatures</code>; for transactions without
   an ML-DSA marker slot it performs the same per-signer verification as before.
-- RPC <code>sendTransaction</code> / <code>simulateTransaction</code> sanitize a transaction before verifying its signatures.</p></article><article id="wallet-api"><p class="gen">WALLET_API.md</p><h1 id="wallet-api-ml-dsa-wallet-integration">ML-DSA wallet integration</h1>
+- RPC <code>sendTransaction</code> / <code>simulateTransaction</code> sanitize a transaction before verifying its signatures.
+- <strong>The anchor pin (artifact T1/T2; a consensus rule under an existing gate).</strong> Under <code>enable_mldsa_slot_signatures</code>
+  a slot's anchor is read only from the vote account the leader schedule keyed the slot by (under
+  <code>require_mldsa_identity_anchor</code> also its retired record), no longer from the leader's first anchored vote
+  account. No new gate: with the gates inactive nothing changes, but nodes with the old and the new rule disagree on
+  which slots are dead once <code>enable_mldsa_slot_signatures</code> is active. A cluster that activated that gate under an
+  older build needs every node upgraded together, or a new genesis (<a href="#decisions"><code>DECISIONS.md</code></a>, accepted by the
+  owner).
+- <strong>Gossip chunk filter (local).</strong> <code>MlDsaIdentityBindingChunk</code> and <code>MlDsaCrdsAttestationChunk</code> values are kept only
+  from origins staked in the previous, current or next epoch, at any cluster size; before the identity service's
+  first pass, origins with stake in the stake map (all of them while that map is empty)
+  (<a href="../x1-pq/07-gossip-crds.md">docs/x1-pq/07</a>). Not consensus.
+- <strong>Repair responses for the node's own leader slots</strong> are kept if they carry the repair flag and verify against
+  the node's own key (the same shred over turbine is still dropped), so a node restarted from a snapshot older than
+  its last leader slots can catch up (<a href="../x1-pq/06-shreds.md">docs/x1-pq/06</a>).
+- <strong>TPU sigverify drops an Ed25519-only v1 transaction with an auth instruction</strong> while re-key auth is off (external
+  audit M3; the bank refuses it then anyway). Only reachable once v1 transactions are accepted.
+- <strong>Startup hold of duplicate ContactInfos</strong> (MF-1): with <code>--mldsa-identity</code>, a newer ContactInfo of the node's own
+  identity that no attestation verifies is held during the snapshot fetch and until the identity service's first
+  pass, instead of stopping the validator as upstream's duplicate-instance check does
+  (<a href="../x1-pq/07-gossip-crds.md">docs/x1-pq/07</a>). Whatever the gates; a second instance still running is detected
+  after that.
+- <strong>Refusal to start on v4.1-only features</strong>: the validator does not start if one of the v4.1 feature ids this
+  release does not implement is active on the cluster (<code>--x1-allow-unimplemented-v41-feature ID</code> overrides it;
+  <a href="../x1-pq/README.md">docs/x1-pq/README.md</a>). On a new cluster none is.
+- <strong>Genesis certificate layouts</strong>: <code>decode_genesis_certificate</code> tries this release's layout first and then the
+  v4.1 layout; undecodable data logs an error instead of panicking.
+- <strong>Two <code>solX1FecVrfy</code> threads</strong>: the FEC signature verifier pool is created when shred sigverify starts; idle with
+  the gate off.</p></article><article id="wallet-api"><p class="gen">WALLET_API.md</p><h1 id="wallet-api-ml-dsa-wallet-integration">ML-DSA wallet integration</h1>
 <p><em>Status: matches the combined ML-DSA release (PR #71, branch <code>feat/mldsa-v41-combined</code>). Implemented: the precompile, the
 <code>sol_mldsa_verify</code> syscall, native ML-DSA accounts (ML-DSA-44 and -87), the Rust crates, the <code>mldsa-cli</code>
 command-line client and the JavaScript SDK <code>x1-mldsa-sdk</code> (<code>tools/mldsa-js</code>). Marked 📝 PROPOSAL: the
@@ -8223,7 +8253,7 @@ validator's gossip, its shreds as leader and its votes. The design, with measure
   rotation).</li>
 <li><strong>Pin and identity changes</strong> (built, decided 2026-12-08 2:08 PM): the leader's primary vote account is the first
   vote account that anchored a key for its identity (smallest anchored slot, then address), so moving stake does not
-  switch enforcement off. Replaced on 2026-12-16 (artifact T1/T2, owner sign-off pending): the anchor is read from the
+  switch enforcement off. Replaced on 2026-12-16 (artifact T1/T2, accepted by the owner): the anchor is read from the
   vote account the leader schedule keyed the slot by, because a second account created by a thief of the node key
   alone could anchor first. Changing an anchored vote account's node identity, or closing it, needs the anchored
   key's ML-DSA signature as well, so Ed25519 keys alone (node identity, withdrawer) can no longer move an anchor.</li>
@@ -8264,7 +8294,7 @@ validator's gossip, its shreds as leader and its votes. The design, with measure
 </ul>
 <p>The owner decisions (anchor: yes; transport: trailing signature FEC set; votes: wait; bandwidth kept; activation one
 block after the change; pin to the first anchored vote account, replaced on 2026-12-16 by the pin to the slot's
-vote account (artifact T1/T2, owner sign-off pending); identity change needs the anchored key; set and
+vote account (artifact T1/T2, accepted by the owner); identity change needs the anchored key; set and
 rotate need the withdrawer; lockouts kept) are
 recorded in
 <a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a> and <a href="#decisions"><code>DECISIONS.md</code></a>.</p>
@@ -8299,8 +8329,8 @@ implemented in code the commit is given (branch <code>feat/mldsa-v41-combined</c
 </tr>
 <tr>
 <td>2026-12-16</td>
-<td><strong>PROPOSED, OWNER DECISION NEEDED (artifact 3EZYr2, T1/T2): the anchor is pinned to the vote account that earned the slot, not to the first anchored account.</strong> Replaces the 2026-12-08 "Pin" decision (first anchored vote account wins) and the claim of the R8 rows below that the hot node identity key alone can no longer lock a validator out. Replay, the broadcast stage and the binding check read the leader's anchor only from the vote account the leader schedule keyed the slot by (<code>Bank::leader().vote_address</code>, the account that holds the leader's stake in the slot's epoch): its active record, or under <code>require_mldsa_identity_anchor</code> its retired record for the leader (review S2). Records on other vote accounts never count. Identity-keyed users (gossip cache, FEC signatures, QUIC attestation, repair sessions: <code>onchain_anchors</code>) take the anchor of the identity's most staked vote account: an account's stake counts for the identity each epoch's stake snapshot names for it, over the root's epoch, the next and the previous, compared in that order (artifact T1/T2 review r1 M1, S1); accounts staked for the identity in none of them never count; a more staked unanchored account leaves the identity without an on-chain anchor (Ed25519 alone is then accepted for it on the gossip side: FEC signatures, QUIC attestation and TPU identity pins, repair sessions, ContactInfo / SnapshotHashes attestations; <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>). <strong>Residual to accept or change:</strong> someone with the node key and a vote account staked more than the validator's for its identity takes the identity-keyed side of an already anchored validator: if that account is anchored, the validator's FEC sets are dropped under <code>require_mldsa_fec_signatures</code>, its Votor connections are refused and its TPU connections lose their stake priority (or are refused by clients under <code>enable_mldsa_server_attestation</code>), and the attacker's key votes checkpoints with the identity's whole stake; if it is not anchored, or its record is ended after the snapshot (without <code>require_mldsa_identity_anchor</code> it need never anchor it; under the gate it anchors the account for the snapshot, then ends that record by closing the account, or by changing its node identity and anchoring it for the new one), Ed25519 alone is accepted for the identity and its whole stake counts against the 60 % checkpoint threshold. The validator is protected in replay only (<a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>, "Moving stake moves the pin"). The gap 6 shred guard follows the slot's vote account. No new gate: it runs under the existing slot-signature and anchor gates; gates off: unchanged. <strong>A consensus-rule change</strong>: it decides which slots are dead under <code>enable_mldsa_slot_signatures</code>. Every node must run it, and a running test cluster created with the gates on needs a new genesis.</td>
-<td>dev team (proposal), owner to decide</td>
+<td><strong>ACCEPTED by the owner (artifact 3EZYr2, T1/T2; recorded 2026-12-17 with the triage of the PR #4 review): the anchor is pinned to the vote account that earned the slot, not to the first anchored account.</strong> Replaces the 2026-12-08 "Pin" decision (first anchored vote account wins) and the claim of the R8 rows below that the hot node identity key alone can no longer lock a validator out. Replay, the broadcast stage and the binding check read the leader's anchor only from the vote account the leader schedule keyed the slot by (<code>Bank::leader().vote_address</code>, the account that holds the leader's stake in the slot's epoch): its active record, or under <code>require_mldsa_identity_anchor</code> its retired record for the leader (review S2). Records on other vote accounts never count. Identity-keyed users (gossip cache, FEC signatures, QUIC attestation, repair sessions: <code>onchain_anchors</code>) take the anchor of the identity's most staked vote account: an account's stake counts for the identity each epoch's stake snapshot names for it, over the root's epoch, the next and the previous, compared in that order (artifact T1/T2 review r1 M1, S1); accounts staked for the identity in none of them never count; a more staked unanchored account leaves the identity without an on-chain anchor (Ed25519 alone is then accepted for it on the gossip side: FEC signatures, QUIC attestation and TPU identity pins, repair sessions, ContactInfo / SnapshotHashes attestations; <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>). <strong>Residual:</strong> someone with the node key and a vote account staked more than the validator's for its identity takes the identity-keyed side of an already anchored validator: if that account is anchored, the validator's FEC sets are dropped under <code>require_mldsa_fec_signatures</code>, its Votor connections are refused and its TPU connections lose their stake priority (or are refused by clients under <code>enable_mldsa_server_attestation</code>), and the attacker's key votes checkpoints with the identity's whole stake; if it is not anchored, or its record is ended after the snapshot (without <code>require_mldsa_identity_anchor</code> it need never anchor it; under the gate it anchors the account for the snapshot, then ends that record by closing the account, or by changing its node identity and anchoring it for the new one), Ed25519 alone is accepted for the identity and its whole stake counts against the 60 % checkpoint threshold. The validator is protected in replay only (<a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>, "Moving stake moves the pin"). The gap 6 shred guard follows the slot's vote account. No new gate: it runs under the existing slot-signature and anchor gates; gates off: unchanged. <strong>A consensus-rule change</strong>: it decides which slots are dead under <code>enable_mldsa_slot_signatures</code>. Every node must run it, and a running test cluster created with the gates on needs a new genesis.</td>
+<td>dev team (proposal), owner (accepted)</td>
 <td>creating a vote account needs only the node identity's signature and its creator chooses the withdrawer, so under the old rule a thief of the node key alone could create a second account, anchor its own key first and lock the validator out (T1), or take over once the validator's record was retired or closed (T2). Each staked vote account now needs its own anchor. Stake moved to another account moves the pin in a later epoch (once it has activated and entered a stake snapshot), for the slots that account earns</td>
 <td><a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a> §6a "The pin", §4 "Precedence", §5 "Lockouts"; <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>; <code>ledger/src/blockstore_processor.rs</code> <code>leader_identity_anchors</code>; <code>core/src/mldsa_identity_service.rs</code> <code>onchain_anchors</code></td>
 </tr>
@@ -8404,7 +8434,7 @@ implemented in code the commit is given (branch <code>feat/mldsa-v41-combined</c
 </tr>
 <tr>
 <td>2026-12-08</td>
-<td><strong>Lost-key and anchor-first lockouts kept as they are</strong> (round R8, owner default). A lost anchored key still cannot be recovered on its vote account (new identity and vote account); whoever anchors an unanchored account first decides its key. Documented, with how the withdrawer requirement narrows the anchor-first case to an attacker who holds or forges the withdrawer too. <strong>Corrected 2026-12-16 (T1/T2):</strong> that narrowing held only for the validator's own vote account; under the "Pin" row below a second account created by a thief of the node key alone could anchor first. The proposed pin to the slot's vote account (top row) makes the narrowing true.</td>
+<td><strong>Lost-key and anchor-first lockouts kept as they are</strong> (round R8, owner default). A lost anchored key still cannot be recovered on its vote account (new identity and vote account); whoever anchors an unanchored account first decides its key. Documented, with how the withdrawer requirement narrows the anchor-first case to an attacker who holds or forges the withdrawer too. <strong>Corrected 2026-12-16 (T1/T2):</strong> that narrowing held only for the validator's own vote account; under the "Pin" row below a second account created by a thief of the node key alone could anchor first. The pin to the slot's vote account (top row, accepted) makes the narrowing true.</td>
 <td>owner</td>
 <td>a withdrawer-authorized reset would let an Ed25519 forger of the withdrawer move the anchor; anchoring early protects against the anchor-first case</td>
 <td><a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a> §5 "Lockouts", <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a></td>
@@ -8418,7 +8448,7 @@ implemented in code the commit is given (branch <code>feat/mldsa-v41-combined</c
 </tr>
 <tr>
 <td>2026-12-08</td>
-<td><strong>Superseded (proposed 2026-12-16, top row, owner decision needed).</strong> <strong>Pin: the leader's primary vote account is the first vote account that anchored a key for its node identity</strong> (2:08 PM). Built as a rule over the parent bank's vote accounts, not a new per-identity record: of the vote accounts naming the leader with an active record for it, the one with the smallest (anchored slot, address); the anchored slot is written by the set and kept by rotations. Stake is no longer an input; no snapshot floor. Before any anchor exists the leader is unanchored, as under the earlier rule. Activation delay stays D = 1 block. Deterministic per fork (parent bank state only); restarts from snapshots give the same pin (tested).</td>
+<td><strong>Superseded (2026-12-16, top row, accepted by the owner).</strong> <strong>Pin: the leader's primary vote account is the first vote account that anchored a key for its node identity</strong> (2:08 PM). Built as a rule over the parent bank's vote accounts, not a new per-identity record: of the vote accounts naming the leader with an active record for it, the one with the smallest (anchored slot, address); the anchored slot is written by the set and kept by rotations. Stake is no longer an input; no snapshot floor. Before any anchor exists the leader is unanchored, as under the earlier rule. Activation delay stays D = 1 block. Deterministic per fork (parent bank state only); restarts from snapshots give the same pin (tested).</td>
 <td>owner (decision), dev team (design)</td>
 <td>stake moved to another vote account of the leader (delegation is permissionless) or a later anchor on another account no longer switches enforcement off; the pin moves only when its anchored key ends it</td>
 <td><a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a> §6a "The pin"</td>
@@ -8661,7 +8691,7 @@ decisions of Dec 8: durable anchor yes (built), trailing signature FEC set (buil
 Alpenglow certificate (decided, not built); later on Dec 8: slot-signature bandwidth kept as is (decided), anchored
 keys effective one block after the change (built, section 6a); at 2:08 PM: the primary vote account is pinned to the
 first anchored one (built, section 6a; replaced 2026-12-16 by the pin to the slot's vote account, artifact T1/T2,
-owner sign-off pending) and an anchored account's identity change or close needs the anchored key
+accepted by the owner) and an anchored account's identity change or close needs the anchored key
 (built, section 5). Round R8: a set or rotation also needs the vote account's authorized withdrawer (built); the
 lost-key and anchor-first lockouts are kept as they are (decided).</p>
 <ul>
@@ -8684,7 +8714,7 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
 <li><strong>Anchor-first lockout (DECIDED R8: kept).</strong> Whoever first anchors a key for an unanchored vote account decides
   the key; if that is not the validator, its slots are dead from the next block, with no recovery but a new identity
   and vote account. Since R8 a set needs the node identity <strong>and the authorized withdrawer</strong> (plus the new key's
-  proof of possession). Since artifact T1/T2 (2026-12-16, owner sign-off pending) only the vote account that holds
+  proof of possession). Since artifact T1/T2 (2026-12-16, accepted by the owner) only the vote account that holds
   the validator's stake counts: a slot's anchor is read from the vote account the leader schedule keyed it by, and
   identity-keyed users take the identity's most staked account. So the hot node identity key alone, stolen or
   misused, can no longer do it for the validator's slots: it lacks the withdrawer of the validator's account, and a
@@ -8743,7 +8773,7 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
   and a rotation revokes the old key at once. A leader that rotates must run with both keys
   (<code>--mldsa-identity-next</code> at start, or at run time <code>agave-validator authorized-voter set-mldsa-identity &lt;key file&gt;
   --next &lt;next key file&gt;</code>) or it loses its slots from that block on.</li>
-<li><strong>The anchor is pinned to the slot's vote account</strong> (artifact T1/T2, 2026-12-16, owner sign-off pending; it replaced
+<li><strong>The anchor is pinned to the slot's vote account</strong> (artifact T1/T2, 2026-12-16, accepted by the owner; it replaced
   "the first anchored one" of 2026-12-08). Every staked vote account needs its own anchor: a slot keyed by an
   unanchored account is unanchored (refused under <code>require_mldsa_identity_anchor</code>). After an identity change or close
   of that account no other account takes its slots over.</li>
