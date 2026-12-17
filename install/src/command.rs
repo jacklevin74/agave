@@ -603,6 +603,25 @@ fn x1_release_cached(config: &Config, release_dir: &Path) -> bool {
             .is_none_or(|key_id| x1_verified_marker(release_dir, key_id).exists())
 }
 
+/// Whether the installed active release can be kept as is: without a
+/// pinned release key always; with one only if the active link points into
+/// `release_dir` and that directory was verified against the pinned key
+/// (a key pinned after an install, e.g. after a key compromise, must not
+/// leave the old release in place as "up to date").
+fn x1_active_release_verified(config: &Config, release_dir: &Path) -> bool {
+    if config.x1_release_key.is_none() {
+        return true;
+    }
+    x1_release_cached(config, release_dir)
+        && match (
+            fs::canonicalize(config.active_release_dir()),
+            fs::canonicalize(release_dir.join("solana-release")),
+        ) {
+            (Ok(active), Ok(release)) => active == release,
+            _ => false,
+        }
+}
+
 pub fn info(config_file: &str, local_info_only: bool, eval: bool) -> Result<(), String> {
     let config = Config::load(config_file)?;
 
@@ -953,6 +972,10 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                             )
                             && format!("v{current_release_semver}")
                                 == active_release_version.channel
+                            && x1_active_release_verified(
+                                &config,
+                                &config.release_dir(&release_semver),
+                            )
                         {
                             println!(
                                 "Install is up to date. {release_semver} is the latest compatible \
@@ -1013,6 +1036,7 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                     if let Ok(active_release_version) =
                         load_release_version(&config.active_release_dir().join("version.yml"))
                         && current_release_version.commit == active_release_version.commit
+                        && x1_active_release_verified(&config, &release_dir)
                     {
                         // Same version, no update required
                         println!(
@@ -1323,5 +1347,87 @@ mod x1_tests {
         fs::write(&other_marker, b"").unwrap();
         x1_forget_verified(&release_dir);
         assert!(!marker.exists() && other_marker.exists());
+    }
+
+    /// Answers every HTTP request with an empty 200, for the X1 release
+    /// host's HEAD check.
+    fn x1_ok_server() -> String {
+        use std::{io::Write, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// PR4 e2e S2: under a pinned release key, an active release of the
+    /// requested version is "up to date" only if the active link points into
+    /// a release directory verified against that key.
+    #[test]
+    fn x1_update_does_not_keep_an_unverified_active_release() {
+        let data_dir = TempDir::new().unwrap();
+        let config_file = data_dir.path().join("config.yml");
+        let config_file = config_file.to_str().unwrap();
+        let mut config = Config::new(
+            data_dir.path().to_str().unwrap(),
+            ExplicitRelease::Semver("4.1.0-x1".to_string()),
+        );
+        config.x1_release_url = Some(x1_ok_server());
+        let key_id = "ab".repeat(32);
+        config.x1_release_key = Some(key_id.clone());
+        let write_release = |release_dir: &Path| {
+            let solana_release = release_dir.join("solana-release");
+            fs::create_dir_all(&solana_release).unwrap();
+            fs::write(
+                solana_release.join("version.yml"),
+                format!(
+                    "target: {}\ncommit: {}\nchannel: v4.1.0-x1\n",
+                    crate::build_env::TARGET,
+                    "1".repeat(40)
+                ),
+            )
+            .unwrap();
+        };
+        let release_dir = config.release_dir("4.1.0-x1");
+        write_release(&release_dir);
+        symlink_dir(
+            release_dir.join("solana-release"),
+            config.active_release_dir(),
+        )
+        .unwrap();
+        config.save(config_file).unwrap();
+
+        // Installed before the key was pinned: no marker, so not up to date
+        // (`check_only` reports the update instead of downloading it).
+        assert_eq!(init_or_update(config_file, false, true), Ok(true));
+
+        // Verified against the pinned key: up to date.
+        let marker = x1_verified_marker(&release_dir, &key_id);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(init_or_update(config_file, false, true), Ok(false));
+
+        // The active link points elsewhere (an unverified copy of the same
+        // version): not up to date.
+        let other_dir = data_dir.path().join("elsewhere");
+        write_release(&other_dir);
+        fs::remove_file(config.active_release_dir())
+            .or_else(|_| fs::remove_dir(config.active_release_dir()))
+            .unwrap();
+        symlink_dir(other_dir.join("solana-release"), config.active_release_dir()).unwrap();
+        assert_eq!(init_or_update(config_file, false, true), Ok(true));
+
+        // Without a pinned key the active release is kept as before.
+        let mut config = Config::load(config_file).unwrap();
+        config.x1_release_key = None;
+        config.save(config_file).unwrap();
+        assert_eq!(init_or_update(config_file, false, true), Ok(false));
     }
 }
