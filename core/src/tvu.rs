@@ -675,7 +675,12 @@ impl Tvu {
             datagram_receiver: x1_pq_datagram_receiver,
             status: tvu_config.x1_pq_finality.clone(),
             mldsa_fec_roots: Some(blockstore.mldsa_shred_guard().fec_roots().clone()),
-            blockstore: Some(blockstore.clone()),
+            parent_of: Some({
+                let blockstore = blockstore.clone();
+                Arc::new(move |slot, block_id: &[u8; 32]| {
+                    agave_votor::voting_utils::x1_committed_parent(&blockstore, slot, block_id)
+                })
+            }),
         });
 
         let bls_voting_service = BLSVotingService::new(

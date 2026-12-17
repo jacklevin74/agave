@@ -413,8 +413,13 @@ mod tests {
         let pq = PqFinalityStatus::default();
         assert_eq!(rooted(4, Some(&pq)).highest_super_majority_root, 4);
         assert!(cache.read().unwrap().x1_finalized_bank(4).is_none());
-        // Enforced from root 0: roots past it leave `finalized` at 0.
-        pq.start_enforcing(&bank0);
+        // Review r1 M4: not below the `finalized` slot already reported (4):
+        // that would move it back.
+        assert!(!pq.start_enforcing(&bank0));
+        // Enforced from root 0 (a status that reported nothing yet): roots
+        // past it leave `finalized` at 0.
+        let pq = PqFinalityStatus::default();
+        assert!(pq.start_enforcing(&bank0));
         let slots = rooted(10, Some(&pq));
         assert_eq!(slots.root, 10);
         assert_eq!(slots.highest_confirmed_slot, 10);

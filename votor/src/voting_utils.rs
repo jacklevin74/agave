@@ -205,7 +205,7 @@ impl VotingContext {
 /// `block_id`. The root's last leaf hashes that parent, so the link is fixed
 /// by the block id. `None` if no full copy with that root is held, the parent
 /// block id is not set (a block without a header), or on a blockstore error.
-pub(crate) fn x1_committed_parent(
+pub fn x1_committed_parent(
     blockstore: &solana_ledger::blockstore::Blockstore,
     slot: Slot,
     block_id: &[u8; 32],
