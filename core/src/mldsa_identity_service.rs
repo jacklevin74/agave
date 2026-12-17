@@ -229,8 +229,15 @@ fn log_readiness((keyed, unkeyed): (u64, u64)) {
 /// refusal is counted and the connection is served as upstream.
 pub const PEER_ATTESTATION_READY_BPS: u64 = 9_500;
 /// Once enforced, refusals stop being enforced again when the attesting
-/// share falls under this (hysteresis: a node leaving and coming back at
-/// the threshold does not flip it each pass).
+/// share falls under this (hysteresis, review r1 S4). A verified CRDS
+/// attestation is kept whatever its age: it goes only when its origin loses
+/// its anchor or its stake here, or the gate goes off. So the share falls
+/// only through stake or anchor changes (a new epoch's stake, unattested
+/// stake joining), not when an attesting node goes offline or stops
+/// attesting: enforcement does not lift for that. Ageing records out is
+/// deliberately not done: an Ed25519 forger can keep fresh attestations from
+/// assembling (doc 07), and could then switch a running node's refusals
+/// off.
 pub const PEER_ATTESTATION_UNREADY_BPS: u64 = 9_000;
 /// The attesting share must stay at or above
 /// [`PEER_ATTESTATION_READY_BPS`] this long before refusals are enforced
@@ -1475,22 +1482,26 @@ impl MlDsaIdentityService {
                         && root_bank
                             .feature_set
                             .is_active(&feature_set::enable_mldsa_server_attestation::id());
-                    if peer_active || server_gate {
+                    // Review r1 S5: the share is measured whenever the CRDS
+                    // attestation gate is active, so operators can read it
+                    // (`peer_attesting_stake_bps`) before activating the
+                    // peer gates; the hysteresis runs only under them.
+                    let bps = if attestation_active {
                         let me = cluster_info.id();
-                        let attests_own = attestation_active && state.attests_own(&me);
-                        let bps = if attestation_active {
-                            attesting_stake_bps(staked_nodes.iter(), |identity| {
-                                if *identity == me {
-                                    attests_own
-                                } else {
-                                    cluster_info
-                                        .mldsa_crds_attestation(identity, CrdsKind::ContactInfo)
-                                        .is_some()
-                                }
-                            })
-                        } else {
-                            0
-                        };
+                        let attests_own = state.attests_own(&me);
+                        attesting_stake_bps(staked_nodes.iter(), |identity| {
+                            if *identity == me {
+                                attests_own
+                            } else {
+                                cluster_info
+                                    .mldsa_crds_attestation(identity, CrdsKind::ContactInfo)
+                                    .is_some()
+                            }
+                        })
+                    } else {
+                        0
+                    };
+                    if peer_active || server_gate {
                         match peer_readiness.update(bps, Instant::now()) {
                             Some(true) => info!(
                                 "X1 peer attestation readiness: {}.{:02}% of the stake attests \
@@ -1512,7 +1523,10 @@ impl MlDsaIdentityService {
                             None => (),
                         }
                     } else {
-                        peer_readiness = PeerAttestationReadiness::default();
+                        peer_readiness = PeerAttestationReadiness {
+                            bps,
+                            ..PeerAttestationReadiness::default()
+                        };
                     }
                     peer_attestation.set_readiness_pending(!peer_readiness.ready);
                     peer_attestation.set(
@@ -2539,10 +2553,6 @@ mod tests {
         assert_eq!(readiness_bps(&Committee::new(0)), (0, 0));
     }
 
-    /// MF-2 review S5: the staked nodes count as changed only when their
-    /// contents change, not at every new root (each bank builds its own
-    /// `Arc` of them), so missing bindings are not applied again, and a
-    /// refused one not warned about, on every pass.
     /// Section 3 item 2: the attesting share is of the whole epoch stake;
     /// refusals are enforced once it holds at or above 95% for 30 s, and
     /// stop being enforced only under 90%.
@@ -2588,6 +2598,10 @@ mod tests {
         assert_eq!(readiness.update(10_000, at(189)), Some(true));
     }
 
+    /// MF-2 review S5: the staked nodes count as changed only when their
+    /// contents change, not at every new root (each bank builds its own
+    /// `Arc` of them), so missing bindings are not applied again, and a
+    /// refused one not warned about, on every pass.
     #[test]
     fn staked_nodes_are_compared_by_value() {
         let cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
