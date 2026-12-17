@@ -186,16 +186,21 @@ impl VotingContext {
     }
 
     /// SIGAUDIT GD1: whether `bank` may be rooted (not while halted, not past
-    /// the cap, only on the newest certified checkpoint's chain). `lookup`
-    /// finds a bank by slot (the caller holds the bank forks lock).
-    pub(crate) fn x1_root_allowed(
+    /// the cap, only on the newest certified checkpoint's chain), with the
+    /// current root `root` (`PqFinalityStatus::root_check_with`). PR4 e2e
+    /// M2: a candidate past the cap is `PastLimit` while the cap is
+    /// released. `lookup` finds a bank by slot (the caller holds the bank
+    /// forks lock).
+    pub(crate) fn x1_root_check(
         &self,
         bank: &solana_runtime::bank::Bank,
+        root: solana_clock::Slot,
         lookup: impl FnOnce(solana_clock::Slot) -> Option<Arc<solana_runtime::bank::Bank>>,
-    ) -> bool {
-        self.x1_pq_finality
-            .as_ref()
-            .is_none_or(|status| status.root_allowed_with(bank, lookup))
+    ) -> solana_runtime::x1_pq_finality::RootCheck {
+        self.x1_pq_finality.as_ref().map_or(
+            solana_runtime::x1_pq_finality::RootCheck::Allowed,
+            |status| status.root_check_with(bank, root, lookup),
+        )
     }
 }
 

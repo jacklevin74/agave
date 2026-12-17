@@ -360,6 +360,16 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       of the binding) + MAX_ROOT_INTERVALS_PAST_PQ_FINAL · I` (8 · 64 = 512 slots, about 3.4 minutes), and only on the
       newest certified checkpoint's chain. Honest certification takes one interval plus a few seconds, so the cap is
       never reached while checkpoints arrive normally; a stalled certification stops rooting there (no fallback).
+      **Finalization gap** (PR4 e2e M2). Root candidates are directly finalized blocks only, and the cap moves only
+      when a checkpoint this node rooted is certified; so if no block in `(root, cap]` is directly finalized (a long
+      run of skipped or only notarized slots, or a BLS forger's Skip certificates) the cap alone would stop rooting
+      for good, with every validator healthy. Therefore, once the checkpoint of the current root's interval is
+      certified (`PqFinalityStatus::root_cap_released`: the newest certified own checkpoint, or the root the binding
+      started at, is in that interval or later; nothing this node rooted is then uncertified), the event handler
+      roots the **lowest** finalized block past the cap if no candidate within it is rootable
+      (`PqFinalityStatus::root_check_with`, `RootCheck::PastLimit`). It roots no other block past the cap until that
+      root's own checkpoint is certified. The cap still bounds what can be rooted uncertified: one such jump at a
+      time, each only after everything rooted before it has a certificate.
       **The cap applies to committee members only** (Review 15 M5; `PqFinalityStatus::set_consensus_member`, set by
       the service from the root epoch's committee): a node outside the committee (an RPC node, an unstaked node)
       receives no checkpoint votes, so nothing would ever move its cap. Such a node still stops on a halt and
@@ -446,7 +456,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       certificate, a pending intrawindow SafeToNotar block, or a child's parent fetch) or until the root passes it.
       Starting block-id repair for a held block after a delay is a possible follow-up (first-slot review S4).
     * **What a BLS forger can still get rooted** (Review 15 S4): up to 8 intervals past the last PQ-final checkpoint
-      (the cap); on a node outside the committee, anything below a certificate it has not received; the first root
+      (the cap), or, once everything rooted is certified, the lowest finalized block past it (PR4 e2e M2: one block,
+      whose chain may span more intervals than the cap); on a node outside the committee, anything below a certificate it has not received; the first root
       Votor picks after a restart (the binding starts with the first rooted checkpoint report, after that root was
       chosen); and a block below a certified slot whose certified block this node does not hold.
     * **Below the keyed-stake margin the binding is off** (Review 15 S5): `is_consensus_active` needs checkpoints
@@ -455,8 +466,10 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       `x1_epoch_anchored_stake_bps` before each boundary.
     * **Recovery from a cap stall** (Review 15 S5): while certification is stalled (fewer than 60 % of all stake
       voting checkpoints), committee members stop rooting at the cap and the root never reaches the next epoch
-      boundary, so the margin cannot change by itself. Operators restore certification (bring anchored validators
-      back, check gossip bindings and `x1-pq-finality-stalled`). A cluster restart from the last root (new shred
+      boundary, so the margin cannot change by itself. (A finalization gap longer than the cap, with certification
+      working, is not a cap stall: the cap is released once the root's checkpoint is certified, PR4 e2e M2 above.)
+      Operators restore certification (bring anchored validators back, check gossip bindings and
+      `x1-pq-finality-stalled`). A cluster restart from the last root (new shred
       version, so a new checkpoint domain) gives every node a new cap base, but certification must be restored
       before the cap is reached again; there is no in-protocol switch that turns the binding off on a running
       cluster.
@@ -725,6 +738,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 * `agave-votor` `event_handler::tests::test_x1_pq_consensus_binding` (GD1, through the event handler): a block off
   the certified checkpoint's chain is not notarized, one on it is; halted, a skip vote is neither sent nor recorded
   and the finalized block is not rooted.
+* PR4 e2e M2: `solana-runtime` `x1_pq_finality::tests::root_cap_released_after_a_finalization_gap` (the next
+  finalized block more than `8 · I` past the root: `PastLimit` while the root's checkpoint is certified, refused
+  until it is) and `agave-votor` `event_handler::tests::test_x1_root_cap_released_after_a_finalization_gap` (through
+  the event handler: the block after the gap is rooted, the next one past the cap waits for the first one's
+  checkpoint to be certified; before the fix nothing was rooted).
 * Review 15: `x1_pq_finality::tests::consensus_binding` also covers the committee-member cap (M5) and candidates
   below the certified slot (M6); `event_handler::tests::test_x1_pq_consensus_binding_pending_and_fallback` (S4: the
   pending-block path and notarize-fallback; fails without the `try_notar` check);

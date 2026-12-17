@@ -37,6 +37,7 @@ use {
         leader_schedule_utils::{
             first_of_consecutive_leader_slots, last_of_consecutive_leader_slots, leader_slot_index,
         },
+        x1_pq_finality::RootCheck,
     },
     solana_signer::Signer,
     solana_validator_exit::Exit,
@@ -1203,7 +1204,10 @@ impl EventHandler {
     ) {
         let bank_forks_r = ctx.bank_forks.read().unwrap();
         let old_root = bank_forks_r.root().max(vctx.vote_history.root());
-        let Some((new_root, bank_hash)) = finalized_blocks
+        // PR4 e2e M2: the lowest candidate past the PQ rooting cap, rooted
+        // only if none within the cap is rootable and the cap is released.
+        let mut x1_past_limit: Option<(Block, solana_hash::Hash)> = None;
+        let rootable = finalized_blocks
             .iter()
             .filter_map(|&block| {
                 let bank = bank_forks_r.get(block.slot)?;
@@ -1230,17 +1234,29 @@ impl EventHandler {
                 }
 
                 // Check if this block is rootable
-                (block.slot > old_root
+                if !(block.slot > old_root
                     && vctx.vote_history.voted(block.slot)
                     && bank.is_frozen()
-                    && bank.block_id().is_some_and(|bid| bid == block.block_id)
-                    // SIGAUDIT GD1: under the consensus binding not while
-                    // halted, not past the cap, only on the certified chain.
-                    && vctx.x1_root_allowed(&bank, |slot| bank_forks_r.get(slot)))
-                .then_some((block, bank.hash()))
+                    && bank.block_id().is_some_and(|bid| bid == block.block_id))
+                {
+                    return None;
+                }
+                // SIGAUDIT GD1: under the consensus binding not while
+                // halted, not past the cap (PR4 e2e M2: unless released),
+                // only on the certified chain.
+                match vctx.x1_root_check(&bank, old_root, |slot| bank_forks_r.get(slot)) {
+                    RootCheck::Allowed => Some((block, bank.hash())),
+                    RootCheck::PastLimit => {
+                        if x1_past_limit.is_none_or(|(lowest, _)| block.slot < lowest.slot) {
+                            x1_past_limit = Some((block, bank.hash()));
+                        }
+                        None
+                    }
+                    RootCheck::Refused => None,
+                }
             })
-            .max_by_key(|(block, _)| block.slot)
-        else {
+            .max_by_key(|(block, _)| block.slot);
+        let Some((new_root, bank_hash)) = rootable.or(x1_past_limit) else {
             // No rootable banks
             return;
         };
@@ -2590,6 +2606,65 @@ mod tests {
         let mut bank_forks_w = test_context.bank_forks.write().unwrap();
         bank_forks_w.insert(bank);
         bank_forks_w.get(block.slot).unwrap()
+    }
+
+    /// PR4 e2e M2: a committee member under the consensus binding whose
+    /// next finalized block lies more than `8 * interval` slots past its
+    /// root (a long run of skipped slots). Before the fix nothing was ever
+    /// rooted (the cap counts from rooted checkpoints only). Now the lowest
+    /// finalized block past the cap is rooted while the checkpoint of the
+    /// root's interval is certified, and the next one past the cap waits
+    /// for that root's own checkpoint to be certified.
+    #[test]
+    fn test_x1_root_cap_released_after_a_finalization_gap() {
+        let mut test_context = setup();
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let status = Arc::new(solana_runtime::x1_pq_finality::PqFinalityStatus::default());
+        status.set_bank_forks(&test_context.bank_forks);
+        test_context.voting_context.x1_pq_finality = Some(status.clone());
+        let interval = 4;
+        assert!(status.start_consensus(0, interval));
+        status.set_consensus_member(true);
+        let limit = status.root_limit().unwrap();
+        assert_eq!(
+            limit,
+            solana_runtime::x1_pq_finality::MAX_ROOT_INTERVALS_PAST_PQ_FINAL * interval
+        );
+        // The first block after the gap, past the limit (a leader window's
+        // first slot).
+        let block_a = Block {
+            slot: limit + 2 * interval,
+            block_id: BlockId::new_unique(),
+        };
+        let bank_a = x1_insert_bank(&test_context, root_bank, block_a);
+        test_context
+            .send_parent_ready_event(block_a.slot, test_context.local_context.genesis_block);
+        test_context.send_block_event(block_a.slot, bank_a.clone());
+        test_context.check_for_vote(&Vote::new_notarization_vote(block_a));
+        test_context.send_finalized_event(block_a, false);
+        assert_eq!(test_context.bank_forks.read().unwrap().root(), block_a.slot);
+
+        // The next one past the limit again: A's checkpoint is not certified.
+        let block_b = Block {
+            slot: block_a.slot + limit + 2 * interval,
+            block_id: BlockId::new_unique(),
+        };
+        let bank_b = x1_insert_bank(&test_context, bank_a, block_b);
+        test_context.send_parent_ready_event(block_b.slot, block_a);
+        test_context.send_block_event(block_b.slot, bank_b);
+        test_context.check_for_vote(&Vote::new_notarization_vote(block_b));
+        test_context.send_finalized_event(block_b, false);
+        assert_eq!(test_context.bank_forks.read().unwrap().root(), block_a.slot);
+        // A's checkpoint is certified: B is rooted.
+        status.record_consensus_final(block_a.slot);
+        assert!(block_b.slot > status.root_limit().unwrap());
+        test_context.send_finalized_event(block_b, false);
+        assert_eq!(test_context.bank_forks.read().unwrap().root(), block_b.slot);
     }
 
     /// X1 stall fix, Review nits 1-2: a held block at the new root is

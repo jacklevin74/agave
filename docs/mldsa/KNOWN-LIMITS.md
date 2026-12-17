@@ -275,6 +275,11 @@ cost:
   record (consensus level); if less than 60 % carries over from E to E+1 with the same key, rooting goes on and
   only `finalized` waits. The cap still stops rooting when certification itself stalls (fewer than 60 % of an
   epoch's stake voting; doc 01 §6 item 10, recovery from a cap stall), and the binding is off in BLS-only epochs.
+  A finalization gap longer than the cap (no directly finalized block within `8 · interval` slots of the root: a
+  long run of skipped or only notarized slots, or a BLS forger's Skip certificates) does not stop rooting while
+  certification works (PR4 e2e M2): once the checkpoint of the root's interval is certified, the lowest finalized
+  block past the cap is rooted, and the next one past it waits for that root's checkpoint. In exchange, a BLS forger
+  can get that one block rooted uncertified, however many intervals its chain spans (doc 01 §6 item 10).
 * **Key rotation.** A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
   key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
   that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those

@@ -2640,8 +2640,11 @@ pub mod enable_mldsa_checkpoint_consensus {
     //! the ML-DSA finality checkpoint binds consensus. On a contradiction
     //! the node stops voting and rooting; it roots no more than
     //! `MAX_ROOT_INTERVALS_PAST_PQ_FINAL` checkpoint intervals past the last
-    //! PQ-final checkpoint; fork choice skips blocks that do not descend from
-    //! it. See `docs/x1-pq/01-votor-certificates.md`. Seed
+    //! PQ-final checkpoint (once the checkpoint of its root's interval is
+    //! certified, the lowest finalized block past that cap, so a finalization
+    //! gap longer than the cap does not stall rooting); fork choice skips
+    //! blocks that do not descend from it. See
+    //! `docs/x1-pq/01-votor-certificates.md`. Seed
     //! `enable_mldsa_checkpoint_cons/0`.
     solana_pubkey::declare_id!("8CfJETakr3ujkNu68NjZhMnqvKYpA5w47MqJUb7i4nJx");
 }

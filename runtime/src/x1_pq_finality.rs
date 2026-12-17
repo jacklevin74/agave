@@ -48,7 +48,11 @@
 //! * [`PqFinalityStatus::root_allowed`]: no root while halted, none more than
 //!   [`MAX_ROOT_INTERVALS_PAST_PQ_FINAL`] intervals past the last PQ-final
 //!   checkpoint (or past the root the binding started at), and none that
-//!   does not descend from the newest certified checkpoint;
+//!   does not descend from the newest certified checkpoint. PR4 e2e M2: once
+//!   the checkpoint of the current root's interval is certified
+//!   ([`PqFinalityStatus::root_cap_released`]), Votor may root the lowest
+//!   finalized block past that cap ([`PqFinalityStatus::root_check_with`]),
+//!   so a finalization gap longer than the cap does not stall rooting;
 //! * [`PqFinalityStatus::admits_block`]: a block at or after the newest
 //!   certified checkpoint's slot that does not descend from it is not voted
 //!   on (fork choice).
@@ -1826,6 +1830,30 @@ impl PqFinalityStatus {
         Some(base.saturating_add(MAX_ROOT_INTERVALS_PAST_PQ_FINAL.saturating_mul(interval)))
     }
 
+    /// PR4 e2e M2: whether a root past [`Self::root_limit`] may be taken
+    /// from the current root `root`: the checkpoint of `root`'s interval
+    /// (the newest own rooted one) is certified, i.e. the newest certified
+    /// own checkpoint (or the root the binding started at) is in that
+    /// interval or later. Every checkpoint this node has rooted then has a
+    /// certificate, so nothing more can move the cap: without this, a
+    /// finalization gap longer than the cap (no directly finalized block in
+    /// `(root, limit]`, e.g. a long run of skipped or only notarized slots)
+    /// would stall rooting for good, with every validator healthy. Votor
+    /// then roots the lowest finalized block above the limit, and no other
+    /// above it until that root's own checkpoint is certified.
+    pub fn root_cap_released(&self, root: Slot) -> bool {
+        let interval = self.consensus_interval.load(Ordering::Acquire);
+        if interval == 0 {
+            return false;
+        }
+        let certified = self
+            .pq_finalized_slot()
+            .unwrap_or_default()
+            .max(self.consensus_final_slot())
+            .max(self.consensus_base_slot.load(Ordering::Acquire));
+        certified >= root / interval * interval
+    }
+
     /// SIGAUDIT GD1: whether Votor may cast votes (any kind): not while the
     /// binding is on and PQ finality is halted.
     pub fn voting_allowed(&self) -> bool {
@@ -1985,6 +2013,48 @@ impl PqFinalityStatus {
             && self.root_limit().is_none_or(|limit| bank.slot() <= limit)
             && self.admits_block_with(bank, lookup)
     }
+
+    /// PR4 e2e M2: [`Self::root_allowed_with`] for Votor's root candidates,
+    /// with the current root `root`: a candidate past [`Self::root_limit`]
+    /// that is otherwise allowed is [`RootCheck::PastLimit`] while
+    /// [`Self::root_cap_released`] (Votor then roots the lowest such
+    /// candidate if no candidate within the limit is allowed), else
+    /// refused.
+    pub fn root_check_with(
+        &self,
+        bank: &Bank,
+        root: Slot,
+        lookup: impl FnOnce(Slot) -> Option<Arc<Bank>>,
+    ) -> RootCheck {
+        if !self.is_consensus_bound() {
+            return RootCheck::Allowed;
+        }
+        if self.is_halted() || !self.admits_block_with(bank, lookup) {
+            return RootCheck::Refused;
+        }
+        match self.root_limit() {
+            Some(limit) if bank.slot() > limit => {
+                if self.root_cap_released(root) {
+                    RootCheck::PastLimit
+                } else {
+                    RootCheck::Refused
+                }
+            }
+            _ => RootCheck::Allowed,
+        }
+    }
+}
+
+/// PR4 e2e M2: [`PqFinalityStatus::root_check_with`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootCheck {
+    /// May be rooted.
+    Allowed,
+    /// Past the rooting cap while the cap is released: only the lowest such
+    /// candidate, and only if no candidate is [`RootCheck::Allowed`].
+    PastLimit,
+    /// May not be rooted.
+    Refused,
 }
 
 /// [`PqFinalityStatus::admits_block`]'s rule against the certified checkpoint
@@ -2047,6 +2117,75 @@ mod tests {
         solana_pubkey::Pubkey,
         std::collections::HashMap,
     };
+
+    /// PR4 e2e M2: a finalization gap longer than the rooting cap. The next
+    /// finalized block is past the limit; while the checkpoint of the
+    /// current root's interval is certified (or the root is the one the
+    /// binding started at) the cap is released and the candidate is
+    /// `PastLimit` (Votor roots the lowest such); after that root, until
+    /// its own checkpoint is certified, a candidate past the limit is
+    /// refused again. Before the fix it was refused for good.
+    #[test]
+    fn root_cap_released_after_a_finalization_gap() {
+        use agave_votor_messages::consensus_message::BlockId;
+        const INTERVAL: u64 = 64;
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let child = |parent: &Arc<Bank>, slot: Slot, id: u8| {
+            let bank = Arc::new(Bank::new_from_parent(
+                parent.clone(),
+                SlotLeader::default(),
+                slot,
+            ));
+            bank.set_block_id(Some(BlockId::from(solana_hash::Hash::new_from_array(
+                [id; 32],
+            ))));
+            bank
+        };
+        let pq = PqFinalityStatus::default();
+        let none = |_: Slot| None;
+        // Off: always allowed.
+        let far = child(&bank0, 10_000, 1);
+        assert_eq!(pq.root_check_with(&far, 0, none), RootCheck::Allowed);
+        assert!(pq.start_consensus(0, INTERVAL));
+        pq.set_consensus_member(true);
+        let limit = MAX_ROOT_INTERVALS_PAST_PQ_FINAL * INTERVAL;
+        assert_eq!(pq.root_limit(), Some(limit));
+        // No directly finalized block in (0, limit]: the next one is more
+        // than 8 intervals past the root.
+        let a = child(&bank0, limit + INTERVAL + 5, 0xa);
+        assert!(!pq.root_allowed(&a));
+        // At the start root nothing rooted is uncertified: released.
+        assert!(pq.root_cap_released(0));
+        assert_eq!(pq.root_check_with(&a, 0, none), RootCheck::PastLimit);
+        let within = child(&bank0, limit, 0xc);
+        assert_eq!(pq.root_check_with(&within, 0, none), RootCheck::Allowed);
+        // A rooted (its checkpoint, of interval 9, not certified yet).
+        let b = child(&a, a.slot() + limit + INTERVAL, 0xb);
+        assert!(!pq.root_cap_released(a.slot()));
+        assert_eq!(pq.root_check_with(&b, a.slot(), none), RootCheck::Refused);
+        // A checkpoint of an earlier interval certified: still refused.
+        pq.record_consensus_final(limit);
+        assert!(!pq.root_cap_released(a.slot()));
+        assert_eq!(pq.root_check_with(&b, a.slot(), none), RootCheck::Refused);
+        // A's checkpoint certified: released again, B is the next root.
+        pq.record_consensus_final(a.slot());
+        assert!(b.slot() > pq.root_limit().unwrap());
+        assert!(pq.root_cap_released(a.slot()));
+        assert_eq!(pq.root_check_with(&b, a.slot(), none), RootCheck::PastLimit);
+        // Halted, or off the certified chain: refused whatever the cap.
+        pq.record_certified(a.slot(), [0xee; 32]);
+        assert_eq!(pq.root_check_with(&b, a.slot(), none), RootCheck::Refused);
+        let pq2 = PqFinalityStatus::default();
+        assert!(pq2.start_consensus(0, INTERVAL));
+        pq2.set_consensus_member(true);
+        pq2.halt();
+        assert_eq!(pq2.root_check_with(&a, 0, none), RootCheck::Refused);
+        // Outside the committee: not capped.
+        let pq3 = PqFinalityStatus::default();
+        assert!(pq3.start_consensus(0, INTERVAL));
+        assert_eq!(pq3.root_check_with(&far, 0, none), RootCheck::Allowed);
+    }
 
     /// SIGAUDIT GD1: the consensus binding. Off, everything is allowed; on,
     /// a halt stops voting and rooting, rooting is capped past the last
