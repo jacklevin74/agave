@@ -59,6 +59,9 @@ pub struct BlockCommitmentCache {
     /// SIMD-0772: `highest_super_majority_root` when it is a restored PQ
     /// finality slot without a bank on this node.
     x1_finalized_unavailable: Option<Slot>,
+    /// SIMD-0772 (owner decision 3): the PQ finality status at the last
+    /// root (`None` without a status: TowerBFT, tests).
+    x1_pq_status: Option<crate::x1_pq_finality::PqStatusReport>,
 }
 
 impl std::fmt::Debug for BlockCommitmentCache {
@@ -87,6 +90,7 @@ impl BlockCommitmentCache {
             total_stake,
             x1_finalized: None,
             x1_finalized_unavailable: None,
+            x1_pq_status: None,
         }
     }
 
@@ -192,6 +196,7 @@ impl BlockCommitmentCache {
             },
             x1_finalized: None,
             x1_finalized_unavailable: None,
+            x1_pq_status: None,
         }
     }
 
@@ -222,6 +227,16 @@ impl BlockCommitmentCache {
     /// `finalized` reads there instead of serving the root bank.
     pub fn set_x1_finalized_unavailable(&mut self, slot: Option<Slot>) {
         self.x1_finalized_unavailable = slot;
+    }
+
+    /// SIMD-0772 (owner decision 3): the PQ finality status at the last
+    /// root (RPC `getX1PqFinality`).
+    pub fn set_x1_pq_status(&mut self, status: Option<crate::x1_pq_finality::PqStatusReport>) {
+        self.x1_pq_status = status;
+    }
+
+    pub fn x1_pq_status(&self) -> Option<crate::x1_pq_finality::PqStatusReport> {
+        self.x1_pq_status
     }
 
     /// SIMD-0772: whether `finalized` at `slot` has no bank on this node.

@@ -237,6 +237,10 @@ impl AggregateCommitmentService {
                         .flatten()
                         .filter(|unavailable| *unavailable == finalized),
                 );
+                // SIMD-0772 (owner decision 3): whether `finalized` is
+                // PQ-capped or BLS-only right now, for RPC.
+                w_block_commitment_cache
+                    .set_x1_pq_status(pq_finality.map(PqFinalityStatus::report));
             }
         }
         w_block_commitment_cache.commitment_slots()
@@ -442,7 +446,7 @@ mod tests {
     /// saved slot): `finalized` stays at the saved slot, marked unavailable
     /// for RPC, until a PQ-final checkpoint's bank moves it.
     #[test]
-    fn test_x1_alpenglow_finalized_restored_without_bank() {
+    fn test_x1_mldsa_pq_finalized_restored_without_bank() {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
         let bank = |slot| {
@@ -469,6 +473,10 @@ mod tests {
         };
         assert_eq!(rooted(20).highest_super_majority_root, 5);
         assert!(cache.read().unwrap().x1_finalized_unavailable(5));
+        // Owner decision 3: the status RPC reads (enforced, not BLS-only).
+        let report = cache.read().unwrap().x1_pq_status().unwrap();
+        assert!(report.enforced && !report.bls_fallback);
+        assert_eq!(report.finalized_slot, Some(5));
         assert!(cache.read().unwrap().x1_finalized_bank(5).is_none());
         // A PQ-final checkpoint's bank: available again.
         assert!(pq.advance(bank(9)));

@@ -3291,6 +3291,16 @@ pub mod rpc_minimal {
         #[rpc(meta, name = "getIdentity")]
         fn get_identity(&self, meta: Self::Metadata) -> Result<RpcIdentity>;
 
+        /// X1 (SIMD-0772, owner decision 3): whether `finalized` is capped
+        /// at PQ finality or BLS-only right now (keyed stake below the
+        /// margin), with the PQ-finalized slot; `null` on a node without PQ
+        /// finality.
+        #[rpc(meta, name = "getX1PqFinality")]
+        fn get_x1_pq_finality(
+            &self,
+            meta: Self::Metadata,
+        ) -> Result<Option<solana_runtime::x1_pq_finality::PqStatusReport>>;
+
         #[rpc(meta, name = "getSlot")]
         fn get_slot(&self, meta: Self::Metadata, config: Option<RpcContextConfig>) -> Result<Slot>;
 
@@ -3419,6 +3429,14 @@ pub mod rpc_minimal {
                 }
                 .into()),
             }
+        }
+
+        fn get_x1_pq_finality(
+            &self,
+            meta: Self::Metadata,
+        ) -> Result<Option<solana_runtime::x1_pq_finality::PqStatusReport>> {
+            debug!("get_x1_pq_finality rpc request received");
+            Ok(meta.block_commitment_cache.read().unwrap().x1_pq_status())
         }
 
         fn get_identity(&self, meta: Self::Metadata) -> Result<RpcIdentity> {
@@ -8748,6 +8766,39 @@ pub mod tests {
         let result: Value = parse_success_result(rpc.handle_request_sync(request));
         let expected: Value = json!({ "identity": rpc.identity.to_string() });
         assert_eq!(result, expected);
+    }
+
+    /// SIMD-0772 (owner decision 3): `getX1PqFinality` reports whether
+    /// `finalized` is PQ-capped or BLS-only (`null` without PQ finality).
+    #[test]
+    fn test_rpc_get_x1_pq_finality() {
+        use solana_runtime::x1_pq_finality::PqStatusReport;
+        let rpc = RpcHandler::start();
+        let request = create_test_request("getX1PqFinality", None);
+        let result: Value = parse_success_result(rpc.handle_request_sync(request));
+        assert_eq!(result, Value::Null);
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_x1_pq_status(Some(PqStatusReport {
+                enforced: false,
+                bls_fallback: true,
+                halted: false,
+                pq_finalized_slot: 20,
+                finalized_slot: None,
+            }));
+        let request = create_test_request("getX1PqFinality", None);
+        let result: Value = parse_success_result(rpc.handle_request_sync(request));
+        assert_eq!(
+            result,
+            json!({
+                "enforced": false,
+                "blsFallback": true,
+                "halted": false,
+                "pqFinalizedSlot": 20,
+                "finalizedSlot": null,
+            })
+        );
     }
 
     #[test]
