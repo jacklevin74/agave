@@ -992,12 +992,20 @@ impl FecIngestContext for X1IngestContext<'_> {
 /// `FetchBlock` (which calls `stop_filtering`) opens it. Deciding on "key
 /// known" let a leader through on Ed25519 alone whenever its binding was
 /// kept from this node.
-fn x1_fec_leader_required(
+///
+/// PR4 e2e S8 (doc 06 §8): a known leader while no committee of the slot's
+/// epoch is published here (the first seconds after a restart) is held too,
+/// fail closed: its signatures are parked as keyless meanwhile and its sets
+/// go on once the committee is published. The ingest does not cache this
+/// answer (`FecSignatureIngest::leader_required` caches only once the
+/// committee is known), so a leader the published committee does not
+/// anchor is let through from then on.
+pub(crate) fn x1_fec_leader_required(
     required: bool,
     leader: Option<Pubkey>,
     committee: Option<&x1_mldsa_pq::committee::Committee>,
 ) -> bool {
-    required && leader.is_some_and(|leader| committee.is_some_and(|c| c.is_anchored(&leader)))
+    required && leader.is_some_and(|leader| committee.is_none_or(|c| c.is_anchored(&leader)))
 }
 
 #[cfg(test)]
@@ -1889,6 +1897,12 @@ mod tests {
             ));
         }
         assert!(!x1_fec_leader_required(true, None, Some(&committee)));
-        assert!(!x1_fec_leader_required(true, Some(keyed), None));
+        // PR4 e2e S8: a known leader without a published committee is held
+        // (fail closed); nobody with the gate off or the leader unknown.
+        for leader in [keyed, unkeyed, unstaked, unanchored] {
+            assert!(x1_fec_leader_required(true, Some(leader), None));
+            assert!(!x1_fec_leader_required(false, Some(leader), None));
+        }
+        assert!(!x1_fec_leader_required(true, None, None));
     }
 }

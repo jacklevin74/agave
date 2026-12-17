@@ -2046,9 +2046,12 @@ impl FecSignatureIngest {
 
     /// SIGAUDIT GD6: [`FecIngestContext::leader_required`]. Review 16 nits
     /// 8 and 9: nothing is looked up or created while signatures are not
-    /// required. `true` is cached for the slot, and (Review 17 nit 2)
-    /// `false` once the slot's committee and (Review 18 nit 2) its leader
-    /// are known; a `false` seen before that is asked again.
+    /// required. The answer is cached for the slot only once the slot's
+    /// committee (Review 17 nit 2) and leader (Review 18 nit 2) are known;
+    /// one given before that is asked again. PR4 e2e S8: that includes
+    /// `true` for a known leader without a published committee (held fail
+    /// closed until the committee is published, doc 06 §8), which must not
+    /// stick to a leader the committee then does not anchor.
     fn leader_required(
         &mut self,
         slot: Slot,
@@ -2062,7 +2065,7 @@ impl FecSignatureIngest {
             return required;
         }
         let required = context.leader_required(slot);
-        if required || (context.committee(slot).is_some() && context.leader(slot).is_some()) {
+        if context.committee(slot).is_some() && context.leader(slot).is_some() {
             self.slots.entry(slot).or_default().required = Some(required);
         }
         required
@@ -5893,6 +5896,111 @@ mod tests {
         assert_eq!(ingest.num_held(), 0);
         assert!(!ingest.has_work());
         assert_eq!(ingest.take_stats().num_signatures_promoted, 2);
+    }
+
+    /// PR4 e2e S8: a context whose committee is published during the test,
+    /// with the production GD6 rule (`x1_fec_leader_required`).
+    struct PublishingContext<'a> {
+        leader: &'a Leader,
+        committee: std::cell::RefCell<Option<Arc<Committee>>>,
+    }
+
+    impl FecIngestContext for PublishingContext<'_> {
+        fn leader(&self, _: Slot) -> Option<Pubkey> {
+            Some(self.leader.identity.pubkey())
+        }
+        fn committee(&self, _: Slot) -> Option<Arc<Committee>> {
+            self.committee.borrow().clone()
+        }
+        fn genesis_hash(&self) -> [u8; 32] {
+            GENESIS
+        }
+        fn slot_duration(&self) -> Duration {
+            Duration::from_millis(200)
+        }
+        fn leader_required(&self, slot: Slot) -> bool {
+            crate::sigverify_shreds::x1_fec_leader_required(
+                true,
+                self.leader(slot),
+                self.committee(slot).as_deref(),
+            )
+        }
+    }
+
+    /// PR4 e2e S8 (doc 06 §8): under GD6 a known leader is held while no
+    /// committee of its epoch is published here (fail closed, not passed on
+    /// Ed25519 alone); its signature is parked and verified once the
+    /// committee is published, which releases the set. The answer is not
+    /// cached: a leader the published committee does not anchor passes from
+    /// then on.
+    #[test]
+    fn required_known_leader_is_held_until_a_committee_is_published() {
+        let leader = Leader::new();
+        let (sets, _) = make_slot(&leader.identity, 2, 0);
+        let roots = active_roots();
+        roots.set_required(true);
+        let t0 = Instant::now();
+
+        // The committee anchors the leader once published.
+        let context = PublishingContext {
+            leader: &leader,
+            committee: std::cell::RefCell::new(None),
+        };
+        let mut ingest = FecSignatureIngest::default();
+        assert!(
+            ingest
+                .admit(payloads(&sets[0]), &context, &roots, t0)
+                .is_empty()
+        );
+        assert_eq!(ingest.num_held(), sets[0].len());
+        assert_eq!(ingest.slots.get(&SLOT).and_then(|state| state.required), None);
+        assert_eq!(
+            deliver_at(
+                &mut ingest,
+                leader.signature(&sets[0]),
+                &context,
+                &roots,
+                t0
+            ),
+            0
+        );
+        assert_eq!(ingest.take_stats().num_signatures_parked_keyless, 2);
+        assert!(ingest.poll(&context, &roots, t0).is_empty());
+        assert_eq!(ingest.num_held(), sets[0].len());
+        *context.committee.borrow_mut() = Some(leader.committee.clone());
+        let later = t0 + KEY_RECHECK_INTERVAL;
+        ingest.on_packets([], &context, &roots, later);
+        while !ingest.pending.is_empty() {
+            ingest.on_packets([], &context, &roots, later);
+        }
+        assert_eq!(roots.verified_root(SLOT, 0), sets[0][0].merkle_root().ok());
+        assert_eq!(ingest.poll(&context, &roots, later).len(), sets[0].len());
+        assert_eq!(ingest.num_held(), 0);
+
+        // The published committee does not anchor the leader: the earlier
+        // "required" did not stick, its next set passes at once.
+        let roots = active_roots();
+        roots.set_required(true);
+        let context = PublishingContext {
+            leader: &leader,
+            committee: std::cell::RefCell::new(None),
+        };
+        let mut ingest = FecSignatureIngest::default();
+        assert!(
+            ingest
+                .admit(payloads(&sets[0]), &context, &roots, t0)
+                .is_empty()
+        );
+        assert_eq!(ingest.slots.get(&SLOT).and_then(|state| state.required), None);
+        *context.committee.borrow_mut() = Some(Arc::new(Committee::new(100)));
+        assert_eq!(
+            ingest.admit(payloads(&sets[1]), &context, &roots, t0).len(),
+            sets[1].len()
+        );
+        assert_eq!(
+            ingest.slots.get(&SLOT).and_then(|state| state.required),
+            Some(false)
+        );
     }
 
     /// Review r1 S1: junk for the root of a held set (readable in its shreds)

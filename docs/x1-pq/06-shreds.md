@@ -605,7 +605,8 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    block-id repair asks for a block only once; the alternate column is not affected.
 8. **Unsigned leaders.** A leader that does not sign is never filtered: no `--mldsa-identity`, an unanchored key, no
    published committee (no checkpoint service or identity cache, or the first seconds after a restart), or the gate
-   inactive. A node whose root is about 1,024 or more slots behind the tip does not track current slots: their
+   inactive. (Under `require_mldsa_fec_signatures` a known leader without a published committee is held instead,
+   §8.) A node whose root is about 1,024 or more slots behind the tip does not track current slots: their
    signatures are skipped (not verified, recorded or relayed to its children), so it learns no signing leader
    from them.
    If it knows none (it restarted that far behind and nobody replayed it a signature) every current shred passes
@@ -777,6 +778,13 @@ rule change.
   signatures verified here, only a `FetchBlock` opens it (see "Catching up" below and doc 01). Its sets
   never get the hold-off after `MAX_TIMEOUTS_PER_SLOT`, and it is never
   demoted.
+* **No published committee** (PR4 e2e S8). While no committee of the slot's epoch is published here (the first
+  seconds after a restart, until the Votor checkpoint service publishes one), every leader the leader schedule names
+  for the slot is held the same way (`x1_fec_leader_required`: no committee counts as required), fail closed: its
+  signatures are parked as keyless and verified once the committee is published; within the hold its sets then go
+  on. This answer is not cached for the slot (only one given with the slot's committee and leader known is): once the
+  committee is published, a leader it does not anchor, or does not stake, passes again. A slot without a known leader
+  is not held.
 * **No unchecked release.** A held set of such a leader still unverified past its deadline is **dropped**
   (`num_dropped_required`), not released. A lost signature is recovered by the next set's verified shreds (its
   chained root decides the set) and repair. A slot without any signature is recovered only through block-id repair
@@ -856,6 +864,10 @@ Tests:
   `parked_root_stays_protected_after_its_hold_ends`, `required_reached_set_waits_for_a_lagging_signer`,
   `required_repaired_shreds_have_their_own_caps`, `repaired_cap_evicts_the_highest_slot_first`,
   `full_turbine_hold_keeps_held_repair`; `x1_fec_signer::tests::lagging_signer_signs_the_latest_root_of_each_slot`.
+* PR4 e2e S8: `x1_fec_ingest::tests::required_known_leader_is_held_until_a_committee_is_published` (held without a
+  committee, released once one anchoring the leader is published; not cached, so a committee that does not anchor
+  it lets its next set pass) and `sigverify_shreds::tests::x1_fec_leader_required_follows_the_anchor` (a known leader
+  without a committee is required, only with the gate).
 * `solana-ledger` `mldsa_shred_guard::tests::parent_marker_dead_mark_guard`: kept alive only with both gates and an
   anchored leader; `MlDsaFecRoots::is_required` follows the gate.
 * Review 16: the same ingest test also checks that a context requiring the leader holds nothing while the roots do
