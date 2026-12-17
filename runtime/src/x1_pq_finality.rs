@@ -256,6 +256,27 @@ struct LastVotes {
     fresh_grant: bool,
     /// Review r1 M2: there was no record file (not an unreadable one).
     missing: bool,
+    /// Review r2 S1/N1: the record started empty from the operator's reset
+    /// file: until it is written, the file on disk is not merged back.
+    reset: bool,
+}
+
+type LastVoteMap = BTreeMap<solana_pubkey::Pubkey, Option<LastVote>>;
+
+/// Review r2 S1: merge `other` into `into`, per identity: a vote beats an
+/// empty record, the higher slot beats the lower.
+fn merge_last_votes(into: &mut LastVoteMap, other: &LastVoteMap) {
+    for (identity, vote) in other {
+        let newer = match (into.get(identity), vote) {
+            (None, _) => true,
+            (Some(None), Some(_)) => true,
+            (Some(Some(held)), Some(vote)) => vote.slot > held.slot,
+            (Some(_), None) => false,
+        };
+        if newer {
+            into.insert(*identity, *vote);
+        }
+    }
 }
 
 /// SIMD-0772 (owner decision 3): what the PQ finality status reports
@@ -1287,6 +1308,7 @@ impl PqFinalityStatus {
                         votes: BTreeMap::new(),
                         fresh_grant: true,
                         missing: false,
+                        reset: true,
                     };
                 }
                 Err(err) => error!(
@@ -1326,6 +1348,7 @@ impl PqFinalityStatus {
                     votes,
                     fresh_grant: false,
                     missing: false,
+                    reset: false,
                 }
             }
             Ok(file) if file.version == LAST_VOTE_VERSION && file.genesis_hash == genesis_hash => {
@@ -1338,6 +1361,7 @@ impl PqFinalityStatus {
                     votes: BTreeMap::new(),
                     fresh_grant: true,
                     missing: false,
+                    reset: false,
                 }
             }
             Ok(_) | Err(_) => {
@@ -1378,6 +1402,59 @@ impl PqFinalityStatus {
         write_durable(&dir.join(LAST_VOTE_FILE), &bytes, true)
     }
 
+    /// Review r2 S1: the record file as it is on disk now, if it is readable
+    /// and of this cluster restart (else `None`: nothing to merge).
+    fn read_last_votes_file(&self) -> Option<LastVoteMap> {
+        let dir = self.ledger_dir().filter(|_| self.progress_saved)?;
+        let (genesis_hash, shred_version) = self.progress_key?;
+        let file =
+            serde_json::from_slice::<LastVoteFile>(&std::fs::read(dir.join(LAST_VOTE_FILE)).ok()?)
+                .ok()?;
+        (file.version == LAST_VOTE_VERSION
+            && file.genesis_hash == genesis_hash
+            && file.shred_version == shred_version)
+            .then(|| {
+                file.votes
+                    .into_iter()
+                    .filter_map(|(identity, vote)| Some((identity.parse().ok()?, vote)))
+                    .collect()
+            })
+    }
+
+    /// Review r2 S1: write `identity`'s record (`vote`) merged with the file
+    /// on disk (an operator may have copied a newer one in: per identity the
+    /// higher slot wins), unless an operator reset is pending (it wins). If
+    /// the file holds a newer vote of `identity` itself than this process
+    /// knew, nothing is written and an error is returned (the caller decided
+    /// on a stale record); the memory then holds the newer vote.
+    fn write_merged(
+        &self,
+        last_votes: &mut LastVotes,
+        identity: &solana_pubkey::Pubkey,
+        vote: Option<LastVote>,
+    ) -> std::io::Result<()> {
+        let mut votes = last_votes.votes.clone();
+        if !last_votes.reset
+            && let Some(disk) = self.read_last_votes_file()
+        {
+            let held = votes.get(identity).copied().flatten();
+            merge_last_votes(&mut votes, &disk);
+            let merged = votes.get(identity).copied().flatten();
+            if merged != held {
+                last_votes.votes = votes;
+                return Err(std::io::Error::other(format!(
+                    "the record on disk holds a newer vote of {identity} (slot {:?}): read again",
+                    merged.map(|vote| vote.slot)
+                )));
+            }
+        }
+        votes.insert(*identity, vote);
+        self.write_last_votes(&votes)?;
+        last_votes.votes = votes;
+        last_votes.reset = false;
+        Ok(())
+    }
+
     /// Whether the record is kept on disk (else in memory, where an identity
     /// without a record has not voted: tests).
     fn last_votes_saved(&self) -> bool {
@@ -1399,17 +1476,17 @@ impl PqFinalityStatus {
         if !last_votes.fresh_grant {
             return LastPqVote::Lost;
         }
-        let mut votes = last_votes.votes.clone();
-        votes.insert(*identity, None);
-        match self.write_last_votes(&votes) {
+        match self.write_merged(last_votes, identity, None) {
             Ok(()) => {
-                last_votes.votes = votes;
                 last_votes.fresh_grant = false;
                 LastPqVote::NoVote
             }
             Err(err) => {
                 error!("X1 PQ finality: last-vote record not written: {err}");
-                LastPqVote::Lost
+                match last_votes.votes.get(identity) {
+                    Some(Some(vote)) => LastPqVote::Voted(*vote),
+                    _ => LastPqVote::Lost,
+                }
             }
         }
     }
@@ -1424,17 +1501,18 @@ impl PqFinalityStatus {
     ) -> std::io::Result<()> {
         let mut guard = self.last_votes.lock().unwrap();
         let last_votes = guard.get_or_insert_with(|| self.load_last_votes());
-        let mut votes = last_votes.votes.clone();
-        votes.insert(*identity, vote);
-        self.write_last_votes(&votes).inspect_err(|err| {
-            error!("X1 PQ finality: last-vote record not written, vote not sent: {err}");
-            solana_metrics::datapoint_error!(
-                "x1-pq-last-vote-unsaved",
-                ("error", err.to_string(), String),
-            );
-        })?;
-        last_votes.votes = votes;
-        Ok(())
+        if !self.last_votes_saved() {
+            last_votes.votes.insert(*identity, vote);
+            return Ok(());
+        }
+        self.write_merged(last_votes, identity, vote)
+            .inspect_err(|err| {
+                error!("X1 PQ finality: last-vote record not written, vote not sent: {err}");
+                solana_metrics::datapoint_error!(
+                    "x1-pq-last-vote-unsaved",
+                    ("error", err.to_string(), String),
+                );
+            })
     }
 
     /// Review r1 M2: this node starts at the genesis root with the
@@ -1461,23 +1539,51 @@ impl PqFinalityStatus {
 
     /// Review r1 M6: the node identity changed: the record is read from disk
     /// again (an operator may have copied the newest one from the instance
-    /// the identity ran on), keeping an unused operator reset.
+    /// the identity ran on). Review r2 S1: merged with what this process
+    /// holds, per identity the higher slot (a copied file older than the
+    /// record here does not replace it). Review r2 N1: an unused operator
+    /// reset is kept (and wins over the merge); an empty-record grant from a
+    /// file of an older cluster restart is not.
     pub fn reload_last_votes(&self) {
         if !self.last_votes_saved() {
             return;
         }
         let mut guard = self.last_votes.lock().unwrap();
-        let fresh_grant = guard.as_ref().is_some_and(|held| held.fresh_grant);
+        if guard.as_ref().is_some_and(|held| held.reset) {
+            return;
+        }
+        let held = guard.take();
         let mut reloaded = self.load_last_votes();
-        reloaded.fresh_grant |= fresh_grant;
+        // Review r2 N1: a grant from a file of an older cluster restart is
+        // for the identity at the start; the new one may have voted
+        // elsewhere since (only an operator reset found now grants).
+        if !reloaded.reset {
+            reloaded.fresh_grant = false;
+        }
+        if let Some(held) = held {
+            if !reloaded.reset {
+                merge_last_votes(&mut reloaded.votes, &held.votes);
+            }
+            reloaded.missing |= held.missing;
+        }
         *guard = Some(reloaded);
     }
 
     /// SIMD-0772 rule 3: this node saw the checkpoints gate activate: it has
     /// cast no checkpoint vote yet, so `identity` starts from an empty record
-    /// (if it has none), and activation does not wait for a certificate.
+    /// and activation does not wait for a certificate. Review r2 N2: only if
+    /// there was no record file (as [`Self::note_genesis_start`]); an
+    /// unreadable one stays lost.
     pub fn note_gate_activation(&self, identity: &solana_pubkey::Pubkey) {
-        if self.last_pq_vote(identity) == LastPqVote::Lost {
+        if !self.last_votes_saved() {
+            return;
+        }
+        let missing = {
+            let mut guard = self.last_votes.lock().unwrap();
+            let last_votes = guard.get_or_insert_with(|| self.load_last_votes());
+            last_votes.missing && !last_votes.votes.contains_key(identity)
+        };
+        if missing {
             let _ = self.save_last_pq_vote(identity, None);
         }
     }
@@ -2596,6 +2702,60 @@ mod tests {
         assert_eq!(genesis_start(Some(&bytes)).0, LastPqVote::Voted(vote(4)));
         // Without a ledger: nothing to do.
         PqFinalityStatus::default().note_genesis_start(&a);
+
+        // Review r2 S1: a save merges the file on disk (a record copied in
+        // while this node runs is not lost), per identity the higher slot.
+        let ledger = tempfile::tempdir().unwrap();
+        let file = ledger.path().join(LAST_VOTE_FILE);
+        let open =
+            |shred_version| PqFinalityStatus::with_ledger(ledger.path(), [7; 32], shred_version);
+        let status = open(3);
+        status.note_gate_activation(&a);
+        status.note_gate_activation(&b);
+        status.save_last_pq_vote(&b, Some(vote(5))).unwrap();
+        let copied = {
+            let elsewhere = open(3);
+            elsewhere.save_last_pq_vote(&a, Some(vote(30))).unwrap();
+            std::fs::read(&file).unwrap()
+        };
+        std::fs::write(&file, &copied).unwrap();
+        status.save_last_pq_vote(&b, Some(vote(6))).unwrap();
+        let on_disk = open(3);
+        assert_eq!(on_disk.last_pq_vote(&a), LastPqVote::Voted(vote(30)));
+        assert_eq!(on_disk.last_pq_vote(&b), LastPqVote::Voted(vote(6)));
+        // A newer vote of the saving identity itself on disk: not written
+        // (decided on a stale record), the newer one is used from then on.
+        on_disk.save_last_pq_vote(&b, Some(vote(40))).unwrap();
+        assert!(status.save_last_pq_vote(&b, Some(vote(7))).is_err());
+        assert_eq!(status.last_pq_vote(&b), LastPqVote::Voted(vote(40)));
+        // An older file copied over a newer record: the reload keeps it.
+        let older = std::fs::read(&file).unwrap();
+        status.save_last_pq_vote(&a, Some(vote(50))).unwrap();
+        std::fs::write(&file, &older).unwrap();
+        status.reload_last_votes();
+        assert_eq!(status.last_pq_vote(&a), LastPqVote::Voted(vote(50)));
+        // The operator reset still wins over the merge.
+        std::fs::write(ledger.path().join(LAST_VOTE_RESET_FILE), b"").unwrap();
+        let reset = open(3);
+        assert_eq!(reset.last_pq_vote(&b), LastPqVote::NoVote);
+        assert_eq!(reset.last_pq_vote(&a), LastPqVote::Lost);
+        drop(reset);
+        // An unreadable file does not stop a save.
+        std::fs::write(&file, b"{not json").unwrap();
+        status.save_last_pq_vote(&a, Some(vote(51))).unwrap();
+        assert_eq!(open(3).last_pq_vote(&a), LastPqVote::Voted(vote(51)));
+
+        // Review r2 N1: the empty-record grant of a new cluster restart is
+        // for the identity at the start, not for one set later.
+        let restarted = open(4);
+        restarted.reload_last_votes();
+        assert_eq!(restarted.last_pq_vote(&b), LastPqVote::Lost);
+        // Review r2 N2: seeing the gate activate does not turn an unreadable
+        // record into an empty one.
+        std::fs::write(&file, b"{not json").unwrap();
+        let unreadable = open(3);
+        unreadable.note_gate_activation(&a);
+        assert_eq!(unreadable.last_pq_vote(&a), LastPqVote::Lost);
     }
 
     /// Review r1 M4: enforcement does not start below a `finalized` slot

@@ -883,6 +883,22 @@ impl PqCheckpointState {
         }
     }
 
+    /// Review r2 S2: why `identity` cannot cast checkpoint votes now, if it
+    /// cannot because of its last-vote record: `lost` (missing or unreadable),
+    /// `undecided` (the rooted chain cannot be linked to its last vote) or
+    /// `off-record` (another fork). `None` while halted (alerted on its own).
+    pub fn vote_blocked(&self, identity: &Pubkey) -> Option<&'static str> {
+        if self.status.is_halted() {
+            return None;
+        }
+        match self.vote_chain.get(identity) {
+            Some(VoteChain::Undecided) => return Some("undecided"),
+            Some(VoteChain::Conflict) => return Some("off-record"),
+            _ => {}
+        }
+        (self.status.last_pq_vote(identity) == LastPqVote::Lost).then_some("lost")
+    }
+
     /// SIMD-0772 rule 3: a PQ-finalized checkpoint of the own rooted chain:
     /// an identity without a usable record (lost, or undecided) resumes from
     /// it.
@@ -1048,11 +1064,18 @@ impl PqCheckpointState {
         };
         // SIMD-0772: the key anchored for this identity in the record of
         // the checkpoint's epoch (a rotation counts two epochs later).
-        let Some(key) = committee.signer_keys(identity).iter().find_map(|member| {
+        let members = committee.signer_keys(identity);
+        let Some(key) = members.iter().find_map(|member| {
             keys.iter().find(|key| {
                 key.level() == member.level && key.public_key() == member.public_key.as_slice()
             })
         }) else {
+            // Review r2 N3: a member without its key here yet (just after a
+            // set-identity): kept for the next root advance (within the
+            // aggregator window).
+            if !members.is_empty() {
+                self.unvoted.insert(k, checkpoint);
+            }
             return Vec::new();
         };
         // SIMD-0772 rule 3: not after a halt (this checkpoint may just have
@@ -1960,8 +1983,13 @@ impl PqCheckpointService {
         // checkpoint committees (rebuilt as keys arrive).
         let mut records: BTreeMap<Epoch, Arc<EpochRecord>> = BTreeMap::new();
         let mut checkpoint_keys = CheckpointKeys::default();
-        let mut checkpoint_committees: HashMap<Epoch, (Instant, Arc<CheckpointCommittee>)> =
+        // Review r2 N3: each kept with the identity (and keys) it was built
+        // for: after a set-identity it is rebuilt at once.
+        let mut checkpoint_committees: HashMap<Epoch, (Instant, Pubkey, Arc<CheckpointCommittee>)> =
             HashMap::new();
+        // Review r2 S2: the root epoch a blocked last-vote record was last
+        // reported at.
+        let mut reported_vote_blocked: Option<Epoch> = None;
         // SIMD-0772: the root epoch an epoch gap was last reported at.
         let mut reported_gap: Option<Epoch> = None;
         // SIMD-0772 (owner decision 3): the root epoch the BLS fallback was
@@ -2087,6 +2115,9 @@ impl PqCheckpointService {
             }
             state.observe_root_epoch(newest_root_bank.epoch());
             let committee_bank = std::cell::RefCell::new(newest_root_bank.clone());
+            // Review r2 N3: the identity and keys committees are built for
+            // (updated with them before `on_rooted`).
+            let committee_identity = std::cell::RefCell::new((me, keys.clone()));
             let mut committee_for = |slot: Slot| -> Option<Arc<Committee>> {
                 let cache = mldsa_identity_cache.as_ref()?;
                 let epoch = root_bank.epoch_schedule().get_epoch(slot);
@@ -2126,7 +2157,9 @@ impl PqCheckpointService {
                 |slot: Slot| -> Result<Arc<CheckpointCommittee>, FinalityError> {
                     let bank = committee_bank.borrow().clone();
                     let epoch = bank.epoch_schedule().get_epoch(slot);
-                    if let Some((built, committee)) = checkpoint_committees.get(&epoch)
+                    let (me, keys) = committee_identity.borrow().clone();
+                    if let Some((built, built_for, committee)) = checkpoint_committees.get(&epoch)
+                        && *built_for == me
                         && built.elapsed() < COMMITTEE_REFRESH_UNKEYED
                     {
                         return Ok(committee.clone());
@@ -2165,7 +2198,7 @@ impl PqCheckpointService {
                     ));
                     drop(cache);
                     checkpoint_keys.retain(&records.values().map(Arc::as_ref).collect::<Vec<_>>());
-                    checkpoint_committees.insert(epoch, (Instant::now(), committee.clone()));
+                    checkpoint_committees.insert(epoch, (Instant::now(), me, committee.clone()));
                     Ok(committee)
                 };
             // Gap 6 step 2: publish the committees of the root's epoch and
@@ -2294,6 +2327,35 @@ impl PqCheckpointService {
                     ("own_checkpoint", held.is_some(), bool),
                 );
             }
+            // Review r2 S2: a committee member whose last-vote record is lost,
+            // undecided or off its rooted chain casts no checkpoint vote
+            // until a PQ-final checkpoint of its own chain (never behind an
+            // epoch gap): alert once per root epoch while it lasts.
+            if active
+                && reported_vote_blocked != Some(root_bank.epoch())
+                && let Some(reason) = state.vote_blocked(&me)
+                && checkpoint_committee_for(root_bank.slot()).is_ok_and(|c| c.contains(&me))
+            {
+                reported_vote_blocked = Some(root_bank.epoch());
+                let gap = status.oldest_gap(domain.interval).map(|(epoch, _)| epoch);
+                error!(
+                    "X1 PQ finality: {me} is a checkpoint committee member but casts no                      checkpoint vote: its last-vote record is {reason} (SIMD-0772 rule 3); it                      waits for a PQ-finalized checkpoint of its own chain (root {}){}",
+                    root_bank.slot(),
+                    if let Some(epoch) = gap {
+                        format!(
+                            "; epoch {epoch} is unproven, so none can come before the operator                              reset of the epoch progress: docs/x1-pq/01-votor-certificates.md                              section 6 item 13"
+                        )
+                    } else {
+                        String::new()
+                    },
+                );
+                datapoint_error!(
+                    "x1-pq-vote-blocked",
+                    ("reason", reason, String),
+                    ("root", root_bank.slot(), i64),
+                    ("gap_epoch", gap.map_or(-1, |epoch| epoch as i64), i64),
+                );
+            }
             if active
                 && let Some(encoded) = boot_certificate.as_deref()
                 && boot_last_attempt.is_none_or(|at| at.elapsed() >= COMMITTEE_REFRESH)
@@ -2418,6 +2480,7 @@ impl PqCheckpointService {
                     // (a set-identity during the wait).
                     let me = cluster_info.id();
                     let keys = my_keys();
+                    *committee_identity.borrow_mut() = (me, keys.clone());
                     send(state.on_rooted(&rooted, &me, &keys, &mut checkpoint_committee_for));
                 }
                 recv(datagram_receiver) -> datagram => {
@@ -4529,6 +4592,15 @@ mod tests {
         .save_last_pq_vote(&v, Some(newer))
         .unwrap();
         std::fs::copy(elsewhere.path().join(LAST_VOTE_FILE), &record).unwrap();
+        // Review r2 S1: W votes again before the set-identity back: its save
+        // merges the copied record, it does not overwrite it.
+        assert!(signs(&root_as(
+            &mut net.states[0],
+            &net.validators[1],
+            &committee,
+            12,
+            vec![checkpoint(3, 11, 9)],
+        )));
         // set-identity back to V: its newer vote is the one checked, and the
         // rooted block (not its descendant) is refused.
         assert!(!signs(&root_as(
@@ -4536,7 +4608,7 @@ mod tests {
             &net.validators[0],
             &committee,
             14,
-            vec![checkpoint(3, 13, 8)],
+            vec![checkpoint(4, 13, 8)],
         )));
         assert_eq!(status.last_pq_vote(&v), LastPqVote::Voted(newer));
     }
@@ -4632,6 +4704,23 @@ mod tests {
             |_| Ok(committee.clone()),
         );
         assert!(!signs(&out), "once");
+
+        // Review r2 N3: a member whose key is not loaded yet (just after a
+        // set-identity) votes at the next root advance with it.
+        let out = net.states[0].on_rooted(
+            &rooted(41, vec![checkpoint(10, 40, 4)]),
+            &v.identity,
+            &[],
+            |_| Ok(committee.clone()),
+        );
+        assert!(!signs(&out));
+        let out = net.states[0].on_rooted(
+            &rooted(42, vec![]),
+            &v.identity,
+            std::slice::from_ref(&v.key),
+            |_| Ok(committee.clone()),
+        );
+        assert!(signs(&out));
     }
 
     /// Review r1 S3: an interval index kept for an unproven epoch under one
@@ -4732,6 +4821,13 @@ mod tests {
         assert_eq!(net.states[0].certified.get(&17), Some(&c2));
         assert_eq!(net.pq_finalized(0), None);
         assert_eq!(net.states[0].status().last_pq_vote(&me), LastPqVote::Lost);
+        // Review r2 S2: the service alerts on this (a member that cannot
+        // vote); the others can.
+        assert_eq!(net.states[0].vote_blocked(&me), Some("lost"));
+        assert_eq!(
+            net.states[1].vote_blocked(&net.validators[1].identity),
+            None
+        );
         // Epoch 0's proof arrives: PQ-final, the record resumes from it.
         let request = net.states[0].catch_up(Instant::now()).unwrap();
         assert_eq!(request, PqObject::Request { interval_index: 1 });
@@ -4741,6 +4837,7 @@ mod tests {
             net.states[0].status().last_pq_vote(&me),
             LastPqVote::Voted(last_vote(&c0))
         );
+        assert_eq!(net.states[0].vote_blocked(&me), None);
     }
 
     /// Review r1 S8: a certificate is stored (and served) without the
