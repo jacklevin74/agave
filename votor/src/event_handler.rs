@@ -1246,16 +1246,9 @@ impl EventHandler {
         };
         // X1 (gap 1): the ML-DSA checkpoints this root finalizes, found while
         // the banks between the two roots are still linked.
-        // SIMD-0772 (owner decision 3): once PQ finality is enforced, the
-        // checkpoints continue while the gates are on, whatever the keyed
-        // stake margin (which only decides when enforcement starts).
-        let x1_pq_enforced = vctx
-            .x1_pq_finality
-            .as_ref()
-            .is_some_and(|status| status.is_enforced());
         let x1_pq_rooted = rctx.x1_pq_rooted_sender.as_ref().and_then(|sender| {
             let bank = bank_forks_r.get(new_root.slot)?;
-            pq_checkpoint::is_running(&bank, x1_pq_enforced).then(|| {
+            pq_checkpoint::is_active(&bank).then(|| {
                 let (checkpoints, banks) = pq_checkpoint::rooted_checkpoint_banks(
                     old_root,
                     &bank,

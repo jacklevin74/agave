@@ -140,11 +140,9 @@ impl EpochRecord {
     /// Whether some account of `identity` in this record opens to
     /// `public_key` at `level`.
     pub fn identity_opens(&self, identity: &Pubkey, level: Level, public_key: &[u8]) -> bool {
-        self.accounts
-            .iter()
-            .any(|(vote, account)| {
-                account.node_identity == *identity && self.opens(vote, identity, level, public_key)
-            })
+        self.accounts.iter().any(|(vote, account)| {
+            account.node_identity == *identity && self.opens(vote, identity, level, public_key)
+        })
     }
 
     /// The node identities with an anchored account in this record.
@@ -162,6 +160,11 @@ pub struct SignerKey {
     /// Stake in `E` and in `E + 1` of the vote accounts this key opens in
     /// both records (zero for a key outside the intersection).
     pub weights: [u64; 2],
+    /// Owner decision 4: stake in `E` of the vote accounts this key opens
+    /// in `E`'s record, whatever `E + 1` says. Only the consensus binding's
+    /// rooting cap uses it ([`CheckpointCommittee::reaches_current`]), so
+    /// the two-epoch rule never stops rooting.
+    pub current: u64,
 }
 
 /// The committee a checkpoint of a block in epoch `E` is checked against
@@ -207,11 +210,13 @@ impl CheckpointCommittee {
             for (level, public_key) in keys(&identity) {
                 let mut opens = false;
                 let mut weights = [0u64; 2];
+                let mut own = 0u64;
                 for (vote, account) in &accounts {
                     if !current.opens(vote, &identity, level, &public_key) {
                         continue;
                     }
                     opens = true;
+                    own = own.saturating_add(account.stake);
                     // Same key in E + 1: the same commitment for the same
                     // vote account and identity.
                     if let Some(next_account) = next.accounts.get(*vote).filter(|next_account| {
@@ -230,6 +235,7 @@ impl CheckpointCommittee {
                             level,
                             public_key,
                             weights,
+                            current: own,
                         },
                     );
                 }
@@ -287,8 +293,20 @@ impl CheckpointCommittee {
     /// `5 * s0 >= 3 * t0` and `5 * s1 >= 3 * t1`, in `u128`.
     pub fn reaches(&self, signed: [u64; 2]) -> bool {
         signed.iter().zip(self.totals).all(|(signed, total)| {
-            total > 0 && u128::from(*signed).saturating_mul(5) >= u128::from(total).saturating_mul(3)
+            total > 0
+                && u128::from(*signed).saturating_mul(5) >= u128::from(total).saturating_mul(3)
         })
+    }
+}
+
+impl CheckpointCommittee {
+    /// Owner decision 4: whether `signed` stake of `E`'s own record
+    /// ([`SignerKey::current`]) reaches 60 % of all of `E`'s admitted stake.
+    /// Not PQ finality: only the consensus binding's rooting cap and fork
+    /// choice use it.
+    pub fn reaches_current(&self, signed: u64) -> bool {
+        self.totals[0] > 0
+            && u128::from(signed).saturating_mul(5) >= u128::from(self.totals[0]).saturating_mul(3)
     }
 }
 
@@ -336,9 +354,7 @@ pub(crate) mod tests {
         level: Level,
         stakes: &[u64],
     ) -> (CheckpointCommittee, Vec<(Pubkey, MlDsaIdentityKeypair)>) {
-        let signers: Vec<_> = (0..stakes.len())
-            .map(|i| signer(i as u8, level))
-            .collect();
+        let signers: Vec<_> = (0..stakes.len()).map(|i| signer(i as u8, level)).collect();
         let total = stakes.iter().sum();
         let mut current = EpochRecord::new(3, total);
         let mut next = EpochRecord::new(4, total);
@@ -443,6 +459,7 @@ pub(crate) mod tests {
             level: Level::MlDsa44,
             public_key: Arc::new(vec![i; 4]),
             weights: [1, 1],
+            current: 1,
         };
         assert!(committee.insert_key(identity, key(0)));
         assert!(!committee.insert_key(identity, key(0)));
