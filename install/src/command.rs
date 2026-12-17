@@ -1421,7 +1421,11 @@ mod x1_tests {
         fs::remove_file(config.active_release_dir())
             .or_else(|_| fs::remove_dir(config.active_release_dir()))
             .unwrap();
-        symlink_dir(other_dir.join("solana-release"), config.active_release_dir()).unwrap();
+        symlink_dir(
+            other_dir.join("solana-release"),
+            config.active_release_dir(),
+        )
+        .unwrap();
         assert_eq!(init_or_update(config_file, false, true), Ok(true));
 
         // Without a pinned key the active release is kept as before.

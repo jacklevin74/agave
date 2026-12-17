@@ -708,11 +708,8 @@ mod tests {
         SWITCH.store(true, Ordering::Relaxed);
         REQUIRED.store(true, Ordering::Relaxed);
         assert!(
-            ClientConnection::new(
-                default_client,
-                ServerName::try_from("localhost").unwrap()
-            )
-            .is_err(),
+            ClientConnection::new(default_client, ServerName::try_from("localhost").unwrap())
+                .is_err(),
             "the default store's X25519 hint refuses the ClientHello"
         );
         let (group, _, c, s) = handshake(client.clone(), server());

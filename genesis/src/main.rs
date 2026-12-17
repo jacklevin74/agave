@@ -654,8 +654,8 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 .requires("activate_x1_pq_features")
                 .help(
                     "X1, test clusters only: let --activate-x1-pq-features use the placeholder \
-                     governance address x1_feature_governance::GOVERNANCE of this branch. \
-                     Without it such a genesis is refused: a real genesis needs the address of a \
+                     governance address x1_feature_governance::GOVERNANCE of this branch. Without \
+                     it such a genesis is refused: a real genesis needs the address of a \
                      governance key generated offline for the chain, and the governance ids \
                      re-derived for it",
                 ),

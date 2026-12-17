@@ -95,8 +95,8 @@ pub fn check_x1_governance_address(
         return Err(String::from(
             "--activate-x1-pq-features: x1_feature_governance::GOVERNANCE is still the \
              placeholder address of this branch; before a real genesis set the address of a \
-             governance key generated offline for the chain and re-derive the governance ids. \
-             A test cluster can pass --x1-allow-placeholder-governance",
+             governance key generated offline for the chain and re-derive the governance ids. A \
+             test cluster can pass --x1-allow-placeholder-governance",
         ));
     }
     if is_placeholder {

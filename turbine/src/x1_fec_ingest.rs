@@ -5953,7 +5953,10 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ingest.num_held(), sets[0].len());
-        assert_eq!(ingest.slots.get(&SLOT).and_then(|state| state.required), None);
+        assert_eq!(
+            ingest.slots.get(&SLOT).and_then(|state| state.required),
+            None
+        );
         assert_eq!(
             deliver_at(
                 &mut ingest,
@@ -5991,7 +5994,10 @@ mod tests {
                 .admit(payloads(&sets[0]), &context, &roots, t0)
                 .is_empty()
         );
-        assert_eq!(ingest.slots.get(&SLOT).and_then(|state| state.required), None);
+        assert_eq!(
+            ingest.slots.get(&SLOT).and_then(|state| state.required),
+            None
+        );
         *context.committee.borrow_mut() = Some(Arc::new(Committee::new(100)));
         assert_eq!(
             ingest.admit(payloads(&sets[1]), &context, &roots, t0).len(),
