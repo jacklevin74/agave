@@ -150,13 +150,13 @@ the address.
 * Replay (SIGAUDIT GD2) routes such transactions to the same verifier, so a block never holds one whose entry was not
   verified.
 * **Activation boundary** (external audit M3). While re-key auth is off, sigverify drops an Ed25519-only v1
-  transaction with an auth instruction (the bank would refuse it anyway). This is leader policy only, and it also
-  drops that shape while `enable_mldsa_accounts` is off, where the bank used to process it (the instruction failed
-  and the fee was paid; Review 15 nit 5). Banking re-checks a transaction sanitized in
-  an earlier epoch (`resanitize_transaction_minimally`): if re-key auth activated since, an Ed25519-only v1
-  transaction with an auth instruction is refused, because its entry was never verified and replay would mark the
-  block dead. Tests: `solana-perf` `test_verify_packet_drops_unverified_rekey_auth`, `solana-runtime`
-  `test_resanitize_refuses_unverified_rekey_auth_across_activation`.
+  transaction with an auth instruction (the bank refuses it too, but only while `enable_mldsa_accounts` is active).
+  This is leader policy only, and it also drops that shape while `enable_mldsa_accounts` is off, where only the TPU
+  drops it and the bank used to process it (the instruction failed and the fee was paid; Review 15 nit 5). Banking
+  re-checks a transaction sanitized in an earlier epoch (`resanitize_transaction_minimally`): if re-key auth activated
+  since, an Ed25519-only v1 transaction with an auth instruction is refused, because its entry was never verified and
+  replay would mark the block dead. Tests: `solana-perf` `test_verify_packet_drops_unverified_rekey_auth`,
+  `solana-runtime` `test_resanitize_refuses_unverified_rekey_auth_across_activation`.
 
 **The sunset** (`require_mldsa_rekey_signature`, `Bank::check_rekeyed_signers` in `check_transactions`, before fees).
 For every Ed25519 signer with a record, the transaction is refused (`SignatureFailure`: not processed, **no fee**, fee

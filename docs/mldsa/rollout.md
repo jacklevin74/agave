@@ -161,11 +161,12 @@ Architectures: **X1 validators are x86_64 only** (owner decision, 2026-12-07: X1
 
 ## Not gated: what changes with the binary
 
-The PQ release targets a new cluster ("Target cluster and release plan" above), so the claim that every change is
-gated is made for a new cluster, where every node runs this binary from genesis. Against v4.1 or an older build of
-this work on an existing cluster it holds for bank hashes only: with all gates inactive, this release computes the
-same bank hashes, fees and block costs as v4.1, **except for the vote-fee rule below**. These changes take effect as
-soon as a validator runs the binary (review item #12 of PR #4):
+The consensus rules of this work sit behind feature gates, except the vote-fee rule below, which follows `alpenglow`
+and has no X1 gate. Some local rules come with the binary, and the anchor pin changes the rule of an existing gate.
+On a new cluster, the only target ("Target cluster and release plan" above), every node runs all of them from
+genesis, so they cannot split it. On an existing cluster they can differ from the base binary: with all gates
+inactive, this release computes the same bank hashes, fees and block costs as v4.1, **except for the vote-fee rule
+below**. These changes take effect as soon as a validator runs the binary (review item #12 of PR #4):
 
 - **The vote-fee rule (PR #3; not gated; external audit I1).** Vote-shaped transactions pay the normal fee in banks
   after the Alpenglow genesis certificate (`solana_fee::is_vote_fee_exempt`, `FeeFeatures::alpenglow_genesis_reached`,
@@ -212,7 +213,8 @@ soon as a validator runs the binary (review item #12 of PR #4):
   the node's own key (the same shred over turbine is still dropped), so a node restarted from a snapshot older than
   its last leader slots can catch up ([docs/x1-pq/06](../x1-pq/06-shreds.md)).
 - **TPU sigverify drops an Ed25519-only v1 transaction with an auth instruction** while re-key auth is off (external
-  audit M3; the bank refuses it then anyway). Only reachable once v1 transactions are accepted.
+  audit M3). The bank refuses it then too while `enable_mldsa_accounts` is active; before that only the TPU drops it.
+  Only reachable once v1 transactions are accepted.
 - **Startup hold of duplicate ContactInfos** (MF-1): with `--mldsa-identity`, a newer ContactInfo of the node's own
   identity that no attestation verifies is held during the snapshot fetch and until the identity service's first
   pass, instead of stopping the validator as upstream's duplicate-instance check does

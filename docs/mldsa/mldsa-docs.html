@@ -5839,11 +5839,12 @@ done   # &quot;value&quot;:null = not activated or pending
 </code></pre>
 <p>Architectures: <strong>X1 validators are x86_64 only</strong> (owner decision, 2026-12-07: X1 will not run ARM / aarch64 validators). The differential tests (AWS-LC against RustCrypto <code>ml-dsa</code>, ACVP, Wycheproof, random and tampered inputs) run in CI on x86_64, on AWS-LC's dispatched SIMD path and, SIMD masked, on its portable C path. As an optional extra check, not a release requirement, <code>ci/test-mldsa-differential.sh --aarch64-qemu</code> runs the same tests for aarch64 under qemu-user (run once for this release: all agree).</p>
 <h2 id="rollout-not-gated-what-changes-with-the-binary">Not gated: what changes with the binary</h2>
-<p>The PQ release targets a new cluster ("Target cluster and release plan" above), so the claim that every change is
-gated is made for a new cluster, where every node runs this binary from genesis. Against v4.1 or an older build of
-this work on an existing cluster it holds for bank hashes only: with all gates inactive, this release computes the
-same bank hashes, fees and block costs as v4.1, <strong>except for the vote-fee rule below</strong>. These changes take effect as
-soon as a validator runs the binary (review item #12 of PR #4):</p>
+<p>The consensus rules of this work sit behind feature gates, except the vote-fee rule below, which follows <code>alpenglow</code>
+and has no X1 gate. Some local rules come with the binary, and the anchor pin changes the rule of an existing gate.
+On a new cluster, the only target ("Target cluster and release plan" above), every node runs all of them from
+genesis, so they cannot split it. On an existing cluster they can differ from the base binary: with all gates
+inactive, this release computes the same bank hashes, fees and block costs as v4.1, <strong>except for the vote-fee rule
+below</strong>. These changes take effect as soon as a validator runs the binary (review item #12 of PR #4):</p>
 <ul>
 <li>
 <p><strong>The vote-fee rule (PR #3; not gated; external audit I1).</strong> Vote-shaped transactions pay the normal fee in banks
@@ -5893,7 +5894,8 @@ soon as a validator runs the binary (review item #12 of PR #4):</p>
   the node's own key (the same shred over turbine is still dropped), so a node restarted from a snapshot older than
   its last leader slots can catch up (<a href="../x1-pq/06-shreds.md">docs/x1-pq/06</a>).
 - <strong>TPU sigverify drops an Ed25519-only v1 transaction with an auth instruction</strong> while re-key auth is off (external
-  audit M3; the bank refuses it then anyway). Only reachable once v1 transactions are accepted.
+  audit M3). The bank refuses it then too while <code>enable_mldsa_accounts</code> is active; before that only the TPU drops it.
+  Only reachable once v1 transactions are accepted.
 - <strong>Startup hold of duplicate ContactInfos</strong> (MF-1): with <code>--mldsa-identity</code>, a newer ContactInfo of the node's own
   identity that no attestation verifies is held during the snapshot fetch and until the identity service's first
   pass, instead of stopping the validator as upstream's duplicate-instance check does

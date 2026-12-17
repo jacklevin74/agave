@@ -5,11 +5,13 @@ This index covers the ten classical-signature gaps found by the PR #3 signature 
 * **A:** the gossip binding is wired into consensus;
 * **B:** an activation plan for the ML-DSA gates.
 
-On a **new cluster**, the only target (owner decision of 2026-12-17, [`rollout.md`](../mldsa/rollout.md) "Target
-cluster and release plan"), every new rule sits behind a feature gate and nothing consensus-relevant changes until a
-gate is activated. Against the base binary on an existing cluster this does not hold literally: some changes come
-with the binary (local rules such as the gossip chunk filter and the startup hold of duplicate ContactInfos) or
-change the rule of an existing gate (the anchor pin under `enable_mldsa_slot_signatures`). They are listed in
+The consensus rules of this work sit behind feature gates, except the vote-fee rule, which follows `alpenglow` (the
+Alpenglow genesis certificate) and has no X1 gate. Some local rules come with the binary (such as the gossip chunk
+filter, the startup hold of duplicate ContactInfos, repair responses for the node's own leader slots and the refusal
+to start on v4.1-only features), and the anchor pin changes the rule of an existing gate
+(`enable_mldsa_slot_signatures`). On a new cluster, the only target (owner decision of 2026-12-17,
+[`rollout.md`](../mldsa/rollout.md) "Target cluster and release plan"), every node runs all of them from genesis, so
+they cannot split it. On an existing cluster they can differ from the base binary. The list is in
 [`rollout.md`](../mldsa/rollout.md) "Not gated: what changes with the binary" (review item #12).
 
 Status key:

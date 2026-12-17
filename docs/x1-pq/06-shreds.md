@@ -339,8 +339,8 @@ each FEC set before its shreds are retransmitted or inserted.
       `held_shreds_promote_a_queued_signature_without_gd6`);
     * within a tier and class, senders take turns: a sender's n-th queued signature goes n rounds after the round
       being served there. A sender that sent nothing for a while starts at the round being served (no backlog); a
-      refused signature costs its sender no round (review r1 S2); a signature that changes class takes the round
-      served in its new class (review r1 S1).
+      refused signature costs its sender no round (review r1 S2); a signature that changes class takes its sender's
+      next turn there (review r1 S1, r2 S1b).
 
     A full queue gives up first its worst entry if that ranks below the newcomer: past the failure cap, an unstaked
     entry for a staked newcomer, a worse class, or the latest round of the busiest sender (review 6 S1; gap-status
