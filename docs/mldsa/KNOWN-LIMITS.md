@@ -240,7 +240,13 @@ cost:
   `finalized` stops for good (RPC `-32090` at `finalized` while its bank is gone) while the cluster's moves on. It
   logs the gap with `x1-pq-epoch-gap` (`own_checkpoint` = false) and `x1-pq-finality-stalled`. This is an ordinary
   event, unlike a cluster-wide gap: after a long outage, apply the operator reset above (or delete the two files
-  before restarting).
+  before restarting). Restarted from a downloaded snapshot it usually cannot link its chain to its last vote either,
+  and a lost or undecided record resumes only from a PQ-finalized checkpoint, which cannot come behind the gap: **it
+  also casts no checkpoint votes until the reset** (review r2 S2; alert `x1-pq-vote-blocked`, once per root epoch
+  while a committee member cannot vote). During a **cluster-wide** gap under the consensus binding, each validator
+  restarted from a downloaded snapshot leaves the voters the same way; past 40 % of the stake, consensus-level
+  certificates stop and members stop rooting at the cap. So while such a gap lasts, a node restarted from a
+  downloaded snapshot needs the operator reset of the epoch progress.
 * **An epoch unproven at an interval change** (the 900 to 64 switch when `enable_mldsa_checkpoint_consensus`
   activates, warmup epochs) can be proven only by a checkpoint of the new interval in it; if it ended with
   old-interval checkpoints only, it can no longer be proven (their votes are of the old domain): a permanent gap,
@@ -271,10 +277,14 @@ cost:
 * **Durable last PQ vote: operator duties** (SIMD-0772 rule 3, doc 01 §6 item 13). `<ledger>/x1-pq-last-vote.json`
   holds each identity's last checkpoint vote. **Failover:** copy the newest file from the instance the identity ran
   on to the one taking it over, like the vote history, **then** set-identity there (the record is read again at
-  every identity change); two live instances must not share one file. A spare without it does not vote checkpoints
+  every identity change; every write and that reload merge disk and memory per identity, the higher slot winning,
+  so a save on the spare does not overwrite the copy, review r2 S1); two live instances must not share one file. A spare without it does not vote checkpoints
   until it sees a PQ-finalized checkpoint of its chain (an older copy is unsafe). **A cluster created with the gate
   active** (`--activate-x1-pq-features`): a node starting at the genesis root without a record file starts from an
-  empty record; a node joining later from a snapshot has none and waits for a PQ-finalized checkpoint. **Upgrade with the gate already active:**
+  empty record; a node joining later from a snapshot has none and waits for a PQ-finalized checkpoint. The node
+  cannot tell a first start from a validator that voted, deleted its ledger directory and started again from genesis
+  (review r2 S3): **keep (or restore) `x1-pq-last-vote.json` when clearing a ledger directory on such a cluster**,
+  else the node starts from an empty record although it voted. **Upgrade with the gate already active:**
   no node has a record and none would vote; after checking that the node cast no checkpoint vote it could
   contradict, the operator creates `<ledger>/x1-pq-last-vote.reset` and restarts. A node whose rooted chain does not
   descend from its last vote stops voting checkpoints (`x1-pq-vote-off-record`) until the operator investigates and

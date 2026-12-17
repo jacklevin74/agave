@@ -584,7 +584,15 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
         (the frontier below a later epoch with a proof or an own checkpoint), with `own_checkpoint` = false in
         `x1-pq-epoch-gap` and an error naming the case, and `x1-pq-finality-stalled` also fires after a restart with
         saved progress (it counts from the first root the process sees). The operator reset above clears it; unlike a
-        cluster-wide gap this is an ordinary event.
+        cluster-wide gap this is an ordinary event. Such a node usually cannot link its rooted chain to its last
+        vote either (a downloaded snapshot), and a lost or undecided record resumes only from a PQ-finalized
+        checkpoint, which cannot come behind the gap: **it also casts no checkpoint votes until the reset** (review
+        r2 S2). A committee member that cannot vote because of its record logs an error and `x1-pq-vote-blocked`
+        (`reason` lost, undecided or off-record; `gap_epoch` when a gap blocks the way back) once per root epoch.
+      * **A cluster-wide gap under the consensus binding:** every validator that restarts from a downloaded snapshot
+        while the gap lasts leaves the voters the same way; once more than 40 % of the stake has, consensus-level
+        certificates stop as well and members stop rooting at the cap. While such a gap lasts, a node restarted from
+        a downloaded snapshot needs the operator reset of the epoch progress (or rooting can stop).
     * **Short epochs.** Every epoch needs a checkpoint, so in an epoch shorter than four intervals the interval is a
       quarter of the epoch, at least 1 slot (`pq_checkpoint::short_epoch_interval`, applied by `checkpoint_interval`
       to the root bank's epoch). Default 432,000-slot epochs are unaffected (900 or 64); warmup epochs and test
@@ -624,8 +632,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       copied in before the set-identity is the one used. A node that sees the gate activate (a root without it, then
       one with it) writes an empty record for its identity then, so activation does not deadlock. A node that starts
       at the genesis root with the gate already active there (a cluster created with it, e.g.
-      `--activate-x1-pq-features`) and finds no record file has cast no checkpoint vote on this cluster: it writes
-      an empty record (review r1 M2); an unreadable file still counts as lost. The domain switch (the 900 to 64
+      `--activate-x1-pq-features`) and finds no record file writes an empty record (review r1 M2); an unreadable
+      file still counts as lost. The node cannot tell this from a validator that voted, then deleted its ledger
+      directory and started again from genesis (review r2 S3): that one also gets an empty record although its
+      record is lost. **On such a cluster, keep (or restore) `x1-pq-last-vote.json` when clearing a ledger
+      directory.** The domain switch (the 900 to 64
       switch, warmup epochs) keeps what is known about the last vote and the blockstore lookup (review r1 M1). A new cluster restart
       (another shred version) gives the node's identity an empty record (its old votes are of another domain).
       Gate off: nothing is read or written.
@@ -638,7 +649,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
         it over, as with the vote history (`tower-*.bin`), **then** set-identity there: the record is read again at
         every identity change. Two live instances must not share one file (each keeps its copy in memory between
         identity changes). Without the file the spare waits for a PQ-finalized checkpoint (safe, costs its votes
-        until then). Copying an old file is not safe: always the newest.
+        until then). Copying an old file is not safe: always the newest. Every write merges the file on disk per
+        identity, the higher slot winning, and the reload at set-identity merges disk and memory the same way
+        (review r2 S1): a copied record is not overwritten by a save of the spare's own identity before the
+        set-identity, and a copy older than what the node holds does not replace it. If the file holds a newer vote
+        of the identity about to vote, nothing is sent and the newer vote is used from then on. A pending operator
+        reset still wins; an unreadable file does not stop a write. A grant from a record of an older cluster
+        restart is for the identity at the start only, not for one set later (review r2 N1).
     * **Upgrade all nodes before activation.** Checkpoints of this version and older ones verify the same signed
       messages, but an older node counts a single epoch and per identity: it can certify what this version does not
       (and fall back to the root below the margin). Every validator must run this version before
@@ -758,7 +775,12 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     `enforcement_never_starts_below_a_reported_finalized` (M4), `epoch_progress_gap_rule` (M5, S3),
     `epoch_gap_choke_point_and_persistence` (S2, N6), `pending_banks_are_bounded` (S9); `solana-rpc`
     `test_x1_finalized_unavailable_is_refused` (S6, S7; the `solana-rpc-x1` CI entry runs the `test_x1` and
-    `test_rpc_get_x1_pq_finality` tests).
+    `test_rpc_get_x1_pq_finality` tests);
+  * review r2: `agave-votor` `identity_change_reads_the_last_vote_record_again` (S1: the spare votes again after
+    the copy, before the set-identity back), `lost_record_resumes_only_from_a_pq_final_checkpoint` (S2:
+    `vote_blocked`), `own_vote_waits_for_its_committee` (N3: a member whose key is not loaded yet votes at the next
+    root); `solana-runtime` `last_vote_record` (S1 merge, a newer own vote on disk, an older copy, the
+    reset winning, an unreadable file; N1; N2).
 
 **Not done (later work).**
 * Certificates are not stored in blockstore or snapshots. Since SIMD-0772 the epoch progress, with the PQ-finalized
