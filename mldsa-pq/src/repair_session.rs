@@ -517,13 +517,25 @@ pub fn unwrap_request(packet: &[u8]) -> Option<(u32, [u8; 32], &[u8])> {
 }
 
 /// Requests per requester session: a new grant (one ML-DSA signature, three
-/// packets at ML-DSA-44) every 1,024 requests to one server (external audit
-/// L6: 256 left catch-up bursts waiting on grants), or when the session
-/// expires, whichever comes first. Review r1 SF3: not longer, since
-/// [`MAX_TOKEN_GAP`] or more consecutive lost requests (or a server restart)
-/// leave the rest of the session refused, served as unstaked, until the
-/// next grant.
-pub const REQUESTER_SESSION_LENGTH: u32 = 1_024;
+/// packets at ML-DSA-44) every 16,384 requests to one server, after
+/// [`REQUESTER_SESSION_MAX_AGE_MS`], or when the session expires, whichever
+/// comes first. Section 3 item 14: a catching-up node sends thousands of
+/// requests a second to one server (LIVE30: ~6,000 a second), and with
+/// 1,024 its grants went past the server's budget of
+/// [`MAX_GRANT_VERIFICATIONS_PER_REQUESTER_PER_SECOND`]; a refused grant
+/// left the whole session served as unstaked. 16,384 is under one grant a
+/// second at that rate. Review r1 SF3: [`MAX_TOKEN_GAP`] or more
+/// consecutive lost requests (or a server restart) leave the rest of the
+/// session refused, served as unstaked, until the next grant: the age
+/// bound, not the length, now bounds that.
+pub const REQUESTER_SESSION_LENGTH: u32 = 16_384;
+/// Section 3 item 14: a requester session is renewed after this long (if it
+/// is used: a new grant goes with the next request), so a session the
+/// server no longer follows (a lost run past [`MAX_TOKEN_GAP`], a server
+/// restart) costs at most this long of requests served as unstaked. One
+/// grant verification per requester and server every 20 s at most from
+/// this, well under the server's budgets.
+pub const REQUESTER_SESSION_MAX_AGE_MS: u64 = 20_000;
 /// Lifetime of a requester session (half the server's cap, leaving room
 /// for clock skew).
 pub const REQUESTER_SESSION_LIFETIME_MS: u64 = MAX_SESSION_LIFETIME_MS / 2;
@@ -541,6 +553,9 @@ struct RequesterSession {
     chain: SessionChain,
     grant: Vec<u8>,
     expiry_ms: u64,
+    /// When it was made (section 3 item 14: renewed after
+    /// [`REQUESTER_SESSION_MAX_AGE_MS`]).
+    created_ms: u64,
 }
 
 /// A wrapped repair request, and the encoded grant to send to the server
@@ -560,8 +575,8 @@ pub struct RequesterSessions {
 impl RequesterSessions {
     /// Wrap `request` to `server` in the next token of this node's session
     /// with it, starting a session (`seed` for its chain) when there is none,
-    /// it is spent, about to expire, or was made for another identity or
-    /// cluster. Unchanged without an anchored key.
+    /// it is spent, about to expire, too old, or was made for another
+    /// identity or cluster. Unchanged without an anchored key.
     pub fn wrap(
         &mut self,
         config: &PeerAttestationConfig,
@@ -578,8 +593,9 @@ impl RequesterSessions {
     }
 
     /// Whether a request to `server` needs a new session (none, spent,
-    /// about to expire, or made for another identity or cluster). Always
-    /// false without an anchored key.
+    /// about to expire, older than [`REQUESTER_SESSION_MAX_AGE_MS`], or made
+    /// for another identity or cluster). Always false without an anchored
+    /// key.
     pub fn needs_session(
         &self,
         config: &PeerAttestationConfig,
@@ -592,6 +608,7 @@ impl RequesterSessions {
                     && s.genesis_hash == config.genesis_hash
                     && !s.chain.is_spent()
                     && now_ms.saturating_add(REQUESTER_RENEW_MARGIN_MS) < s.expiry_ms
+                    && now_ms < s.created_ms.saturating_add(REQUESTER_SESSION_MAX_AGE_MS)
             })
     }
 
@@ -676,6 +693,7 @@ pub fn new_session(
         chain,
         grant,
         expiry_ms,
+        created_ms: now_ms,
     }))
 }
 
@@ -2273,8 +2291,9 @@ mod tests {
 
     /// Review r1 SF3: `MAX_TOKEN_GAP` or more consecutive lost requests
     /// leave the rest of the session refused (the requester is then served
-    /// as unstaked) until its next grant, so a session lasts at most
-    /// `REQUESTER_SESSION_LENGTH` requests; a new session is accepted.
+    /// as unstaked) until its next grant, so (section 3 item 14) a session
+    /// lasts at most `REQUESTER_SESSION_MAX_AGE_MS` (test
+    /// `sessions_are_renewed_after_their_age`); a new session is accepted.
     /// Review r2 N3: 63 lost requests are not.
     #[test]
     fn lost_run_past_the_gap_ends_the_session() {
@@ -3220,6 +3239,125 @@ mod tests {
         assert!(SessionGrant::decode(&grant[..200]).is_none());
         assert!(unwrap_request(&request).is_none());
         assert!(unwrap_request(&w.packet[..TOKEN_ENVELOPE_SIZE]).is_none());
+    }
+
+    /// Section 3 item 14: a catching-up node keeps its stake priority: 20,000
+    /// requests to one server within 2 s (LIVE30: ~6,000 a second) take 2
+    /// grants (plus their resends, refused as replayed before any
+    /// verification), none over the server's budget, and every request
+    /// keeps the requester's stake. With 1,024 requests a session it took
+    /// 20 grants, 10 a second, past the 4 a second per requester.
+    #[test]
+    fn fast_catch_up_keeps_its_stake() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, _) = keys.pop().unwrap();
+        let (requester, key) = keys.pop().unwrap();
+        let client = MlDsaRepairSessions::default();
+        let serving = MlDsaRepairSessions::default();
+        client.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: requester,
+            key: Some(Arc::new(key)),
+            committee: committee.clone(),
+        }));
+        serving.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key: None,
+            committee,
+        }));
+        let source: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let request = vec![7u8; 180];
+        let mut grants = 0;
+        let mut seed = 0u8;
+        for i in 0..20_000u64 {
+            let now_ms = i / 10;
+            let w = client.wrap_request(&server, request.clone(), now_ms, || {
+                seed = seed.wrapping_add(1);
+                [seed; 32]
+            });
+            if let Some(grant) = w.grant {
+                grants += 1;
+                for f in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+                    assert!(serving.on_packet(source, &f, now_ms));
+                }
+            }
+            let (index, token, _) = unwrap_request(&w.packet).unwrap();
+            assert!(
+                serving.authenticate(&requester, Some((index, token)), now_ms),
+                "{i}"
+            );
+        }
+        assert_eq!(grants, 4);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 2);
+        assert_eq!(serving.num_grants_over_budget.load(Ordering::Relaxed), 0);
+        assert_eq!(serving.num_tokens_accepted.load(Ordering::Relaxed), 20_000);
+        assert_eq!(
+            serving.num_requests_unauthenticated.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    /// Section 3 item 14: a session is renewed after
+    /// `REQUESTER_SESSION_MAX_AGE_MS`, so a session the server no longer
+    /// follows (here 100 requests lost in a row, past the 64-token gap)
+    /// costs at most that long of requests served as unstaked.
+    #[test]
+    fn sessions_are_renewed_after_their_age() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, _) = keys.pop().unwrap();
+        let (requester, key) = keys.pop().unwrap();
+        let client = MlDsaRepairSessions::default();
+        let serving = MlDsaRepairSessions::default();
+        client.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: requester,
+            key: Some(Arc::new(key)),
+            committee: committee.clone(),
+        }));
+        serving.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key: None,
+            committee,
+        }));
+        let source: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let request = vec![7u8; 180];
+        let mut seed = 0u8;
+        // (grant sent, keeps its stake) of a request delivered at `now_ms`.
+        let mut send = |now_ms: u64, delivered: bool| {
+            let w = client.wrap_request(&server, request.clone(), now_ms, || {
+                seed = seed.wrapping_add(1);
+                [seed; 32]
+            });
+            let grant = w.grant.is_some();
+            if !delivered {
+                return (grant, false);
+            }
+            for f in w
+                .grant
+                .iter()
+                .flat_map(|grant| fragment::fragment(grant, fragment::PACKET_MTU).unwrap())
+            {
+                serving.on_packet(source, &f, now_ms);
+            }
+            let (index, token, _) = unwrap_request(&w.packet).unwrap();
+            (
+                grant,
+                serving.authenticate(&requester, Some((index, token)), now_ms),
+            )
+        };
+        assert_eq!(send(0, true), (true, true));
+        // 100 lost (the resend at 32 with them): the server no longer
+        // follows the session.
+        for _ in 0..100 {
+            send(1, false);
+        }
+        assert_eq!(send(2, true), (false, false));
+        assert_eq!(send(REQUESTER_SESSION_MAX_AGE_MS - 1, true), (false, false));
+        // Renewed after its age: a new grant, and the stake back.
+        assert_eq!(send(REQUESTER_SESSION_MAX_AGE_MS, true), (true, true));
+        assert_eq!(send(REQUESTER_SESSION_MAX_AGE_MS + 1, true), (false, true));
     }
 
     /// Review 2 S3: a flood of forged grants (another ML-DSA key in the

@@ -88,13 +88,21 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 
 **Requester** (`ServeRepair::x1_wrap_request`, in `map_repair_request`, `map_block_id_repair_request` and
 `ancestor_repair_request_bytes`). With an anchored key, one session per server:
-* 1,024 requests (external audit L6: 256 left catch-up bursts waiting on new grants), renewed 30 s before its
-  5-minute expiry, whichever comes first. Half the server's 10-minute cap, which leaves room for clock skew.
-  Review r1 SF3: not longer, because 64 or more consecutive lost requests to one server (or its restart) leave the
-  rest of the session refused, the requester served as unstaked, until the next grant; the requester gets no signal
-  of it (test `lost_run_past_the_gap_ends_the_session`). 4,096 would have made that up to 16 times longer.
-* The chain is hashed once up front, keeping every 64th value (512 B for 1,024); the 64 tokens after a kept value are
-  hashed again when the first of them is used, so a token costs about two hashes.
+* 16,384 requests, 20 s, or until 30 s before its 5-minute expiry, whichever comes first (a session is renewed with
+  the next request after that). The expiry is half the server's 10-minute cap, which leaves room for clock skew.
+  * Section 3 item 14: a catching-up node sends thousands of requests a second to one server (LIVE30 live30-2-B: the
+    late joiner node1 sent 246 grants in 10 s; node0 refused 111 of them over the per-requester budget of 4 a second,
+    and its unauthenticated requests went from 461 to 15,325). With 1,024 requests a session that is about 6 grants a
+    second; a refused grant leaves the whole session served as unstaked. 16,384 is under one grant a second at that
+    rate (test `fast_catch_up_keeps_its_stake`).
+  * Review r1 SF3: 64 or more consecutive lost requests to one server (a server sheds load before it checks tokens),
+    or its restart, leave the rest of the session refused, the requester served as unstaked, until the next grant;
+    the requester gets no signal of it (test `lost_run_past_the_gap_ends_the_session`). The 20 s age bounds that,
+    whatever the request rate (test `sessions_are_renewed_after_their_age`). It also bounds the grants: one per
+    requester and server every 20 s at a low request rate.
+* The chain is hashed once up front (16,384 hashes, a few milliseconds), keeping every 64th value (8 KiB for
+  16,384, at most 1,024 sessions); the 64 tokens after a kept value are hashed again when the first of them is used,
+  so a token costs about two hashes.
 * External audit L6 (c): admin repair requests (`repair_shred_from_peer`) go through the same sessions
   (`x1_wrap_repair_request`; test `test_admin_repair_request_uses_mldsa_session`).
 * The grant is sent with the first request, and again with request 32 in case the first copy was lost. The server
