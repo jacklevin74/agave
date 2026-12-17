@@ -3400,11 +3400,15 @@ mod tests {
         status.stop_enforcing();
     }
 
+    /// A test block: (slot, the byte its block id repeats).
+    type TestBlock = (Slot, u8);
+
     /// SIMD-0772 rule 3: a state whose status keeps the last-vote record in
-    /// `ledger`, with committed parent links from `parents`.
+    /// `ledger`, with committed parent links (block -> parent) from
+    /// `parents`.
     fn ledger_state(
         ledger: &std::path::Path,
-        parents: &[((Slot, u8), (Slot, u8))],
+        parents: &[(TestBlock, TestBlock)],
     ) -> PqCheckpointState {
         type Block = (Slot, [u8; 32]);
         let parents: HashMap<Block, Block> = parents
