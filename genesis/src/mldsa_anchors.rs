@@ -310,9 +310,11 @@ mod tests {
     #[test]
     fn genesis_gates_and_stake_authorities() {
         let features: Vec<Pubkey> = x1_pq_genesis_features().collect();
+        // The runtime's list leaves the re-key sunset out too (external
+        // audit L3): the same gates.
         assert_eq!(
-            features.len(),
-            solana_runtime::genesis_utils::x1_pq_genesis_features().len() - 1
+            features,
+            solana_runtime::genesis_utils::x1_pq_genesis_features()
         );
         assert!(!features.contains(&agave_feature_set::require_mldsa_rekey_signature::id()));
         assert!(!features.contains(&agave_feature_set::require_mldsa_transaction_signers::id()));
