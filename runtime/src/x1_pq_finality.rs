@@ -954,6 +954,14 @@ impl PqFinalityStatus {
             }
         };
         let Some(outcome) = outcome else {
+            // Review item #8: in the BLS fallback enforcement has stopped
+            // (and its certificate file is gone); a certified checkpoint
+            // still queued from before is not PQ-final: nothing is recorded
+            // or written, and the epoch-gap rule is not skipped. (Before
+            // enforcement starts, and at boot, this branch is used.)
+            if self.is_bls_fallback() {
+                return Vec::new();
+            }
             // No epoch-gap rule: as before.
             if self.record_pq_final(checkpoint.slot) {
                 self.write_latest_certificate(certificate);
@@ -2604,6 +2612,57 @@ mod tests {
         assert!(off.is_bls_fallback());
         off.clear_bls_fallback();
         assert!(!off.is_bls_fallback());
+    }
+
+    /// Review item #8: a certified checkpoint handled after the node entered
+    /// the BLS fallback (a root advance still queued) is not PQ-final: the
+    /// PQ-finalized slot does not move and no certificate file is written.
+    /// Once enforcement re-engages the next checkpoint is recorded.
+    #[test]
+    fn own_certified_in_bls_fallback_records_nothing() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let child = |slot| {
+            Arc::new(Bank::new_from_parent(
+                bank0.clone(),
+                SlotLeader::default(),
+                slot,
+            ))
+        };
+        let genesis_hash = bank0.genesis_hash().to_bytes();
+        let ledger = tempfile::tempdir().unwrap();
+        let latest = ledger.path().join(LATEST_CERTIFICATE_FILE);
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        let certify = |slot: Slot, certificate: &[u8]| {
+            let bank = child(slot);
+            let epoch = bank.epoch();
+            status.on_own_certified(
+                progress_checkpoint(slot / 4, slot),
+                epoch,
+                Some(bank),
+                certificate,
+            )
+        };
+        assert!(status.start_enforcing(&child(10)));
+        assert_eq!(certify(20, b"twenty").len(), 1);
+        assert_eq!(std::fs::read(&latest).unwrap(), b"twenty");
+        assert!(status.enter_bls_fallback(0));
+        assert!(!latest.exists());
+        // The queued root advance's checkpoint: nothing recorded.
+        assert!(certify(30, b"thirty").is_empty());
+        assert_eq!(status.pq_finalized_slot(), Some(20));
+        assert!(!latest.exists());
+        assert!(status.epoch_progress().is_none());
+        assert_eq!(status.cap_finalized(130), 130);
+        // Re-engaged: the next checkpoint is recorded.
+        assert!(status.start_enforcing(&child(140)));
+        assert_eq!(
+            certify(150, b"one fifty"),
+            vec![progress_checkpoint(150 / 4, 150)]
+        );
+        assert_eq!(status.pq_finalized_slot(), Some(150));
+        assert_eq!(std::fs::read(&latest).unwrap(), b"one fifty");
+        assert_eq!(status.cap_finalized(200), 150);
     }
 
     /// SIMD-0772 rule 3: the last-vote record: per identity, synced, keyed by

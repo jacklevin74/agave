@@ -472,11 +472,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       finality on purpose, and says so: the service logs an error and emits `x1-pq-bls-fallback` (`fallback` = true,
       epoch, root), `PqFinalityStatus::is_bls_fallback` is set and RPC `getX1PqFinality` reports
       `blsFallback: true` (with `enforced`, `halted`, `pqFinalizedSlot`, `finalizedSlot`). Enforcement ends
-      (`PqFinalityStatus::enter_bls_fallback`); `finalized` moves on with the root, never back. The fallback is
-      saved in place of the epoch progress (`bls_fallback_epoch`), so a restart during it does not cap `finalized` at
-      the old PQ-final slot again. Once a root in an epoch at or above the margin is reported, capping re-engages by
-      itself (`start_enforcing` at that root: `finalized` holds there until PQ finality passes it; `x1-pq-bls-fallback`
-      with `fallback` = false). `finalized` never moves back across either switch (review r1 M4): enforcement does
+      (`PqFinalityStatus::enter_bls_fallback`); `finalized` moves on with the root, never back. A certified checkpoint
+      handled after that (a root advance still queued) is not PQ-final: `on_own_certified` records and writes nothing
+      while in the fallback (review item #8). The fallback is saved in place of the epoch progress
+      (`bls_fallback_epoch`), so a restart during it does not cap `finalized` at the old PQ-final slot again. Once a
+      root in an epoch at or above the margin is reported, capping re-engages by itself (`start_enforcing` at that
+      root: `finalized` holds there until PQ finality passes it; `x1-pq-bls-fallback` with `fallback` = false).
+      `finalized` never moves back across either switch (review r1 M4): enforcement does
       not start at a root below a `finalized` slot already reported while it followed the root (a queued root advance
       behind the commitment service, checked under the same lock as the report), nor at a root older than one already
       seen, nor below the margin; and the margin is not read from a shared root bank older than a root Votor reported. **Epochs below the margin and the epoch-gap rule:** the margin is read from the epoch's
@@ -762,8 +764,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     `x1_starting_snapshot_held_at_restored_cap`;
   * owner decision 3: `solana-runtime` `x1_pq_finality::tests::bls_fallback_and_reengage` (below the margin:
     fallback, flag and report, saved across a restart; back at the margin: capping re-engages at the root, no
-    backward move; a restart above the margin keeps the cap; halted: no fallback), `solana-rpc`
-    `test_rpc_get_x1_pq_finality`;
+    backward move; a restart above the margin keeps the cap; halted: no fallback),
+    `own_certified_in_bls_fallback_records_nothing` (review item #8), `solana-rpc` `test_rpc_get_x1_pq_finality`;
   * owner decision 4: `agave-votor` `pq_checkpoint::tests::rooting_continues_when_carry_over_is_short` (50 % carry-over:
     no PQ finality, the rooting cap moves on), `solana-runtime` `rooting_cap_counts_from_consensus_final`,
     `x1-mldsa-pq` `two_epoch_threshold` (`verify_consensus`, `ConsensusCertificate`);
@@ -785,8 +787,8 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
     linked by block id); `solana-runtime` `x1_pq_finality::tests::last_vote_record` (M2, M6, N2),
     `enforcement_never_starts_below_a_reported_finalized` (M4), `epoch_progress_gap_rule` (M5, S3),
     `epoch_gap_choke_point_and_persistence` (S2, N6), `pending_banks_are_bounded` (S9); `solana-rpc`
-    `test_x1_finalized_unavailable_is_refused` (S6, S7; the `solana-rpc-x1` CI entry runs the `test_x1` and
-    `test_rpc_get_x1_pq_finality` tests);
+    `test_x1_finalized_unavailable_is_refused` (S6, S7, review item #3; the `solana-rpc-x1` CI entry runs the
+    `test_x1` and `test_rpc_get_x1_pq_finality` tests);
   * review r2: `agave-votor` `identity_change_reads_the_last_vote_record_again` (S1: the spare votes again after
     the copy, before the set-identity back), `lost_record_resumes_only_from_a_pq_final_checkpoint` (S2:
     `vote_blocked`), `own_vote_waits_for_its_committee` (N3: a member whose key is not loaded yet votes at the next
