@@ -774,6 +774,9 @@ mod tests {
     /// shuffles their order for every connection). What is left is what a
     /// peer or an observer sees: versions, cipher suites, every extension's
     /// bytes, groups, sizes.
+    // Byte offsets of a ClientHello this test built (indexing panics on a
+    // malformed one, which fails the test).
+    #[allow(clippy::arithmetic_side_effects)]
     fn mask_client_hello(mut hello: Vec<u8>) -> Vec<u8> {
         fn u16_at(b: &[u8], i: usize) -> usize {
             usize::from(u16::from_be_bytes([b[i], b[i + 1]]))
