@@ -184,6 +184,19 @@ fn load_release_version(version_yml: &Path) -> Result<ReleaseVersion, String> {
     Ok(version)
 }
 
+/// S14: a release commit read from a downloaded (unsigned) version.yml must
+/// be a full git commit id (40 hex digits) before it is used in a path.
+fn check_release_commit(commit: &str) -> Result<(), String> {
+    if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid release commit {commit:?} in the channel's version.yml: expected 40 hex \
+             digits"
+        ))
+    }
+}
+
 /// Reads the supported TARGET triple for the given release
 fn load_release_target(release_dir: &Path) -> Result<String, String> {
     let mut version_yml = PathBuf::from(release_dir);
@@ -1011,6 +1024,10 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                 .map_err(|err| format!("Unable to download {version_url}: {err}"))?;
 
             let update_release_version = load_release_version(&temp_file)?;
+            // S14: the channel's version.yml is not signed, and its commit
+            // names a directory under `releases/` (later removed and
+            // replaced): only a full git commit id.
+            check_release_commit(&update_release_version.commit)?;
 
             let release_id = format!("{}-{}", release_channel, update_release_version.commit);
             let release_dir = config.release_dir(&release_id);
@@ -1300,6 +1317,23 @@ pub fn list(config_file: &str) -> Result<(), String> {
 #[cfg(test)]
 mod x1_tests {
     use super::*;
+
+    /// S14: a channel's version.yml commit is used in a path only as a full
+    /// git commit id.
+    #[test]
+    fn x1_release_commit_must_be_a_commit_id() {
+        assert!(check_release_commit(&"0123456789abcdefABCDEF".repeat(2)[..40]).is_ok());
+        for commit in [
+            "",
+            "0123456",
+            "../../../../home/user/.ssh/xxxxxxxxxxxxx",
+            &"a".repeat(41),
+            &format!("{}/", "a".repeat(39)),
+            &format!("{}g", "a".repeat(39)),
+        ] {
+            assert!(check_release_commit(commit).is_err(), "{commit:?}");
+        }
+    }
 
     /// Review 16 S17 and S19: release URLs follow the X1 base URL, and a
     /// cached release is used under a pinned key only with its marker.
