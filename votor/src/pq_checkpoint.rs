@@ -1227,6 +1227,11 @@ impl PqCheckpointState {
         };
         let result = decoded.and_then(|object| match object {
             PqObject::Vote(vote) => {
+                // S1: a vote the aggregator refuses whatever the committee
+                // (malformed, or below its window: an old epoch's) is
+                // refused before the committee lookup, which may rebuild an
+                // old epoch's committee uncached.
+                self.aggregator.precheck_old_vote(&vote.checkpoint)?;
                 let committee = committee_for(vote.checkpoint.slot).inspect_err(|_| {
                     no_committee = true;
                 })?;
@@ -3339,6 +3344,57 @@ mod tests {
                 .apply_boot_certificate(&encoded, committee_for)
                 .is_err()
         );
+    }
+
+    /// S1: a vote below the aggregator's window (an old epoch's interval)
+    /// or not a checkpoint of the interval is refused before the committee
+    /// lookup (no committee rebuild); an out-of-window vote is not charged
+    /// to the peer, a malformed one is.
+    #[test]
+    fn old_votes_are_refused_before_the_committee_lookup() {
+        let net = Network::new(4);
+        let mut state = PqCheckpointState::new(GENESIS);
+        state.aggregator.purge_below(10);
+        let source = Pubkey::new_unique();
+        let lookups = std::cell::Cell::new(0);
+        let committee = net.committee.clone();
+        let committee_for = |_| {
+            lookups.set(lookups.get() + 1);
+            Ok(committee.clone())
+        };
+        let vote = |c| {
+            PqObject::Vote(CheckpointVote::sign(
+                &net.validators[0].key,
+                &GENESIS,
+                c,
+                net.validators[0].identity,
+            ))
+            .encode()
+        };
+        // An old interval (below the window).
+        assert_eq!(
+            state.on_object(source, &vote(checkpoint(2, 2 * INTERVAL, 3)), committee_for),
+            Err(FinalityError::OutOfWindow { interval_index: 2 })
+        );
+        assert_eq!(lookups.get(), 0);
+        assert!(!state.failures.contains_key(&source));
+        // Not a checkpoint of the interval (slot before its start).
+        assert_eq!(
+            state.on_object(source, &vote(checkpoint(12, 5, 3)), committee_for),
+            Err(FinalityError::NotACheckpoint)
+        );
+        assert_eq!(lookups.get(), 0);
+        assert_eq!(state.failures.get(&source), Some(&1));
+        // In the window: looked up and counted.
+        assert_eq!(
+            state.on_object(
+                source,
+                &vote(checkpoint(12, 12 * INTERVAL, 3)),
+                committee_for
+            ),
+            Ok(None)
+        );
+        assert_eq!(lookups.get(), 1);
     }
 
     /// A node that only receives the certificate (an observer, or one that

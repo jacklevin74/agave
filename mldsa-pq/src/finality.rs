@@ -678,6 +678,21 @@ impl CheckpointAggregator {
 
     /// Whether a vote for `interval_index` is in the window or an extra
     /// interval.
+    /// S1: whether a vote for `checkpoint` is refused below the window
+    /// whatever its committee: [`Self::add_vote`]'s shape check and a
+    /// below-window interval (not an extra one). Callers run it before the
+    /// committee lookup, which may rebuild a committee of an old epoch.
+    pub fn precheck_old_vote(&self, checkpoint: &Checkpoint) -> Result<(), FinalityError> {
+        if !checkpoint.is_valid_for(self.interval) {
+            return Err(FinalityError::NotACheckpoint);
+        }
+        let interval_index = checkpoint.interval_index;
+        if interval_index < self.lowest && !self.extra.contains(&interval_index) {
+            return Err(FinalityError::OutOfWindow { interval_index });
+        }
+        Ok(())
+    }
+
     pub fn accepts(&self, interval_index: u64) -> bool {
         (interval_index >= self.lowest && interval_index < self.lowest.saturating_add(self.window))
             || self.extra.contains(&interval_index)
