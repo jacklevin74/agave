@@ -185,6 +185,14 @@ fn rank_map_response(epoch: Epoch, stakes: &VersionedEpochStakes) -> Arc<RpcVatA
     })
 }
 
+/// M1: whether `finalized` is capped at ML-DSA finality (enforced), so it may
+/// stand below the root. Never with the gate off.
+fn x1_finalized_capped(block_commitment_cache: &BlockCommitmentCache) -> bool {
+    block_commitment_cache
+        .x1_pq_status()
+        .is_some_and(|status| status.enforced)
+}
+
 fn is_finalized(
     block_commitment_cache: &BlockCommitmentCache,
     bank: &Bank,
@@ -1631,6 +1639,36 @@ impl JsonRpcRequestProcessor {
             )
     }
 
+    /// M1: the highest slot a history request at `commitment` serves from
+    /// the rooted blockstore. While ML-DSA finality checkpoints are enforced,
+    /// `finalized` (F) may stand far below the root (about 900 slots, more
+    /// during a stall or halt), past the confirmed bank's status cache: a
+    /// non-`finalized` request then reads the rooted blockstore up to the
+    /// root, bounded by complete transaction status. `finalized` requests,
+    /// and every request while not enforced (gate off), keep F as upstream.
+    fn x1_rooted_history_slot(&self, commitment: CommitmentConfig) -> Slot {
+        let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+        let finalized = block_commitment_cache.highest_super_majority_root();
+        if commitment.is_finalized() || !x1_finalized_capped(&block_commitment_cache) {
+            return finalized;
+        }
+        finalized.max(
+            block_commitment_cache.root().min(
+                self.max_complete_and_rooted_transaction_status_slot
+                    .load(Ordering::SeqCst),
+            ),
+        )
+    }
+
+    /// M1: [`Self::highest_complete_transaction_history_root`] for a request
+    /// at `commitment` (see [`Self::x1_rooted_history_slot`]).
+    fn x1_complete_transaction_history_root(&self, commitment: CommitmentConfig) -> Slot {
+        self.x1_rooted_history_slot(commitment).min(
+            self.max_complete_and_rooted_transaction_status_slot
+                .load(Ordering::SeqCst),
+        )
+    }
+
     #[allow(clippy::result_large_err)]
     pub async fn get_block(
         &self,
@@ -1655,14 +1693,9 @@ impl JsonRpcRequestProcessor {
         let commitment = config.commitment.unwrap_or_default();
         check_is_at_least_confirmed(commitment)?;
 
-        // Block is old enough to be finalized
-        if slot
-            <= self
-                .block_commitment_cache
-                .read()
-                .unwrap()
-                .highest_super_majority_root()
-        {
+        // Block is old enough to be finalized (M1: or rooted, for a
+        // non-`finalized` request while `finalized` is PQ-capped)
+        if slot <= self.x1_rooted_history_slot(commitment) {
             Self::check_blockstore_writes_complete(
                 slot,
                 &self.max_complete_and_rooted_transaction_status_slot,
@@ -1835,17 +1868,19 @@ impl JsonRpcRequestProcessor {
             }
         }
 
-        // Finalized blocks.
+        // Finalized blocks (M1: rooted blocks, for a `confirmed` request
+        // while `finalized` is PQ-capped).
         //
         // `rooted_slot_iterator` yields roots in ascending order with no upper
         // bound, so `take_while` (not `filter`) must be used to stop as soon as a
         // root exceeds the requested range. This mirrors `get_blocks_with_limit`,
         // which bounds the same iterator with `take(limit)`.
+        let rooted_history_slot = self.x1_rooted_history_slot(commitment);
         let mut blocks: Vec<_> = self
             .blockstore
             .rooted_slot_iterator(max(start_slot, lowest_blockstore_slot))
             .map_err(|_| Error::internal_error())?
-            .take_while(|&slot| slot <= end_slot && slot <= highest_super_majority_root)
+            .take_while(|&slot| slot <= end_slot && slot <= rooted_history_slot)
             .collect();
         let last_element = blocks
             .last()
@@ -1917,13 +1952,15 @@ impl JsonRpcRequestProcessor {
             }
         }
 
-        // Finalized blocks
+        // Finalized blocks (M1: rooted blocks, for a `confirmed` request
+        // while `finalized` is PQ-capped)
+        let rooted_history_slot = self.x1_rooted_history_slot(commitment);
         let mut blocks: Vec<_> = self
             .blockstore
             .rooted_slot_iterator(max(start_slot, lowest_blockstore_slot))
             .map_err(|_| Error::internal_error())?
             .take(limit)
-            .filter(|&slot| slot <= highest_super_majority_root)
+            .filter(|&slot| slot <= rooted_history_slot)
             .collect();
 
         // Maybe add confirmed blocks
@@ -1951,13 +1988,18 @@ impl JsonRpcRequestProcessor {
         if slot == 0 {
             return Ok(Some(self.genesis_creation_time()));
         }
-        if slot
-            <= self
-                .block_commitment_cache
-                .read()
-                .unwrap()
-                .highest_super_majority_root()
-        {
+        // M1: while `finalized` is PQ-capped below the root, every rooted
+        // slot is served from the blockstore (its bank is pruned).
+        let rooted_slot = {
+            let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+            let finalized = block_commitment_cache.highest_super_majority_root();
+            if x1_finalized_capped(&block_commitment_cache) {
+                finalized.max(block_commitment_cache.root())
+            } else {
+                finalized
+            }
+        };
+        if slot <= rooted_slot {
             Self::check_blockstore_writes_complete(
                 slot,
                 &self.max_complete_and_rooted_transaction_status_slot,
@@ -2031,6 +2073,15 @@ impl JsonRpcRequestProcessor {
             .unwrap_or_else(CommitmentConfig::processed);
         let highest_complete_transaction_history_root =
             self.highest_complete_transaction_history_root();
+        // M1: a non-`finalized` history search also finds rooted statuses
+        // above a PQ-capped `finalized` (labelled `confirmed`); otherwise this
+        // is `highest_complete_transaction_history_root`.
+        let rooted_history_root = self.x1_complete_transaction_history_root(commitment);
+        let highest_super_majority_root = self
+            .block_commitment_cache
+            .read()
+            .unwrap()
+            .highest_super_majority_root();
         let gate_transaction_history = search_transaction_history && commitment.is_finalized();
         if gate_transaction_history
             && highest_complete_transaction_history_root
@@ -2060,17 +2111,20 @@ impl JsonRpcRequestProcessor {
                     .blockstore
                     .get_rooted_transaction_status(signature)
                     .map_err(|_| Error::internal_error())?
-                    .filter(|(slot, _status_meta)| {
-                        *slot <= highest_complete_transaction_history_root
-                    })
+                    .filter(|(slot, _status_meta)| *slot <= rooted_history_root)
                     .map(|(slot, status_meta)| {
                         let err = status_meta.status.clone().err();
+                        let confirmation_status = if slot <= highest_super_majority_root {
+                            TransactionConfirmationStatus::Finalized
+                        } else {
+                            TransactionConfirmationStatus::Confirmed
+                        };
                         TransactionStatus {
                             slot,
                             status: status_meta.status,
                             confirmations: None,
                             err,
-                            confirmation_status: Some(TransactionConfirmationStatus::Finalized),
+                            confirmation_status: Some(confirmation_status),
                         }
                     })
                 {
@@ -2157,8 +2211,10 @@ impl JsonRpcRequestProcessor {
         check_is_at_least_confirmed(commitment)?;
 
         let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
+        // M1: for a `confirmed` request while `finalized` is PQ-capped, the
+        // rooted history up to the root (see `x1_rooted_history_slot`).
         let highest_complete_transaction_history_root =
-            self.highest_complete_transaction_history_root();
+            self.x1_complete_transaction_history_root(commitment);
         // Fail fast, before consulting the blockstore or bigtable, when this
         // node's view at the requested commitment is behind the caller's
         // minimum. Mirrors getSignaturesForAddress.
@@ -2265,10 +2321,11 @@ impl JsonRpcRequestProcessor {
             .read()
             .unwrap()
             .highest_super_majority_root();
-        let highest_complete_transaction_history_root = highest_super_majority_root.min(
-            self.max_complete_and_rooted_transaction_status_slot
-                .load(Ordering::SeqCst),
-        );
+        // M1: for a `confirmed` request while `finalized` is PQ-capped, the
+        // rooted history up to the root; the `Finalized` label stays at
+        // `highest_super_majority_root`.
+        let highest_complete_transaction_history_root =
+            self.x1_complete_transaction_history_root(commitment);
         let confirmed_bank = if commitment.is_confirmed() {
             Some(self.get_bank_with_config(config)?)
         } else {
@@ -9184,6 +9241,135 @@ pub mod tests {
             let result: Value = parse_success_result(rpc.handle_request_sync(request));
             assert!(!result.is_null());
         }
+    }
+
+    /// M1: while `finalized` (F) is capped at ML-DSA finality far below the
+    /// root R, history requests at `confirmed` still serve rooted blocks and
+    /// transactions in (F, R - 300], which the confirmed bank's status cache
+    /// no longer covers; `finalized` requests and the `Finalized` label stay
+    /// at F, and with the gate off nothing changes.
+    #[test]
+    fn test_x1_confirmed_history_serves_rooted_blocks_above_capped_finalized() {
+        use solana_runtime::x1_pq_finality::PqStatusReport;
+        let rpc = RpcHandler::start();
+        // Genesis in the blockstore: the first available block stays 0.
+        fill_blockstore_slot_with_ticks(&rpc.blockstore, 1, 0, 0, Hash::default());
+        // A transaction rooted at slot 1.
+        let bank1 = rpc.advance_bank_to_confirmed_slot(1);
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0];
+        // A rooted block at 350 without a bank (pruned below the root).
+        let (rooted_slot, rooted_block_time) = (350, 1_700_000_000);
+        fill_blockstore_slot_with_ticks(&rpc.blockstore, 5, rooted_slot, 1, Hash::default());
+        rpc.blockstore.set_roots([0, rooted_slot].iter()).unwrap();
+        rpc.blockstore
+            .set_block_time(rooted_slot, rooted_block_time)
+            .unwrap();
+        // The root and the confirmed bank at R = 1000; slot 1 has left the
+        // status cache. F = 0: far below R - 300.
+        let root = 1000;
+        let confirmed = rpc.advance_bank_to_confirmed_slot(root);
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = confirmed;
+        bank1.clear_slot_signatures(1);
+        rpc.max_complete_transaction_status_slot
+            .store(root, Ordering::SeqCst);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(root, Ordering::SeqCst);
+        let set_cache = |enforced: bool| {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(root, root);
+            cache.set_highest_super_majority_root(0);
+            cache.set_x1_pq_status(enforced.then_some(PqStatusReport {
+                enforced: true,
+                bls_fallback: false,
+                halted: false,
+                pq_finalized_slot: 0,
+                finalized_slot: Some(0),
+            }));
+        };
+        let request = |method: &str, params: Value| -> Response {
+            rpc.handle_request_sync(create_test_request(method, Some(params)))
+        };
+        let commitment = |level: &str| json!({ "commitment": level });
+        let get_blocks = |level: &str| -> Vec<Slot> {
+            parse_success_result(request(
+                "getBlocks",
+                json!([2u64, root - 1, commitment(level)]),
+            ))
+        };
+        let get_blocks_with_limit = |level: &str| -> Vec<Slot> {
+            parse_success_result(request(
+                "getBlocksWithLimit",
+                json!([2u64, 1u64, commitment(level)]),
+            ))
+        };
+        let get_block = |level: &str| {
+            request(
+                "getBlock",
+                json!([rooted_slot, {"commitment": level, "transactionDetails": "none"}]),
+            )
+        };
+        let get_transaction = |level: &str| -> Value {
+            parse_success_result(request(
+                "getTransaction",
+                json!([signature.to_string(), commitment(level)]),
+            ))
+        };
+        let get_signatures_for_address = |level: &str| -> Vec<Value> {
+            parse_success_result(request(
+                "getSignaturesForAddress",
+                json!([rpc.mint_keypair.pubkey().to_string(), commitment(level)]),
+            ))
+        };
+        let get_signature_status = |level: &str| -> Value {
+            let result: Value = parse_success_result(request(
+                "getSignatureStatuses",
+                json!([
+                    [signature.to_string()],
+                    {"commitment": level, "searchTransactionHistory": true},
+                ]),
+            ));
+            result["value"][0].clone()
+        };
+
+        // Gate off (no PQ status): as upstream, nothing above F is served
+        // from the rooted blockstore.
+        set_cache(false);
+        assert_eq!(get_blocks("confirmed"), Vec::<Slot>::new());
+        assert_eq!(
+            parse_failure_response(get_block("confirmed")).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+        assert!(get_transaction("confirmed").is_null());
+        assert!(get_signature_status("confirmed").is_null());
+
+        // Enforced: `confirmed` serves the rooted history up to the root.
+        set_cache(true);
+        assert_eq!(get_blocks("confirmed"), vec![rooted_slot]);
+        assert_eq!(get_blocks_with_limit("confirmed"), vec![rooted_slot]);
+        let block: Value = parse_success_result(get_block("confirmed"));
+        assert_eq!(block["blockTime"], rooted_block_time);
+        let block_time: Option<UnixTimestamp> =
+            parse_success_result(request("getBlockTime", json!([rooted_slot])));
+        assert_eq!(block_time, Some(rooted_block_time));
+        assert_eq!(get_transaction("confirmed")["slot"], 1);
+        let signatures = get_signatures_for_address("confirmed");
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0]["signature"], signature.to_string());
+        assert_eq!(signatures[0]["confirmationStatus"], "confirmed");
+        let status = get_signature_status("confirmed");
+        assert_eq!(status["slot"], 1);
+        assert_eq!(status["confirmationStatus"], "confirmed");
+
+        // `finalized` stays at F.
+        assert_eq!(get_blocks("finalized"), Vec::<Slot>::new());
+        assert_eq!(get_blocks_with_limit("finalized"), Vec::<Slot>::new());
+        assert_eq!(
+            parse_failure_response(get_block("finalized")).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+        assert!(get_transaction("finalized").is_null());
+        assert!(get_signatures_for_address("finalized").is_empty());
+        assert!(get_signature_status("finalized").is_null());
     }
 
     #[test]
