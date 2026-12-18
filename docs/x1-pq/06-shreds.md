@@ -456,9 +456,12 @@ each FEC set before its shreds are retransmitted or inserted.
   of a leader that does not sign can open that slot on a node that voted skip. `RepairEvent::FetchHeldBlock` (a held
   SafeToNotar block that the certified-chain check does not admit) never releases it. Narrowing the release is a
   follow-up.
-* **Requires the Votor checkpoint service.** Committees are published only by the PQ checkpoint service
-  (`--mldsa-identity` and the anchored identity cache). A node without them publishes no committee: as a leader it
-  signs nothing, and as a receiver it verifies nothing and holds nothing (every leader is unsigned to it).
+* **Committees come from the Votor checkpoint service.** Every node runs it, `--mldsa-identity` or not: it builds the
+  committees of the root's epoch and the next from the identity cache (always created) and publishes them for the
+  shred path (`MlDsaFecRoots::set_committee`) on its first loop pass and every few seconds after. A node without
+  `--mldsa-identity` signs nothing as a leader, but as a receiver it verifies and holds like any other node (PR4 e2e
+  re-review: the earlier "publishes no committee, holds nothing" was wrong). Under `require_mldsa_fec_signatures` a
+  known leader is held only in the window before the first publication (§8, "No published committee").
 * **Bounds.** 1,024 slots past the root (the lowest are kept), 4,096 roots per slot, slots at most 4,096 ahead of
   the root. A slot past that window, or above the 1,024 kept, is untracked: a signing leader's turbine shreds for
   it are dropped while the root is fresh (above), its signatures are skipped (not reassembled, verified, recorded
@@ -604,8 +607,8 @@ active. A forged FEC set still goes on (is retransmitted, and may be inserted) a
    1,024 slots behind, a released slot can lose its entry and come back filtered when it gets room again, and
    block-id repair asks for a block only once; the alternate column is not affected.
 8. **Unsigned leaders.** A leader that does not sign is never filtered: no `--mldsa-identity`, an unanchored key, no
-   published committee (no checkpoint service or identity cache, or the first seconds after a restart), or the gate
-   inactive. (Under `require_mldsa_fec_signatures` a known leader without a published committee is held instead,
+   published committee (the first seconds after a restart, before the checkpoint service's first publication), or
+   the gate inactive. (Under `require_mldsa_fec_signatures` a known leader without a published committee is held instead,
    §8.) A node whose root is about 1,024 or more slots behind the tip does not track current slots: their
    signatures are skipped (not verified, recorded or relayed to its children), so it learns no signing leader
    from them.
