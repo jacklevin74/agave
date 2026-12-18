@@ -585,6 +585,17 @@ impl ClusterInfo {
 
     pub fn set_keypair(&self, new_keypair: Arc<Keypair>) {
         let id = new_keypair.pubkey();
+        // M2: whether this node attests its own ContactInfo was stated for
+        // the old identity. With an ML-DSA identity configured, hold
+        // duplicate-instance ContactInfos again (MF-1) until the identity
+        // service's next pass states it for the new identity: else a forged
+        // newer instance of the new identity would stop the node meanwhile.
+        // Armed before the identity changes, so no duplicate check of the
+        // new identity runs without it.
+        if self.mldsa_identity_configured() {
+            self.mldsa_duplicate_instance_startup_hold
+                .store(true, Ordering::Release);
+        }
         self.keypair.store(new_keypair);
         self.my_contact_info.write().hot_swap_pubkey(id);
         self.refresh_my_gossip_contact_info();
@@ -6951,6 +6962,51 @@ mod mldsa_duplicate_instance_tests {
         insert_attestation(&cluster_info, &me, &key, dup.contact_info().unwrap());
         assert!(matches!(
             cluster_info.check_mldsa_duplicate_instance(),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+    }
+
+    /// M2: set-identity on a node with an ML-DSA identity whose own
+    /// ContactInfo is not attested (junk standby identity): until the
+    /// identity service states the state for the new identity, an
+    /// unattested duplicate of the new identity is held, not fatal; after
+    /// it, the existing behavior applies.
+    #[test]
+    fn m2_set_identity_rearms_the_duplicate_instance_hold() {
+        let (_standby, cluster_info, key) = setup(false);
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+            keys: vec![key],
+            vote_account: Pubkey::new_unique(),
+        }));
+        cluster_info.set_mldsa_genesis_hash(GENESIS);
+        cluster_info.set_mldsa_attests_own_contact_info(false);
+        assert!(!cluster_info.holds_unattested_duplicate_instances());
+        // set-identity V: held again.
+        let staked = Arc::new(Keypair::new());
+        cluster_info.set_keypair(staked.clone());
+        assert!(cluster_info.holds_unattested_duplicate_instances());
+        assert!(receive(&cluster_info, vec![duplicate(&staked)]).is_ok());
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        // The identity service states it for V (not attested): as before.
+        cluster_info.set_mldsa_attests_own_contact_info(false);
+        assert!(!cluster_info.holds_unattested_duplicate_instances());
+        assert!(matches!(
+            receive(&cluster_info, vec![duplicate(&staked)]),
+            Err(GossipError::DuplicateNodeInstance)
+        ));
+    }
+
+    /// M2: without an ML-DSA identity, set-identity arms no hold (as
+    /// upstream).
+    #[test]
+    fn m2_set_identity_without_mldsa_identity_arms_no_hold() {
+        let (_me, cluster_info, _) = setup(false);
+        let new_identity = Arc::new(Keypair::new());
+        cluster_info.set_keypair(new_identity.clone());
+        assert!(!cluster_info.holds_unattested_duplicate_instances());
+        assert!(matches!(
+            receive(&cluster_info, vec![duplicate(&new_identity)]),
             Err(GossipError::DuplicateNodeInstance)
         ));
     }
