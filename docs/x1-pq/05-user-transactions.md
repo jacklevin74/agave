@@ -149,6 +149,12 @@ the address.
 * Client: `x1_mldsa_account::builder::build_v1_rekeyed_transaction`.
 * Replay (SIGAUDIT GD2) routes such transactions to the same verifier, so a block never holds one whose entry was not
   verified.
+* **Dedup (S16).** The second status-cache key (`mldsa_signing_payload_hash`, a hash of the signing payload) covers
+  native ML-DSA signers only. A re-keyed transaction is deduplicated by its message hash and signature, as any
+  Ed25519 transaction: the ML-DSA signature is inside the message, so the same payload signed again (a randomized
+  ML-DSA signature, then a new Ed25519 signature over the new message) is a different transaction and executes
+  again. Only the holder of both keys can produce it, and it is deterministic. Clients retry by resending the same
+  wire bytes, never by re-signing (as for native accounts); a recent blockhash bounds the window, as for Ed25519.
 * **Activation boundary** (external audit M3). While re-key auth is off, sigverify drops an Ed25519-only v1
   transaction with an auth instruction (the bank refuses it too, but only while `enable_mldsa_accounts` is active).
   This is leader policy only, and it also drops that shape while `enable_mldsa_accounts` is off, where only the TPU

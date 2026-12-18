@@ -1760,9 +1760,12 @@ impl ClusterInfo {
         Ok(())
     }
 
-    /// X1 (external audit M5): withdraw this node's SnapshotHashes from its
-    /// own CRDS, when the archive they name is gone. Pull responses stop
-    /// serving them; peers holding a copy drop it at their CRDS timeout.
+    /// X1 (external audit M5): remove this node's SnapshotHashes from its
+    /// own CRDS, when the archive they name is gone. S6: this does not
+    /// withdraw them from the cluster: peers holding a copy keep serving it
+    /// while this node's ContactInfo is fresh, and without an ML-DSA
+    /// identity this node takes its own value back by pull (doc 01 §6,
+    /// KNOWN-LIMITS).
     pub fn withdraw_snapshot_hashes(&self) {
         *self.last_pushed_snapshot_hashes.write() = None;
         self.flush_push_queue();

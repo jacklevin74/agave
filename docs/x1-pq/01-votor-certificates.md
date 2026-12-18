@@ -301,7 +301,11 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
        `getTokenAccountsByDelegate`, `getTokenLargestAccounts`; `getLargestAccounts` and `getSupply` with a
        `ScanError`, error `-32012`). Clients that need them pass `confirmed`;
      * account and program subscriptions at `finalized` read through the kept bank under its pin (skipped once its
-       state is unavailable); signature, logs and block subscriptions read the bank's own records and are exact;
+       state is unavailable). Signature, logs, program and block subscriptions at `finalized` are evaluated when
+       `finalized` advances, on the finalized bank's own slot (blocks: and its unrooted ancestors), and `finalized`
+       moves a checkpoint interval (up to ~900 slots) at a time: events in the other slots get **no** `finalized`
+       notification (S5; [`KNOWN-LIMITS`](../mldsa/KNOWN-LIMITS.md)). Subscribe at `confirmed` and check finality
+       with `getSignatureStatuses` (`searchTransactionHistory: true`) or the history methods at `finalized`;
    * **clients that pass no commitment (review 3 M1 (b)).** `finalized` stands 0 to ~900 slots behind the root, so
      its blockhash is usually past the 150-slot maximum age. `getLatestBlockhash`, `isBlockhashValid`,
      `getFeeForMessage`, `simulateTransaction` and `sendTransaction` preflight called *without* a commitment are
@@ -310,10 +314,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
    * SnapshotHashes advertise an archive only while it is on disk. If the incremental archive at or below the finalized
      slot has been purged (`--maximum-incremental-snapshots-to-retain`), the full snapshot is advertised alone; keep
      enough incremental archives to cover one checkpoint interval. When no full archive at or below the finalized slot
-     is on disk at all: if the advertised full snapshot's own archive is gone too, its SnapshotHashes are withdrawn
-     from the node's CRDS (`ClusterInfo::withdraw_snapshot_hashes`; pull responses stop serving them, peers drop
-     their copy at the CRDS timeout), with an error and an `x1-pq-snapshot-hashes-withdrawn` datapoint (external
-     audit M5); otherwise they stay where they are and a warning is logged once per finalized slot (review 3 nit).
+     is on disk at all: if the advertised full snapshot's own archive is gone too, its SnapshotHashes are removed
+     from the node's own CRDS (`ClusterInfo::withdraw_snapshot_hashes`), with an error and an
+     `x1-pq-snapshot-hashes-withdrawn` datapoint (external audit M5). This does **not** withdraw the value from the
+     cluster (S6): peers that hold a copy keep it, and serve it by pull, while the node's ContactInfo is fresh, and a
+     node without `--mldsa-identity` takes its own value back by pull (about 75 s later) and keeps advertising it.
+     The error is the signal: restore or keep enough full archives ([`KNOWN-LIMITS`](../mldsa/KNOWN-LIMITS.md));
+     otherwise they stay where they are and a warning is logged once per finalized slot (review 3 nit).
      An incremental whose base full snapshot is not advertised is never advertised.
 9. **Catch-up.** A node that restarted, or missed an interval's votes (own votes are re-sent only 3 times, and
    certificates above 7 ML-DSA-44 signers are not transported), would never certify that interval, and its
@@ -322,7 +329,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
      rooting it, and every 10 s after that, up to `MAX_CATCH_UP_REQUESTS` (30) times, it broadcasts a
      `PqObject::Request { interval_index }` (kind 3, 8-byte body: one fragment of 34 B);
    * a peer answers with its own signed vote for that interval, unicast (`EgressMessage::Unicast`) to the
-     QUIC-authenticated sender. Each node keeps its own votes of about the last 16 hours for this (57,600 slots, at
+     QUIC-authenticated sender. Each node keeps its own votes of about the last 6.4 hours for this (57,600 slots, at
      least 64 intervals: 64 at the 900-slot interval, 900 at 64; Review 15 M5). Under the consensus binding (item 10)
      the requester does not give up after the 30 requests: it pauses 60 s and asks again, since its root may be held
      at the cap until that checkpoint is certified. Answers are limited to
@@ -572,7 +579,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       Catch-up (item 9) asks for the oldest gap's newest own checkpoint and, independently, for the newest rooted
       checkpoint without a certificate (review r1 M3: the gap may last, and under the binding the newest one moves
       the rooting cap), each on its own timer, at least `CATCH_UP_SPACING` = 3 s apart (a peer answers once per
-      `ANSWER_INTERVAL_PER_SOURCE` = 2 s). Each node keeps, besides its votes of the last ~16 hours, its own vote of
+      `ANSWER_INTERVAL_PER_SOURCE` = 2 s). Each node keeps, besides its votes of the last ~6.4 hours, its own vote of
       the newest checkpoint of each of the last 64 epochs, and the certificate of the newest PQ-final checkpoint of
       each of the last 32 proven epochs (`<ledger>/x1-pq-epoch-certificates/`, pruned by distance from the newest
       epoch, so a restart does not delete them; an older checkpoint's certificate never replaces a newer one on

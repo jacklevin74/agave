@@ -313,6 +313,17 @@ cost:
 * **Wire format unchanged.** No v2 envelope, no per-block votes, no on-chain (PDA) key accounts.
 * **Short epochs** (test clusters, warmup epochs): the interval is a quarter of the epoch when that is shorter, so
   each warmup epoch has its own checkpoint domain. Default 432,000-slot epochs are unaffected.
+* **`finalized` subscriptions miss events while enforced** (S5). Signature, logs, program and block subscriptions
+  at `finalized` are evaluated on the finalized bank's own slot when `finalized` advances, and `finalized` moves a
+  checkpoint interval (up to ~900 slots) at a time, so most events get no `finalized` notification, and
+  `getSignatureStatuses` without `searchTransactionHistory` answers `null` once a transaction's slot has left the
+  status cache before `finalized` reaches it. Subscribe at `confirmed` and check finality with
+  `getSignatureStatuses` (`searchTransactionHistory: true`) or the history methods at `finalized` (doc 01 §6).
+  Walking the rooted slots in (previous `finalized`, new `finalized`] on each advance is a follow-up.
+* **SnapshotHashes are not withdrawn from the cluster** (S6). When the advertised full snapshot's archive is gone
+  and none at or below the finalized slot is on disk, the node only removes its own copy; peers keep serving theirs
+  while the node's ContactInfo is fresh, and a node without `--mldsa-identity` takes its own value back by pull and
+  keeps advertising it. Keep enough full snapshot archives; superseding the value with a newer one is a follow-up.
 
 ## Economic follow-ups
 

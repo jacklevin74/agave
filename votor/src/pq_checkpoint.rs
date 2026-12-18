@@ -199,7 +199,8 @@ const MAX_SERVED_EPOCHS: usize = 64;
 /// epochs still without a proof).
 const MAX_RECORDS: usize = 16;
 
-/// Own votes kept to answer catch-up requests, in slots (about 16 hours):
+/// Own votes kept to answer catch-up requests, in slots (about 6.4 hours at
+/// 400 ms slots):
 /// Review 15 M5, so a node that restarts that far behind can still collect
 /// the certificates that move its rooting cap, whatever the interval.
 const RETAINED_VOTE_SLOTS: u64 = 57_600;
@@ -3721,7 +3722,7 @@ mod tests {
             }
         }
         assert!(requests > u32::from(MAX_CATCH_UP_REQUESTS), "{requests}");
-        // Votes are kept about 16 hours, whatever the interval.
+        // Votes are kept about 6.4 hours, whatever the interval.
         assert_eq!(retained_votes(900), 64);
         assert_eq!(retained_votes(64), 900);
         assert_eq!(retained_votes(0), 64);
