@@ -271,6 +271,10 @@ pub enum SessionError {
     /// Review 18 M1: a cookie that is no live, unused pong hash of its
     /// requester at the source address.
     UnmatchedCookie,
+    /// S11: the grant expires before the requester's live session (an
+    /// older grant, never accepted here, replayed): it would replace the
+    /// session the requester is using.
+    Superseded,
 }
 
 /// The server's state for one session.
@@ -452,6 +456,17 @@ impl SessionTable {
             return Err(SessionError::Full);
         }
         ServerSession::precheck(grant, &self.me, now_ms, committee)?;
+        // S11: a requester's grants expire later and later (each is cut
+        // with its creation time plus a fixed lifetime); one expiring before
+        // the live session is an older grant that never reached this server
+        // and is replayed now.
+        if self
+            .sessions
+            .get(&grant.requester)
+            .is_some_and(|session| grant.expiry_ms < session.expiry_ms)
+        {
+            return Err(SessionError::Superseded);
+        }
         if !budget() {
             return Err(SessionError::OverBudget);
         }
@@ -1022,6 +1037,7 @@ impl ServerSessions {
         match self.on_fragment(
             config,
             false,
+            false,
             SocketAddr::new(source, 0),
             packet,
             now_ms,
@@ -1070,21 +1086,35 @@ impl ServerSessions {
         }
     }
 
-    /// Phase 3: whether `requester` answered a repair ping from `ip`.
-    pub fn is_ponged(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
+    /// Phase 3: whether `requester` answered a repair ping from `ip`. S12:
+    /// with `mldsa_only` (SIGAUDIT GD10 refuses its Ed25519 pong), only an
+    /// ML-DSA pong counts (the record has its port; an Ed25519 pong
+    /// recorded before GD10 applied to it has none).
+    pub fn is_ponged(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64, mldsa_only: bool) -> bool {
         self.ponged
             .get(&(*requester, ip))
-            .is_some_and(|ponged| now_ms < ponged.expiry)
+            .is_some_and(|ponged| now_ms < ponged.expiry && (!mldsa_only || ponged.port.is_some()))
     }
 
     /// Review 17 M1: whether a grant of `requester` from `source` comes from
     /// a ponged pair and, if the pair answered an ML-DSA ping, from that
-    /// very socket (a spoofed source must also guess the port).
-    fn is_ponged_socket(&self, requester: &Pubkey, source: SocketAddr, now_ms: u64) -> bool {
+    /// very socket (a spoofed source must also guess the port). S12: with
+    /// `mldsa_only`, only an ML-DSA pong counts.
+    fn is_ponged_socket(
+        &self,
+        requester: &Pubkey,
+        source: SocketAddr,
+        now_ms: u64,
+        mldsa_only: bool,
+    ) -> bool {
         self.ponged
             .get(&(*requester, source.ip()))
             .is_some_and(|ponged| {
-                now_ms < ponged.expiry && ponged.port.is_none_or(|port| port == source.port())
+                now_ms < ponged.expiry
+                    && match ponged.port {
+                        Some(port) => port == source.port(),
+                        None => !mldsa_only,
+                    }
             })
     }
 
@@ -1342,11 +1372,14 @@ impl ServerSessions {
     /// Feed one fragment from `source`; once a message is whole: a grant is
     /// accepted or refused (with `gating`, only from an address with a pong
     /// of its requester; otherwise refused unverified and the requester is
-    /// pinged), an ML-DSA pong (only with `gating`) is checked.
+    /// pinged), an ML-DSA pong (only with `gating`) is checked. S12: with
+    /// `refuse_ed25519_pong` (SIGAUDIT GD10 on this anchored server), only
+    /// an ML-DSA pong opens the address of a member requester.
     pub fn on_fragment(
         &mut self,
         config: &PeerAttestationConfig,
         gating: bool,
+        refuse_ed25519_pong: bool,
         source: SocketAddr,
         packet: &[u8],
         now_ms: u64,
@@ -1397,7 +1430,8 @@ impl ServerSessions {
             return Some(Intake::Grant(Err(SessionError::InvalidGrant)));
         };
         let requester = grant.requester;
-        if gating && !self.is_ponged_socket(&requester, source, now_ms) {
+        let mldsa_only = refuse_ed25519_pong && config.is_member(&requester);
+        if gating && !self.is_ponged_socket(&requester, source, now_ms, mldsa_only) {
             // The checks that need no signature, before spending a ping.
             if let Err(err) =
                 ServerSession::precheck(&grant, &config.identity, now_ms, &config.committee)
@@ -1668,19 +1702,34 @@ impl MlDsaRepairSessions {
     /// ping from `ip`. With [`Self::refuses_ed25519_pong`] for it, only an
     /// ML-DSA pong counts.
     pub fn is_ponged(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) -> bool {
-        self.is_active() && self.server.lock().unwrap().is_ponged(requester, ip, now_ms)
+        // S12: an Ed25519 pong recorded before GD10 applied to `requester`
+        // (it was not a member yet) does not count.
+        let mldsa_only = self.refuses_ed25519_pong(requester);
+        self.is_active()
+            && self
+                .server
+                .lock()
+                .unwrap()
+                .is_ponged(requester, ip, now_ms, mldsa_only)
     }
 
     /// Phase 3, server side: `requester` answered the upstream (Ed25519)
     /// repair ping from `ip`; its grants from there are then verified.
-    /// Ignored (SIGAUDIT GD10) if [`Self::refuses_ed25519_pong`].
+    /// Ignored (SIGAUDIT GD10) if [`Self::refuses_ed25519_pong`]. S8: only a
+    /// member's pong is recorded (only members' grants are verified, and
+    /// only members are checked against the pongs): free unstaked
+    /// identities' pongs would push members' pongs out of the bounded
+    /// table.
     pub fn record_pong(&self, requester: &Pubkey, ip: IpAddr, now_ms: u64) {
         if self.refuses_ed25519_pong(requester) {
             self.num_ed25519_pongs_refused
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if self.is_active() {
+        if self
+            .config()
+            .is_some_and(|config| config.is_member(requester))
+        {
             self.server
                 .lock()
                 .unwrap()
@@ -1943,14 +1992,16 @@ impl MlDsaRepairSessions {
             return refuse();
         }
         // Only a server this node has a session with (it sent it a grant).
-        let Some(grant) = self
+        // S9: whether the chain is already `MAX_TOKEN_GAP` or more tokens
+        // in (requests sent while the server refused the grant unponged).
+        let Some((grant, stale)) = self
             .requester
             .lock()
             .unwrap()
             .sessions
             .get(&ping.server)
             .filter(|s| s.identity == config.identity && s.genesis_hash == config.genesis_hash)
-            .map(|s| s.grant.clone())
+            .map(|s| (s.grant.clone(), s.chain.used >= MAX_TOKEN_GAP))
         else {
             return refuse();
         };
@@ -1965,13 +2016,30 @@ impl MlDsaRepairSessions {
             return refuse();
         }
         let pong = RepairPong::sign(key, &config.genesis_hash, &ping);
-        let (Ok(mut out), Ok(grant)) = (
-            fragment::fragment(&pong.encode(), fragment::PACKET_MTU),
-            fragment::fragment(&grant, fragment::PACKET_MTU),
-        ) else {
+        // S9: the server would start a stale session at index 0, behind the
+        // next token by more than `MAX_TOKEN_GAP`, and refuse every token
+        // until the session's renewal (up to 20 s). Drop it instead (the
+        // pong alone opens the address): the next request carries a new
+        // grant, which the server then accepts.
+        if stale {
+            let mut requester = self.requester.lock().unwrap();
+            if requester
+                .sessions
+                .get(&ping.server)
+                .is_some_and(|s| s.grant == grant)
+            {
+                requester.sessions.remove(&ping.server);
+            }
+        }
+        let Ok(mut out) = fragment::fragment(&pong.encode(), fragment::PACKET_MTU) else {
             return vec![];
         };
-        out.extend(grant);
+        if !stale {
+            let Ok(grant) = fragment::fragment(&grant, fragment::PACKET_MTU) else {
+                return vec![];
+            };
+            out.extend(grant);
+        }
         self.num_pongs_sent.fetch_add(1, Ordering::Relaxed);
         self.forget_cookies(&ping.server);
         out
@@ -2050,9 +2118,21 @@ impl MlDsaRepairSessions {
         }
         if let Some(config) = self.config() {
             let gating = self.is_ping_gating();
+            // S12: `refuses_ed25519_pong` but for the requester's membership
+            // (checked once the grant is whole).
+            let refuse_ed25519_pong =
+                gating && self.refuse_ed25519_pong.load(Ordering::Relaxed) && config.key.is_some();
             let mut server = self.server.lock().unwrap();
             let pings = server.outbox.len();
-            let intake = server.on_fragment(&config, gating, source, packet, now_ms, token);
+            let intake = server.on_fragment(
+                &config,
+                gating,
+                refuse_ed25519_pong,
+                source,
+                packet,
+                now_ms,
+                token,
+            );
             if server.outbox.len() > pings {
                 self.num_pings_sent.fetch_add(1, Ordering::Relaxed);
             }
@@ -2325,6 +2405,52 @@ mod tests {
         session.check(index, &token, 1).unwrap();
     }
 
+    /// S11: an older grant of the requester that never reached this server
+    /// (it expires before the live session) cannot replace the live
+    /// session; a newer one, or one expiring at the same time, can.
+    #[test]
+    fn s11_older_grant_does_not_replace_the_live_session() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (requester, key) = &keys[0];
+        let server = keys[1].0;
+        let mut table = SessionTable::new(server, 4);
+        let older = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([1; 32], 10),
+            1_000,
+        );
+        let mut live_chain = SessionChain::new([2; 32], 10);
+        let live = SessionGrant::sign(key, &GENESIS, *requester, server, &live_chain, 2_000);
+        table.accept(&live, &GENESIS, 0, &committee).unwrap();
+        assert_eq!(
+            table.accept(&older, &GENESIS, 1, &committee),
+            Err(SessionError::Superseded)
+        );
+        let (index, token) = live_chain.next_token().unwrap();
+        assert_eq!(table.check(requester, index, &token, 1), Ok(10));
+        let same = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([3; 32], 10),
+            2_000,
+        );
+        table.accept(&same, &GENESIS, 2, &committee).unwrap();
+        let newer = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([4; 32], 10),
+            3_000,
+        );
+        table.accept(&newer, &GENESIS, 3, &committee).unwrap();
+    }
+
     /// Review S3: a replayed grant cannot reset a session (its spent tokens
     /// would become valid again), and grants cannot pin state for long.
     #[test]
@@ -2550,8 +2676,13 @@ mod tests {
         expired.set_ping_gating(true);
         expired.record_pong(&requester, client_addr.ip(), 0);
         let server_sessions = expired.server.lock().unwrap();
-        assert!(server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS - 1));
-        assert!(!server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS));
+        assert!(server_sessions.is_ponged(
+            &requester,
+            client_addr.ip(),
+            PONG_LIFETIME_MS - 1,
+            false
+        ));
+        assert!(!server_sessions.is_ponged(&requester, client_addr.ip(), PONG_LIFETIME_MS, false));
     }
 
     /// SIGAUDIT GD10: under `require_mldsa_repair_pong` an anchored server
@@ -2602,8 +2733,10 @@ mod tests {
         serving.record_pong(&requester, ip, 1_000);
         assert!(!serving.is_ponged(&requester, ip, 1_000));
         assert_eq!(serving.num_ed25519_pongs_refused.load(Ordering::Relaxed), 1);
+        // S8: a non-member's pong is not recorded (its grants are never
+        // verified); it cannot push members' pongs out.
         serving.record_pong(&unanchored, ip, 1_000);
-        assert!(serving.is_ponged(&unanchored, ip, 1_000));
+        assert!(!serving.is_ponged(&unanchored, ip, 1_000));
 
         // The ML-DSA ping/pong opens the address, and the session.
         let client = MlDsaRepairSessions::default();
@@ -2628,6 +2761,111 @@ mod tests {
         let w = client.wrap_request(&server, vec![2; 100], 1_300, || [1; 32]);
         let (index, token_2, _) = unwrap_request(&w.packet).unwrap();
         assert!(serving.authenticate(&requester, Some((index, token_2)), 1_300));
+    }
+
+    /// S9: first contact under ping gating. The server refuses the grant
+    /// unponged and pings; meanwhile the requester has sent
+    /// `MAX_TOKEN_GAP` or more requests. Answering the ping, it drops that
+    /// session and sends the pong alone (the server would start the old
+    /// session at index 0 and refuse every later token); the next request
+    /// carries a new grant, which the server accepts, and its token
+    /// authenticates.
+    #[test]
+    fn s9_stale_session_is_dropped_when_answering_a_ping() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, server_key) = keys.pop().unwrap();
+        let (requester, requester_key) = keys.pop().unwrap();
+        let config = |identity, key: MlDsaIdentityKeypair| PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity,
+            key: Some(Arc::new(key)),
+            committee: committee.clone(),
+        };
+        let client_addr: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+        let server_addr: SocketAddr = "10.0.0.2:8008".parse().unwrap();
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(config(server, server_key)));
+        serving.set_ping_gating(true);
+        let client = MlDsaRepairSessions::default();
+        client.set(Some(config(requester, requester_key)));
+        client.set_ping_gating(true);
+        let mut tokens = (0u8..).map(|i| [i; 32]);
+        let mut token = || tokens.next().unwrap();
+        let w = client.wrap_request(&server, vec![1; 100], 1_000, || [1; 32]);
+        for f in fragment::fragment(&w.grant.unwrap(), fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(client_addr, &f, 1_000, &mut token);
+        }
+        assert_eq!(serving.num_grants_not_ponged.load(Ordering::Relaxed), 1);
+        // MAX_TOKEN_GAP more requests (the grant resend among them is lost).
+        for _ in 0..MAX_TOKEN_GAP {
+            client.wrap_request(&server, vec![1; 100], 1_050, || [1; 32]);
+        }
+        let mut reply = vec![];
+        for (_, f) in serving.take_outbox() {
+            reply.extend(client.on_requester_packet(server_addr, &f, 1_100));
+        }
+        for f in &reply {
+            serving.on_packet_from(client_addr, f, 1_200, &mut token);
+        }
+        assert_eq!(serving.num_pongs_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 0);
+        // The next request starts a new session; its grant is accepted.
+        let w = client.wrap_request(&server, vec![2; 100], 1_300, || [2; 32]);
+        for f in fragment::fragment(&w.grant.unwrap(), fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(client_addr, &f, 1_300, &mut token);
+        }
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+        let (index, token_1, _) = unwrap_request(&w.packet).unwrap();
+        assert_eq!(index, 1);
+        assert!(serving.authenticate(&requester, Some((index, token_1)), 1_300));
+    }
+
+    /// S12: under GD10, an Ed25519 pong recorded while GD10 did not apply
+    /// to the requester (here: this server's key was not anchored yet) does
+    /// not count once it does: its address check is the ML-DSA pong, and
+    /// its grants are answered with an ML-DSA ping.
+    #[test]
+    fn s12_earlier_ed25519_pong_does_not_count_once_refused() {
+        let (committee, mut keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (server, server_key) = keys.pop().unwrap();
+        let (requester, requester_key) = keys.pop().unwrap();
+        let server_key = Arc::new(server_key);
+        let config = |key: Option<Arc<MlDsaIdentityKeypair>>| PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: server,
+            key,
+            committee: committee.clone(),
+        };
+        let client_addr: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(config(None)));
+        serving.set_ping_gating(true);
+        serving.set_refuse_ed25519_pong(true);
+        // This server's key not anchored yet: the Ed25519 pong counts.
+        assert!(!serving.refuses_ed25519_pong(&requester));
+        serving.record_pong(&requester, client_addr.ip(), 1_000);
+        assert!(serving.is_ponged(&requester, client_addr.ip(), 1_000));
+        // Anchored now: only an ML-DSA pong counts.
+        serving.set(Some(config(Some(server_key.clone()))));
+        assert!(serving.refuses_ed25519_pong(&requester));
+        assert!(!serving.is_ponged(&requester, client_addr.ip(), 1_100));
+        let client = MlDsaRepairSessions::default();
+        client.set(Some(PeerAttestationConfig {
+            genesis_hash: GENESIS,
+            identity: requester,
+            key: Some(Arc::new(requester_key)),
+            committee,
+        }));
+        client.set_ping_gating(true);
+        let mut tokens = (0u8..).map(|i| [i; 32]);
+        let mut token = || tokens.next().unwrap();
+        let w = client.wrap_request(&server, vec![1; 100], 1_100, || [1; 32]);
+        for f in fragment::fragment(&w.grant.unwrap(), fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(client_addr, &f, 1_100, &mut token);
+        }
+        assert_eq!(serving.num_grants_not_ponged.load(Ordering::Relaxed), 1);
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 0);
+        assert!(!serving.take_outbox().is_empty());
     }
 
     /// MF-2: a staked requester anchored on chain whose gossip binding has
@@ -3051,8 +3289,9 @@ mod tests {
         // Review 17 M1, second way in: forged grants naming the ponged
         // requester from its address but not from the socket that answered
         // the ML-DSA ping are not verified (they go to the ping path), so
-        // the honest renewal is verified in the same second.
-        let at = 30_000;
+        // the honest renewal is verified in the same second. (S11: after
+        // the previous renewal, so the new grant expires after it.)
+        let at = renew_at + 30_000;
         assert!(serving.is_ponged(&requester, honest.ip(), at));
         let accepted = serving.num_grants_accepted.load(Ordering::Relaxed);
         let over = serving.num_grants_over_budget.load(Ordering::Relaxed);
