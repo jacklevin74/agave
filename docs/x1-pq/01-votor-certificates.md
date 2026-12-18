@@ -365,11 +365,13 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       run of skipped or only notarized slots, or a BLS forger's Skip certificates) the cap alone would stop rooting
       for good, with every validator healthy. Therefore, once the checkpoint of the current root's interval is
       certified (`PqFinalityStatus::root_cap_released`: the newest certified own checkpoint, or the root the binding
-      started at, is in that interval or later; nothing this node rooted is then uncertified), the event handler
+      started at, is in that interval or later; the newest checkpoint this node rooted is then certified, and the
+      intervals a jump passed over are covered as its ancestors), the event handler
       roots the **lowest** finalized block past the cap if no candidate within it is rootable
       (`PqFinalityStatus::root_check_with`, `RootCheck::PastLimit`). It roots no other block past the cap until that
       root's own checkpoint is certified. The cap still bounds what can be rooted uncertified: one such jump at a
-      time, each only after everything rooted before it has a certificate.
+      time, each only after the newest checkpoint rooted before it is certified (after a restart the start root
+      counts as certified, so one jump is possible right after it).
       **The cap applies to committee members only** (Review 15 M5; `PqFinalityStatus::set_consensus_member`, set by
       the service from the root epoch's committee): a node outside the committee (an RPC node, an unstaked node)
       receives no checkpoint votes, so nothing would ever move its cap. Such a node still stops on a halt and

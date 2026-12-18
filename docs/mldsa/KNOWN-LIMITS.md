@@ -279,7 +279,9 @@ cost:
   long run of skipped or only notarized slots, or a BLS forger's Skip certificates) does not stop rooting while
   certification works (PR4 e2e M2): once the checkpoint of the root's interval is certified, the lowest finalized
   block past the cap is rooted, and the next one past it waits for that root's checkpoint. In exchange, a BLS forger
-  can get that one block rooted uncertified, however many intervals its chain spans (doc 01 §6 item 10).
+  can get that one block rooted uncertified, however many intervals its chain spans (doc 01 §6 item 10); and since
+  the root a restarted node starts the binding at counts as certified, a node waiting for such a block's
+  certificate can take one more such jump after each restart.
 * **Key rotation.** A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
   key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
   that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those

@@ -5901,6 +5901,14 @@ below</strong>. These changes take effect as soon as a validator runs the binary
   pass, instead of stopping the validator as upstream's duplicate-instance check does
   (<a href="../x1-pq/07-gossip-crds.md">docs/x1-pq/07</a>). Whatever the gates; a second instance still running is detected
   after that.
+- <strong>Own-origin gossip values dropped</strong> (PR4 e2e M3): with <code>--mldsa-identity</code> (or ML-DSA slot keys set at run time),
+  received ContactInfo and SnapshotHashes whose origin is the node itself are dropped after the duplicate-instance
+  check, and the node attests its own values only from local state (<a href="../x1-pq/07-gossip-crds.md">docs/x1-pq/07</a>).
+  Whatever the gates. Not consensus.
+- <strong>QUIC clients keep no key-exchange hint</strong> (PR4 e2e M1): every client config of <code>tls_client_config_builder</code>
+  starts each handshake with the provider's first usable group instead of the group a server last chose (session
+  tickets are still kept). With the hybrid gates off that group is X25519, as before
+  (<a href="../x1-pq/08-quic-tls.md">docs/x1-pq/08</a>). Not consensus.
 - <strong>Refusal to start on v4.1-only features</strong>: the validator does not start if one of the v4.1 feature ids this
   release does not implement is active on the cluster (<code>--x1-allow-unimplemented-v41-feature ID</code> overrides it;
   <a href="../x1-pq/README.md">docs/x1-pq/README.md</a>). On a new cluster none is.
@@ -8910,7 +8918,9 @@ cost:</p>
   long run of skipped or only notarized slots, or a BLS forger's Skip certificates) does not stop rooting while
   certification works (PR4 e2e M2): once the checkpoint of the root's interval is certified, the lowest finalized
   block past the cap is rooted, and the next one past it waits for that root's checkpoint. In exchange, a BLS forger
-  can get that one block rooted uncertified, however many intervals its chain spans (doc 01 §6 item 10).</li>
+  can get that one block rooted uncertified, however many intervals its chain spans (doc 01 §6 item 10); and since
+  the root a restarted node starts the binding at counts as certified, a node waiting for such a block's
+  certificate can take one more such jump after each restart.</li>
 <li><strong>Key rotation.</strong> A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
   key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
   that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those

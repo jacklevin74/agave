@@ -220,6 +220,14 @@ below**. These changes take effect as soon as a validator runs the binary (revie
   pass, instead of stopping the validator as upstream's duplicate-instance check does
   ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)). Whatever the gates; a second instance still running is detected
   after that.
+- **Own-origin gossip values dropped** (PR4 e2e M3): with `--mldsa-identity` (or ML-DSA slot keys set at run time),
+  received ContactInfo and SnapshotHashes whose origin is the node itself are dropped after the duplicate-instance
+  check, and the node attests its own values only from local state ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)).
+  Whatever the gates. Not consensus.
+- **QUIC clients keep no key-exchange hint** (PR4 e2e M1): every client config of `tls_client_config_builder`
+  starts each handshake with the provider's first usable group instead of the group a server last chose (session
+  tickets are still kept). With the hybrid gates off that group is X25519, as before
+  ([docs/x1-pq/08](../x1-pq/08-quic-tls.md)). Not consensus.
 - **Refusal to start on v4.1-only features**: the validator does not start if one of the v4.1 feature ids this
   release does not implement is active on the cluster (`--x1-allow-unimplemented-v41-feature ID` overrides it;
   [docs/x1-pq/README.md](../x1-pq/README.md)). On a new cluster none is.

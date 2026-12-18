@@ -1834,8 +1834,9 @@ impl PqFinalityStatus {
     /// from the current root `root`: the checkpoint of `root`'s interval
     /// (the newest own rooted one) is certified, i.e. the newest certified
     /// own checkpoint (or the root the binding started at) is in that
-    /// interval or later. Every checkpoint this node has rooted then has a
-    /// certificate, so nothing more can move the cap: without this, a
+    /// interval or later. The newest checkpoint this node rooted is then
+    /// certified (intervals a jump passed over are covered as its
+    /// ancestors), so nothing more can move the cap: without this, a
     /// finalization gap longer than the cap (no directly finalized block in
     /// `(root, limit]`, e.g. a long run of skipped or only notarized slots)
     /// would stall rooting for good, with every validator healthy. Votor
