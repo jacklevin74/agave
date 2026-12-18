@@ -1703,7 +1703,14 @@ impl FecSignatureIngest {
             let mut batch: Vec<(Candidate, Arc<Committee>)> = Vec::new();
             let mut batch_ids = HashSet::new();
             let mut deferred = Vec::new();
-            while verifications.saturating_add(batch.len()) < MAX_VERIFICATIONS_PER_CALL {
+            // S7: deferred copies count toward the bound too: otherwise a
+            // queue full of copies of one junk signature was popped and
+            // re-queued whole for every verification of it.
+            while verifications
+                .saturating_add(batch.len())
+                .saturating_add(deferred.len())
+                < MAX_VERIFICATIONS_PER_CALL
+            {
                 let Some(candidate) = self.next_pending() else {
                     break;
                 };
@@ -5341,6 +5348,37 @@ mod tests {
             source: None,
             tier: 1,
         }
+    }
+
+    /// S7: copies of one junk signature (same bytes) fill the queue. Each
+    /// verification of it no longer pops and re-queues every copy: the
+    /// copies taken per batch count toward the per-call bound.
+    #[test]
+    fn s7_copies_of_one_junk_signature_are_bounded_per_call() {
+        let leader = Leader::new();
+        let context = Context(&leader);
+        let roots = active_roots();
+        let mut ingest = FecSignatureIngest::default();
+        let t0 = Instant::now();
+        let copies = 400u64;
+        let packets: Vec<Bytes> = (0..copies)
+            .flat_map(|_| junk(leader.identity.pubkey(), SLOT, 32, [1; 32], 7))
+            .collect();
+        let seq = ingest.pending_seq;
+        ingest.on_packets(packets, &context, &roots, t0);
+        let queued = ingest.pending_seq.wrapping_sub(seq);
+        let stats = ingest.take_stats();
+        // At most the per-call budget of verifications ran.
+        assert!(stats.num_signatures_invalid <= MAX_VERIFICATIONS_PER_CALL);
+        assert!(stats.num_signatures_invalid > 0);
+        // Each copy queued once, then at most the bounded re-queues (it was
+        // one re-queue of every copy per verification).
+        assert!(queued >= copies, "{queued}");
+        let requeued = queued - copies;
+        assert!(
+            requeued <= (MAX_VERIFICATIONS_PER_CALL * MAX_VERIFICATIONS_PER_CALL) as u64,
+            "{requeued}"
+        );
     }
 
     /// External audit M7, R2-M5: only ML-DSA verifications that ran count as
