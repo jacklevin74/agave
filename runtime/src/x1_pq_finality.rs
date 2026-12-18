@@ -1737,7 +1737,9 @@ impl PqFinalityStatus {
                     .as_ref()
                     .map(|bank| bank.slot()),
             );
-            if let Err(err) = std::fs::write(marker, contents) {
+            // S4: durable (tmp, fsync, rename, directory fsync): a crash
+            // right after the halt still refuses the restart.
+            if let Err(err) = write_durable(marker, contents.as_bytes(), false) {
                 error!(
                     "X1 PQ finality halted, but the halt marker {} could not be written: {err}",
                     marker.display()
@@ -2030,19 +2032,26 @@ impl PqFinalityStatus {
         if !self.is_consensus_bound() {
             return RootCheck::Allowed;
         }
-        if self.is_halted() || !self.admits_block_with(bank, lookup) {
+        if self.is_halted() {
             return RootCheck::Refused;
         }
-        match self.root_limit() {
+        // S2: the cheap cap comparison first; the ancestry walk only for a
+        // candidate the cap lets through (during a cap stall every
+        // finalized candidate is past it, and the walk per candidate per
+        // pass grew quadratically).
+        let check = match self.root_limit() {
             Some(limit) if bank.slot() > limit => {
-                if self.root_cap_released(root) {
-                    RootCheck::PastLimit
-                } else {
-                    RootCheck::Refused
+                if !self.root_cap_released(root) {
+                    return RootCheck::Refused;
                 }
+                RootCheck::PastLimit
             }
             _ => RootCheck::Allowed,
+        };
+        if !self.admits_block_with(bank, lookup) {
+            return RootCheck::Refused;
         }
+        check
     }
 }
 
@@ -2186,6 +2195,45 @@ mod tests {
         let pq3 = PqFinalityStatus::default();
         assert!(pq3.start_consensus(0, INTERVAL));
         assert_eq!(pq3.root_check_with(&far, 0, none), RootCheck::Allowed);
+    }
+
+    /// S2: a candidate past the rooting cap while it is not released is
+    /// refused before the ancestry walk (the certified-block lookup is never
+    /// made); one the cap lets through is still checked against the
+    /// certified chain.
+    #[test]
+    fn root_check_refuses_past_the_cap_before_the_ancestry_walk() {
+        const INTERVAL: u64 = 64;
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let pq = PqFinalityStatus::default();
+        assert!(pq.start_consensus(0, INTERVAL));
+        pq.set_consensus_member(true);
+        let limit = pq.root_limit().unwrap();
+        let root = limit + 1;
+        assert!(!pq.root_cap_released(root));
+        let past = Arc::new(Bank::new_from_parent(
+            bank0.clone(),
+            SlotLeader::default(),
+            limit + 5,
+        ));
+        // A certified checkpoint above the candidate: checking the chain
+        // would look the certified block up.
+        pq.record_certified(limit + 1_000, [0xcc; 32]);
+        let lookups = std::cell::Cell::new(0);
+        let lookup = |_: Slot| {
+            lookups.set(lookups.get() + 1);
+            None
+        };
+        assert_eq!(pq.root_check_with(&past, root, lookup), RootCheck::Refused);
+        assert_eq!(lookups.get(), 0);
+        // Within the cap: the chain is checked (the lookup is made).
+        let within = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), limit));
+        assert_eq!(
+            pq.root_check_with(&within, root, lookup),
+            RootCheck::Allowed
+        );
+        assert_eq!(lookups.get(), 1);
     }
 
     /// SIGAUDIT GD1: the consensus binding. Off, everything is allowed; on,
@@ -3247,6 +3295,12 @@ mod tests {
         assert!(pq.halt_with_reason("certified checkpoint is not the rooted one"));
         let contents = std::fs::read_to_string(halt_marker_path(ledger.path())).unwrap();
         assert!(contents.contains("certified checkpoint is not the rooted one"));
+        // S4: written through a synced temporary file, none left behind.
+        assert!(
+            !halt_marker_path(ledger.path())
+                .with_extension("tmp")
+                .exists()
+        );
         assert!(contents.contains("pq_finalized_slot: Some(900)"));
         assert!(!pq.halt_with_reason("again"));
         let err = check_halt_marker(ledger.path()).unwrap_err();
