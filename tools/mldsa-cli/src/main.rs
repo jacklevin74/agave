@@ -1183,12 +1183,29 @@ fn run_vote(cmd: VoteCmd) -> Result<()> {
         .get_genesis_hash()
         .with_context(|| format!("getGenesisHash from {}", auth.url))?
         .to_bytes();
+    // S17: the anchored key's authorization only while
+    // enable_mldsa_anchor_authority is active (as the help says): before
+    // that it is not needed, and a published authorization could be
+    // replayed once the gate activates.
+    let anchor_authority_active = {
+        use x1_mldsa_cli::governance as g;
+        let ids = g::activating_ids(&agave_feature_set::enable_mldsa_anchor_authority::id());
+        let accounts = client
+            .get_multiple_accounts(&ids)
+            .context("reading the enable_mldsa_anchor_authority feature account")?;
+        g::any_active_feature(
+            accounts
+                .iter()
+                .flatten()
+                .map(|account| (&account.owner, account.data.as_slice())),
+        )
+    };
     let vote_ix = a::vote_instruction(&vote_account, &authority.pubkey()?, &op);
     let instructions = a::anchor_authorized_vote_instructions(
         identity_key.as_ref(),
         &genesis_hash,
         &vote_account,
-        record.as_ref(),
+        record.as_ref().filter(|_| anchor_authority_active),
         vote_ix,
     )?;
     let blockhash = blockhash_or_latest(&client, auth.blockhash)?;
@@ -1351,11 +1368,10 @@ fn run_rekey(cmd: RekeyCmd) -> Result<()> {
             let key = MlDsaKeypair::read(&key)?;
             let client = rpc(&url);
             let blockhash = blockhash_or_latest(&client, blockhash)?;
-            let d = native::default_options();
-            let opts = txo.options(
-                d.compute_unit_limit.unwrap_or(0),
-                d.loaded_accounts_data_size_limit.unwrap_or(0),
-            );
+            // S15: the re-key proof instruction verifies an ML-DSA signature;
+            // the native-transfer default (1,000 CU) is below what the
+            // transaction needs.
+            let opts = txo.options(REKEY_CU, PRECOMPILE_LOADED);
             let ix = tx::system_transfer(&owner.pubkey(), &to, lamports);
             let tx = a::rekeyed_transaction(&owner, &key, &[ix], &[], blockhash, &opts)?;
             finish_send(&client, &tx, &txo, "rekey-transfer")

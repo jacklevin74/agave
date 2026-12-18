@@ -208,6 +208,14 @@ pub fn is_active_feature(owner: &Pubkey, data: &[u8]) -> bool {
     *owner == solana_sdk_ids::feature::id() && data.first() == Some(&1)
 }
 
+/// S17: whether any of the feature accounts (owner, data) is activated
+/// (a gate read through its [`activating_ids`]).
+pub fn any_active_feature<'a>(accounts: impl IntoIterator<Item = (&'a Pubkey, &'a [u8])>) -> bool {
+    accounts
+        .into_iter()
+        .any(|(owner, data)| is_active_feature(owner, data))
+}
+
 /// The governance key's address, checked against `expected` (the cluster's
 /// `GOVERNANCE`) unless `expected` is `None`.
 pub fn governance_address(key: &MlDsaKeypair, expected: Option<&Pubkey>) -> Result<Pubkey> {
@@ -440,6 +448,16 @@ mod tests {
         assert_eq!(activating_ids(&original), vec![original, reissued]);
         let feature = solana_sdk_ids::feature::id();
         assert!(is_active_feature(&feature, &[1, 5, 0, 0, 0, 0, 0, 0, 0]));
+        // S17: a gate is active if any of its activating ids is.
+        let pending: &[u8] = &[0; 9];
+        let active: &[u8] = &[1, 5, 0, 0, 0, 0, 0, 0, 0];
+        let other = Pubkey::new_unique();
+        assert!(!any_active_feature([]));
+        assert!(!any_active_feature([(&feature, pending), (&other, active)]));
+        assert!(any_active_feature([
+            (&feature, pending),
+            (&feature, active)
+        ]));
         assert!(!is_active_feature(&feature, &[0; 9]));
     }
 

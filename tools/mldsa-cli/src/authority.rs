@@ -148,7 +148,8 @@ pub fn vote_instruction(vote_account: &Pubkey, authority: &Pubkey, op: &VoteOp) 
 
 /// `vote_ix` preceded by the anchored key's authorization if the account
 /// holds an active record (`record`), as `enable_mldsa_anchor_authority`
-/// requires. With a record, `identity_key` must be given and open it.
+/// requires. With a record, `identity_key` must be given and open it. S17:
+/// callers pass `None` while that gate is not active.
 pub fn anchor_authorized_vote_instructions(
     identity_key: Option<&MlDsaIdentityKeypair>,
     genesis_hash: &[u8; 32],

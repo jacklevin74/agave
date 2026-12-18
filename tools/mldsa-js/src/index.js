@@ -528,8 +528,88 @@ export function buildVerifyTx({ payer, keypair, message, context, recentBlockhas
   return checkSize(signV1Transaction(msg, [payer]));
 }
 
-/** `hybrid-send` transaction: ML-DSA ix (0) + Ed25519 ix (1) over the same message. */
+/**
+ * S18: whether `message` is, byte for byte, a serialized transaction message
+ * (legacy, v0 or v1), as the Rust CLI's `is_transaction_message` checks. An
+ * Ed25519 signature over it would sign that transaction. Length prefixes
+ * (compact-u16) are read permissively: any byte string the Rust check calls
+ * a transaction message is one here too.
+ */
+export function isTransactionMessage(message) {
+  const b = message;
+  let o = 0;
+  const need = (n) => {
+    if (n < 0 || o + n > b.length) throw new Error('short');
+    const at = o;
+    o += n;
+    return at;
+  };
+  const shortVecLen = () => {
+    let len = 0;
+    for (let i = 0; i < 3; i++) {
+      const byte = b[need(1)];
+      len |= (byte & 0x7f) << (7 * i);
+      if ((byte & 0x80) === 0) return len;
+    }
+    throw new Error('bad compact-u16');
+  };
+  const legacyBody = () => {
+    need(3); // header
+    need(32 * shortVecLen()); // account keys
+    need(32); // recent blockhash
+    for (let i = shortVecLen(); i > 0; i--) {
+      need(1); // program id index
+      need(shortVecLen()); // account indexes
+      need(shortVecLen()); // data
+    }
+  };
+  try {
+    if (b.length === 0) return false;
+    if ((b[0] & 0x80) === 0) {
+      legacyBody();
+    } else if (b[0] === 0x80) {
+      need(1);
+      legacyBody();
+      for (let i = shortVecLen(); i > 0; i--) {
+        need(32); // lookup table
+        need(shortVecLen()); // writable indexes
+        need(shortVecLen()); // readonly indexes
+      }
+    } else if (b[0] === V1_PREFIX) {
+      need(1);
+      need(3); // header
+      const mask = new DataView(b.buffer, b.byteOffset + need(4), 4).getUint32(0, true);
+      if (mask & ~0b11111 || (mask & 0b11) === 0b01 || (mask & 0b11) === 0b10) return false;
+      need(32); // lifetime specifier
+      const n = need(2);
+      const [numIx, numKeys] = [b[n], b[n + 1]];
+      need(32 * numKeys);
+      if (mask & 0b11) need(8);
+      for (const bit of [0b100, 0b1000, 0b10000]) if (mask & bit) need(4);
+      let bodies = 0;
+      for (let i = 0; i < numIx; i++) {
+        const at = need(4);
+        bodies += b[at + 1] + (b[at + 2] | (b[at + 3] << 8));
+      }
+      need(bodies);
+    } else {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return o === b.length;
+}
+
+/**
+ * `hybrid-send` transaction: ML-DSA ix (0) + Ed25519 ix (1) over the same
+ * message. S18: a message that is a transaction message is refused (the
+ * Ed25519 signer would sign that transaction).
+ */
 export function buildHybridTx({ payer, keypair, ed25519Signer, message, context, recentBlockhash, config = DEFAULT_V1_CONFIG }) {
+  if (isTransactionMessage(message)) {
+    throw new Error('hybrid-send: the message is a transaction message; the Ed25519 key would sign that transaction');
+  }
   const payerPub = ed25519.getPublicKey(payer.slice(0, 32));
   const mldsaIx = signedMldsaInstruction(keypair, message, context);
   const edIx = ed25519InstructionReferencing(ed25519Signer, message, 0, mldsaIx.messageOffset);

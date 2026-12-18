@@ -41,7 +41,8 @@ console.log(await rpc.confirm(tx.signature));   // { signature, slot, ok, err, c
 instruction, so they appear only once in the transaction. With the default v1 config and an ML-DSA-44 key, a hybrid
 transaction with an 8-byte message is 4094 bytes, so the message can be at most 10 bytes within 4096 bytes. With an
 ML-DSA-87 key (the default) the precompile transactions are over 4096 bytes and need `enable_mldsa_87` and
-`enable_tx_v1_8k`.
+`enable_tx_v1_8k`. As the Rust CLI's `hybrid-send`, `buildHybridTx` refuses a message that is, byte for byte, a
+legacy, v0 or v1 transaction message (`isTransactionMessage`): the Ed25519 signer would sign that transaction.
 
 Signing is always deterministic: `kp.sign(message, context)` takes no options, and a third argument throws. The
 status cache dedups native ML-DSA transactions by a hash of the signing payload, so to retry a transaction resend
