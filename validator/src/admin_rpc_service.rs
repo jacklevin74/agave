@@ -1260,21 +1260,22 @@ impl AdminRpcImpl {
                 ("new_id", new_identity.to_string(), String),
                 ("version", solana_version::version!(), String),
             );
-            post_init
-                .cluster_info
-                .set_keypair(Arc::new(identity_keypair));
-            if let Some(keys) = mldsa_keys {
+            // NF1: the identity and its ML-DSA keys in one step, so the
+            // identity service never states the new identity's attestation
+            // state with the old keys.
+            let mldsa_slot_signer = mldsa_keys.map(|keys| {
                 info!(
                     "ML-DSA identity key(s) replaced with the identity ({})",
                     keys.len()
                 );
-                post_init.cluster_info.set_mldsa_slot_signer(Some(
-                    solana_gossip::cluster_info::MlDsaSlotSigner {
-                        keys,
-                        vote_account: post_init.vote_account,
-                    },
-                ));
-            }
+                solana_gossip::cluster_info::MlDsaSlotSigner {
+                    keys,
+                    vote_account: post_init.vote_account,
+                }
+            });
+            post_init
+                .cluster_info
+                .set_keypair_and_mldsa_slot_signer(Arc::new(identity_keypair), mldsa_slot_signer);
             post_init
                 .votor_event_sender
                 .send(VotorEvent::SetIdentity)

@@ -1391,6 +1391,9 @@ impl MlDsaIdentityService {
             .name("solMlDsaIdent".to_string())
             .spawn(move || {
                 while !exit.load(Ordering::Relaxed) {
+                    // NF1: before the keys and the identity this pass's
+                    // attestation answer is computed from.
+                    let identity_generation = cluster_info.mldsa_identity_generation();
                     let root_bank = bank_forks.read().unwrap().root_bank();
                     let active = root_bank
                         .feature_set
@@ -1466,8 +1469,11 @@ impl MlDsaIdentityService {
                     // ContactInfo. MF-1: after the anchors are loaded, so the
                     // first pass states it (and ends the startup hold of
                     // duplicate ContactInfos) with the anchors of this bank.
+                    // NF1: not applied if the identity or the keys changed
+                    // during the pass (a hold armed by set-identity stays).
                     cluster_info.set_mldsa_attests_own_contact_info(
                         attestation_active && state.attests_own(&cluster_info.id()),
+                        identity_generation,
                     );
                     // Gap 8: the peer attestation state of the QUIC paths
                     // (it needs the binding gate: peers' keys come from it).

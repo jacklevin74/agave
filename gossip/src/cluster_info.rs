@@ -285,6 +285,12 @@ pub struct ClusterInfo {
     /// not yet stated the gate and anchor state
     /// ([`Self::hold_duplicate_instances_until_mldsa_state_known`]).
     mldsa_duplicate_instance_startup_hold: AtomicBool,
+    /// NF1: bumped when this node's identity or ML-DSA slot keys change
+    /// ([`Self::set_keypair`], [`Self::set_mldsa_slot_signer`]); the lock
+    /// orders those changes against
+    /// [`Self::set_mldsa_attests_own_contact_info`], which only applies an
+    /// answer computed for the current generation.
+    mldsa_identity_generation: Mutex<u64>,
     /// PR4 e2e M3: `--mldsa-identity` is configured (set with the MF-1
     /// startup hold, before gossip starts, and kept). Received ContactInfo
     /// and SnapshotHashes of this node's own identity are then dropped
@@ -352,6 +358,7 @@ impl ClusterInfo {
             num_unverified_duplicate_instances: AtomicU64::default(),
             mldsa_attests_own_contact_info: AtomicBool::default(),
             mldsa_duplicate_instance_startup_hold: AtomicBool::default(),
+            mldsa_identity_generation: Mutex::default(),
             mldsa_identity_configured: AtomicBool::default(),
             num_own_values_dropped: AtomicU64::default(),
             last_pushed_snapshot_hashes: RwLock::default(),
@@ -584,19 +591,41 @@ impl ClusterInfo {
     }
 
     pub fn set_keypair(&self, new_keypair: Arc<Keypair>) {
+        self.set_keypair_and_mldsa_slot_signer(new_keypair, None);
+    }
+
+    /// [`Self::set_keypair`], and with `new_mldsa_slot_signer` (`None`: kept
+    /// as is) the ML-DSA slot keys in the same step (NF1: admin RPC
+    /// `setIdentity` with ML-DSA keys), so no identity service pass sees the
+    /// new identity with the old keys.
+    pub fn set_keypair_and_mldsa_slot_signer(
+        &self,
+        new_keypair: Arc<Keypair>,
+        new_mldsa_slot_signer: Option<MlDsaSlotSigner>,
+    ) {
         let id = new_keypair.pubkey();
-        // M2: whether this node attests its own ContactInfo was stated for
-        // the old identity. With an ML-DSA identity configured, hold
-        // duplicate-instance ContactInfos again (MF-1) until the identity
-        // service's next pass states it for the new identity: else a forged
-        // newer instance of the new identity would stop the node meanwhile.
-        // Armed before the identity changes, so no duplicate check of the
-        // new identity runs without it.
-        if self.mldsa_identity_configured() {
-            self.mldsa_duplicate_instance_startup_hold
-                .store(true, Ordering::Release);
+        {
+            // NF1: under the generation lock, so an identity service pass
+            // that computed its answer before the change cannot end the
+            // hold armed here (its generation is no longer current).
+            let mut generation = self.mldsa_identity_generation.lock().unwrap();
+            if let Some(signer) = new_mldsa_slot_signer {
+                *self.mldsa_slot_signer.write().unwrap() = Some(signer);
+            }
+            // M2: whether this node attests its own ContactInfo was stated
+            // for the old identity. With an ML-DSA identity configured, hold
+            // duplicate-instance ContactInfos again (MF-1) until the identity
+            // service's next pass states it for the new identity: else a
+            // forged newer instance of the new identity would stop the node
+            // meanwhile. Armed before the identity changes, so no duplicate
+            // check of the new identity runs without it.
+            if self.mldsa_identity_configured() {
+                self.mldsa_duplicate_instance_startup_hold
+                    .store(true, Ordering::Release);
+            }
+            self.keypair.store(new_keypair);
+            *generation = generation.wrapping_add(1);
         }
-        self.keypair.store(new_keypair);
         self.my_contact_info.write().hot_swap_pubkey(id);
         self.refresh_my_gossip_contact_info();
     }
@@ -1008,7 +1037,17 @@ impl ClusterInfo {
 
     /// X1: set (or clear) the ML-DSA slot signer used by the broadcast stage.
     pub fn set_mldsa_slot_signer(&self, signer: Option<MlDsaSlotSigner>) {
+        let mut generation = self.mldsa_identity_generation.lock().unwrap();
         *self.mldsa_slot_signer.write().unwrap() = signer;
+        // NF1: an answer computed with the old keys is stale.
+        *generation = generation.wrapping_add(1);
+    }
+
+    /// NF1: the generation of this node's identity and ML-DSA slot keys.
+    /// Read it before reading the identity and the keys an answer to
+    /// [`Self::set_mldsa_attests_own_contact_info`] is computed from.
+    pub fn mldsa_identity_generation(&self) -> u64 {
+        *self.mldsa_identity_generation.lock().unwrap()
     }
 
     /// X1: the handle the broadcast stage reads the ML-DSA slot signer from.
@@ -1287,7 +1326,22 @@ impl ClusterInfo {
     /// (`enable_mldsa_crds_attestation` active and its ML-DSA key anchored).
     /// MF-1: the first call states the gate and anchor state and ends the
     /// startup hold ([`Self::hold_duplicate_instances_until_mldsa_state_known`]).
-    pub fn set_mldsa_attests_own_contact_info(&self, attests: bool) {
+    ///
+    /// NF1: `generation` is [`Self::mldsa_identity_generation`] read before
+    /// the identity and keys `attests` was computed for. If the identity or
+    /// the keys changed since, the answer is stale: nothing is stored and a
+    /// hold armed by the change stays (the next pass states it). Returns
+    /// whether the answer was applied.
+    pub fn set_mldsa_attests_own_contact_info(&self, attests: bool, generation: u64) -> bool {
+        let current = self.mldsa_identity_generation.lock().unwrap();
+        if *current != generation {
+            debug!(
+                "ML-DSA own ContactInfo attestation state computed for identity generation \
+                 {generation}, now {}: not applied",
+                *current
+            );
+            return false;
+        }
         self.mldsa_attests_own_contact_info
             .store(attests, Ordering::Relaxed);
         // Release: a reader that sees the hold ended sees `attests`.
@@ -1300,6 +1354,7 @@ impl ClusterInfo {
                  duplicate-instance ContactInfos are no longer held for startup"
             );
         }
+        true
     }
 
     /// X1 MF-1: `--mldsa-identity` is configured, and gossip starts before the
@@ -6765,7 +6820,8 @@ mod mldsa_duplicate_instance_tests {
                 vote_account: Pubkey::new_unique(),
             }));
             cluster_info.set_mldsa_genesis_hash(GENESIS);
-            cluster_info.set_mldsa_attests_own_contact_info(true);
+            cluster_info
+                .set_mldsa_attests_own_contact_info(true, cluster_info.mldsa_identity_generation());
         }
         (me, cluster_info, key)
     }
@@ -6936,14 +6992,16 @@ mod mldsa_duplicate_instance_tests {
         let (me, cluster_info, _) = setup(false);
         cluster_info.hold_duplicate_instances_until_mldsa_state_known();
         assert!(receive(&cluster_info, vec![duplicate(&me)]).is_ok());
-        cluster_info.set_mldsa_attests_own_contact_info(false);
+        cluster_info
+            .set_mldsa_attests_own_contact_info(false, cluster_info.mldsa_identity_generation());
         assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
         assert!(matches!(
             receive(&cluster_info, vec![duplicate(&me)]),
             Err(GossipError::DuplicateNodeInstance)
         ));
         // Stated again later: no hold.
-        cluster_info.set_mldsa_attests_own_contact_info(false);
+        cluster_info
+            .set_mldsa_attests_own_contact_info(false, cluster_info.mldsa_identity_generation());
         assert!(matches!(
             receive(&cluster_info, vec![duplicate(&me)]),
             Err(GossipError::DuplicateNodeInstance)
@@ -6958,7 +7016,8 @@ mod mldsa_duplicate_instance_tests {
             vote_account: Pubkey::new_unique(),
         }));
         cluster_info.set_mldsa_genesis_hash(GENESIS);
-        cluster_info.set_mldsa_attests_own_contact_info(true);
+        cluster_info
+            .set_mldsa_attests_own_contact_info(true, cluster_info.mldsa_identity_generation());
         let dup = duplicate(&me);
         assert!(receive(&cluster_info, vec![dup.clone()]).is_ok());
         assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
@@ -6983,7 +7042,8 @@ mod mldsa_duplicate_instance_tests {
             vote_account: Pubkey::new_unique(),
         }));
         cluster_info.set_mldsa_genesis_hash(GENESIS);
-        cluster_info.set_mldsa_attests_own_contact_info(false);
+        cluster_info
+            .set_mldsa_attests_own_contact_info(false, cluster_info.mldsa_identity_generation());
         assert!(!cluster_info.holds_unattested_duplicate_instances());
         // set-identity V: held again.
         let staked = Arc::new(Keypair::new());
@@ -6992,7 +7052,8 @@ mod mldsa_duplicate_instance_tests {
         assert!(receive(&cluster_info, vec![duplicate(&staked)]).is_ok());
         assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
         // The identity service states it for V (not attested): as before.
-        cluster_info.set_mldsa_attests_own_contact_info(false);
+        cluster_info
+            .set_mldsa_attests_own_contact_info(false, cluster_info.mldsa_identity_generation());
         assert!(!cluster_info.holds_unattested_duplicate_instances());
         assert!(matches!(
             receive(&cluster_info, vec![duplicate(&staked)]),
@@ -7012,6 +7073,97 @@ mod mldsa_duplicate_instance_tests {
             receive(&cluster_info, vec![duplicate(&new_identity)]),
             Err(GossipError::DuplicateNodeInstance)
         ));
+    }
+
+    /// NF1: an identity service pass that computed its answer for the old
+    /// identity (or the old ML-DSA keys) and states it after set-identity
+    /// does not end the hold armed by set-identity, nor store its answer;
+    /// the next pass, for the new identity, does.
+    #[test]
+    fn nf1_stale_identity_service_answer_does_not_end_the_rearmed_hold() {
+        let (_standby, cluster_info, key) = setup(false);
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+            keys: vec![key.clone()],
+            vote_account: Pubkey::new_unique(),
+        }));
+        cluster_info.set_mldsa_genesis_hash(GENESIS);
+        assert!(
+            cluster_info.set_mldsa_attests_own_contact_info(
+                false,
+                cluster_info.mldsa_identity_generation()
+            )
+        );
+        assert!(!cluster_info.holds_unattested_duplicate_instances());
+
+        // A pass starts for the standby identity...
+        let generation = cluster_info.mldsa_identity_generation();
+        // ...set-identity V runs while it computes...
+        let staked = Arc::new(Keypair::new());
+        cluster_info.set_keypair(staked.clone());
+        assert!(cluster_info.holds_unattested_duplicate_instances());
+        // ...and it states the standby's answer: stale, not applied.
+        assert!(!cluster_info.set_mldsa_attests_own_contact_info(false, generation));
+        assert!(cluster_info.holds_unattested_duplicate_instances());
+        assert!(receive(&cluster_info, vec![duplicate(&staked)]).is_ok());
+        assert!(cluster_info.check_mldsa_duplicate_instance().is_ok());
+        // The next pass, for V, ends the hold.
+        assert!(
+            cluster_info.set_mldsa_attests_own_contact_info(
+                false,
+                cluster_info.mldsa_identity_generation()
+            )
+        );
+        assert!(!cluster_info.holds_unattested_duplicate_instances());
+
+        // setIdentity with ML-DSA keys: identity and keys change in one
+        // step; an answer computed before it is stale.
+        let generation = cluster_info.mldsa_identity_generation();
+        let other = Arc::new(Keypair::new());
+        let other_key =
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[8; 32]).unwrap());
+        cluster_info.set_keypair_and_mldsa_slot_signer(
+            other.clone(),
+            Some(MlDsaSlotSigner {
+                keys: vec![other_key.clone()],
+                vote_account: Pubkey::new_unique(),
+            }),
+        );
+        assert_eq!(cluster_info.id(), other.pubkey());
+        assert!(
+            cluster_info
+                .mldsa_slot_signer
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .keys[0]
+                .public_key()
+                == other_key.public_key()
+        );
+        assert!(cluster_info.holds_unattested_duplicate_instances());
+        assert!(!cluster_info.set_mldsa_attests_own_contact_info(true, generation));
+        assert!(cluster_info.holds_unattested_duplicate_instances());
+
+        // Keys alone replaced (setMldsaIdentity): an answer computed with the
+        // old keys is not stored.
+        assert!(
+            cluster_info.set_mldsa_attests_own_contact_info(
+                false,
+                cluster_info.mldsa_identity_generation()
+            )
+        );
+        let generation = cluster_info.mldsa_identity_generation();
+        cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+            keys: vec![key],
+            vote_account: Pubkey::new_unique(),
+        }));
+        assert!(!cluster_info.set_mldsa_attests_own_contact_info(true, generation));
+        assert!(
+            !cluster_info
+                .mldsa_attests_own_contact_info
+                .load(Ordering::Relaxed)
+        );
     }
 
     /// MF-1: without `--mldsa-identity` (no hold), as upstream from the start.
@@ -7107,7 +7259,8 @@ mod mldsa_duplicate_instance_tests {
         assert_eq!(cluster_info.num_own_values_dropped(), 6);
         // Not attesting its own ContactInfo once the state is known: a newer
         // instance of this node still stops it (checked before the drop).
-        cluster_info.set_mldsa_attests_own_contact_info(false);
+        cluster_info
+            .set_mldsa_attests_own_contact_info(false, cluster_info.mldsa_identity_generation());
         assert!(matches!(
             receive(&cluster_info, vec![duplicate(&me)]),
             Err(GossipError::DuplicateNodeInstance)
