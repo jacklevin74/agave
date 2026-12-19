@@ -1464,8 +1464,15 @@ mod test {
             .await;
         let rpc_client = test_validator.get_async_rpc_client();
 
-        let active_features = FEATURE_NAMES.keys().copied().collect::<Vec<_>>();
-        assert_feature_accounts(&rpc_client, &active_features, &[]).await;
+        // X1: every feature except the opt-in post-quantum gates, which
+        // `FeatureSet::all_enabled` leaves off (`X1_OPT_IN_FEATURES`).
+        let opt_in = agave_feature_set::X1_OPT_IN_FEATURES;
+        let active_features = FEATURE_NAMES
+            .keys()
+            .filter(|id| !opt_in.contains(id))
+            .copied()
+            .collect::<Vec<_>>();
+        assert_feature_accounts(&rpc_client, &active_features, opt_in).await;
         assert!(
             test_validator
                 .bank_forks()
@@ -1543,6 +1550,10 @@ mod test {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_deactivate_features() {
         let mut control = FeatureSet::default().inactive().clone();
+        // X1: the opt-in post-quantum gates are never activated by default.
+        for id in agave_feature_set::X1_OPT_IN_FEATURES {
+            control.remove(id);
+        }
         let mut deactivate_features = Vec::new();
         [
             agave_feature_set::deprecate_rewards_sysvar::id(),

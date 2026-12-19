@@ -21,6 +21,7 @@ use {
         blockstore::{Blockstore, BlockstoreInsertionMetrics, PossibleDuplicateShred},
         blockstore_db::{DBPinnableSlice, WriteBatch},
         blockstore_meta::BlockLocation,
+        leader_schedule_cache::LeaderScheduleCache,
         shred::{
             self, Shred,
             filter::{RetransmitSender, ShredRecoveryContext},
@@ -177,6 +178,14 @@ where
             ws_metrics.num_repairs.fetch_add(1, Ordering::Relaxed);
         }
         let shred = Shred::new_from_serialized_shred(shred).ok()?;
+        // X1 test hook (`x1-test-hooks` feature only, PR4 first-slot): the
+        // first slot of each leader window arrives only through repair.
+        if !repair
+            && x1_mldsa_pq::test_hooks::drop_turbine_first_slot()
+            && solana_runtime::leader_schedule_utils::leader_slot_index(shred.slot()) == 0
+        {
+            return None;
+        }
         // Compute the Merkle root here while in the thread pool so the serial insertion
         // path can reuse it.
         let merkle_root = shred.merkle_root().ok();
@@ -258,6 +267,7 @@ impl WindowService {
         shred_version: u16,
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
         repair_xdp_sender: Option<PinnedXdpSender>,
+        leader_schedule_cache: Arc<LeaderScheduleCache>,
     ) -> WindowService {
         let cluster_info = repair_info.cluster_info.clone();
         let bank_forks = repair_info.bank_forks.clone();
@@ -308,6 +318,7 @@ impl WindowService {
             exit,
             blockstore,
             sharable_banks,
+            leader_schedule_cache,
             shred_version,
             verified_receiver,
             duplicate_sender,
@@ -354,6 +365,7 @@ impl WindowService {
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
         sharable_banks: SharableBanks,
+        leader_schedule_cache: Arc<LeaderScheduleCache>,
         shred_version: u16,
         verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
         check_duplicate_sender: Sender<PossibleDuplicateShred>,
@@ -389,7 +401,14 @@ impl WindowService {
                 let mut write_batch = blockstore.get_write_batch();
 
                 while !exit.load(Ordering::Relaxed) {
-                    shred_recovery_context.maybe_update(sharable_banks.root());
+                    let root_bank = sharable_banks.root();
+                    // X1 gap 6: the ML-DSA shred guard follows the root
+                    // (gate and anchored leaders; cheap while it does not
+                    // move).
+                    blockstore
+                        .mldsa_shred_guard()
+                        .set_root(&root_bank, &leader_schedule_cache);
+                    shred_recovery_context.maybe_update(root_bank);
 
                     if let Err(e) = run_insert(
                         &thread_pool,

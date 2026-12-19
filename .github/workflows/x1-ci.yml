@@ -1,0 +1,184 @@
+# X1 CI: checks for the X1 / PQ (ML-DSA, Alpenglow votor) branches of this fork,
+# on GitHub's free hosted runners. The upstream workflows (cargo.yml etc.) only
+# run on master and v* branches, and the upstream test suite runs on Buildkite,
+# which this fork does not use.
+#
+# Scope: rustfmt for the whole repo, clippy on the crates X1 touches, and the
+# targeted X1 / ML-DSA unit tests. Never the snapshot test suite and never a
+# full-workspace `cargo test`: neither fits a free runner.
+name: X1 CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # No debug info: the target directories have to fit a free runner's disk and
+  # the 10 GB cache quota.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RUST_BACKTRACE: 1
+  SHELL: /bin/bash
+
+jobs:
+  fmt:
+    name: fmt
+    # A pull request from a branch of this repository already runs on push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1, as in cargo.yml
+
+      # The nightly toolchain ci/test-checks.sh uses for rustfmt
+      # (ci/rust-nightly-version.toml): rustfmt.toml has unstable options.
+      - name: Install the repo's nightly rustfmt
+        run: |
+          source ci/rust-version.sh
+          echo "rust_nightly=$rust_nightly" >> "$GITHUB_ENV"
+          rustup toolchain install "$rust_nightly" --profile minimal --component rustfmt --no-self-update
+
+      # Same command as ci/test-checks.sh: every Cargo.lock workspace.
+      - name: cargo fmt --check
+        run: scripts/cargo-for-all-lock-files.sh -- "+${rust_nightly}" fmt --all -- --check
+
+  clippy:
+    name: clippy (X1 crates)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1, as in cargo.yml
+
+      - name: Free disk space
+        run: .github/scripts/x1-ci-free-disk.sh
+
+      - name: Install dependencies and toolchain
+        run: |
+          .github/scripts/x1-ci-install-deps.sh
+          source ci/rust-version.sh stable
+          rustup component add clippy --toolchain "$rust_stable"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      # Warnings are denied in every linted crate; the script's lenient list
+      # (empty now) would name crates whose lints are only reported.
+      - name: cargo clippy
+        run: .github/scripts/x1-ci-clippy.sh
+
+      - name: Disk usage
+        if: always()
+        run: df -h / ; du -sh target 2>/dev/null || true
+
+  test:
+    name: test (${{ matrix.name }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Whole lib suite, incl. the SafeToNotar hold / retry tests.
+          - name: agave-votor
+            timeout: 150
+            run: |
+              cargo test -p agave-votor --features agave-unstable-api,dev-context-only-utils --lib
+
+          - name: solana-core-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-core --lib -- mldsa_identity_service test_x1_mldsa repair::ancestor_hashes_service::test::test_x1 repair::block_id_repair_service test_admin_repair_request_uses_mldsa_session snapshot_gossip_manager
+
+          # Admin RPC set-identity / setMldsaIdentity ML-DSA identity key
+          # checks (artifact T8) and their CLI.
+          - name: agave-validator-x1
+            timeout: 180
+            run: |
+              cargo test -p agave-validator --lib -- admin_rpc_service set_identity authorized_voter
+
+          - name: solana-runtime-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-runtime --features agave-unstable-api,dev-context-only-utils --lib -- x1 mldsa
+
+          # PQ finality over RPC: `finalized` reads at a restored slot
+          # without a bank (-32090), the finalized bank kept below the root,
+          # getX1PqFinality.
+          - name: solana-rpc-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-rpc --lib -- test_x1 test_rpc_get_x1_pq_finality
+
+          - name: solana-gossip-mldsa
+            timeout: 120
+            run: |
+              cargo test -p solana-gossip --lib -- mldsa attestation_chunk_count_is_capped
+
+          # Whole lib suite: the X1 fee model (ML-DSA pricing, v1 fee rules,
+          # the vote fee exemption: legacy only under the fee model, ended at
+          # the Alpenglow genesis certificate).
+          - name: solana-fee
+            timeout: 90
+            run: |
+              cargo test -p solana-fee --features agave-unstable-api --lib
+
+          # ML-DSA slot signatures / FEC roots / anchors in replay and the
+          # blockstore.
+          - name: solana-ledger-x1
+            timeout: 180
+            run: |
+              cargo test -p solana-ledger --features agave-unstable-api,dev-context-only-utils --lib -- mldsa x1
+
+          # Whole lib suite: broadcast / retransmit, incl. the ML-DSA FEC
+          # ingest and shred sigverify tests.
+          - name: solana-turbine
+            timeout: 150
+            run: |
+              cargo test -p solana-turbine --features agave-unstable-api --lib
+
+          # The QUIC side: ML-DSA peer / server attestation and the hooks.
+          - name: pq-quic
+            timeout: 150
+            run: |
+              cargo test -p x1-mldsa-pq --lib
+              cargo test -p x1-mldsa-pq --features x1-test-hooks,quic --lib
+              cargo test -p agave-votor-transport --features agave-unstable-api,dev-context-only-utils --lib
+              cargo test -p solana-streamer --lib mldsa
+              cargo test -p solana-tpu-client-next --features agave-unstable-api,dev-context-only-utils --test connection_workers_scheduler_test x1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1, as in cargo.yml
+
+      - name: Free disk space
+        run: .github/scripts/x1-ci-free-disk.sh
+
+      - name: Install dependencies and toolchain
+        run: .github/scripts/x1-ci-install-deps.sh
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.name }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: cargo test
+        run: |
+          set -euxo pipefail
+          ${{ matrix.run }}
+
+      - name: Disk usage
+        if: always()
+        run: df -h / ; du -sh target 2>/dev/null || true

@@ -106,6 +106,14 @@ pub static BUILTINS: &[BuiltinPrototype] = &[
         program_id: solana_sdk_ids::zk_elgamal_proof_program::id(),
         register_fn: solana_zk_elgamal_proof_program::Entrypoint::register,
     },
+    // X1 gap 5: re-key commitments (`docs/x1-pq/05-user-transactions.md`).
+    BuiltinPrototype {
+        core_bpf_migration_config: None,
+        name: "x1_mldsa_rekey_program",
+        enable_feature_id: Some(feature_set::enable_mldsa_account_rekey::id()),
+        program_id: x1_mldsa_rekey_program::id(),
+        register_fn: x1_mldsa_rekey_program::Entrypoint::register,
+    },
 ];
 
 pub static STATELESS_BUILTINS: &[StatelessBuiltinPrototype] = &[];

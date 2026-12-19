@@ -88,4 +88,7 @@ pub struct AdminRpcRequestMetadataPostInit {
     pub snapshot_controller: Arc<SnapshotController>,
     pub blockstore: Arc<Blockstore>,
     pub votor_event_sender: VotorEventSender,
+    /// External audit L6 (c): the node's ML-DSA repair sessions, for admin
+    /// repair requests.
+    pub mldsa_repair_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
 }

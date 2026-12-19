@@ -262,6 +262,26 @@ impl<T: Clone> Stakes<T> {
         )
     }
 
+    /// [`Self::clone_and_filter_for_vat`] with
+    /// [`VoteAccounts::clone_and_filter_for_vat_where`]'s `admit`.
+    pub fn clone_and_filter_for_vat_where(
+        &self,
+        max_vote_accounts: usize,
+        minimum_vote_account_balance: u64,
+        block_revenue_sharing: bool,
+        admit: impl Fn(&VoteAccount) -> bool,
+    ) -> Stakes<T> {
+        Self::new(
+            self.vote_accounts.clone_and_filter_for_vat_where(
+                max_vote_accounts,
+                minimum_vote_account_balance,
+                block_revenue_sharing,
+                admit,
+            ),
+            self.epoch,
+        )
+    }
+
     pub fn vote_accounts(&self) -> &VoteAccounts {
         &self.vote_accounts
     }

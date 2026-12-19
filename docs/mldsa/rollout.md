@@ -8,19 +8,19 @@ The single gate table (checked against `feature-set/src/lib.rs`: ids, `FEATURE_N
 
 | gate | public key | what it does | requires | activation step |
 |---|---|---|---|---|
-| `enable_tx_v1` | `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL` (upstream id on v4.5; X1 used `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` on v4.1) | v1 (SIMD-0385) transactions, up to 4,096 bytes, **accepted only while `enable_x1_tx_v1_fees` is active as well** (X1); the per-block budget `MAX_BLOCK_TX_BYTES` (16 MiB) on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (enforced in code: v1 is accepted only while both are active) | 1 |
+| `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` (the X1 v4.1 id; the upstream id `txv1aq4pp281…` is not used) | v1 (SIMD-0385) transactions, up to 4,096 bytes, **accepted only while `enable_x1_tx_v1_fees` is active as well** (X1); the per-block budget `MAX_BLOCK_TX_BYTES` (16 MiB) on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (enforced in code: v1 is accepted only while both are active) | 1 |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the **v1 fee rules** (below) for every v1 message; v1 transactions are rejected (`UnsupportedVersion`) unless it is active together with `enable_tx_v1` | `enable_tx_v1` (on its own it accepts nothing) | 1 |
 | `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 transactions up to 8,192 bytes, 10 lamports per byte above 4,096 | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the size applies to v1 only) | 4 |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the ML-DSA precompile (`MLDSASigVerify1111…`) verifies signatures, in v1 transactions only (a legacy / v0 transaction with an instruction to it is rejected, `UnsupportedVersion`, no fee); block cost and the v1 fee charge 14,400 CU per ML-DSA signature (at most 8 counted per instruction); the reserved context `x1-mldsa-account-v1` is refused | v1 accepted (`enable_tx_v1` + `enable_x1_tx_v1_fees`): the precompile runs in v1 only | 2 |
-| `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | the per-signature price and the 1,500-lamport minimum fee for every message, and the v1 fee rules | – | 1 |
+| `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | the per-signature price and the 1,500-lamport minimum fee for every message, the v1 fee rules, and the vote fee exemption for legacy messages only | – | 1 |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | the `sol_mldsa_verify` syscall (public key read from account data); refuses the reserved context (`ReservedContext`, 6) | – in code; in practice v1, since a signature carried in the transaction (2,420 / 4,627 B) does not fit a 1,232-byte legacy one | 2 or 3 (with the precompile or later) |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA accounts ([native-accounts.md](native-accounts.md)); a processed native ML-DSA transaction is also keyed on its signing payload in the status cache, and a batch also rejects a second transaction with the same signing payload, so a re-signed copy is `AlreadyProcessed` in a later batch and in the same batch (banking and replay agree) | v1 accepted (native signers exist only in v1) | 4 |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | ML-DSA-87 in the precompile, `sol_mldsa_verify` and native accounts, priced at 38,400 CU per signature ([mldsa-87.md](mldsa-87.md)) | `enable_tx_v1_8k` for every ML-DSA-87 transaction that carries a signature; acts through the precompile, the syscall and `enable_mldsa_accounts` | 5 |
 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | validators started with `--mldsa-identity` publish the binding of their ML-DSA identity key to their node identity in gossip (`MlDsaIdentityBindingChunk` values, one per packet); every node assembles, verifies (AWS-LC) and caches the bindings ([IDENTITY-KEYS.md](IDENTITY-KEYS.md)). Not a consensus rule: no bank-hash effect. While inactive, nothing is produced, accepted or forwarded | – | 6 (any time after the release rule; independent of the others) |
 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | the vote program accepts the ML-DSA identity anchor instruction (tag `0x58314941`): a commitment to the validator's ML-DSA identity key in the last 128 bytes of its vote account, set by the new key (proof of possession) and rotated by the anchored key, always with the Ed25519 signatures of the node identity and of the vote account's authorized withdrawer; the ML-DSA signature is an ML-DSA precompile instruction in the same transaction; replay-safe (sequence, and the anchored slot for a re-created account) and bound to the cluster (genesis hash in the signed message). While a vote account holds an active anchor, `UpdateValidatorIdentity` to another identity and a withdraw of the whole balance (close, and so the withdraw / re-initialize reset) also need the anchored key's ML-DSA signature (decision of 2026-12-08). Before activation the instruction fails like any unknown vote instruction; vote accounts and bank hashes are unchanged. Anchors also pin the gossip binding cache ([IDENTITY-KEYS.md](IDENTITY-KEYS.md) §5) | `enable_mldsa_precompile`, v1 accepted, `enable_tx_v1_8k` (the transaction is 4.3-7.9 KB); `enable_mldsa_87` for an ML-DSA-87 key | 7 |
-| `enable_mldsa_slot_signatures` | `36uSbzAU1zyGFgWkkUSeoKo1QcDsfLJfyDmgSZmCBm5u` | leaders started with `--mldsa-identity` end each slot with a trailing signature FEC set (the ML-DSA signature over the merkle root of the slot's last entry FEC set); replay (TowerBFT blocks) recomputes the signed root from the slot's FEC-set chain and marks dead a full slot whose leader has an anchor and no valid signature, or that carries an invalid one or a broken chain; the leader's anchor is that of its first anchored vote account (the pin) in the parent bank; leaders without an anchor are accepted. Block-format change: before activation nothing is produced and a slot ending with the set is dead ([IDENTITY-KEYS.md](IDENTITY-KEYS.md) §6) | – in code; useful after `enable_mldsa_identity_anchor` (without anchors nobody is required to sign) | 8 |
+| `enable_mldsa_slot_signatures` | `36uSbzAU1zyGFgWkkUSeoKo1QcDsfLJfyDmgSZmCBm5u` | leaders started with `--mldsa-identity` end each slot with a trailing signature FEC set (the ML-DSA signature over the merkle root of the slot's last entry FEC set); replay (TowerBFT blocks) recomputes the signed root from the slot's FEC-set chain and marks dead a full slot whose leader has an anchor and no valid signature, or that carries an invalid one or a broken chain; the leader's anchor is that of the vote account the leader schedule keyed the slot by (the pin, artifact T1/T2), in the parent bank, so every staked vote account needs its own anchor; leaders without an anchor are accepted. Block-format change: before activation nothing is produced and a slot ending with the set is dead ([IDENTITY-KEYS.md](IDENTITY-KEYS.md) §6) | – in code; useful after `enable_mldsa_identity_anchor` (without anchors nobody is required to sign) | 8 |
 
-The X1 dev team holds every key except `enable_tx_v1` (upstream id on v4.5). The keypairs are kept off-repo. This is dev code: rotate the keys before any public cluster (owner decision 2026-12-08, R9b: at activation, not in #71; see the activation checklist below).
+The X1 dev team holds every key except `enable_tx_v1` (the X1 v4.1 id, not the upstream one). The keypairs are kept off-repo. This is dev code: rotate the keys before any public cluster (owner decision 2026-12-08, R9b: at activation, not in #71; see the activation checklist below).
 
 ### New ids in this revision
 
@@ -63,7 +63,7 @@ Recommended order:
 4. `enable_mldsa_accounts` and `enable_tx_v1_8k`.
 5. `enable_mldsa_87`, with or after `enable_mldsa_accounts` and `enable_tx_v1_8k` (before `enable_tx_v1_8k` a native ML-DSA-87 transaction is simply too large).
 6. `enable_mldsa_identity_binding`, independent of steps 1-5. It changes gossip only, not bank hashes. It still waits for the release rule: a v4.1 node cannot decode a binding chunk and drops each packet that holds one (one chunk per packet, so nothing else is lost). Operators first add `--mldsa-identity <KEYFILE>` (from `mldsa-cli identity-keygen`).
-7. `enable_mldsa_identity_anchor`, after steps 2, 4 and 5 (the anchor transaction is an ML-DSA precompile transaction over 4,096 bytes). A vote-program change: it changes bank hashes once used. Validators then run with `--mldsa-identity` and anchor their key (`mldsa-cli identity-anchor`, signed by the node identity and the vote account's withdrawer), early: an anchored validator cannot be locked out by an Ed25519 forger, an unanchored one can. A test cluster on which an older build activated this gate must be reset first (the record and message layouts changed under the same id). Operators back up the anchored key: changing the vote account's node identity or closing it needs it from then on (`mldsa-cli identity-change`, `vote-close`), and a lost key cannot be replaced on that vote account. Key files must be mode 0600 (refused otherwise).
+7. `enable_mldsa_identity_anchor`, after steps 2, 4 and 5 (the anchor transaction is an ML-DSA precompile transaction over 4,096 bytes). A vote-program change: it changes bank hashes once used. Validators then run with `--mldsa-identity` and anchor their key (`mldsa-cli identity-anchor`, signed by the node identity and the vote account's withdrawer), early: an anchored validator cannot be locked out by an Ed25519 forger in replay (for the identity-keyed side see [KNOWN-LIMITS.md](KNOWN-LIMITS.md), "Moving stake moves the pin"), an unanchored one can until `require_mldsa_identity_anchor` (gap 4, [docs/x1-pq/04-mandatory-anchoring.md](../x1-pq/04-mandatory-anchoring.md)) is active (under that gate the withdrawer is an ML-DSA account, which a forger of Ed25519 cannot sign for). Anchor the vote account that holds the validator's stake, each one if there are several (artifact T1/T2). A test cluster on which an older build activated this gate must be reset first (the record and message layouts changed under the same id). Operators back up the anchored key: changing the vote account's node identity or closing it needs it from then on (`mldsa-cli identity-change`, `vote-close`), and a lost key cannot be replaced on that vote account. Key files must be mode 0600 (refused otherwise).
 8. `enable_mldsa_slot_signatures`, after step 7 and once the validators that anchored run with their key (an anchored leader that does not sign loses its slots). A block-format change: a node without this release marks every signed slot dead. Once it is active, an anchor set or rotated later is enforced from the next block on the same fork ([IDENTITY-KEYS.md](IDENTITY-KEYS.md) §6a): operators load the key before anchoring it, and both keys (`--mldsa-identity` + `--mldsa-identity-next`) before rotating. The trailing signature set costs 77,792 B per slot, about 194 KB/s per node (decided 2026-12-08: kept as is). Votes stay Ed25519 by decision (wait for a post-quantum Alpenglow certificate, [IDENTITY-KEYS.md](IDENTITY-KEYS.md) §8).
 
 ### Activation checklist
@@ -78,11 +78,55 @@ Before the first gate is activated on any public cluster:
 3. Re-check that `enable_tx_v1` is inactive on the cluster (command below).
 4. Activate in the order above, one epoch or more apart.
 
+## Target cluster and release plan (owner decisions, 2026-12-17)
+
+Decided by the owner:
+
+* **A new cluster only.** The PQ release (PR #2, #3, #4) targets a new cluster, not the existing X1 mainnet or testnet.
+* **Shipping.** A fresh release branch from `alpenglow-base-v4.5.0` takes PR #2, then #3, then #4, in reviewable pieces.
+  The branch is not created yet.
+* **Activation bar.** No gate may be activated until a live run with the gates on reaches under 10 % skipped slots and
+  a p90 confirmation latency of about 1 s. For reference, LIVE31 run C (FEC signatures off) had 15–16 % skipped and
+  about 1.0 s p90; run B (gates on) had 18–39 % skipped and 0.5–14 s p90.
+* **Governance key.** A new governance key is generated offline by the owner, who holds it and its backup. It is not
+  generated by any tool or person working on this repository.
+* **Ed25519 stake freeze (section 3 item 4).** `require_mldsa_stake_authority` freezes every Ed25519-controlled stake
+  authority, stake pool users' deposits and withdrawals through their Ed25519 wallets included
+  ([docs/x1-pq/02](../x1-pq/02-vote-stake-authorities.md)). This is confirmed for mainnet. **Stake pools and stake
+  holders must get advance notice before the gate is activated**, with time to move their authorities to ML-DSA
+  addresses.
+
+Not decided yet: the human reviewer before mainnet is still to be named.
+
+**Operator rules (section 3):**
+
+* Activate `enable_mldsa_repair_ping` together with `enable_mldsa_repair_sessions`, always (item 5;
+  [docs/x1-pq/09](../x1-pq/09-repair.md) §6).
+* Never reuse an identity key (ML-DSA or Ed25519) across clusters: use separate keys per cluster (item 19;
+  [docs/x1-pq/A](../x1-pq/A-binding-in-consensus.md)).
+* Replayed ML-DSA repair pings are answered each time. Each answer costs the requester one verification, at most 32
+  per second per node, about 2x amplification. This is bounded and accepted (item 17;
+  [docs/x1-pq/09](../x1-pq/09-repair.md) §6).
+* Peer attestation (`enable_mldsa_peer_attestation`, `enable_mldsa_server_attestation`) is enforced only once at least
+  95 % of the epoch's stake has a verified CRDS attestation (`enable_mldsa_crds_attestation`) for 30 s, and no longer
+  below 90 % (item 2; [docs/x1-pq/08](../x1-pq/08-quic-tls.md) §5.2). Activate the CRDS attestation gate first:
+  without it peer attestation refusals are never enforced. Before activating the peer gates, check the
+  `x1_mldsa_network_attestations` datapoint field `peer_attesting_stake_bps` (measured while the CRDS attestation gate
+  is active), and after it `peer_refusals_enforced`. Verified attestations are kept whatever their age, so once
+  enforced, refusals do not lift when attesting nodes later go offline or lose their keys: those nodes are refused.
+  After a restart a node does not enforce until it is ready again (at least 30 s).
+
 ## Alpenglow: vote fees during and after the migration
 
 Vote-program transactions keep the vote fee exemption while `alpenglow` is active **until the Alpenglow genesis certificate is reached**; after that they pay the normal fee (2,100 CU x 10 = 21,000 lamports plus any priority fee). With `alpenglow` inactive nothing changes. The rule (`solana_fee::is_vote_fee_exempt`, `FeeFeatures::alpenglow_genesis_reached`) is fixed per bank when the bank is created, from its parent's frozen state: the first Alpenglow block, which writes the certificate, still has free votes, and its children do not.
 
-**Audit finding #1 (free vote-shaped junk transactions) is closed only for banks after the Alpenglow genesis certificate.** Before it (TowerBFT, the pending epoch and the migration) the finding is unchanged from PR #2: a funded payer can still commit vote-shaped transactions (one TowerSync / Vote instruction, legacy, v0 or v1, no vote account or stake needed) for zero fee. The time between deploying this binary and the certificate is the exposure window; keep it short (schedule `alpenglow` activation soon after the release is deployed). During vote-only mode the exposure is smaller: honest leaders admit only simple-vote-shaped transactions and drop votes from unstaked vote accounts. A way to narrow the window without touching vote acceptance would be to exempt only legacy messages (v0 / v1 vote-shaped transactions pay, honest legacy votes stay free); that is a separate consensus change that needs its own review and is not part of this PR.
+**Audit finding #1 (free vote-shaped junk transactions) is closed for banks after the Alpenglow genesis certificate, and narrowed before it under `enable_mldsa_fee_model`.** Before the certificate (TowerBFT, the pending epoch and the migration) a funded payer can still commit vote-shaped transactions (one TowerSync / Vote instruction, no vote account or stake needed) for zero fee:
+
+* With `enable_mldsa_fee_model` active (section 3 item 6, external audit M1), only a **legacy** message is exempt. A vote-shaped v0 or v1 transaction pays the normal fee (21,000 lamports plus any priority fee). Honest votes are unchanged: validators build them as legacy messages (`ReplayStage::generate_vote_tx`), and the banking stage's vote path (upstream's simple-vote rule) admits only legacy messages. The legacy vote-shaped junk that stays free is what upstream Solana also exempts.
+* With the gate inactive nothing changes: legacy, v0 and v1 vote-shaped transactions are exempt, as in PR #2.
+* Bank hash: a bank differs only when the gate is active and a vote-shaped v0 or v1 transaction lands in it (it now pays). No genesis, account layout or signed-message change, and no operator action. The gate is rollout step 1 (the first group activated). On a test cluster where an older build already activated `enable_mldsa_fee_model`, upgrade every node together (or reset the cluster), since an older node would charge such a transaction nothing.
+
+The time between deploying this binary and the certificate is still the exposure window for legacy vote-shaped transactions; keep it short (schedule `alpenglow` activation soon after the release is deployed). During vote-only mode the exposure is smaller: honest leaders admit only simple-vote-shaped transactions and drop votes from unstaked vote accounts.
 
 What an identity pays for voting under this rule:
 
@@ -109,7 +153,7 @@ Binaries with and without these fee, cost and verification rules disagree on ban
 ```sh
 for url in https://rpc.mainnet.x1.xyz https://rpc.testnet.x1.xyz; do
   curl -s "$url" -H 'content-type: application/json' -d \
-    '{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL",{"encoding":"base64"}]}'
+    '{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv",{"encoding":"base64"}]}'
 done   # "value":null = not activated or pending
 ```
 
@@ -117,8 +161,19 @@ Architectures: **X1 validators are x86_64 only** (owner decision, 2026-12-07: X1
 
 ## Not gated: what changes with the binary
 
-Every consensus change is behind a gate: with all gates inactive, this release computes the same bank hashes,
-fees and block costs as v4.1. These changes take effect as soon as a validator runs the binary:
+The consensus rules of this work sit behind feature gates, except the vote-fee rule below, which follows `alpenglow`
+and has no X1 gate. Some local rules come with the binary, and the anchor pin changes the rule of an existing gate.
+On a new cluster, the only target ("Target cluster and release plan" above), every node runs all of them from
+genesis, so they cannot split it. On an existing cluster they can differ from the base binary: with all gates
+inactive, this release computes the same bank hashes, fees and block costs as v4.1, **except for the vote-fee rule
+below**. These changes take effect as soon as a validator runs the binary (review item #12 of PR #4):
+
+- **The vote-fee rule (PR #3; not gated; external audit I1).** Vote-shaped transactions pay the normal fee in banks
+  after the Alpenglow genesis certificate (`solana_fee::is_vote_fee_exempt`, `FeeFeatures::alpenglow_genesis_reached`,
+  see "Alpenglow: vote fees" above). It is keyed on `alpenglow` and bank state, with no gate of its own, so a node on
+  PR #2 or earlier and a node on PR #3 or later compute different bank hashes for any post-certificate bank that
+  holds a vote-shaped transaction. **Rule: every node runs PR #3 or later before `alpenglow` activates.** Nothing in
+  the code enforces it.
 
 - TPU and TPU-forward QUIC streams accept up to 8,192 bytes (oversized transactions are dropped later in
   sigverify according to the gates), with a per-connection limit on transactions larger than 1,232 bytes in
@@ -143,3 +198,40 @@ fees and block costs as v4.1. These changes take effect as soon as a validator r
 - Ed25519 signature checks run through `x1_mldsa_account::check_transaction_signatures`; for transactions without
   an ML-DSA marker slot it performs the same per-signer verification as before.
 - RPC `sendTransaction` / `simulateTransaction` sanitize a transaction before verifying its signatures.
+- **The anchor pin (artifact T1/T2; a consensus rule under an existing gate).** Under `enable_mldsa_slot_signatures`
+  a slot's anchor is read only from the vote account the leader schedule keyed the slot by (under
+  `require_mldsa_identity_anchor` also its retired record), no longer from the leader's first anchored vote
+  account. No new gate: with the gates inactive nothing changes, but nodes with the old and the new rule disagree on
+  which slots are dead once `enable_mldsa_slot_signatures` is active. A cluster that activated that gate under an
+  older build needs every node upgraded together, or a new genesis ([`DECISIONS.md`](DECISIONS.md), accepted by the
+  owner).
+- **Gossip chunk filter (local).** `MlDsaIdentityBindingChunk` and `MlDsaCrdsAttestationChunk` values are kept only
+  from origins staked in the previous, current or next epoch, at any cluster size; before the identity service's
+  first pass, origins with stake in the stake map (all of them while that map is empty)
+  ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)). Not consensus.
+- **Repair responses for the node's own leader slots** are kept if they carry the repair flag and verify against
+  the node's own key (the same shred over turbine is still dropped), so a node restarted from a snapshot older than
+  its last leader slots can catch up ([docs/x1-pq/06](../x1-pq/06-shreds.md)).
+- **TPU sigverify drops an Ed25519-only v1 transaction with an auth instruction** while re-key auth is off (external
+  audit M3). The bank refuses it then too while `enable_mldsa_accounts` is active; before that only the TPU drops it.
+  Only reachable once v1 transactions are accepted.
+- **Startup hold of duplicate ContactInfos** (MF-1): with `--mldsa-identity`, a newer ContactInfo of the node's own
+  identity that no attestation verifies is held during the snapshot fetch and until the identity service's first
+  pass, instead of stopping the validator as upstream's duplicate-instance check does
+  ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)). Whatever the gates; a second instance still running is detected
+  after that.
+- **Own-origin gossip values dropped** (PR4 e2e M3): with `--mldsa-identity` (or ML-DSA slot keys set at run time),
+  received ContactInfo and SnapshotHashes whose origin is the node itself are dropped after the duplicate-instance
+  check, and the node attests its own values only from local state ([docs/x1-pq/07](../x1-pq/07-gossip-crds.md)).
+  Whatever the gates. Not consensus.
+- **QUIC clients keep no key-exchange hint** (PR4 e2e M1): every client config of `tls_client_config_builder`
+  starts each handshake with the provider's first usable group instead of the group a server last chose (session
+  tickets are still kept). With the hybrid gates off that group is X25519, as before
+  ([docs/x1-pq/08](../x1-pq/08-quic-tls.md)). Not consensus.
+- **Refusal to start on v4.1-only features**: the validator does not start if one of the v4.1 feature ids this
+  release does not implement is active on the cluster (`--x1-allow-unimplemented-v41-feature ID` overrides it;
+  [docs/x1-pq/README.md](../x1-pq/README.md)). On a new cluster none is.
+- **Genesis certificate layouts**: `decode_genesis_certificate` tries this release's layout first and then the
+  v4.1 layout; undecodable data logs an error instead of panicking.
+- **Two `solX1FecVrfy` threads**: the FEC signature verifier pool is created when shred sigverify starts; idle with
+  the gate off.

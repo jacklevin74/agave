@@ -5,9 +5,13 @@
 
 #![allow(clippy::arithmetic_side_effects)]
 
+pub mod authority;
+pub mod bls;
 pub mod derive;
+pub mod governance;
 pub mod key;
 pub mod native;
+pub mod release;
 pub mod tx;
 
 pub use {derive::native_address, key::MlDsaKeypair, x1_mldsa_program::MlDsaParameterSet};

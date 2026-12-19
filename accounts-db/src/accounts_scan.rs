@@ -72,6 +72,10 @@ pub struct ScanTracker {
     pub active_scans: AtomicUsize,
     /// # of slots between latest max and latest scan
     pub max_distance_to_min_scan_slot: AtomicU64,
+    /// X1 gap 1: the highest clean root [`Self::clamp_clean_root`] has handed
+    /// out, so [`Self::try_pin_root`] can tell whether a slot's state may
+    /// already have been cleaned.
+    max_clean_root_handed_out: AtomicU64,
 }
 
 impl ScanTracker {
@@ -81,6 +85,55 @@ impl ScanTracker {
 
     pub fn min_ongoing_scan_root(&self) -> Option<Slot> {
         Self::min_ongoing_scan_root_from_btree(&self.ongoing_scan_roots.read().unwrap())
+    }
+
+    /// `proposed_clean_root` bounded by the oldest ongoing scan root (or
+    /// pin). Every clean, including the cleaning done while flushing the
+    /// accounts cache, takes its root from here; the result is recorded
+    /// under the same lock [`Self::try_pin_root`] takes.
+    pub(crate) fn clamp_clean_root(&self, proposed_clean_root: Option<Slot>) -> Option<Slot> {
+        let ongoing_scan_roots = self.ongoing_scan_roots.read().unwrap();
+        let clean_root = match (
+            Self::min_ongoing_scan_root_from_btree(&ongoing_scan_roots),
+            proposed_clean_root,
+        ) {
+            (None, None) => None,
+            (Some(min_scan_root), None) => Some(min_scan_root),
+            (None, Some(proposed_clean_root)) => Some(proposed_clean_root),
+            (Some(min_scan_root), Some(proposed_clean_root)) => {
+                Some(std::cmp::min(min_scan_root, proposed_clean_root))
+            }
+        };
+        if let Some(clean_root) = clean_root {
+            self.max_clean_root_handed_out
+                .fetch_max(clean_root, Ordering::AcqRel);
+        }
+        clean_root
+    }
+
+    /// X1 gap 1: keep the account state as of rooted `slot` readable through
+    /// a bank at `slot` (accounts index entries at or below it are not
+    /// cleaned) until [`Self::unpin_root`]. Like a scan's root, but it only
+    /// succeeds if no clean root above `slot` has been handed out yet:
+    /// otherwise that state may already be gone and `false` is returned.
+    pub fn try_pin_root(&self, slot: Slot) -> bool {
+        let mut ongoing_scan_roots = self.ongoing_scan_roots.write().unwrap();
+        if self.max_clean_root_handed_out.load(Ordering::Acquire) > slot {
+            return false;
+        }
+        *ongoing_scan_roots.entry(slot).or_default() += 1;
+        true
+    }
+
+    /// Release a pin taken by [`Self::try_pin_root`].
+    pub fn unpin_root(&self, slot: Slot) {
+        let mut ongoing_scan_roots = self.ongoing_scan_roots.write().unwrap();
+        if let Some(count) = ongoing_scan_roots.get_mut(&slot) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                ongoing_scan_roots.remove(&slot);
+            }
+        }
     }
 
     /// Mark `bank_ids` as removed: new scan attempts on them fail, and in-flight scans on them

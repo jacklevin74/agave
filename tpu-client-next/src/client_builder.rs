@@ -59,6 +59,7 @@ use {
         task::{JoinError, JoinHandle},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
 };
 
 /// [`TransactionSender`] provides an interface to send transactions.
@@ -90,6 +91,7 @@ pub struct ClientBuilder {
     cancel_scheduler: CancellationToken,
     cancel_reporter: CancellationToken,
     override_initial_congestion_window: Option<u64>,
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 impl ClientBuilder {
@@ -112,6 +114,7 @@ impl ClientBuilder {
             cancel_scheduler: CancellationToken::new(),
             cancel_reporter: CancellationToken::new(),
             override_initial_congestion_window: None,
+            mldsa_peer_attestation: None,
         }
     }
 
@@ -197,6 +200,19 @@ impl ClientBuilder {
         self
     }
 
+    /// X1 gap 8: the node's ML-DSA peer attestation state. Under
+    /// `enable_mldsa_peer_attestation` a client with an anchored identity
+    /// attests each connection; without it, servers give an anchored
+    /// identity unstaked QoS and read its first stream as the attestation.
+    /// A staked, anchored node's clients must set it.
+    pub fn mldsa_peer_attestation(
+        mut self,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+    ) -> Self {
+        self.mldsa_peer_attestation = mldsa_peer_attestation;
+        self
+    }
+
     /// Set the reporting function which runs in the background to report metrics.
     pub fn metric_reporter<F, Fut>(mut self, f: F) -> Self
     where
@@ -226,6 +242,7 @@ impl ClientBuilder {
                 send: self.leader_send_fanout,
             },
             override_initial_congestion_window: self.override_initial_congestion_window,
+            mldsa_peer_attestation: self.mldsa_peer_attestation,
         };
 
         let scheduler = ConnectionWorkersScheduler::new(

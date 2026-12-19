@@ -40,6 +40,7 @@ use {
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     solana_send_transaction_service::{
+        MlDsaPeerAttestation,
         send_transaction_service::{self, SendTransactionService},
         transaction_client::{TpuClient, TpuSender, create_client, create_leader_updater},
     },
@@ -207,6 +208,11 @@ impl RpcRequestMiddleware {
         if path == DEFAULT_GENESIS_DOWNLOAD_PATH {
             return true;
         }
+        // SIGAUDIT NC3: the latest PQ-final checkpoint certificate, next to
+        // the snapshot archives (absent: 404).
+        if path == solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH {
+            return self.snapshot_config.is_some();
+        }
 
         if self.snapshot_config.is_none() {
             return false;
@@ -282,6 +288,11 @@ impl RpcRequestMiddleware {
                     inc_new_counter_info!("rpc-get_genesis", 1);
                     (self.ledger_path.join(stem), None)
                 }
+                solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH => (
+                    self.ledger_path
+                        .join(solana_runtime::x1_pq_finality::LATEST_CERTIFICATE_FILE),
+                    None,
+                ),
                 _ => {
                     inc_new_counter_info!("rpc-get_snapshot", 1);
                     let (path, snapshot_type) = self.find_snapshot_file(stem);
@@ -520,12 +531,15 @@ pub struct JsonRpcServiceConfig<'a> {
     pub rpc_tpu_client_args: RpcTpuClientArgs<'a>,
 }
 
-/// Arguments required to create a TPU client for the RPC service.
+/// Arguments required to create a TPU client for the RPC service. The last
+/// one: X1 gap 8, the node's ML-DSA peer attestation state (the client
+/// attests its connections under `enable_mldsa_peer_attestation`).
 pub struct RpcTpuClientArgs<'a>(
     pub &'a Keypair,
     pub UdpSocket,
     pub RuntimeHandle,
     pub CancellationToken,
+    pub Option<Arc<MlDsaPeerAttestation>>,
 );
 
 impl JsonRpcService {
@@ -541,8 +555,13 @@ impl JsonRpcService {
             config.leader_schedule_cache.clone(),
         ));
 
-        let RpcTpuClientArgs(identity_keypair, tpu_client_socket, client_runtime, cancel) =
-            config.rpc_tpu_client_args;
+        let RpcTpuClientArgs(
+            identity_keypair,
+            tpu_client_socket,
+            client_runtime,
+            cancel,
+            mldsa_peer_attestation,
+        ) = config.rpc_tpu_client_args;
         let my_tpu_address = config
             .cluster_info
             .my_contact_info()
@@ -563,6 +582,7 @@ impl JsonRpcService {
             Some(identity_keypair),
             tpu_client_socket,
             cancel,
+            mldsa_peer_attestation,
         )?;
 
         let json_rpc_service = Self::new(
@@ -1367,6 +1387,12 @@ mod tests {
         );
 
         assert!(rrm.is_file_get_path(DEFAULT_GENESIS_DOWNLOAD_PATH));
+        // SIGAUDIT NC3: only with snapshots served.
+        assert!(!rrm.is_file_get_path(solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH));
+        assert!(
+            rrm_with_snapshot_config
+                .is_file_get_path(solana_runtime::x1_pq_finality::CERTIFICATE_DOWNLOAD_PATH)
+        );
         assert!(!rrm.is_file_get_path(DEFAULT_GENESIS_ARCHIVE));
         assert!(!rrm.is_file_get_path("//genesis.tar.bz2"));
         assert!(!rrm.is_file_get_path("/../genesis.tar.bz2"));

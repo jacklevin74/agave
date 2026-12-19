@@ -5756,6 +5756,26 @@ fn x1_feature_ids() -> Vec<Pubkey> {
         f::enable_mldsa_identity_anchor::id(),
         f::enable_mldsa_slot_signatures::id(),
     ]
+    .into_iter()
+    .chain(x1_pq_gap_feature_ids())
+    .collect()
+}
+
+/// X1: the gates of the post-quantum gap work (`docs/x1-pq`) that
+/// `FeatureSet::all_enabled` activates (the opt-in ones it leaves off). Their
+/// feature accounts change the genesis hash, so the pinned "with the X1
+/// gates" hashes (the PR #3 gates) are computed without them.
+fn x1_pq_gap_feature_ids() -> Vec<Pubkey> {
+    use agave_feature_set as f;
+    vec![
+        f::enable_mldsa_finality_checkpoints::id(),
+        f::enable_mldsa_anchor_authority::id(),
+        f::enable_mldsa_account_rekey::id(),
+        f::enable_mldsa_shred_equivocation_proofs::id(),
+        f::enable_mldsa_crds_attestation::id(),
+        f::enable_mldsa_peer_attestation::id(),
+        f::enable_mldsa_repair_sessions::id(),
+    ]
 }
 
 // DEVELOPERS: This test is intended to ensure that the bank hash remains
@@ -5918,9 +5938,9 @@ fn test_bank_hash_consistency(x1_gates: bool) {
             assert_eq!(
                 bank.hash().to_string(),
                 if x1_gates {
-                    "wuLAtLdBXPH8dBtbqxhsfJFeaujPg6JfjjezdSBym7N"
+                    "Fnt2d5B3TG3kbKcv4CD1kWVc49Up6frKtAJ3zUUqRj5F"
                 } else {
-                    "8LtbxAW7FG3s6kVBTRUNswhcqhryNLiv8qEeqeBLSPqv"
+                    "H78QGZmBsGiG7xkFn3PXxXL7N26L99ukPRy5xLPDC1MV"
                 },
             );
         }
@@ -5929,9 +5949,9 @@ fn test_bank_hash_consistency(x1_gates: bool) {
             assert_eq!(
                 bank.hash().to_string(),
                 if x1_gates {
-                    "EEHFj1SYz2ij5rGHT5Sie5xPGwHT6Qqp7yDpPmQdusM8"
+                    "EXNsj6WMVC2qpjT5Nn95fnLGPVPbMyHUACJL5q3bArnh"
                 } else {
-                    "52ETLNaAvEorMWrbVjt2JRyrLcxyHpEYHvZpC2iYEMU6"
+                    "3XiNqGeZRLg1ebLseXr6edim2x8pNqm4hfKLQ4QME4oB"
                 },
             );
             break;
@@ -5997,6 +6017,8 @@ fn test_bank_hash_deterministic_with_stakes_cache(x1_gates: bool) {
     genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
     if !x1_gates {
         genesis_utils::deactivate_features(&mut genesis_config, &x1_feature_ids());
+    } else {
+        genesis_utils::deactivate_features(&mut genesis_config, &x1_pq_gap_feature_ids());
     }
 
     let mut bank0 = Bank::new_for_tests(&genesis_config);
@@ -6249,9 +6271,9 @@ fn test_bank_hash_deterministic_with_stakes_cache(x1_gates: bool) {
     assert_eq!(
         bank2.hash().to_string(),
         if x1_gates {
-            "9m52Le8J58WtEEs2jcDYjoZ7JZ5JFZYGLKepokFJtsho"
+            "AA6Wk33n2uJ6XnnMcxA2tDPW9bQ3hRyTrj4tWQXeZ3Gd"
         } else {
-            "AX81kp8UhwbRDokhJZvz2hTuVAgaMjCERoekZve2iK4U"
+            "5oSNRJEzLSDqNKkAA5gZQd6eTcgbQRQVQuEBdDEr35UK"
         },
     );
 }
@@ -6766,6 +6788,155 @@ fn test_reconfigure_token2_native_mint() {
     let native_mint_account = bank.get_account(&token::native_mint::id()).unwrap();
     assert_eq!(native_mint_account.data().len(), 82);
     assert_eq!(native_mint_account.owner(), &token::id());
+}
+
+/// X1 (external audit R2-M1): feature accounts of X1 v4.1 gates this
+/// version does not implement are reported (the validator refuses to start).
+#[test]
+fn test_x1_unimplemented_v41_features() {
+    let (genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    assert!(bank.x1_unimplemented_v41_features().is_empty());
+    for (_, id) in agave_feature_set::X1_V41_ONLY_FEATURES {
+        assert!(!feature_set::FEATURE_NAMES.contains_key(id));
+    }
+    let (name, id) = agave_feature_set::X1_V41_ONLY_FEATURES[7];
+    assert_eq!(name, "vote_min_stake_1_xnt");
+    bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    assert_eq!(bank.x1_unimplemented_v41_features(), vec![(name, id, None)]);
+    let active = Feature {
+        activated_at: Some(0),
+    };
+    bank.store_account(&id, &feature::create_account(&active, 42));
+    assert_eq!(
+        bank.x1_unimplemented_v41_features(),
+        vec![(name, id, Some(0))]
+    );
+
+    // Review 15 M4: with the governance gate active, a pending account
+    // without approval (anyone can create one) is not reported; an approved
+    // or activated one is.
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    crate::genesis_utils::activate_feature(
+        &mut genesis_config,
+        feature_set::require_mldsa_feature_governance::id(),
+    );
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    assert!(bank.x1_unimplemented_v41_features().is_empty());
+    let approval = crate::x1_feature_governance::approval_address(&id).unwrap();
+    bank.store_account(&approval, &AccountSharedData::new(1, 0, &id));
+    assert_eq!(bank.x1_unimplemented_v41_features(), vec![(name, id, None)]);
+    bank.store_account(&approval, &AccountSharedData::default());
+    bank.store_account(&id, &feature::create_account(&active, 42));
+    assert_eq!(
+        bank.x1_unimplemented_v41_features(),
+        vec![(name, id, Some(0))]
+    );
+}
+
+/// X1 SIGAUDIT NC1: with `require_mldsa_feature_governance` active a
+/// pending feature account at an id outside `X1_GOVERNANCE_FEATURES`
+/// activates only with the governance approval account; without the gate
+/// as before. A reissued (governance-derived, off-curve) id activates its
+/// original X1 gate, with or without the governance gate. Artifact T12: an
+/// upstream off-curve id is not governance-derived and needs the approval
+/// too.
+#[test_case(true ; "governance active")]
+#[test_case(false ; "governance inactive")]
+fn test_x1_feature_governance(governance: bool) {
+    use crate::x1_feature_governance::approval_address;
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    let upstream = feature_set::alpenglow_fast_leader_handover::id();
+    assert!(!upstream.is_on_curve());
+    crate::genesis_utils::deactivate_features(&mut genesis_config, &vec![upstream]);
+    if governance {
+        crate::genesis_utils::activate_feature(
+            &mut genesis_config,
+            feature_set::require_mldsa_feature_governance::id(),
+        );
+    }
+    // External audit L3: the prerequisite of `enable_mldsa_repair_ping`
+    // (requested below) is active before the boundary.
+    crate::genesis_utils::activate_feature(
+        &mut genesis_config,
+        feature_set::enable_mldsa_repair_sessions::id(),
+    );
+    let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_feature_governance::id()),
+        governance
+    );
+
+    // An on-curve (Ed25519) feature id: an opt-in X1 gate, inactive here.
+    let target = feature_set::disable_classical_signature_verifiers::id();
+    assert!(target.is_on_curve());
+    assert!(!bank.feature_set.is_active(&target));
+    bank.store_account(&target, &feature::create_account(&Feature::default(), 42));
+    let (active, pending) = bank.compute_active_feature_set(true);
+    assert_eq!(active.is_active(&target), !governance);
+    assert_eq!(pending.contains(&target), !governance);
+    if governance {
+        // An approval with the wrong owner does not count; the right one
+        // (created by the governance key's seed transaction) does.
+        let approval = approval_address(&target).unwrap();
+        bank.store_account(
+            &approval,
+            &AccountSharedData::new(1, 0, &Pubkey::new_unique()),
+        );
+        assert!(!bank.compute_active_feature_set(true).0.is_active(&target));
+        bank.store_account(&approval, &AccountSharedData::new(1, 0, &target));
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert!(active.is_active(&target));
+        assert!(pending.contains(&target));
+    }
+
+    // Artifact T12: a pending account at an upstream off-curve id activates
+    // only with the approval under the gate, as upstream without it.
+    assert!(!bank.feature_set.is_active(&upstream));
+    bank.store_account(&upstream, &feature::create_account(&Feature::default(), 42));
+    let (active, pending) = bank.compute_active_feature_set(true);
+    assert_eq!(active.is_active(&upstream), !governance);
+    assert_eq!(pending.contains(&upstream), !governance);
+    if governance {
+        let approval = approval_address(&upstream).unwrap();
+        bank.store_account(&approval, &AccountSharedData::new(1, 0, &upstream));
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert!(active.is_active(&upstream));
+        assert!(pending.contains(&upstream));
+    }
+
+    // A reissued id activates its original gate (and its activation hooks).
+    let original = feature_set::enable_mldsa_repair_ping::id();
+    let reissued = feature_set::x1_reissued::enable_mldsa_repair_ping::id();
+    assert!(!reissued.is_on_curve());
+    assert!(!bank.feature_set.is_active(&original));
+    assert!(!bank.compute_active_feature_set(true).0.is_active(&original));
+    bank.store_account(&reissued, &feature::create_account(&Feature::default(), 42));
+    let (active, pending) = bank.compute_active_feature_set(true);
+    assert!(active.is_active(&reissued));
+    assert!(active.is_active(&original));
+    assert!(pending.contains(&original));
+
+    // Review 15 S2: when the governance gate is itself pending at this
+    // boundary, an unapproved on-curve request does not activate with it.
+    if !governance {
+        let governance_id = feature_set::require_mldsa_feature_governance::id();
+        bank.store_account(
+            &governance_id,
+            &feature::create_account(&Feature::default(), 42),
+        );
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert!(active.is_active(&governance_id));
+        assert!(pending.contains(&governance_id));
+        assert!(!active.is_active(&target));
+        // Artifact T12: nor does an upstream off-curve one.
+        assert!(!active.is_active(&upstream));
+        // The reissued (governance-derived) id needs no approval.
+        assert!(active.is_active(&original));
+    }
 }
 
 #[test]
@@ -13393,12 +13564,12 @@ fn v1_fee_test_bank(enable_tx_v1: bool) -> (Arc<Bank>, Arc<RwLock<BankForks>>, K
 /// execution but is still committed and charged.
 fn quote_and_charge(bank: &Bank, payer: &Pubkey, tx: VersionedTransaction) -> (u64, u64) {
     let sanitized = verify_versioned_transaction(
-        &bank,
+        bank,
         tx.clone(),
         TransactionVerificationMode::FullVerification,
     )
     .expect("transaction verifies");
-    let quoted = fee_for_verified(&bank, &sanitized).unwrap();
+    let quoted = fee_for_verified(bank, &sanitized).unwrap();
     let before = bank.get_balance(payer);
     let committed = bank.process_transaction_with_metadata(tx).unwrap();
     assert_matches!(
@@ -14929,12 +15100,19 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
         }
     }
     let AnchorSetup {
-        genesis_config,
+        mut genesis_config,
         payer,
         node,
         withdrawer,
         vote,
     } = anchor_setup(true);
+    // The anchor rules of PR #3 alone; the authority gate of gap 2
+    // (`enable_mldsa_anchor_authority`) is tested in
+    // `test_mldsa_anchor_authority_gate`.
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_anchor_authority::id()],
+    );
     let (bank, bank_forks) = anchor_bank(&genesis_config);
     let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[1; 32]).unwrap();
     let key2 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[2; 32]).unwrap();
@@ -15779,4 +15957,2184 @@ fn test_mldsa_identity_anchor_gate_off_bank_hash_unchanged() {
     assert!(!unchanged_on);
     assert_ne!(hash_anchor_on, hash_anchor_off);
     assert_eq!(garbage_on, garbage_off);
+}
+
+/// X1 `enable_mldsa_anchor_authority` (gap 2 of docs/x1-pq): authority,
+/// commission and partial-withdraw instructions of an anchored vote account
+/// need the anchored ML-DSA key over the exact instruction, once; unanchored
+/// accounts and the gate off are unchanged.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_mldsa_anchor_authority_gate(gate: bool) {
+    use x1_mldsa_identity::{
+        Level, MlDsaIdentityKeypair,
+        anchor::{
+            AnchorTarget, RecordPosition, authority_change_authorization, set_anchor_instructions,
+        },
+    };
+    let AnchorSetup {
+        mut genesis_config,
+        payer,
+        node,
+        withdrawer,
+        vote,
+    } = anchor_setup(true);
+    if !gate {
+        crate::genesis_utils::deactivate_features(
+            &mut genesis_config,
+            &vec![feature_set::enable_mldsa_anchor_authority::id()],
+        );
+    }
+    let (bank, _bank_forks) = anchor_bank(&genesis_config);
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::enable_mldsa_anchor_authority::id()),
+        gate
+    );
+    let genesis = bank.genesis_hash().to_bytes();
+    let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap();
+    let wrong = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[2; 32]).unwrap();
+    let new_withdrawer = Keypair::new_from_array([40; 32]);
+    let withdraw_to = Pubkey::new_from_array([41; 32]);
+    let authorize = vote_instruction::authorize(
+        &vote,
+        &withdrawer.pubkey(),
+        &new_withdrawer.pubkey(),
+        VoteAuthorize::Withdrawer,
+    );
+
+    // Unanchored: an Ed25519 withdrawer signature is enough (as upstream);
+    // authorize to itself so the setup stays the same.
+    let same = vote_instruction::authorize(
+        &vote,
+        &withdrawer.pubkey(),
+        &withdrawer.pubkey(),
+        VoteAuthorize::Withdrawer,
+    );
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], &[same])
+        ),
+        Ok(())
+    );
+
+    // Anchor the account.
+    let node_pk = node.pubkey();
+    let withdrawer_pk = withdrawer.pubkey();
+    let target = AnchorTarget {
+        vote_account: &vote,
+        node_identity: &node_pk,
+        withdrawer: &withdrawer_pk,
+    };
+    let set = set_anchor_instructions(&key, &genesis, target, RecordPosition::default()).unwrap();
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &node, &withdrawer], &set)
+        ),
+        Ok(())
+    );
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 1);
+
+    let ed25519_only = |ix: &Instruction| {
+        process_one(
+            &bank,
+            anchor_tx(
+                &bank,
+                &payer,
+                &[&payer, &withdrawer],
+                std::slice::from_ref(ix),
+            ),
+        )
+    };
+    let commission = vote_instruction::update_commission(&vote, &withdrawer.pubkey(), 5);
+    let partial = vote_instruction::withdraw(&vote, &withdrawer.pubkey(), 1_000, &withdraw_to);
+    if !gate {
+        // Gate off: the Ed25519 withdrawer alone still changes everything.
+        for ix in [&commission, &partial, &authorize] {
+            assert_eq!(ed25519_only(ix), Ok(()));
+        }
+        assert_eq!(anchor_record(&bank, &vote), Some(record));
+        return;
+    }
+
+    // Gate on: the Ed25519 withdrawer alone (what a quantum attacker can
+    // forge) changes nothing; instruction index 0 is the vote instruction.
+    for ix in [&authorize, &commission, &partial] {
+        assert_eq!(
+            ed25519_only(ix),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    }
+    // Another key's signature, or one for another instruction, is refused.
+    let by_wrong =
+        authority_change_authorization(&wrong, &genesis, &vote, &record, &authorize).unwrap();
+    let for_commission =
+        authority_change_authorization(&key, &genesis, &vote, &record, &commission).unwrap();
+    for auth in [by_wrong, for_commission] {
+        assert_eq!(
+            process_one(
+                &bank,
+                anchor_tx(
+                    &bank,
+                    &payer,
+                    &[&payer, &withdrawer],
+                    &[auth, authorize.clone()]
+                )
+            ),
+            Err(TransactionError::InstructionError(
+                1,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    }
+    // The anchored key does not replace the Ed25519 authority: both sign.
+    let auth = authority_change_authorization(&key, &genesis, &vote, &record, &commission).unwrap();
+    let mut unsigned = commission.clone();
+    unsigned.accounts[1].is_signer = false;
+    let auth_unsigned =
+        authority_change_authorization(&key, &genesis, &vote, &record, &unsigned).unwrap();
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer], &[auth_unsigned, unsigned])
+        ),
+        Err(TransactionError::InstructionError(
+            1,
+            InstructionError::MissingRequiredSignature
+        ))
+    );
+    assert_eq!(anchor_record(&bank, &vote), Some(record));
+
+    // Commission: authorized, then the record's sequence advances.
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(
+                &bank,
+                &payer,
+                &[&payer, &withdrawer],
+                &[auth.clone(), commission.clone()]
+            )
+        ),
+        Ok(())
+    );
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 2);
+    assert!(!record.retired);
+    // The same authorization cannot be used again (stale sequence; another
+    // fee payer so that the transaction is new).
+    let commission_again = vote_instruction::update_commission(&vote, &withdrawer.pubkey(), 5);
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(
+                &bank,
+                &node,
+                &[&node, &withdrawer],
+                &[auth, commission_again]
+            )
+        ),
+        Err(TransactionError::InstructionError(
+            1,
+            InstructionError::MissingRequiredSignature
+        ))
+    );
+
+    // Partial withdraw: authorized.
+    let auth = authority_change_authorization(&key, &genesis, &vote, &record, &partial).unwrap();
+    let before = bank.get_balance(&vote);
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], &[auth, partial])
+        ),
+        Ok(())
+    );
+    assert_eq!(bank.get_balance(&vote), before - 1_000);
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 3);
+
+    // Withdrawer change: authorized; the new withdrawer then needs the
+    // anchored key as well.
+    let auth = authority_change_authorization(&key, &genesis, &vote, &record, &authorize).unwrap();
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &withdrawer], &[auth, authorize])
+        ),
+        Ok(())
+    );
+    let state = VoteStateV4::deserialize(bank.get_account(&vote).unwrap().data(), &vote).unwrap();
+    assert_eq!(state.authorized_withdrawer, new_withdrawer.pubkey());
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 4);
+    assert_eq!(
+        record.anchored_slot,
+        anchor_record(&bank, &vote).unwrap().anchored_slot
+    );
+    let back = vote_instruction::authorize(
+        &vote,
+        &new_withdrawer.pubkey(),
+        &withdrawer.pubkey(),
+        VoteAuthorize::Withdrawer,
+    );
+    assert_eq!(
+        process_one(
+            &bank,
+            anchor_tx(&bank, &payer, &[&payer, &new_withdrawer], &[back])
+        ),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::MissingRequiredSignature
+        ))
+    );
+}
+
+/// X1 `require_mldsa_identity_anchor` (gap 4 of `docs/x1-pq`), vote program
+/// side: with the gate, the first anchor (`OP_SET`) of a vote account needs
+/// its authorized withdrawer to be an ML-DSA account signing the
+/// transaction, so an Ed25519 forger (who can sign as any on-curve node
+/// identity and withdrawer) cannot anchor its own key first. Without the
+/// gate an Ed25519 withdrawer anchors as before. (Replay side:
+/// `shred::mldsa_slot_root::check_leader_anchored`.)
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
+    use {
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_transaction},
+        x1_mldsa_identity::{
+            Level, MlDsaIdentityKeypair,
+            anchor::{AnchorTarget, RecordPosition, set_anchor_instructions},
+        },
+    };
+    let AnchorSetup {
+        mut genesis_config,
+        payer,
+        node,
+        withdrawer,
+        vote,
+    } = anchor_setup(true);
+    // An ML-DSA account as the withdrawer of a second vote account of the
+    // same node.
+    let mldsa_withdrawer = MlDsaAccountKeypair::from_seed_44(&[41; 32]);
+    let vote2 = Pubkey::new_from_array([42; 32]);
+    genesis_config.add_account(
+        vote2,
+        create_v4_account_with_authorized(
+            &node.pubkey(),
+            &node.pubkey(),
+            [0; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            &mldsa_withdrawer.address(),
+            0,
+            &mldsa_withdrawer.address(),
+            0,
+            &mldsa_withdrawer.address(),
+            1_000_000_000,
+        ),
+    );
+    genesis_config.add_account(
+        mldsa_withdrawer.address(),
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    // Activate the way a cluster would (creating the precompile accounts).
+    let activate = vec![
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ];
+    if gate {
+        // Active already: a pending account would stay pending here, since
+        // no stake is anchored (activation guard, external audit R2-M2).
+        bank.activate_feature(&feature_set::require_mldsa_identity_anchor::id());
+    }
+    for id in &activate {
+        bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_identity_anchor::id()),
+        gate
+    );
+    // Not in FeatureSet::all_enabled (opt-in gate).
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_identity_anchor::id())
+    );
+
+    let genesis = bank.genesis_hash().to_bytes();
+    let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[43; 32]).unwrap();
+    let node_pk = node.pubkey();
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(60_000),
+        loaded_accounts_data_size_limit: Some(256 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+
+    // Ed25519 withdrawer.
+    let withdrawer_pk = withdrawer.pubkey();
+    let set = set_anchor_instructions(
+        &key,
+        &genesis,
+        AnchorTarget {
+            vote_account: &vote,
+            node_identity: &node_pk,
+            withdrawer: &withdrawer_pk,
+        },
+        RecordPosition::default(),
+    )
+    .unwrap();
+    let result = process_one(
+        &bank,
+        anchor_tx(&bank, &payer, &[&payer, &node, &withdrawer], &set),
+    );
+    if gate {
+        assert_eq!(
+            result,
+            Err(TransactionError::InstructionError(
+                1,
+                InstructionError::IncorrectAuthority
+            ))
+        );
+        assert_eq!(anchor_record(&bank, &vote), None);
+    } else {
+        assert_eq!(result, Ok(()));
+        assert!(anchor_record(&bank, &vote).is_some());
+    }
+
+    // ML-DSA withdrawer (fee payer too): anchors with or without the gate.
+    let mldsa_address = mldsa_withdrawer.address();
+    let set2 = set_anchor_instructions(
+        &key,
+        &genesis,
+        AnchorTarget {
+            vote_account: &vote2,
+            node_identity: &node_pk,
+            withdrawer: &mldsa_address,
+        },
+        RecordPosition::default(),
+    )
+    .unwrap();
+    let tx = build_v1_transaction(
+        &mldsa_withdrawer,
+        &set2,
+        &[&node],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert!(wincode::serialized_size(&tx).unwrap() <= 8192);
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    let record = anchor_record(&bank, &vote2).unwrap();
+    assert_eq!(record.node_identity, node_pk);
+
+    // SIGAUDIT GD4: under the gate the unanchored `vote` (its OP_SET was
+    // refused above) changes no authority with its Ed25519 withdrawer.
+    if gate {
+        let authorize = vote_instruction::authorize(
+            &vote,
+            &withdrawer_pk,
+            &Pubkey::new_unique(),
+            VoteAuthorize::Withdrawer,
+        );
+        let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
+            &[authorize],
+            Some(&payer.pubkey()),
+            &[&payer, &withdrawer],
+            bank.last_blockhash(),
+        ));
+        assert_eq!(
+            process_one(&bank, tx),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    }
+
+    // SIGAUDIT GD4: creating and anchoring a new vote account in one
+    // transaction does not fit: with an ML-DSA withdrawer (required for
+    // OP_SET under the gate) InitializeAccount plus OP_SET carries two
+    // ML-DSA-44 signatures and exceeds the 8,192-byte v1 limit. So the
+    // account is created and initialized first; until OP_SET it has no
+    // vote weight and, under the gate, changes no authority.
+    let vote3 = Keypair::new_from_array([44; 32]);
+    let vote3_pk = vote3.pubkey();
+    let create = vote_instruction::create_account_with_config(
+        &payer.pubkey(),
+        &vote3_pk,
+        &VoteInit {
+            node_pubkey: node_pk,
+            authorized_voter: node_pk,
+            authorized_withdrawer: mldsa_address,
+            commission: 0,
+        },
+        bank.get_minimum_balance_for_rent_exemption(VoteStateV4::size_of()),
+        vote_instruction::CreateVoteAccountConfig::default(),
+    );
+    let set3 = set_anchor_instructions(
+        &key,
+        &genesis,
+        AnchorTarget {
+            vote_account: &vote3_pk,
+            node_identity: &node_pk,
+            withdrawer: &mldsa_address,
+        },
+        RecordPosition::default(),
+    )
+    .unwrap();
+    let one_tx = build_v1_transaction(
+        &mldsa_withdrawer,
+        &[&create[1..], &set3[..]].concat(),
+        &[&node],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert!(wincode::serialized_size(&one_tx).unwrap() > 8192);
+    let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
+        &create,
+        Some(&payer.pubkey()),
+        &[&payer, &vote3, &node],
+        bank.last_blockhash(),
+    ));
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    assert_eq!(anchor_record(&bank, &vote3_pk), None);
+    let tx = build_v1_transaction(
+        &mldsa_withdrawer,
+        &set3,
+        &[&node],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    let record = anchor_record(&bank, &vote3_pk).unwrap();
+    assert_eq!(record.node_identity, node_pk);
+}
+
+/// Review 16 M1: under `require_mldsa_identity_anchor` the anchor set,
+/// rotation, identity change and close of a vote account whose withdrawer
+/// is a native ML-DSA account, with the transactions `mldsa-cli` builds
+/// (`--withdrawer-mldsa`, its default limits).
+#[test]
+fn test_x1_cli_anchor_ops_with_mldsa_withdrawer() {
+    use {
+        x1_mldsa_cli::{
+            MlDsaKeypair, MlDsaParameterSet,
+            authority::{
+                ANCHOR_OP_CU, ANCHOR_OP_LOADED, AnchorOp, Authority, anchor_op_transaction,
+            },
+            tx::TxOptions,
+        },
+        x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor::RecordPosition},
+    };
+    let AnchorSetup {
+        mut genesis_config,
+        node,
+        ..
+    } = anchor_setup(true);
+    let withdrawer_key = MlDsaKeypair::from_seed(MlDsaParameterSet::MlDsa44, [51; 32]);
+    let withdrawer = x1_mldsa_cli::native::address(&withdrawer_key).unwrap();
+    let vote = Pubkey::new_from_array([52; 32]);
+    genesis_config.add_account(
+        vote,
+        create_v4_account_with_authorized(
+            &node.pubkey(),
+            &node.pubkey(),
+            [0; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            &withdrawer,
+            0,
+            &withdrawer,
+            0,
+            &withdrawer,
+            1_000_000_000,
+        ),
+    );
+    genesis_config.add_account(
+        withdrawer,
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    bank.activate_feature(&feature_set::require_mldsa_identity_anchor::id());
+    for id in [
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ] {
+        bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_identity_anchor::id())
+    );
+    let genesis = bank.genesis_hash().to_bytes();
+    let opts = TxOptions {
+        compute_unit_limit: Some(ANCHOR_OP_CU),
+        loaded_accounts_data_size_limit: Some(ANCHOR_OP_LOADED),
+        priority_fee: None,
+    };
+    let authority = Authority::MlDsa(&withdrawer_key);
+    let run = |bank: &Bank, op: &AnchorOp| {
+        let tx = anchor_op_transaction(
+            op,
+            &vote,
+            &authority,
+            &genesis,
+            bank.last_blockhash(),
+            &opts,
+        )
+        .unwrap();
+        assert!(wincode::serialized_size(&tx).unwrap() <= 8192);
+        process_one(bank, tx)
+    };
+    let key1 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[53; 32]).unwrap();
+    let key2 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[54; 32]).unwrap();
+    let key3 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[55; 32]).unwrap();
+
+    // Set.
+    let set = |identity, key| AnchorOp::Anchor {
+        identity,
+        key,
+        new_key: None,
+        position: RecordPosition::default(),
+    };
+    assert_eq!(run(&bank, &set(&node, &key1)), Ok(()));
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.node_identity, node.pubkey());
+
+    // Rotate (in a later slot), signed by the anchored key.
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let rotate = AnchorOp::Anchor {
+        identity: &node,
+        key: &key1,
+        new_key: Some(&key2),
+        position: RecordPosition::of(Some(&record)),
+    };
+    assert_eq!(run(&bank, &rotate), Ok(()));
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.sequence, 2);
+
+    // Identity change: without the anchored key it is refused client-side;
+    // with it the node identity changes and the record is retired.
+    let new_node = Keypair::new_from_array([56; 32]);
+    assert!(
+        anchor_op_transaction(
+            &AnchorOp::IdentityChange {
+                new_identity: &new_node,
+                key: None,
+                record: Some(&record),
+            },
+            &vote,
+            &authority,
+            &genesis,
+            bank.last_blockhash(),
+            &opts,
+        )
+        .is_err()
+    );
+    let change = AnchorOp::IdentityChange {
+        new_identity: &new_node,
+        key: Some(&key2),
+        record: Some(&record),
+    };
+    assert_eq!(run(&bank, &change), Ok(()));
+    let data = bank.get_account(&vote).unwrap();
+    assert_eq!(
+        x1_mldsa_program::identity_anchor::vote_account_node_identity(data.data()),
+        Some(new_node.pubkey())
+    );
+    assert!(
+        x1_mldsa_identity::anchor::AnchorRecord::for_identity(data.data(), &new_node.pubkey())
+            .is_none()
+    );
+
+    // Anchor the new identity, then close with its key.
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let position = RecordPosition::of(anchor_record(&bank, &vote).as_ref());
+    let set3 = AnchorOp::Anchor {
+        identity: &new_node,
+        key: &key3,
+        new_key: None,
+        position,
+    };
+    assert_eq!(run(&bank, &set3), Ok(()));
+    let record = anchor_record(&bank, &vote).unwrap();
+    assert_eq!(record.node_identity, new_node.pubkey());
+    let recipient = Pubkey::new_unique();
+    let balance = bank.get_balance(&vote);
+    let close = AnchorOp::Close {
+        balance,
+        recipient,
+        key: Some(&key3),
+        record: Some(&record),
+    };
+    assert_eq!(run(&bank, &close), Ok(()));
+    assert_eq!(bank.get_balance(&vote), 0);
+    assert_eq!(bank.get_balance(&recipient), balance);
+}
+
+/// X1 SIGAUDIT GD4: with `require_mldsa_identity_anchor` active an
+/// unanchored vote account gets no vote weight (it is dropped by the VAT
+/// filter that feeds epoch stakes, the BLS rank map and the leader
+/// schedule); if no staked account is anchored, nothing is dropped. Without
+/// the gate nothing changes.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_require_mldsa_identity_anchor_vote_weight(gate: bool) {
+    let keypairs: Vec<_> = (0..3).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
+    let votes: Vec<Pubkey> = keypairs.iter().map(|k| k.vote_keypair.pubkey()).collect();
+    let top = |anchored: &[usize]| {
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_vote_accounts(
+            1_000_000_000_000,
+            &keypairs,
+            vec![100_000_000_000; 3],
+        );
+        for index in anchored {
+            crate::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis_config,
+                &votes[*index],
+                44,
+                &[*index as u8 + 1; x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
+            )
+            .unwrap();
+        }
+        if gate {
+            crate::genesis_utils::activate_feature(
+                &mut genesis_config,
+                feature_set::require_mldsa_identity_anchor::id(),
+            );
+        }
+        let bank = Bank::new_for_tests(&genesis_config);
+        let mut kept: Vec<Pubkey> = bank
+            .get_top_epoch_stakes()
+            .vote_accounts()
+            .delegated_stakes()
+            .map(|(vote, _)| *vote)
+            .collect();
+        kept.sort();
+        kept
+    };
+    let mut all = votes.clone();
+    all.sort();
+    // None anchored: nothing dropped (no committee would be left).
+    assert_eq!(top(&[]), all);
+    let mut two = vec![votes[0], votes[1]];
+    two.sort();
+    if gate {
+        assert_eq!(top(&[0, 1]), two);
+    } else {
+        assert_eq!(top(&[0, 1]), all);
+    }
+}
+
+/// External audit R2-M2: a pending `require_mldsa_identity_anchor` account
+/// activates only once at least 95 % of the stake of this epoch and the next
+/// is anchored (2 of 3 equal validators: 67 %, stays pending; 3 of 3:
+/// activates). Activation at genesis is unaffected.
+#[test]
+fn test_require_mldsa_identity_anchor_activation_guard() {
+    let keypairs: Vec<_> = (0..3).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
+    let votes: Vec<Pubkey> = keypairs.iter().map(|k| k.vote_keypair.pubkey()).collect();
+    let gate = feature_set::require_mldsa_identity_anchor::id();
+    let reissued = feature_set::x1_reissued::require_mldsa_identity_anchor::id();
+    // Review 15 S3: stakes 94 / 5 / 1 (percent of the total).
+    let pending_after_request = |anchored: &[usize], request: Pubkey| {
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_vote_accounts(
+            1_000_000_000_000,
+            &keypairs,
+            vec![94_000_000_000, 5_000_000_000, 1_000_000_000],
+        );
+        for index in anchored {
+            crate::genesis_utils::anchor_genesis_vote_account(
+                &mut genesis_config,
+                &votes[*index],
+                44,
+                &[*index as u8 + 1; x1_mldsa_program::ML_DSA_44_PUBLIC_KEY_SIZE],
+            )
+            .unwrap();
+        }
+        let bank = Bank::new_for_tests(&genesis_config);
+        assert!(!bank.feature_set.is_active(&gate));
+        bank.store_account(&request, &feature::create_account(&Feature::default(), 42));
+        // A forecast (program cache) never activates it.
+        assert!(
+            !bank
+                .compute_active_feature_set_with(true, false)
+                .0
+                .is_active(&gate)
+        );
+        let (active, pending) = bank.compute_active_feature_set(true);
+        assert_eq!(active.is_active(&gate), pending.contains(&request));
+        (bank.x1_anchored_stake_suffices(), active.is_active(&gate))
+    };
+    // Review 15 M3: the reissued id is guarded like the original.
+    for request in [gate, reissued] {
+        assert_eq!(pending_after_request(&[], request), (false, false));
+        // 94 %, 6 %: pending.
+        assert_eq!(pending_after_request(&[0], request), (false, false));
+        assert_eq!(pending_after_request(&[1, 2], request), (false, false));
+        // 99 %, 100 %: activates.
+        assert_eq!(pending_after_request(&[0, 1], request), (true, true));
+        assert_eq!(pending_after_request(&[0, 1, 2], request), (true, true));
+    }
+    // The threshold itself.
+    assert!(!crate::bank::x1_anchor_share_suffices(94, 100));
+    assert!(!crate::bank::x1_anchor_share_suffices(9_499, 10_000));
+    assert!(crate::bank::x1_anchor_share_suffices(95, 100));
+    assert!(crate::bank::x1_anchor_share_suffices(100, 100));
+    assert!(!crate::bank::x1_anchor_share_suffices(0, 0));
+}
+
+/// External audit L3: a pending X1 gate activates mid-chain only once every
+/// prerequisite (`X1_GATE_PREREQUISITES`) was active before the boundary.
+/// The re-key sunset requested together with `enable_mldsa_account_rekey`
+/// stays pending one epoch (registration stays open for at least an epoch),
+/// under its original and its reissued id; a gate without its prerequisite
+/// never activates; gates shared with X1 v4.1 keep the upstream rule.
+#[test]
+fn test_x1_gate_prerequisites_at_the_boundary() {
+    let rekey = feature_set::enable_mldsa_account_rekey::id();
+    let sunset = feature_set::require_mldsa_rekey_signature::id();
+    let reissued_sunset = feature_set::x1_reissued::require_mldsa_rekey_signature::id();
+    let pong = feature_set::require_mldsa_repair_pong::id();
+    for sunset_id in [sunset, reissued_sunset] {
+        let (genesis_config, _mint_keypair) = create_genesis_config(100_000);
+        let (bank0, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        assert!(
+            bank0
+                .feature_set
+                .is_active(&feature_set::enable_mldsa_accounts::id())
+        );
+        assert!(!bank0.feature_set.is_active(&rekey));
+        for id in [rekey, sunset_id, pong] {
+            bank0.store_account(&id, &feature::create_account(&Feature::default(), 42));
+        }
+        let (active, pending) = bank0.compute_active_feature_set(true);
+        assert!(active.is_active(&rekey) && pending.contains(&rekey));
+        assert!(!active.is_active(&sunset_id) && !pending.contains(&sunset_id));
+        assert!(!active.is_active(&sunset));
+        assert!(!active.is_active(&pong));
+
+        // The next boundary applies re-key; the one after, the sunset.
+        let schedule = bank0.epoch_schedule().clone();
+        let mut bank = bank0;
+        let fork_bank = |parent: Arc<Bank>, slot| {
+            let child = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+            bank_forks
+                .write()
+                .unwrap()
+                .insert(child)
+                .clone_without_scheduler()
+        };
+        bank = fork_bank(bank, schedule.get_first_slot_in_epoch(1));
+        assert!(bank.feature_set.is_active(&rekey));
+        assert!(!bank.feature_set.is_active(&sunset));
+        bank = fork_bank(bank, schedule.get_first_slot_in_epoch(2));
+        assert!(bank.feature_set.is_active(&sunset_id));
+        assert!(bank.feature_set.is_active(&sunset));
+        assert!(bank.feature_set.activated_slot(&rekey) < bank.feature_set.activated_slot(&sunset));
+        // `require_mldsa_repair_pong` without `enable_mldsa_repair_ping`
+        // and `enable_mldsa_repair_sessions`: never.
+        assert!(!bank.feature_set.is_active(&pong));
+    }
+    // Only the X1 opt-in gates: a gate shared with v4.1 has none here.
+    assert!(
+        feature_set::x1_runtime_prerequisites(&feature_set::enable_x1_tx_v1_fees::id()).is_empty()
+    );
+    assert_eq!(
+        feature_set::x1_runtime_prerequisites(&reissued_sunset),
+        &[rekey]
+    );
+}
+
+/// X1 `disable_classical_signature_verifiers` (gap 10 of `docs/x1-pq`):
+/// with the gate a valid ed25519 precompile instruction no longer verifies
+/// as a precompile: the transaction fails instead of passing. Dev genesis
+/// (`activate_all_features`) leaves the gate off.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_disable_classical_signature_verifiers(gate: bool) {
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_leader(1_000_000_000, &Pubkey::new_unique(), 42);
+    activate_all_features(&mut genesis_config);
+    let id = feature_set::disable_classical_signature_verifiers::id();
+    assert!(!genesis_config.accounts.contains_key(&id));
+    if gate {
+        crate::genesis_utils::activate_feature(&mut genesis_config, id);
+    }
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    assert_eq!(bank.feature_set.is_active(&id), gate);
+    let keypair = Keypair::new();
+    let signature = keypair.sign_message(b"hello");
+    let instruction = solana_ed25519_program::new_ed25519_instruction_with_signature(
+        b"hello",
+        signature.as_array(),
+        &keypair.pubkey().to_bytes(),
+    );
+    let tx = Transaction::new_signed_with_payer(
+        &[instruction],
+        Some(&mint_keypair.pubkey()),
+        &[&mint_keypair],
+        bank.last_blockhash(),
+    );
+    let result = bank.process_transaction(&tx);
+    if gate {
+        assert_eq!(
+            result,
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::UnsupportedProgramId
+            ))
+        );
+    } else {
+        assert_eq!(result, Ok(()));
+    }
+}
+
+/// X1 `require_mldsa_stake_authority` (gap 2, stake; phase 2), against the
+/// real core-BPF stake program: with the gate an Ed25519 stake authority
+/// can no longer sign for a stake account, and no instruction may set a new
+/// on-curve authority; ML-DSA authorities work as before. Without the gate
+/// nothing changes.
+#[test_case(true ; "gate active")]
+#[test_case(false ; "gate inactive")]
+fn test_require_mldsa_stake_authority(gate: bool) {
+    use {
+        solana_stake_interface::state::{Authorized, Lockup, StakeAuthorize},
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_transaction},
+    };
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair: payer,
+        voting_keypair,
+        ..
+    } = create_genesis_config_with_leader(
+        1_000_000_000_000_000,
+        &Pubkey::new_from_array([51; 32]),
+        1_000_000_000_000,
+    );
+    genesis_config.rent = Rent::default();
+    for (pubkey, account) in
+        solana_program_binaries::by_id(&stake_program::id(), &genesis_config.rent).unwrap()
+    {
+        genesis_config.add_account(pubkey, account);
+    }
+    let vote = voting_keypair.pubkey();
+    let vote_account = AccountSharedData::from(genesis_config.accounts[&vote].clone());
+    let ed25519_authority = Keypair::new_from_array([52; 32]);
+    let mldsa = MlDsaAccountKeypair::from_seed_44(&[53; 32]);
+    let stake_lamports = 10_000_000_000;
+    // A legacy stake account (Ed25519 authorities) and a migrated one
+    // (native ML-DSA authorities), both delegated in genesis.
+    let legacy = Pubkey::new_from_array([54; 32]);
+    let migrated = Pubkey::new_from_array([55; 32]);
+    // A stake account whose authorities are a seed address of the Ed25519
+    // key (SIGAUDIT GD3): the derived address never signs, the base does.
+    let seeded = Pubkey::new_from_array([58; 32]);
+    let seed_owner = Pubkey::new_from_array([59; 32]);
+    let derived = Pubkey::create_with_seed(&ed25519_authority.pubkey(), "x1", &seed_owner).unwrap();
+    for (address, authority) in [
+        (legacy, ed25519_authority.pubkey()),
+        (migrated, mldsa.address()),
+        (seeded, derived),
+    ] {
+        genesis_config.add_account(
+            address,
+            stake_utils::create_stake_account(
+                &authority,
+                &vote,
+                &vote_account,
+                &genesis_config.rent,
+                stake_lamports,
+            ),
+        );
+    }
+    genesis_config.add_account(
+        mldsa.address(),
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    genesis_config.add_account(
+        ed25519_authority.pubkey(),
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    // External audit L3: the gate one boundary after its prerequisite.
+    let mut steps = vec![vec![
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ]];
+    if gate {
+        steps.push(vec![feature_set::require_mldsa_stake_authority::id()]);
+    }
+    for step in steps {
+        for id in &step {
+            bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+        }
+        bank.compute_and_apply_new_feature_activations();
+    }
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert_eq!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_stake_authority::id()),
+        gate
+    );
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_stake_authority::id())
+    );
+    let legacy_tx = |instructions: &[Instruction], signers: &[&Keypair]| {
+        VersionedTransaction::from(Transaction::new(
+            signers,
+            Message::new(instructions, Some(&payer.pubkey())),
+            bank.last_blockhash(),
+        ))
+    };
+    let mldsa_tx = |instructions: &[Instruction]| {
+        build_v1_transaction(
+            &mldsa,
+            instructions,
+            &[],
+            bank.last_blockhash(),
+            v1::TransactionConfig {
+                compute_unit_limit: Some(200_000),
+                loaded_accounts_data_size_limit: Some(1024 * 1024),
+                ..v1::TransactionConfig::empty()
+            },
+        )
+        .unwrap()
+    };
+    let refused = |index: u8, error: InstructionError| {
+        if gate {
+            Err(TransactionError::InstructionError(index, error))
+        } else {
+            Ok(())
+        }
+    };
+
+    // 1. The Ed25519 staker of the legacy account deactivates it: refused
+    //    under the gate (a forger of that key gets nothing).
+    let deactivate = stake_instruction::deactivate_stake(&legacy, &ed25519_authority.pubkey());
+    assert_eq!(
+        process_one(
+            &bank,
+            legacy_tx(&[deactivate], &[&payer, &ed25519_authority])
+        ),
+        refused(0, InstructionError::MissingRequiredSignature)
+    );
+    // ... and the same signer as fee payer (top-level signer of the whole
+    //    transaction) makes no difference.
+    let withdraw = stake_instruction::withdraw(
+        &legacy,
+        &ed25519_authority.pubkey(),
+        &ed25519_authority.pubkey(),
+        1,
+        None,
+    );
+    let tx = VersionedTransaction::from(Transaction::new(
+        &[&ed25519_authority],
+        Message::new(&[withdraw], Some(&ed25519_authority.pubkey())),
+        bank.last_blockhash(),
+    ));
+    let result = process_one(&bank, tx);
+    if gate {
+        assert_eq!(
+            result,
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::MissingRequiredSignature
+            ))
+        );
+    } else {
+        // Without the gate the stake program's own rules decide (all of
+        // the account's lamports are delegated, so it refuses the withdraw
+        // for lack of funds), never the signature.
+        assert!(!matches!(
+            result,
+            Err(TransactionError::InstructionError(
+                _,
+                InstructionError::MissingRequiredSignature
+            ))
+        ));
+    }
+
+    // 2. The ML-DSA authority of the migrated account deactivates it: works
+    //    with and without the gate.
+    let deactivate = stake_instruction::deactivate_stake(&migrated, &mldsa.address());
+    assert_eq!(process_one(&bank, mldsa_tx(&[deactivate])), Ok(()));
+
+    // 3. ... but cannot hand the withdrawer to an Ed25519 key under the gate.
+    let authorize = stake_instruction::authorize(
+        &migrated,
+        &mldsa.address(),
+        &ed25519_authority.pubkey(),
+        StakeAuthorize::Withdrawer,
+        None,
+    );
+    assert_eq!(
+        process_one(&bank, mldsa_tx(&[authorize])),
+        refused(0, InstructionError::InvalidAccountData)
+    );
+
+    // 3b. SIGAUDIT GD3: the Ed25519 base of a seed authority moves the
+    //    withdrawer of `seeded` to its own off-curve address: refused under
+    //    the gate (rule 2 alone would accept an off-curve new authority).
+    let authorize = stake_instruction::authorize_with_seed(
+        &seeded,
+        &ed25519_authority.pubkey(),
+        "x1".to_string(),
+        &seed_owner,
+        &mldsa.address(),
+        StakeAuthorize::Withdrawer,
+        None,
+    );
+    assert_eq!(
+        process_one(
+            &bank,
+            legacy_tx(&[authorize], &[&payer, &ed25519_authority])
+        ),
+        refused(0, InstructionError::MissingRequiredSignature)
+    );
+
+    // 4. A new stake account with Ed25519 authorities is refused under the
+    //    gate (it could only ever be controlled by Ed25519); one with ML-DSA
+    //    authorities is created.
+    let rent_exempt = bank.get_minimum_balance_for_rent_exemption(StakeStateV2::size_of());
+    let new_legacy = Keypair::new_from_array([56; 32]);
+    let create = stake_instruction::create_account(
+        &payer.pubkey(),
+        &new_legacy.pubkey(),
+        &Authorized::auto(&ed25519_authority.pubkey()),
+        &Lockup::default(),
+        rent_exempt,
+    );
+    assert_eq!(
+        process_one(&bank, legacy_tx(&create, &[&payer, &new_legacy])),
+        refused(1, InstructionError::InvalidAccountData)
+    );
+    let new_migrated = Keypair::new_from_array([57; 32]);
+    let create = stake_instruction::create_account(
+        &payer.pubkey(),
+        &new_migrated.pubkey(),
+        &Authorized::auto(&mldsa.address()),
+        &Lockup::default(),
+        rent_exempt,
+    );
+    assert_eq!(
+        process_one(&bank, legacy_tx(&create, &[&payer, &new_migrated])),
+        Ok(())
+    );
+}
+
+/// X1 gap 5: re-key commitments end to end. With `enable_mldsa_account_rekey`
+/// an Ed25519 address registers a commitment to an ML-DSA key (proof of
+/// possession) and can then add an auth entry by that key; under the sunset
+/// (`require_mldsa_rekey_signature`) a re-keyed address is refused without
+/// it (no fee charged), registration is closed and the committed key alone
+/// re-points the record. Addresses without a record are unaffected.
+#[test_case(false ; "before the sunset")]
+#[test_case(true ; "under the sunset")]
+fn test_mldsa_rekey_commitments(sunset: bool) {
+    use {
+        solana_message::{VersionedMessage, v1},
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_rekeyed_transaction},
+        x1_mldsa_pq::rekey::{RekeyRecord, rekey_commitment},
+        x1_mldsa_rekey_program::{
+            RecordAccount, RekeyError, record_address, register, register_message, replace,
+            replace_message,
+        },
+    };
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair: mint,
+        ..
+    } = create_genesis_config_with_leader(
+        1_000_000_000_000_000,
+        &Pubkey::new_from_array([61; 32]),
+        1_000_000_000_000,
+    );
+    genesis_config.rent = Rent::default();
+    let owner = Keypair::new_from_array([62; 32]);
+    let newcomer = Keypair::new_from_array([63; 32]);
+    let bystander = Keypair::new_from_array([64; 32]);
+    let key = MlDsaAccountKeypair::from_seed_44(&[65; 32]);
+    let key2 = MlDsaAccountKeypair::from_seed_44(&[66; 32]);
+    for address in [owner.pubkey(), newcomer.pubkey(), bystander.pubkey()] {
+        genesis_config.add_account(
+            address,
+            AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+        );
+    }
+    if sunset {
+        // `owner` registered before the sunset.
+        let record = RecordAccount {
+            record: RekeyRecord {
+                address: owner.pubkey(),
+                parameter_set: 44,
+                commitment: rekey_commitment(44, key.public_key()),
+                registered_slot: 0,
+            },
+            sequence: 0,
+        };
+        let mut account = AccountSharedData::new(
+            genesis_config
+                .rent
+                .minimum_balance(x1_mldsa_rekey_program::RECORD_SIZE),
+            x1_mldsa_rekey_program::RECORD_SIZE,
+            &x1_mldsa_rekey_program::id(),
+        );
+        account.set_data_from_slice(&record.encode());
+        genesis_config.add_account(record_address(&owner.pubkey()).0, account);
+    }
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    // External audit L3: each gate after its prerequisites (one boundary
+    // each): ML-DSA accounts, then re-key, then the sunset.
+    let mut steps = vec![
+        vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+        vec![feature_set::enable_mldsa_account_rekey::id()],
+    ];
+    if sunset {
+        steps.push(vec![feature_set::require_mldsa_rekey_signature::id()]);
+    }
+    for step in steps {
+        for id in &step {
+            bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+        }
+        bank.compute_and_apply_new_feature_activations();
+    }
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert!(bank.mldsa_account_features().enable_rekey_auth);
+    // Opt-in: never activated by "all features".
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_rekey_signature::id())
+    );
+    assert!(!FeatureSet::all_enabled().is_active(&feature_set::enable_mldsa_account_rekey::id()));
+
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(400_000),
+        loaded_accounts_data_size_limit: Some(1024 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+    let max_v1 = agave_feature_set::max_transaction_size(true, false);
+    // Sigverify (full verification, as on the TPU and replay), then process.
+    let run = |tx: VersionedTransaction| -> Result<()> {
+        assert!(wincode::serialize(&tx).unwrap().len() <= max_v1);
+        bank.verify_transaction(
+            transaction_view_from_versioned_transaction(tx.clone()).unwrap(),
+            TransactionVerificationMode::FullVerification,
+        )?;
+        process_one(&bank, tx)
+    };
+    let ed25519_v1 = |instructions: &[Instruction], signers: &[&Keypair]| {
+        VersionedTransaction::try_new(
+            VersionedMessage::V1(
+                v1::Message::try_compile_with_config(
+                    &signers[0].pubkey(),
+                    instructions,
+                    bank.last_blockhash(),
+                    config,
+                )
+                .unwrap(),
+            ),
+            signers,
+        )
+        .unwrap()
+    };
+    let genesis_hash = bank.genesis_hash().to_bytes();
+    let register_ix = |address: &Keypair, key: &MlDsaAccountKeypair| {
+        let proof = key
+            .sign_rekey_message(&register_message(
+                &genesis_hash,
+                &address.pubkey(),
+                44,
+                key.public_key(),
+            ))
+            .unwrap();
+        register(
+            &address.pubkey(),
+            &address.pubkey(),
+            44,
+            key.public_key(),
+            &proof,
+        )
+    };
+    // Distinct lamports keep identical (deterministically signed)
+    // transactions from being `AlreadyProcessed`.
+    let lamports = std::cell::Cell::new(1);
+    let rekeyed = |payer: &Keypair, key: &MlDsaAccountKeypair, prove: bool| {
+        lamports.set(lamports.get() + 1);
+        let mut instructions = vec![system_instruction::transfer(
+            &payer.pubkey(),
+            &mint.pubkey(),
+            lamports.get(),
+        )];
+        if prove {
+            instructions.push(x1_mldsa_rekey_program::prove(&payer.pubkey()));
+        }
+        build_v1_rekeyed_transaction(
+            payer,
+            key,
+            &instructions,
+            &[],
+            bank.last_blockhash(),
+            config,
+        )
+        .unwrap()
+    };
+    let refused = |result: Result<()>| {
+        if sunset {
+            assert_eq!(result, Err(TransactionError::SignatureFailure));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+    };
+
+    // 0. Review 15 S14 (4), external audit L2: `register` reached through a
+    //    cross-program invocation (a relay that forwards its accounts and
+    //    data, the address's signer flag included) is refused: the
+    //    address's signature must sign the registering transaction.
+    declare_process_instruction!(Relay, 1, |invoke_context| {
+        let instruction_context = invoke_context
+            .transaction_context
+            .get_current_instruction_context()?;
+        let last = instruction_context
+            .get_number_of_instruction_accounts()
+            .saturating_sub(1);
+        let program_id = *instruction_context.get_key_of_instruction_account(last)?;
+        let accounts = (0..last)
+            .map(|i| {
+                Ok(AccountMeta {
+                    pubkey: *instruction_context.get_key_of_instruction_account(i)?,
+                    is_signer: instruction_context.is_instruction_account_signer(i)?,
+                    is_writable: instruction_context.is_instruction_account_writable(i)?,
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, InstructionError>>()?;
+        let data = instruction_context.get_instruction_data().to_vec();
+        invoke_context.native_invoke_signed(
+            Instruction::new_with_bytes(program_id, &data, accounts),
+            &[],
+        )
+    });
+    let relay = Pubkey::new_unique();
+    bank.add_builtin(
+        relay,
+        "x1_rekey_relay",
+        ProgramCacheEntry::new_builtin(Relay::register),
+    );
+    let inner = register_ix(&newcomer, &key);
+    let mut accounts = inner.accounts.clone();
+    accounts.push(AccountMeta::new_readonly(
+        x1_mldsa_rekey_program::id(),
+        false,
+    ));
+    let relayed = Instruction::new_with_bytes(relay, &inner.data, accounts);
+    let closed_or_nested = if sunset {
+        RekeyError::RegistrationClosed
+    } else {
+        RekeyError::NotTopLevel
+    };
+    assert_eq!(
+        run(ed25519_v1(&[relayed], &[&newcomer])),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(closed_or_nested as u32)
+        ))
+    );
+    assert!(
+        bank.get_account(&record_address(&newcomer.pubkey()).0)
+            .is_none()
+    );
+
+    // 1. Registration: works before the sunset (the 1312-byte key and its
+    //    2420-byte proof fit a 4096-byte v1 transaction), closed under it.
+    let tx = ed25519_v1(&[register_ix(&newcomer, &key)], &[&newcomer]);
+    if sunset {
+        assert_eq!(
+            run(tx),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(RekeyError::RegistrationClosed as u32)
+            ))
+        );
+        assert!(
+            bank.get_account(&record_address(&newcomer.pubkey()).0)
+                .is_none()
+        );
+    } else {
+        assert_eq!(run(tx), Ok(()));
+        let record = bank
+            .get_account(&record_address(&newcomer.pubkey()).0)
+            .unwrap();
+        assert_eq!(record.owner(), &x1_mldsa_rekey_program::id());
+        let record = RecordAccount::decode(record.data()).unwrap();
+        assert_eq!(record.record.address, newcomer.pubkey());
+        assert!(record.record.opens(44, key.public_key()));
+        // Write-once.
+        let tx = ed25519_v1(&[register_ix(&newcomer, &key2)], &[&newcomer]);
+        assert_eq!(
+            run(tx),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::AccountAlreadyInitialized
+            ))
+        );
+        // A proof by another key is refused.
+        let mut bad = register_ix(&bystander, &key);
+        bad.data[2..2 + key.public_key().len()].copy_from_slice(key2.public_key());
+        assert_eq!(
+            run(ed25519_v1(&[bad], &[&bystander])),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(RekeyError::InvalidSignature as u32)
+            ))
+        );
+        // `owner` registers too (it is in genesis under the sunset).
+        assert_eq!(
+            run(ed25519_v1(&[register_ix(&owner, &key)], &[&owner])),
+            Ok(())
+        );
+    }
+
+    // 2. A plain Ed25519 transaction of the re-keyed `owner` (fee payer):
+    //    refused under the sunset, and the fee payer pays nothing.
+    let balance = bank.get_balance(&owner.pubkey());
+    refused(run(ed25519_v1(
+        &[system_instruction::transfer(
+            &owner.pubkey(),
+            &mint.pubkey(),
+            1,
+        )],
+        &[&owner],
+    )));
+    if sunset {
+        assert_eq!(bank.get_balance(&owner.pubkey()), balance);
+    }
+
+    // 3. With the committed key and the record referenced: accepted.
+    assert_eq!(run(rekeyed(&owner, &key, true)), Ok(()));
+    // Without the record among the account keys: refused under the sunset.
+    refused(run(rekeyed(&owner, &key, false)));
+    // A different (valid) ML-DSA key: refused under the sunset.
+    refused(run(rekeyed(&owner, &key2, true)));
+    // A corrupted ML-DSA signature never passes signature verification
+    // (the Ed25519 signature is redone over the corrupted message).
+    let mut tx = rekeyed(&owner, &key, true);
+    let VersionedMessage::V1(message) = &mut tx.message else {
+        unreachable!()
+    };
+    let auth = message
+        .instructions
+        .iter_mut()
+        .find(|ix| message.account_keys[usize::from(ix.program_id_index)] == x1_mldsa_account::id())
+        .unwrap();
+    let last = auth.data.len() - 1;
+    auth.data[last] ^= 1;
+    tx.signatures[0] = owner.sign_message(&tx.message.serialize());
+    assert_eq!(run(tx), Err(TransactionError::SignatureFailure));
+
+    // External audit I3: under the sunset only v1 auth entries count. A
+    // legacy transaction with the committed key's entry and the record is
+    // refused by the check itself; the same instructions in v1 pass it.
+    if sunset {
+        let instructions = [
+            system_instruction::transfer(&owner.pubkey(), &mint.pubkey(), 1),
+            x1_mldsa_rekey_program::prove(&owner.pubkey()),
+            x1_mldsa_account::builder::new_unsigned_auth_instruction(0, key.public_key()),
+        ];
+        let legacy = Transaction::new_signed_with_payer(
+            &instructions,
+            Some(&owner.pubkey()),
+            &[&owner],
+            bank.last_blockhash(),
+        );
+        let legacy = RuntimeTransaction::from_transaction_for_tests(legacy);
+        assert_eq!(
+            bank.check_rekeyed_signers(&legacy, bank.mldsa_account_features(), false),
+            Err(TransactionError::SignatureFailure)
+        );
+        let v1 = ed25519_v1(&instructions, &[&owner]);
+        let v1 = bank
+            .verify_transaction(
+                transaction_view_from_versioned_transaction(v1).unwrap(),
+                TransactionVerificationMode::HashOnly,
+            )
+            .unwrap();
+        assert_eq!(
+            bank.check_rekeyed_signers(&v1, bank.mldsa_account_features(), false),
+            Ok(())
+        );
+    }
+
+    // 4. Addresses without a record are unaffected.
+    assert_eq!(
+        run(ed25519_v1(
+            &[system_instruction::transfer(
+                &bystander.pubkey(),
+                &mint.pubkey(),
+                1
+            )],
+            &[&bystander],
+        )),
+        Ok(())
+    );
+
+    // Review 2 nit: under the sunset the bank caches which signers have a
+    // record (existence only); before it nothing is cached (registration
+    // could still create one in this bank).
+    if sunset {
+        assert_eq!(
+            bank.x1_rekey_records.get(&owner.pubkey()),
+            Some(Some(record_address(&owner.pubkey()).0))
+        );
+        assert_eq!(bank.x1_rekey_records.get(&bystander.pubkey()), Some(None));
+    } else {
+        assert_eq!(bank.x1_rekey_records.len(), 0);
+    }
+
+    // 5. The committed key re-points the record; the old key no longer
+    //    opens it. Another key cannot. (Under the sunset `owner`'s record
+    //    is cached as existing: its new content is still read.)
+    let commitment2 = rekey_commitment(44, key2.public_key());
+    let replace_ix_for = |genesis_hash: &[u8; 32], current: &MlDsaAccountKeypair, sequence: u64| {
+        let signature = current
+            .sign_rekey_message(&replace_message(
+                genesis_hash,
+                &owner.pubkey(),
+                44,
+                &commitment2,
+                sequence,
+            ))
+            .unwrap();
+        replace(
+            &owner.pubkey(),
+            44,
+            current.public_key(),
+            44,
+            &commitment2,
+            &signature,
+        )
+    };
+    let replace_ix = |current: &MlDsaAccountKeypair, sequence: u64| {
+        replace_ix_for(&genesis_hash, current, sequence)
+    };
+    // Review 2 S4: a replacement signed on another cluster (same address,
+    // key and sequence) is refused here.
+    assert_eq!(
+        run(ed25519_v1(
+            &[replace_ix_for(&[7; 32], &key, 0)],
+            &[&bystander]
+        )),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(RekeyError::InvalidSignature as u32)
+        ))
+    );
+    assert_eq!(
+        run(ed25519_v1(&[replace_ix(&key2, 0)], &[&bystander])),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(RekeyError::NotTheCommittedKey as u32)
+        ))
+    );
+    // Signed for the wrong sequence: refused.
+    assert_eq!(
+        run(ed25519_v1(&[replace_ix(&key, 1)], &[&bystander])),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(RekeyError::InvalidSignature as u32)
+        ))
+    );
+    // Any fee payer may submit it: the ML-DSA signature authorizes it.
+    assert_eq!(
+        run(ed25519_v1(&[replace_ix(&key, 0)], &[&bystander])),
+        Ok(())
+    );
+    let record = RecordAccount::decode(
+        bank.get_account(&record_address(&owner.pubkey()).0)
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    assert_eq!(record.sequence, 1);
+    assert!(record.record.opens(44, key2.public_key()));
+    refused(run(rekeyed(&owner, &key, true)));
+    assert_eq!(run(rekeyed(&owner, &key2, true)), Ok(()));
+    // A child bank starts with an empty cache.
+    let child = new_from_parent_with_fork_next_slot(bank.clone(), bank_forks.as_ref());
+    assert_eq!(child.x1_rekey_records.len(), 0);
+}
+
+mod genesis_certificate_layouts {
+    use {
+        super::*,
+        agave_votor_messages::consensus_message::Block,
+        solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
+    };
+
+    /// The genesis certificate account of a 3-node X1 v4.1 (608203cef9) cluster that migrated
+    /// to Alpenglow with the genesis certificate on (5031, 9wrzbBmpLq22F8g9NKGwE4xeBptY72UbaMeRCeJtmQSj).
+    const X1_V41_GENESIS_CERT_ACCOUNT_HEX: &str = concat!(
+        "05000000a71300000000000084eb62e30768f97f2af49bec8e3dc4325f829a7ad67f0999a262cef5c06409800c73b889",
+        "aa02e0b4a546f7c9e868a0fb974160d01809f500e639cd316d2ac01f4e316eb3c45312baa2a0cc36661782a30afd2d57",
+        "dd2941c29a4a50929374ef531191b89ecca95583d5b52c535d4335ee8a829e77c3e0ee5d62aafc48914c79561388ef3b",
+        "e7c6f09c990db5266d28a311cf6dce784b0b20355ac937c3f24cb31cc32360fa9edc8684d93f422fca178cb116ad6444",
+        "8e949a062c916d8ea9517cf291612a8902d5e270c45b2739a4eede307682aeae59e86386da67e34705c3e60404000000",
+        "0000000000030007",
+    );
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn sample_cert(slot: Slot) -> GenesisCert {
+        GenesisCert {
+            block: Block {
+                slot,
+                block_id: Hash::new_unique().into(),
+            },
+            signature: CertSignature {
+                signature: BLSSignature([7; BLS_SIGNATURE_AFFINE_SIZE]),
+                bitmap: vec![0, 3, 0, 7],
+            },
+        }
+    }
+
+    fn native_bytes(cert: &GenesisCert) -> Vec<u8> {
+        wincode::serialize(&WireBlockCertMessage {
+            block: cert.block,
+            signature: WireCertSignature {
+                signature: cert.signature.signature,
+                bitmap: cert.signature.bitmap.clone(),
+            },
+        })
+        .unwrap()
+    }
+
+    fn v41_bytes(cert: &GenesisCert) -> Vec<u8> {
+        let mut data = 5u32.to_le_bytes().to_vec();
+        data.extend(native_bytes(cert));
+        data
+    }
+
+    #[test]
+    fn test_decode_genesis_certificate_native_layout() {
+        for slot in [0, 5, 5031, u64::MAX] {
+            let cert = sample_cert(slot);
+            assert_eq!(decode_genesis_certificate(&native_bytes(&cert)), Some(cert));
+        }
+    }
+
+    #[test]
+    fn test_decode_genesis_certificate_x1_v41_layout() {
+        let data = from_hex(X1_V41_GENESIS_CERT_ACCOUNT_HEX);
+        assert_eq!(data.len(), 248);
+        let cert = decode_genesis_certificate(&data).unwrap();
+        assert_eq!(cert.block.slot, 5031);
+        assert_eq!(
+            cert.block.block_id,
+            Hash::from_str("9wrzbBmpLq22F8g9NKGwE4xeBptY72UbaMeRCeJtmQSj")
+                .unwrap()
+                .into()
+        );
+        assert_eq!(cert.signature.signature.0[..], data[44..236]);
+        assert_eq!(cert.signature.bitmap, vec![0, 3, 0, 7]);
+
+        for slot in [0, 5, 5031, u64::MAX] {
+            let cert = sample_cert(slot);
+            assert_eq!(decode_genesis_certificate(&v41_bytes(&cert)), Some(cert));
+        }
+    }
+
+    #[test]
+    fn test_decode_genesis_certificate_rejects_garbage() {
+        let cert = sample_cert(5031);
+        let native = native_bytes(&cert);
+        let v41 = v41_bytes(&cert);
+
+        let mut bad = vec![vec![], vec![5, 0, 0, 0], vec![0; 8], vec![0xff; 248]];
+        // truncated or extended by one byte
+        bad.push(native[..native.len() - 1].to_vec());
+        bad.push(v41[..v41.len() - 1].to_vec());
+        bad.push([native.as_slice(), &[0]].concat());
+        bad.push([v41.as_slice(), &[0]].concat());
+        // another CertificateType tag in front of the payload
+        for tag in [0u32, 4, 6] {
+            bad.push([tag.to_le_bytes().as_slice(), &native].concat());
+        }
+        // huge declared bitmap length
+        let mut huge = native.clone();
+        let len_offset = native.len() - cert.signature.bitmap.len() - 8;
+        huge[len_offset..len_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad.push(huge.clone());
+        bad.push([5u32.to_le_bytes().as_slice(), &huge].concat());
+        for data in bad {
+            assert_eq!(decode_genesis_certificate(&data), None, "{data:?}");
+        }
+
+        // arbitrary data of every length up to 300 bytes never panics
+        for len in 0..300 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let _ = decode_genesis_certificate(&data);
+        }
+    }
+
+    #[test]
+    fn test_get_alpenglow_genesis_certificate_layouts() {
+        let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000_000);
+        // start without the placeholder certificate that alpenglow test genesis configs carry
+        genesis_config.accounts.remove(&GENESIS_CERTIFICATE_ACCOUNT);
+        let bank = Bank::new_for_tests(&genesis_config);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), None);
+
+        let store = |data: Vec<u8>| {
+            let lamports = Rent::default().minimum_balance(data.len());
+            bank.store_account(
+                &GENESIS_CERTIFICATE_ACCOUNT,
+                &AccountSharedData::new_with_data(lamports, data, &system_program::ID),
+            );
+        };
+
+        // prefunded, no data
+        store(vec![]);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), None);
+
+        // X1 v4.1 layout
+        store(from_hex(X1_V41_GENESIS_CERT_ACCOUNT_HEX));
+        assert_eq!(
+            bank.get_alpenglow_genesis_certificate()
+                .map(|cert| cert.block.slot),
+            Some(5031)
+        );
+
+        // garbage: no panic
+        store(vec![0xab; 100]);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), None);
+
+        // native layout, written by this version
+        let cert = sample_cert(5031);
+        bank.set_alpenglow_genesis_certificate(&cert);
+        assert_eq!(bank.get_alpenglow_genesis_certificate(), Some(cert));
+    }
+}
+
+/// X1 SIGAUDIT NC1: a governance key (a test key here; the real one is the
+/// owner's) creates a governance-derived feature account and an approval
+/// with v1 transactions it signs; the result activates through
+/// `compute_active_feature_set`. Nobody else can create those addresses:
+/// they are off-curve and the system program needs the base's signature.
+#[test]
+fn test_x1_feature_governance_transactions() {
+    use {
+        crate::x1_feature_governance::{
+            activation_instruction, approval_instruction, derive_feature_id,
+        },
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_transaction},
+    };
+    let governance_key = MlDsaAccountKeypair::from_seed_44(&[61; 32]);
+    let governance = governance_key.address();
+    assert!(!governance.is_on_curve());
+    let other_key = MlDsaAccountKeypair::from_seed_44(&[63; 32]);
+    let other = other_key.address();
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000_000_000);
+    for funded in [governance, other] {
+        genesis_config.add_account(
+            funded,
+            AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+        );
+    }
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    for id in [
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ] {
+        bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(60_000),
+        loaded_accounts_data_size_limit: Some(256 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+    let rent = bank.get_minimum_balance_for_rent_exemption(Feature::size_of());
+
+    // Activation of a governance-derived (here: test-key-derived) id.
+    let (_, id) = derive_feature_id(&governance, "enable_mldsa_repair_ping").unwrap();
+    assert!(!id.is_on_curve());
+    let ix = activation_instruction(&governance, "enable_mldsa_repair_ping", rent).unwrap();
+    let tx =
+        build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    let account = bank.get_account(&id).unwrap();
+    assert_eq!(account.owner(), &solana_sdk_ids::feature::id());
+    assert_eq!(feature::from_account(&account).unwrap().activated_at, None);
+
+    // Approval of an on-curve feature id.
+    let target = feature_set::disable_classical_signature_verifiers::id();
+    let ix = approval_instruction(&governance, &target, rent).unwrap();
+    let address = ix.accounts[1].pubkey;
+    assert!(!address.is_on_curve());
+    let tx =
+        build_v1_transaction(&governance_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
+
+    // Review 15 S14 (6), negative: another key cannot create the governance's
+    // feature id or approval (it cannot sign for the governance base), and
+    // what it creates for itself lands at other addresses.
+    let name = "enable_mldsa_server_attestation";
+    let (_, id) = derive_feature_id(&governance, name).unwrap();
+    let target = feature_set::disable_classical_zk_elgamal_proof::id();
+    let approval = approval_instruction(&governance, &target, rent).unwrap();
+    let approval_address = approval.accounts[1].pubkey;
+    // Review r1 SF5: the transaction is built (a placeholder, zero,
+    // signature in the governance's signer slot) and reaches the bank, which
+    // refuses it at signature verification.
+    let placeholder = solana_signer::null_signer::NullSigner::new(&governance);
+    for ix in [
+        activation_instruction(&governance, name, rent).unwrap(),
+        approval,
+    ] {
+        let tx = build_v1_transaction(
+            &other_key,
+            &[ix],
+            &[&placeholder],
+            bank.last_blockhash(),
+            config,
+        )
+        .unwrap();
+        assert!(tx.message.static_account_keys().contains(&governance));
+        assert_eq!(
+            bank.verify_transaction(
+                transaction_view_from_versioned_transaction(tx).unwrap(),
+                TransactionVerificationMode::FullVerification,
+            )
+            .map(|_| ()),
+            Err(TransactionError::SignatureFailure)
+        );
+    }
+    assert!(bank.get_account(&id).is_none());
+    assert!(bank.get_account(&approval_address).is_none());
+    let (_, own_id) = derive_feature_id(&other, name).unwrap();
+    assert_ne!(own_id, id);
+    let ix = activation_instruction(&other, name, rent).unwrap();
+    let tx = build_v1_transaction(&other_key, &[ix], &[], bank.last_blockhash(), config).unwrap();
+    assert_eq!(process_one(&bank, tx), Ok(()));
+    assert!(bank.get_account(&own_id).is_some());
+    assert!(bank.get_account(&id).is_none());
+}
+
+/// Review 16 M3: `mldsa-cli governance activate / approve` on a target that
+/// someone pre-funded (a system account with lamports, where
+/// `create_account_with_seed` fails): the CLI's instructions top it up and
+/// allocate-and-assign it, and the result is a pending feature account /
+/// an approval; a created target reads as done. Throwaway key.
+#[test]
+fn test_x1_cli_governance_pre_funded_targets() {
+    use x1_mldsa_cli::{
+        MlDsaKeypair, MlDsaParameterSet,
+        governance::{
+            Target, activation_instructions, approval_instructions, approval_seed_and_address,
+            build, derive_feature_id, is_pending_feature, target_state,
+        },
+        native,
+    };
+    let key = MlDsaKeypair::from_seed(MlDsaParameterSet::MlDsa44, [62; 32]);
+    let governance = native::address(&key).unwrap();
+    let (mut genesis_config, mint) = create_genesis_config(1_000_000_000_000);
+    genesis_config.add_account(
+        governance,
+        AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+    );
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![feature_set::enable_mldsa_accounts::id()],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    for id in [
+        feature_set::enable_mldsa_precompile::id(),
+        feature_set::enable_mldsa_accounts::id(),
+    ] {
+        bank.store_account(&id, &feature::create_account(&Feature::default(), 42));
+    }
+    bank.compute_and_apply_new_feature_activations();
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let opts = native::default_options();
+    let feature_program = solana_sdk_ids::feature::id();
+    let state = |address: &Pubkey, owner: &Pubkey| {
+        let account = bank.get_account(address);
+        target_state(
+            account
+                .as_ref()
+                .map(|a| (a.owner(), a.lamports(), a.data().len())),
+            owner,
+        )
+        .unwrap()
+    };
+    let send = |instructions: &[Instruction]| {
+        let tx = build(&key, instructions, bank.last_blockhash(), &opts).unwrap();
+        process_one(&bank, tx)
+    };
+    let fund = |to: &Pubkey, lamports: u64| {
+        bank.transfer(lamports, &mint, to).unwrap();
+    };
+    let rent = bank.get_minimum_balance_for_rent_exemption(Feature::size_of());
+
+    // Absent: created.
+    let (_, id) = derive_feature_id(&governance, "enable_mldsa_repair_ping").unwrap();
+    assert_eq!(state(&id, &feature_program), Target::Absent);
+    assert_eq!(
+        send(
+            &activation_instructions(
+                &governance,
+                "enable_mldsa_repair_ping",
+                rent,
+                Target::Absent
+            )
+            .unwrap()
+        ),
+        Ok(())
+    );
+    assert_eq!(state(&id, &feature_program), Target::Done);
+
+    // Pre-funded (the least a transfer can leave there: rent exemption of
+    // an empty account, below a feature account's): create fails, the
+    // take-over tops it up and allocates it.
+    let name = "require_mldsa_tpu_identity";
+    let (_, id) = derive_feature_id(&governance, name).unwrap();
+    let empty_rent = bank.get_minimum_balance_for_rent_exemption(0);
+    assert!(empty_rent < rent);
+    fund(&id, empty_rent);
+    assert_eq!(
+        state(&id, &feature_program),
+        Target::Funded {
+            lamports: empty_rent
+        }
+    );
+    assert!(
+        send(&activation_instructions(&governance, name, rent, Target::Absent).unwrap()).is_err()
+    );
+    assert_eq!(
+        send(
+            &activation_instructions(&governance, name, rent, state(&id, &feature_program))
+                .unwrap()
+        ),
+        Ok(())
+    );
+    let account = bank.get_account(&id).unwrap();
+    assert!(is_pending_feature(account.owner(), account.data()));
+    assert_eq!(feature::from_account(&account).unwrap().activated_at, None);
+    assert_eq!(account.lamports(), rent);
+    assert_eq!(state(&id, &feature_program), Target::Done);
+
+    // Approval address pre-funded above rent: no transfer needed.
+    let target = feature_set::disable_classical_signature_verifiers::id();
+    let (_, address) = approval_seed_and_address(&governance, &target).unwrap();
+    let approval_rent = empty_rent;
+    fund(&address, approval_rent + 5);
+    let ixs = approval_instructions(
+        &governance,
+        &target,
+        approval_rent,
+        state(&address, &target),
+    )
+    .unwrap();
+    assert_eq!(ixs.len(), 1);
+    assert_eq!(send(&ixs), Ok(()));
+    assert_eq!(bank.get_account(&address).unwrap().owner(), &target);
+    assert_eq!(state(&address, &target), Target::Done);
+}
+
+/// External audit M3: an Ed25519-only v1 transaction with an auth
+/// instruction, sanitized (sigverified) in the epoch before re-key auth
+/// activates, is refused by `resanitize_transaction_minimally` in the
+/// activation epoch, so it never enters a block whose replay verifies its
+/// (unverified) auth entry. Sanitized in the activation epoch, or without an
+/// auth instruction, it passes.
+#[test]
+fn test_resanitize_refuses_unverified_rekey_auth_across_activation() {
+    let (mut genesis_config, mint) = create_genesis_config(1_000_000_000_000);
+    genesis_config.epoch_schedule = EpochSchedule::custom(32, 32, false);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    bank.activate_feature(&feature_set::enable_x1_tx_v1_fees::id());
+    bank.activate_feature(&feature_set::enable_mldsa_accounts::id());
+    assert!(!bank.mldsa_account_features().enable_rekey_auth);
+    bank.store_account(
+        &feature_set::enable_mldsa_account_rekey::id(),
+        &feature::create_account(&Feature::default(), 42),
+    );
+    let (bank0, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank1 = new_from_parent_next_epoch(bank0, bank_forks.as_ref(), 1);
+    assert_eq!(bank1.epoch(), 1);
+    assert!(bank1.mldsa_account_features().enable_rekey_auth);
+
+    let mut data = vec![1u8, x1_mldsa_account::AUTH_VERSION, 0, 1];
+    data.resize(
+        x1_mldsa_account::AUTH_HEADER_SIZE + x1_mldsa_account::AUTH_ENTRY_SIZE,
+        0,
+    );
+    let v1_tx = |instructions: &[Instruction]| {
+        let message = v1::Message::try_compile_with_config(
+            &mint.pubkey(),
+            instructions,
+            bank1.last_blockhash(),
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&mint]).unwrap();
+        verify_versioned_transaction(&bank1, tx, TransactionVerificationMode::HashOnly).unwrap()
+    };
+    let junk = v1_tx(&[Instruction::new_with_bytes(
+        x1_mldsa_account::id(),
+        &data,
+        vec![],
+    )]);
+    assert_eq!(
+        bank1.resanitize_transaction_minimally(&junk, 0, Slot::MAX),
+        Err(TransactionError::SignatureFailure)
+    );
+    assert_eq!(
+        bank1.resanitize_transaction_minimally(&junk, 1, Slot::MAX),
+        Ok(())
+    );
+    let plain = v1_tx(&[system_instruction::transfer(
+        &mint.pubkey(),
+        &Pubkey::new_unique(),
+        1,
+    )]);
+    assert_eq!(
+        bank1.resanitize_transaction_minimally(&plain, 0, Slot::MAX),
+        Ok(())
+    );
+}
+
+/// SIGAUDIT GD2 step 2: `require_mldsa_transaction_signers` (with its
+/// prerequisite, the sunset `require_mldsa_rekey_signature`) refuses every
+/// Ed25519 signer without a re-key record, fee payer included and without a
+/// fee. A re-keyed signer with its committed key and a native ML-DSA account
+/// still transact. Without the sunset the gate does nothing.
+#[test_case(true ; "with the sunset")]
+#[test_case(false ; "without the sunset")]
+fn test_require_mldsa_transaction_signers(sunset: bool) {
+    use {
+        solana_message::{VersionedMessage, v1},
+        x1_mldsa_account::builder::{MlDsaAccountKeypair, build_v1_rekeyed_transaction, transfer},
+        x1_mldsa_pq::rekey::{RekeyRecord, rekey_commitment},
+        x1_mldsa_rekey_program::{RecordAccount, record_address},
+    };
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair: mint,
+        ..
+    } = create_genesis_config_with_leader(
+        1_000_000_000_000_000,
+        &Pubkey::new_from_array([71; 32]),
+        1_000_000_000_000,
+    );
+    genesis_config.rent = Rent::default();
+    let owner = Keypair::new_from_array([72; 32]);
+    let bystander = Keypair::new_from_array([73; 32]);
+    let key = MlDsaAccountKeypair::from_seed_44(&[74; 32]);
+    let native = MlDsaAccountKeypair::from_seed_44(&[75; 32]);
+    for address in [owner.pubkey(), bystander.pubkey(), native.address()] {
+        genesis_config.add_account(
+            address,
+            AccountSharedData::new(10_000_000_000, 0, &system_program::id()),
+        );
+    }
+    let record = RecordAccount {
+        record: RekeyRecord {
+            address: owner.pubkey(),
+            parameter_set: 44,
+            commitment: rekey_commitment(44, key.public_key()),
+            registered_slot: 0,
+        },
+        sequence: 0,
+    };
+    let mut account = AccountSharedData::new(
+        genesis_config
+            .rent
+            .minimum_balance(x1_mldsa_rekey_program::RECORD_SIZE),
+        x1_mldsa_rekey_program::RECORD_SIZE,
+        &x1_mldsa_rekey_program::id(),
+    );
+    account.set_data_from_slice(&record.encode());
+    genesis_config.add_account(record_address(&owner.pubkey()).0, account);
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    // External audit L3: each gate one boundary after its prerequisites.
+    // `require_mldsa_transaction_signers` needs the sunset, so without it
+    // the gate is set directly (no boundary activates it so; this case
+    // keeps the signer rule covered on its own).
+    let mut steps = vec![
+        vec![
+            feature_set::enable_mldsa_precompile::id(),
+            feature_set::enable_mldsa_accounts::id(),
+        ],
+        vec![feature_set::enable_mldsa_account_rekey::id()],
+    ];
+    if sunset {
+        steps.push(vec![feature_set::require_mldsa_rekey_signature::id()]);
+        steps.push(vec![feature_set::require_mldsa_transaction_signers::id()]);
+    }
+    for step in steps {
+        for id in &step {
+            bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+        }
+        bank.compute_and_apply_new_feature_activations();
+    }
+    if !sunset {
+        bank.activate_feature(&feature_set::require_mldsa_transaction_signers::id());
+    }
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::require_mldsa_transaction_signers::id())
+    );
+    assert!(
+        !FeatureSet::all_enabled().is_active(&feature_set::require_mldsa_transaction_signers::id())
+    );
+    let config = v1::TransactionConfig {
+        compute_unit_limit: Some(400_000),
+        loaded_accounts_data_size_limit: Some(1024 * 1024),
+        ..v1::TransactionConfig::empty()
+    };
+    let run = |tx: VersionedTransaction| -> Result<()> {
+        bank.verify_transaction(
+            transaction_view_from_versioned_transaction(tx.clone()).unwrap(),
+            TransactionVerificationMode::FullVerification,
+        )?;
+        process_one(&bank, tx)
+    };
+    let plain = |payer: &Keypair, lamports: u64| {
+        VersionedTransaction::try_new(
+            VersionedMessage::V1(
+                v1::Message::try_compile_with_config(
+                    &payer.pubkey(),
+                    &[system_instruction::transfer(
+                        &payer.pubkey(),
+                        &mint.pubkey(),
+                        lamports,
+                    )],
+                    bank.last_blockhash(),
+                    config,
+                )
+                .unwrap(),
+            ),
+            &[payer],
+        )
+        .unwrap()
+    };
+
+    // A plain Ed25519 transaction of an address without a record: refused,
+    // no fee, under the sunset; accepted without it.
+    let balance = bank.get_balance(&bystander.pubkey());
+    if sunset {
+        assert_eq!(
+            run(plain(&bystander, 1)),
+            Err(TransactionError::SignatureFailure)
+        );
+        assert_eq!(bank.get_balance(&bystander.pubkey()), balance);
+        // Legacy too.
+        let legacy = Transaction::new_signed_with_payer(
+            &[system_instruction::transfer(
+                &bystander.pubkey(),
+                &mint.pubkey(),
+                2,
+            )],
+            Some(&bystander.pubkey()),
+            &[&bystander],
+            bank.last_blockhash(),
+        );
+        assert_eq!(
+            process_one(&bank, legacy.into()),
+            Err(TransactionError::SignatureFailure)
+        );
+    } else {
+        assert_eq!(run(plain(&bystander, 1)), Ok(()));
+    }
+    // The re-keyed address with its committed key and the record: accepted.
+    let tx = build_v1_rekeyed_transaction(
+        &owner,
+        &key,
+        &[
+            system_instruction::transfer(&owner.pubkey(), &mint.pubkey(), 3),
+            x1_mldsa_rekey_program::prove(&owner.pubkey()),
+        ],
+        &[],
+        bank.last_blockhash(),
+        config,
+    )
+    .unwrap();
+    assert_eq!(run(tx), Ok(()));
+    // A native ML-DSA account: accepted.
+    let tx = transfer(&native, &mint.pubkey(), 4, bank.last_blockhash()).unwrap();
+    assert_eq!(run(tx), Ok(()));
 }

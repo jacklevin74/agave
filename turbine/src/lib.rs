@@ -9,6 +9,8 @@ pub mod retransmit_stage;
 
 pub mod sigverify_shreds;
 
+pub mod x1_fec_ingest;
+
 pub use solana_net_utils::PinnedXdpSender as XdpSender;
 
 #[macro_use]

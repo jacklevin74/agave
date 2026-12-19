@@ -6,6 +6,7 @@ mod command;
 mod config;
 mod defaults;
 mod stop_process;
+mod x1_release;
 
 pub fn is_semver(semver: &str) -> Result<(), String> {
     match semver::Version::parse(semver) {
@@ -43,8 +44,17 @@ fn handle_init(matches: &ArgMatches<'_>, config_file: &str) -> Result<(), String
     let data_dir = matches.value_of("data_dir").unwrap();
     let no_modify_path = matches.is_present("no_modify_path");
     let explicit_release = explicit_release_of(matches, "explicit_release");
+    let x1_release_key = matches.value_of("mldsa_release_key").map(str::to_string);
+    let x1_release_url = matches.value_of("mldsa_release_url").map(str::to_string);
 
-    command::init(config_file, data_dir, no_modify_path, explicit_release)
+    command::init(
+        config_file,
+        data_dir,
+        no_modify_path,
+        explicit_release,
+        x1_release_key,
+        x1_release_url,
+    )
 }
 
 pub fn main() -> Result<(), String> {
@@ -88,6 +98,43 @@ pub fn main() -> Result<(), String> {
                     Arg::with_name("no_modify_path")
                         .long("no-modify-path")
                         .help("Don't configure the PATH environment variable"),
+                )
+                .arg(
+                    Arg::with_name("mldsa_release_key")
+                        .long("mldsa-release-key")
+                        .value_name("KEY_ID")
+                        .takes_value(true)
+                        .validator(|key_id| {
+                            if x1_release::is_key_id(&key_id) {
+                                Ok(())
+                            } else {
+                                Err("expected 64 hex digits (mldsa-cli release key-id)".to_string())
+                            }
+                        })
+                        .help(
+                            "X1: install only archives listed in an ML-DSA-signed release \
+                             manifest (<archive url>.x1-manifest and .x1-manifest.sig) by this \
+                             release key",
+                        ),
+                )
+                .arg(
+                    Arg::with_name("mldsa_release_url")
+                        .long("mldsa-release-url")
+                        .value_name("URL")
+                        .takes_value(true)
+                        .requires("mldsa_release_key")
+                        .validator(|url| {
+                            url::Url::parse(&url)
+                                .ok()
+                                .filter(|url| url.scheme() == "https")
+                                .map(|_| ())
+                                .ok_or_else(|| "expected an https URL".to_string())
+                        })
+                        .help(
+                            "X1: download releases from this base URL (<url>/v<version>/ and \
+                             <url>/<channel>/, each archive with its signed manifest) instead of \
+                             the upstream hosts, which carry no X1 manifests",
+                        ),
                 )
                 .arg(
                     Arg::with_name("explicit_release")
@@ -205,6 +252,42 @@ pub fn main_init() -> Result<(), String> {
             Arg::with_name("no_modify_path")
                 .long("no-modify-path")
                 .help("Don't configure the PATH environment variable"),
+        )
+        .arg(
+            Arg::with_name("mldsa_release_key")
+                .long("mldsa-release-key")
+                .value_name("KEY_ID")
+                .takes_value(true)
+                .validator(|key_id| {
+                    if x1_release::is_key_id(&key_id) {
+                        Ok(())
+                    } else {
+                        Err("expected 64 hex digits (mldsa-cli release key-id)".to_string())
+                    }
+                })
+                .help(
+                    "X1: install only archives listed in an ML-DSA-signed release manifest \
+                     (<archive url>.x1-manifest and .x1-manifest.sig) by this release key",
+                ),
+        )
+        .arg(
+            Arg::with_name("mldsa_release_url")
+                .long("mldsa-release-url")
+                .value_name("URL")
+                .takes_value(true)
+                .requires("mldsa_release_key")
+                .validator(|url| {
+                    url::Url::parse(&url)
+                        .ok()
+                        .filter(|url| url.scheme() == "https")
+                        .map(|_| ())
+                        .ok_or_else(|| "expected an https URL".to_string())
+                })
+                .help(
+                    "X1: download releases from this base URL (<url>/v<version>/ and \
+                     <url>/<channel>/, each archive with its signed manifest) instead of the \
+                     upstream hosts, which carry no X1 manifests",
+                ),
         )
         .arg(
             Arg::with_name("explicit_release")

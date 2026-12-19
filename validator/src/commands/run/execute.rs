@@ -329,6 +329,18 @@ pub fn execute(
         .map(|path| solana_core::mldsa_identity_service::load_identity_key(Path::new(path)))
         .transpose()?;
 
+    // X1 (gap 3 of docs/x1-pq): BLS voting keypairs from files.
+    let authorized_voter_bls_keypairs = matches
+        .values_of("authorized_voter_bls_keypairs")
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            solana_bls_signatures::keypair::Keypair::read_json_file(path)
+                .map(Arc::new)
+                .map_err(|err| format!("BLS keypair {path}: {err}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let authorized_voter_bls_keypairs = Arc::new(RwLock::new(authorized_voter_bls_keypairs));
     let authorized_voter_keypairs = keypairs_of(matches, "authorized_voter_keypairs")
         .map(|keypairs| keypairs.into_iter().map(Arc::new).collect())
         .unwrap_or_else(|| vec![Arc::new(keypair_of(matches, "identity").expect("identity"))]);
@@ -621,6 +633,16 @@ pub fn execute(
         ),
         mldsa_identity,
         mldsa_identity_next,
+        x1_allowed_unimplemented_v41_features: if matches
+            .is_present("x1_allow_unimplemented_v41_feature")
+        {
+            values_t_or_exit!(matches, "x1_allow_unimplemented_v41_feature", Pubkey)
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        },
+        authorized_voter_bls_keypairs,
     };
 
     storage::prepare(
@@ -682,6 +704,7 @@ pub fn execute(
             validator_exit_backpressure: validator_config.validator_exit_backpressure.clone(),
             start_progress: start_progress.clone(),
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            authorized_voter_bls_keypairs: validator_config.authorized_voter_bls_keypairs.clone(),
             post_init: admin_service_post_init.clone(),
             tower_storage: validator_config.tower_storage.clone(),
             vote_history_storage: validator_config.vote_history_storage.clone(),

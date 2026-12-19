@@ -619,6 +619,48 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 ),
         )
         .arg(
+            Arg::with_name("mldsa_identity_anchor")
+                .long("mldsa-identity-anchor")
+                .takes_value(true)
+                .value_name("VOTE_PUBKEY:PUBLIC_KEY_FILE")
+                .multiple(true)
+                .number_of_values(1)
+                .help(
+                    "X1: anchor the ML-DSA identity key of PUBLIC_KEY_FILE (an identity \
+                     public-key file: mldsa-cli pubkey --key KEY --out FILE) in the genesis vote \
+                     account VOTE_PUBKEY, for its node identity",
+                ),
+        )
+        .arg(
+            Arg::with_name("activate_x1_pq_features")
+                .long("activate-x1-pq-features")
+                .takes_value(false)
+                .help(
+                    "X1: activate the opt-in post-quantum gates (X1_OPT_IN_FEATURES, incl. \
+                     require_mldsa_identity_anchor and require_mldsa_stake_authority) at genesis, \
+                     except the re-key sunset require_mldsa_rekey_signature and the final \
+                     require_mldsa_transaction_signers (activate them later, after the re-key \
+                     registration window) and the reissued ids (aliases). Every genesis vote \
+                     account must then hold an ML-DSA identity anchor (--mldsa-identity-anchor), \
+                     and no genesis stake account may have an Ed25519 staker or withdrawer (it \
+                     could never be deactivated or withdrawn): use \
+                     --bootstrap-stake-authorized-pubkey with a native ML-DSA address",
+                ),
+        )
+        .arg(
+            Arg::with_name("x1_allow_placeholder_governance")
+                .long("x1-allow-placeholder-governance")
+                .takes_value(false)
+                .requires("activate_x1_pq_features")
+                .help(
+                    "X1, test clusters only: let --activate-x1-pq-features use the placeholder \
+                     governance address x1_feature_governance::GOVERNANCE of this branch. Without \
+                     it such a genesis is refused: a real genesis needs the address of a \
+                     governance key generated offline for the chain, and the governance ids \
+                     re-derived for it",
+                ),
+        )
+        .arg(
             Arg::with_name("max_genesis_archive_unpacked_size")
                 .long("max-genesis-archive-unpacked-size")
                 .value_name("NUMBER")
@@ -866,6 +908,34 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         }
     }
 
+    if let Some(anchors) = matches.values_of("mldsa_identity_anchor") {
+        for arg in anchors {
+            let (vote, path) = solana_genesis::mldsa_anchors::parse_mldsa_identity_anchor(arg)
+                .map_err(io::Error::other)?;
+            solana_genesis::mldsa_anchors::anchor_from_public_key_file(
+                &mut genesis_config,
+                &vote,
+                &path,
+            )
+            .map_err(io::Error::other)?;
+        }
+    }
+    if matches.is_present("activate_x1_pq_features") {
+        solana_genesis::mldsa_anchors::check_x1_governance_address(
+            agave_feature_set::x1_feature_governance::GOVERNANCE_IS_PLACEHOLDER,
+            matches.is_present("x1_allow_placeholder_governance"),
+        )
+        .map_err(io::Error::other)?;
+        solana_genesis::mldsa_anchors::check_x1_pq_genesis_features(
+            &genesis_config,
+            &features_to_deactivate,
+        )
+        .map_err(io::Error::other)?;
+        solana_genesis::mldsa_anchors::check_genesis_vote_accounts_anchored(&genesis_config)
+            .map_err(io::Error::other)?;
+        solana_genesis::mldsa_anchors::activate_x1_pq_genesis_features(&mut genesis_config);
+    }
+
     let max_genesis_archive_unpacked_size =
         value_t_or_exit!(matches, "max_genesis_archive_unpacked_size", u64);
 
@@ -879,6 +949,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         &mut genesis_config,
         issued_lamports - faucet_account_lamports,
     );
+    if matches.is_present("activate_x1_pq_features") {
+        solana_genesis::mldsa_anchors::check_genesis_stake_authorities(&genesis_config)
+            .map_err(io::Error::other)?;
+    }
 
     let parse_address = |address: &str, input_type: &str| {
         address.parse::<Pubkey>().unwrap_or_else(|err| {

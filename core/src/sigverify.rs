@@ -276,6 +276,7 @@ fn sigverify_features(bank: &Bank) -> sigverify::SigverifyFeatures {
         enable_tx_v1_8k: snapshot.enable_tx_v1_8k,
         enable_mldsa_accounts: mldsa.enable_mldsa_accounts,
         enable_mldsa_87: mldsa.enable_mldsa_87,
+        enable_mldsa_account_rekey: mldsa.enable_rekey_auth,
     }
 }
 
@@ -331,6 +332,7 @@ mod tests {
             enable_tx_v1_8k,
             enable_mldsa_accounts: false,
             enable_mldsa_87: false,
+            enable_mldsa_account_rekey: false,
         };
         assert_eq!(
             features.max_v1_transaction_size(),
@@ -379,6 +381,7 @@ mod tests {
                 enable_tx_v1_8k: true,
                 enable_mldsa_accounts: true,
                 enable_mldsa_87: true,
+                enable_mldsa_account_rekey: false,
             }
         );
     }

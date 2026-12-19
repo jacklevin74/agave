@@ -4,7 +4,7 @@ use solana_gossip::{contact_info::ContactInfo, gossip_service::discover_peers};
 use {
     clap::{
         App, AppSettings, Arg, ArgMatches, SubCommand, crate_description, crate_name, value_t,
-        value_t_or_exit, values_t,
+        value_t_or_exit, values_t, values_t_or_exit,
     },
     log::{info, warn},
     solana_clap_utils::{
@@ -155,6 +155,131 @@ fn get_clap_app<'ab, 'v>(name: &str, about: &'ab str, version: &'v str) -> App<'
                         .help("Maximum time to wait in seconds [default: wait forever]"),
                 ),
         )
+        .subcommand(
+            // X1 MF-1, test only: the duplicate-instance regression check on a
+            // local test cluster. Hidden, and it does nothing unless invoked.
+            SubCommand::with_name(TEST_DUPLICATE_CONTACT_INFO)
+                .about(
+                    "TEST ONLY (local test clusters): push a newer ContactInfo of the given \
+                     identity (signed with its Ed25519 keypair, no ML-DSA attestation) to the \
+                     given gossip addresses, repeatedly",
+                )
+                .setting(AppSettings::Hidden)
+                .setting(AppSettings::DisableVersion)
+                .arg(
+                    Arg::with_name("identity")
+                        .short("i")
+                        .long("identity")
+                        .value_name("PATH")
+                        .takes_value(true)
+                        .required(true)
+                        .validator(is_keypair_or_ask_keyword)
+                        .help("Ed25519 identity keypair of the node to duplicate"),
+                )
+                .arg(
+                    Arg::with_name("target")
+                        .long("target")
+                        .value_name("HOST:PORT")
+                        .takes_value(true)
+                        .multiple(true)
+                        .required(true)
+                        .validator(solana_net_utils::is_host_port)
+                        .help("Gossip address of the node to send to (localhost only)"),
+                )
+                .arg(
+                    Arg::with_name("shred_version")
+                        .long("shred-version")
+                        .value_name("VERSION")
+                        .takes_value(true)
+                        .required(true)
+                        .help("Shred version of the cluster (the duplicate is dropped otherwise)"),
+                )
+                .arg(
+                    Arg::with_name("duration")
+                        .long("duration")
+                        .value_name("SECONDS")
+                        .takes_value(true)
+                        .default_value("60")
+                        .help("How long to keep sending"),
+                )
+                .arg(
+                    Arg::with_name("interval_ms")
+                        .long("interval-ms")
+                        .value_name("MILLISECONDS")
+                        .takes_value(true)
+                        .default_value("100")
+                        .help("Time between two sends; each send is a fresh ContactInfo"),
+                ),
+        )
+}
+
+/// X1 MF-1, test only: the hidden subcommand that gossips a duplicate
+/// ContactInfo.
+const TEST_DUPLICATE_CONTACT_INFO: &str = "x1-test-push-duplicate-contact-info";
+
+/// X1 MF-1, test only: push a ContactInfo of `--identity` with a newer
+/// outset (a fresh one each time, so it is newer than that of a node started
+/// before the send) to each `--target` every `--interval-ms` for
+/// `--duration` seconds. A node of that identity that started before the send
+/// sees a duplicate instance of itself, signed only with the Ed25519 key.
+#[allow(deprecated)]
+fn process_test_duplicate_contact_info(
+    matches: &ArgMatches,
+    socket_addr_space: SocketAddrSpace,
+) -> Result<(), Box<dyn error::Error>> {
+    use solana_gossip::{
+        cluster_info::{ClusterInfo, push_messages_to_peer_for_tests},
+        crds_data::CrdsData,
+        crds_value::CrdsValue,
+    };
+    let identity = keypair_of(matches, "identity").ok_or("--identity: no keypair")?;
+    let pubkey = solana_signer::Signer::pubkey(&identity);
+    let targets = values_t_or_exit!(matches, "target", String)
+        .into_iter()
+        .map(|target| solana_net_utils::parse_host_port(&target))
+        .collect::<Result<Vec<SocketAddr>, _>>()?;
+    if let Some(target) = targets
+        .iter()
+        .find(|target| !socket_addr_space.check(target))
+    {
+        return Err(format!("{target} is a private address: pass --allow-private-addr").into());
+    }
+    let shred_version = value_t_or_exit!(matches, "shred_version", u16);
+    let duration = Duration::from_secs(value_t_or_exit!(matches, "duration", u64));
+    let interval = Duration::from_millis(value_t_or_exit!(matches, "interval_ms", u64));
+    eprintln!(
+        "TEST ONLY: pushing duplicate ContactInfos of {pubkey} (shred version {shred_version}) to \
+         {targets:?} for {duration:?}"
+    );
+    let start = std::time::Instant::now();
+    let mut num_sent = 0u64;
+    while start.elapsed() < duration {
+        // No sockets: the receiver checks for a duplicate instance before
+        // anything else, and does not insert a held duplicate.
+        let node = ClusterInfo::gossip_contact_info(
+            pubkey,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            shred_version,
+        );
+        let value = CrdsValue::new(CrdsData::ContactInfo(node), &identity);
+        for target in &targets {
+            match push_messages_to_peer_for_tests(
+                vec![value.clone()],
+                pubkey,
+                *target,
+                &socket_addr_space,
+            ) {
+                Ok(()) => num_sent = num_sent.saturating_add(1),
+                Err(err) => warn!("push to {target} failed: {err}"),
+            }
+        }
+        if num_sent % 50 == 1 {
+            info!("{num_sent} duplicate ContactInfos sent");
+        }
+        std::thread::sleep(interval);
+    }
+    eprintln!("sent {num_sent} duplicate ContactInfos of {pubkey}");
+    Ok(())
 }
 
 fn parse_matches() -> ArgMatches<'static> {
@@ -410,6 +535,9 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         }
         ("rpc-url", Some(matches)) => {
             process_rpc_url(matches, socket_addr_space)?;
+        }
+        (TEST_DUPLICATE_CONTACT_INFO, Some(matches)) => {
+            process_test_duplicate_contact_info(matches, socket_addr_space)?;
         }
         _ => unreachable!(),
     }

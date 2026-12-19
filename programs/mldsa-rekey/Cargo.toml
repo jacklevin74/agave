@@ -1,0 +1,35 @@
+[package]
+name = "x1-mldsa-rekey-program"
+description = "X1 re-key program: commitments from Ed25519 addresses to ML-DSA keys (docs/x1-pq gap 5)"
+documentation = "https://docs.rs/x1-mldsa-rekey-program"
+version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[lib]
+crate-type = ["lib"]
+name = "x1_mldsa_rekey_program"
+
+[dependencies]
+solana-instruction = { workspace = true, features = ["std"] }
+solana-instruction-error = { workspace = true }
+solana-program-runtime = { workspace = true }
+solana-pubkey = { workspace = true, features = ["curve25519"] }
+solana-sdk-ids = { workspace = true }
+solana-system-interface = { workspace = true }
+x1-mldsa-account = { workspace = true }
+x1-mldsa-pq = { workspace = true }
+x1-mldsa-verify = { workspace = true }
+
+[dev-dependencies]
+x1-mldsa-account = { workspace = true, features = ["builder"] }
+
+[lints]
+workspace = true

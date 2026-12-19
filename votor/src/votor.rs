@@ -89,7 +89,6 @@ use {
     solana_streamer::evicting_sender::EvictingSender,
     solana_validator_exit::Exit,
     std::{
-        collections::HashMap,
         sync::{Arc, RwLock, atomic::AtomicBool},
         thread::{self, JoinHandle},
         time::Duration,
@@ -128,6 +127,10 @@ pub struct VotorConfig {
 
     // Shared state
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files
+    /// (`--authorized-voter-bls-keypair`), used before keypairs derived from
+    /// the authorized voters' Ed25519 signatures.
+    pub authorized_voter_bls_keypairs: crate::voting_utils::SharedBlsKeypairs,
     pub blockstore: Arc<Blockstore>,
     pub bank_forks: Arc<RwLock<BankForks>>,
     pub cluster_info: Arc<ClusterInfo>,
@@ -155,6 +158,14 @@ pub struct VotorConfig {
     pub own_votes_receiver: Receiver<VoteMessage>,
     pub footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub consensus_metrics_receiver: ConsensusMetricsEventReceiver,
+
+    /// X1 (gap 1 of `docs/x1-pq`): root advances for the ML-DSA finality
+    /// checkpoint service (`pq_checkpoint`), sent while
+    /// `enable_mldsa_finality_checkpoints` is active on the new root.
+    pub x1_pq_rooted_sender: Option<Sender<crate::pq_checkpoint::PqRooted>>,
+    /// SIGAUDIT GD1: the ML-DSA finality status the checkpoint service
+    /// keeps; Votor consults it under `enable_mldsa_checkpoint_consensus`.
+    pub x1_pq_finality: Option<Arc<solana_runtime::x1_pq_finality::PqFinalityStatus>>,
 }
 
 /// Context shared with block creation, replay, gossip, banking stage etc
@@ -187,6 +198,7 @@ impl Votor {
             vote_history,
             vote_history_storage,
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs,
             blockstore,
             bank_forks,
             cluster_info,
@@ -206,6 +218,8 @@ impl Votor {
             consensus_message_receiver,
             consensus_metrics_sender,
             consensus_metrics_receiver,
+            x1_pq_rooted_sender,
+            x1_pq_finality,
             generated_cert_types,
             highest_finalized,
             bank_forks_controller,
@@ -240,7 +254,8 @@ impl Votor {
             identity_keypair,
             authorized_voter_keypairs,
             vote_history_storage,
-            derived_bls_keypairs: HashMap::new(),
+            derived_bls_keypairs: std::collections::HashMap::new(),
+            configured_bls_keypairs: authorized_voter_bls_keypairs,
             own_vote_sender,
             own_reward_sender: own_reward_aggregates_sender,
             bls_sender: bls_sender.clone(),
@@ -248,11 +263,14 @@ impl Votor {
             wait_to_vote_slot,
             sharable_banks: sharable_banks.clone(),
             consensus_metrics_sender,
+            x1_pq_finality,
         };
 
         let root_context = RootContext {
             bank_notification_sender,
             bank_forks_controller,
+            x1_pq_rooted_sender,
+            x1_pq_rooted_carry: std::sync::Mutex::default(),
         };
 
         let timer_manager = Arc::new(PlRwLock::new(TimerManager::new(

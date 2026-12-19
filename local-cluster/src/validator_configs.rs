@@ -85,6 +85,11 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         snapshot_packager_niceness_adj: config.snapshot_packager_niceness_adj,
         mldsa_identity: config.mldsa_identity.clone(),
         mldsa_identity_next: config.mldsa_identity_next.clone(),
+        x1_allowed_unimplemented_v41_features: config.x1_allowed_unimplemented_v41_features.clone(),
+        // Not shared between validators: a copy of the list.
+        authorized_voter_bls_keypairs: Arc::new(std::sync::RwLock::new(
+            config.authorized_voter_bls_keypairs.read().unwrap().clone(),
+        )),
     }
 }
 

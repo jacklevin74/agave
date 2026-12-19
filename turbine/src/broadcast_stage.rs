@@ -53,6 +53,7 @@ pub mod broadcast_duplicates_run;
 pub mod broadcast_metrics;
 pub(crate) mod broadcast_utils;
 pub(crate) mod standard_broadcast_run;
+pub mod x1_fec_signer;
 
 const _: () = const {
     // From https://github.com/anza-xyz/agave/pull/1735#discussion_r1644899183:
@@ -175,23 +176,42 @@ impl BroadcastStageType {
         // X1: the ML-DSA slot signer the standard broadcast signs with.
         let mldsa_slot_signer = cluster_info.mldsa_slot_signer();
         match self {
-            BroadcastStageType::Standard => BroadcastStage::new(
-                sock,
-                cluster_info,
-                receiver,
-                retransmit_slots_receiver,
-                exit_sender,
-                blockstore,
-                bank_forks,
-                StandardBroadcastRun::new(
-                    shred_version,
-                    migration_status,
-                    votor_event_sender,
-                    leader_schedule_cache,
-                )
-                .with_mldsa_slot_signer(mldsa_slot_signer),
-                xdp_sender,
-            ),
+            BroadcastStageType::Standard => {
+                // X1 gap 6 step 2, phase 4: the FEC set signers, each sending
+                // from a clone of the first broadcast socket.
+                let x1_fec_signer: Vec<_> = (0..x1_fec_signer::NUM_SIGNER_THREADS)
+                    .filter_map(|_| sock.first()?.try_clone().ok())
+                    .map(|socket| {
+                        x1_fec_signer::spawn(
+                            socket,
+                            cluster_info.clone(),
+                            bank_forks.clone(),
+                            leader_schedule_cache.clone(),
+                            blockstore.mldsa_shred_guard().fec_roots().clone(),
+                            exit_sender.clone(),
+                        )
+                    })
+                    .collect();
+                let mut stage = BroadcastStage::new(
+                    sock,
+                    cluster_info,
+                    receiver,
+                    retransmit_slots_receiver,
+                    exit_sender,
+                    blockstore,
+                    bank_forks,
+                    StandardBroadcastRun::new(
+                        shred_version,
+                        migration_status,
+                        votor_event_sender,
+                        leader_schedule_cache,
+                    )
+                    .with_mldsa_slot_signer(mldsa_slot_signer),
+                    xdp_sender,
+                );
+                stage.thread_hdls.extend(x1_fec_signer);
+                stage
+            }
 
             BroadcastStageType::BroadcastDuplicates(config) => BroadcastStage::new(
                 sock,
@@ -342,7 +362,6 @@ impl BroadcastStage {
         let (socket_sender, socket_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let (blockstore_sender, blockstore_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let bs_run = broadcast_stage_run.clone();
-
         let socket_sender_ = socket_sender.clone();
         let thread_hdl = {
             let blockstore = blockstore.clone();
@@ -541,7 +560,7 @@ pub enum BroadcastSocket<'a> {
 }
 
 /// Returns the pubkey of the next leader after `slot`, or None if it is us.
-fn next_broadcast_leader_pubkey(
+pub(crate) fn next_broadcast_leader_pubkey(
     leader_schedule_cache: &LeaderScheduleCache,
     working_bank: &solana_runtime::bank::Bank,
     my_pubkey: &Pubkey,

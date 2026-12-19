@@ -29,7 +29,7 @@ active on mainnet since epoch 1064 (2026-10-21; shipped in 4.3). **Base = upstre
 
 | gate | id | what |
 |---|---|---|
-| `alpenglow` | `A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS` | SIMD-0326, switches consensus to Votor (migration starts `MIGRATION_SLOT_OFFSET` = 5,000 slots into the activation epoch) |
+| `alpenglow` | `Akbg7s7jHkWBesstQvmYKgaErVo5115aL6etUxb33UJU` | SIMD-0326, switches consensus to Votor (migration starts `MIGRATION_SLOT_OFFSET` = 5,000 slots into the activation epoch) |
 | `alpenglow_fast_leader_handover` | `FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN` | SIMD-0326 fast leader handover (`UpdateParent`) |
 | `vote_state_v4` | `Gx4XFcrVMt4HUvPzTpTSVkdDVgcDSjKhDN1RqRS6KDuZ` | SIMD-0185, V4 vote state (needed for the BLS key) |
 | `bls_pubkey_management_in_vote_account` | `AnAP9zPV4KL7czAPQbFhpDKV2tx7g4UGNbK9wvXwjaRo` | SIMD-0387, BLS public key in the vote account |
@@ -119,7 +119,9 @@ What changed is the replay plumbing: in v4.5 replay is component-based for every
 
 **Unchanged.** Of the parent bank's vote accounts whose node identity is the slot leader and that hold an active record
 for it, the one with the smallest (anchored slot, address). The leader schedule under Alpenglow is still derived from
-vote accounts and node identities, so "the leader's vote accounts" has the same meaning.
+vote accounts and node identities, so "the leader's vote accounts" has the same meaning. **Replaced 2026-12-16
+(artifact T1/T2, accepted by the owner):** the anchor is read from the vote account the leader schedule keyed the
+slot by; see [`DECISIONS.md`](DECISIONS.md) and [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 6a.
 
 ### 3d. Votes stay classical until a post-quantum certificate exists
 

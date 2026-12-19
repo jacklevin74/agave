@@ -614,6 +614,15 @@ mod tests {
         }
     }
 
+    /// X1: the per-peer Votor rate `agave-votor-transport`'s
+    /// `test_x1_bls_traffic_at_production_rate` runs at. Gap 6 step 2's FEC
+    /// set signatures do not use Votor (phase 4: the shred path), so this
+    /// budget is BLS and checkpoint traffic only.
+    #[test]
+    fn test_x1_votor_rate_limit_is_the_transport_test_rate() {
+        assert_eq!(votor_rate_limit_pps(), 50);
+    }
+
     #[test]
     fn test_standstill_refresh_queue_cycles_by_slot() {
         let shred_verion = rand::rng().random();

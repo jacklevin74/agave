@@ -91,7 +91,13 @@ test('signing is always deterministic; an options argument (e.g. { hedged }) is 
 
 test('reserved signing context x1-mldsa-account-v1 is refused by the public signing APIs', async () => {
   const sdk = await import('../src/index.js');
-  assert.deepEqual([...sdk.RESERVED_SIGNING_CONTEXTS], ['x1-mldsa-account-v1']);
+  assert.equal(sdk.RESERVED_SIGNING_CONTEXTS[0], 'x1-mldsa-account-v1');
+  // External audit R2-M4: the re-key context and the identity contexts too.
+  for (const ctx of ['x1-mldsa-rekey-v1', 'x1-mldsa-pq-finality-v1', 'x1-mldsa-identity-binding-v1']) {
+    assert.ok(sdk.isReservedSigningContext(ctx), ctx);
+  }
+  assert.equal(sdk.RESERVED_SIGNING_CONTEXTS.length, 14);
+  assert.ok(sdk.isReservedSigningContext('x1-release-manifest-v1'));
   assert.ok(Object.isFrozen(sdk.RESERVED_SIGNING_CONTEXTS));
   assert.ok(sdk.isReservedSigningContext(sdk.NATIVE_SIGNING_CONTEXT));
   assert.ok(sdk.isReservedSigningContext('x1-mldsa-account-v1'));
@@ -106,6 +112,7 @@ test('reserved signing context x1-mldsa-account-v1 is refused by the public sign
     const kp = new MlDsaKeypair(p, SEED);
     assert.throws(() => kp.sign(m, sdk.NATIVE_SIGNING_CONTEXT), /reserved/);
     assert.throws(() => kp.sign(m, ctx), /reserved/);
+    assert.throws(() => kp.sign(m, new TextEncoder().encode('x1-mldsa-rekey-v1')), /reserved/);
     assert.throws(() => sdk.signedMldsaInstruction(kp, m, ctx), /reserved/);
     assert.throws(() => buildVerifyTx({ payer, keypair: kp, message: m, context: ctx, recentBlockhash: BLOCKHASH }), /reserved/);
     assert.throws(() => buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: m, context: ctx, recentBlockhash: BLOCKHASH }), /reserved/);
@@ -178,6 +185,42 @@ test('hybrid-send tx is byte-identical to Rust mldsa-cli', () => {
   assert.equal(tx.size, 4094);
   assert.equal(tx.signature, '2FdNScsLZ2AWgpDCFt26EoZ31ng3i8SEtps4zW4sDtZPp85Y7g5vTXRBCoRb7hrM9vQh6cpCVCqpSZuiiLdYrta3');
   assert.equal(sha(tx.wire), '43ba8f4dc12fd2384d69d283500a6433e2bad8951a217a59adcb573fb9f521f6');
+});
+
+test('S18: hybrid-send refuses a transaction message (legacy, v0, v1), as the Rust CLI', async () => {
+  const { compileV1Message, isTransactionMessage } = await import('../src/index.js');
+  const kp = new MlDsaKeypair(44, SEED);
+  const payerPub = bs58decode('6ASf5EcmmEHTgDJ4X4ZT5vT6iHVJBXPg5AN5YoTCpGWt');
+  const program = new Uint8Array(32).fill(9);
+  // Legacy: header, 2 keys, blockhash, 1 instruction (program 1, account 0, no data).
+  const legacyBody = concatBytes(
+    new Uint8Array([1, 0, 1, 2]),
+    payerPub,
+    program,
+    bs58decode(BLOCKHASH),
+    new Uint8Array([1, 1, 1, 0, 0]),
+  );
+  const legacy = legacyBody;
+  const v0 = concatBytes(new Uint8Array([0x80]), legacyBody, new Uint8Array([0]));
+  const v1 = compileV1Message(
+    payerPub,
+    [{ programId: program, accounts: [{ pubkey: payerPub, isSigner: true, isWritable: true }], data: new Uint8Array([7, 7]) }],
+    BLOCKHASH,
+    { computeUnitLimit: 1_000 },
+  ).bytes;
+  for (const message of [legacy, v0, v1]) {
+    assert.ok(isTransactionMessage(message));
+    assert.throws(
+      () => buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message, recentBlockhash: BLOCKHASH }),
+      /is a transaction message/,
+    );
+    // A trailing byte, or a missing one: not a transaction message.
+    assert.ok(!isTransactionMessage(concatBytes(message, new Uint8Array([0]))));
+    assert.ok(!isTransactionMessage(message.subarray(0, message.length - 1)));
+  }
+  for (const message of [new Uint8Array(0), fromHex('0011223344556677'), new Uint8Array(64), new Uint8Array([0x82])]) {
+    assert.ok(!isTransactionMessage(message));
+  }
 });
 
 test('oversize hybrid is rejected (8192-byte cap; > 4096 needs enable_tx_v1_8k)', async () => {

@@ -42,8 +42,11 @@ pub mod slot_root;
 
 pub use {
     binding::{MlDsaIdentityBinding, Rotation},
-    cache::{BoundKey, CacheUpdate, MlDsaIdentityCache},
-    keypair::{KeyFileError, MlDsaIdentityKeypair},
+    cache::{BoundKey, CacheUpdate, MlDsaIdentityCache, SlotSignerError},
+    keypair::{
+        KeyFileError, MlDsaIdentityKeypair, parse_public_key_file, public_key_file_json,
+        read_public_key_file,
+    },
     slot_root::{SlotRootKind, SlotRootSignature},
     x1_mldsa_verify::Level,
 };
@@ -61,6 +64,37 @@ pub const SLOT_ROOT_CONTEXT: &[u8] = b"x1-mldsa-slot-root-v1";
 /// FIPS 204 context of the on-chain identity anchor signature
 /// (`x1_mldsa_program::identity_anchor`).
 pub const ANCHOR_CONTEXT: &[u8] = x1_mldsa_program::identity_anchor::ANCHOR_CONTEXT;
+/// FIPS 204 context of a post-quantum finality checkpoint vote
+/// (`x1_mldsa_pq::finality`, `enable_mldsa_finality_checkpoints`).
+pub const PQ_FINALITY_CONTEXT: &[u8] = b"x1-mldsa-pq-finality-v1";
+/// FIPS 204 context of an ML-DSA attestation of a gossip (CRDS) value
+/// (`x1_mldsa_pq::attestation::CrdsAttestation`, `enable_mldsa_crds_attestation`).
+pub const PQ_CRDS_ATTESTATION_CONTEXT: &[u8] = b"x1-mldsa-pq-crds-attestation-v1";
+/// FIPS 204 context of an ML-DSA attestation of a QUIC/TLS session
+/// (`x1_mldsa_pq::attestation::PeerAttestation`, `enable_mldsa_peer_attestation`).
+pub const PQ_PEER_ATTESTATION_CONTEXT: &[u8] = b"x1-mldsa-pq-peer-attestation-v1";
+/// FIPS 204 context of an ML-DSA repair session grant
+/// (`x1_mldsa_pq::repair_session`, `enable_mldsa_repair_sessions`).
+pub const PQ_REPAIR_SESSION_CONTEXT: &[u8] = b"x1-mldsa-pq-repair-session-v1";
+/// FIPS 204 context of a leader's ML-DSA signature over a shred FEC set's
+/// merkle root (`x1_mldsa_pq::fec_signature`, `enable_mldsa_fec_signatures`).
+pub const PQ_FEC_ROOT_CONTEXT: &[u8] = b"x1-mldsa-fec-root-v1";
+/// FIPS 204 contexts of a repair server's ML-DSA ping and the requester's
+/// pong (`x1_mldsa_pq::repair_ping`, `enable_mldsa_repair_ping`).
+pub const PQ_REPAIR_PING_CONTEXT: &[u8] = b"x1-mldsa-repair-ping-v1";
+pub const PQ_REPAIR_PONG_CONTEXT: &[u8] = b"x1-mldsa-repair-pong-v1";
+/// The post-quantum protocol contexts (X1 PQ gap closure, `docs/x1-pq`):
+/// the only contexts [`MlDsaIdentityKeypair::sign_protocol_message`] signs
+/// with.
+pub const PQ_PROTOCOL_CONTEXTS: &[&[u8]] = &[
+    PQ_FINALITY_CONTEXT,
+    PQ_CRDS_ATTESTATION_CONTEXT,
+    PQ_PEER_ATTESTATION_CONTEXT,
+    PQ_REPAIR_SESSION_CONTEXT,
+    PQ_FEC_ROOT_CONTEXT,
+    PQ_REPAIR_PING_CONTEXT,
+    PQ_REPAIR_PONG_CONTEXT,
+];
 /// All contexts an identity key signs with. Tools that sign arbitrary
 /// messages (`mldsa-cli sign`) refuse them.
 pub const IDENTITY_SIGNING_CONTEXTS: &[&[u8]] = &[
@@ -68,6 +102,13 @@ pub const IDENTITY_SIGNING_CONTEXTS: &[&[u8]] = &[
     ROTATION_CONTEXT,
     SLOT_ROOT_CONTEXT,
     ANCHOR_CONTEXT,
+    PQ_FINALITY_CONTEXT,
+    PQ_CRDS_ATTESTATION_CONTEXT,
+    PQ_PEER_ATTESTATION_CONTEXT,
+    PQ_REPAIR_SESSION_CONTEXT,
+    PQ_FEC_ROOT_CONTEXT,
+    PQ_REPAIR_PING_CONTEXT,
+    PQ_REPAIR_PONG_CONTEXT,
 ];
 
 /// Domain of [`key_commitment`].
@@ -170,6 +211,21 @@ impl fmt::Display for IdentityError {
 
 impl std::error::Error for IdentityError {}
 
+/// Verify an identity-key signature made with
+/// [`MlDsaIdentityKeypair::sign_protocol_message`] (AWS-LC). `false` for a
+/// context outside [`PQ_PROTOCOL_CONTEXTS`] or a level other than 44/87.
+pub fn verify_protocol_message(
+    level: Level,
+    public_key: &[u8],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> bool {
+    PQ_PROTOCOL_CONTEXTS.contains(&context)
+        && identity_level(level.as_u8()).is_some()
+        && verify(level, public_key, message, context, signature)
+}
+
 /// AWS-LC verification through `x1-mldsa-verify`.
 pub(crate) fn verify(
     level: Level,
@@ -201,6 +257,56 @@ mod tests {
             assert_ne!(*a, b"x1-mldsa-account-v1");
             for b in &IDENTITY_SIGNING_CONTEXTS[i.saturating_add(1)..] {
                 assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_contexts_are_identity_contexts() {
+        for context in PQ_PROTOCOL_CONTEXTS {
+            assert!(IDENTITY_SIGNING_CONTEXTS.contains(context));
+        }
+        // Not the binding, rotation, slot or anchor contexts.
+        for context in &IDENTITY_SIGNING_CONTEXTS[..4] {
+            assert!(!PQ_PROTOCOL_CONTEXTS.contains(context));
+        }
+    }
+
+    #[test]
+    fn protocol_message_sign_and_verify() {
+        for level in [Level::MlDsa44, Level::MlDsa87] {
+            let key = MlDsaIdentityKeypair::from_seed(level, &[3; 32]).unwrap();
+            let sig = key
+                .sign_protocol_message(b"hello", PQ_FINALITY_CONTEXT)
+                .unwrap();
+            assert!(verify_protocol_message(
+                level,
+                key.public_key(),
+                b"hello",
+                PQ_FINALITY_CONTEXT,
+                &sig
+            ));
+            // Context separation.
+            assert!(!verify_protocol_message(
+                level,
+                key.public_key(),
+                b"hello",
+                PQ_CRDS_ATTESTATION_CONTEXT,
+                &sig
+            ));
+            assert!(!verify_protocol_message(
+                level,
+                key.public_key(),
+                b"hellO",
+                PQ_FINALITY_CONTEXT,
+                &sig
+            ));
+            // The identity contexts are refused by the protocol signer.
+            for context in [BINDING_CONTEXT, SLOT_ROOT_CONTEXT, ANCHOR_CONTEXT, b"x"] {
+                assert_eq!(
+                    key.sign_protocol_message(b"hello", context),
+                    Err(IdentityError::Malformed("not a PQ protocol context"))
+                );
             }
         }
     }

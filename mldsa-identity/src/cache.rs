@@ -46,6 +46,25 @@ pub struct BoundKey {
     pub issued_at: u64,
 }
 
+/// Why [`MlDsaIdentityCache::check_slot_signer`] refused a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotSignerError {
+    /// The leader bound an ML-DSA key in gossip but the slot has no slot
+    /// signature.
+    Missing,
+    /// The slot signature is by another key than the bound one.
+    NotBoundKey,
+}
+
+impl std::fmt::Display for SlotSignerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("no slot signature from a leader with a gossip binding"),
+            Self::NotBoundKey => f.write_str("slot signature is not by the gossip-bound key"),
+        }
+    }
+}
+
 /// What an accepted binding did to the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheUpdate {
@@ -134,6 +153,40 @@ impl MlDsaIdentityCache {
         dropped
     }
 
+    /// X1 (`enforce_mldsa_identity_binding`, gap A of `docs/x1-pq`): check
+    /// the ML-DSA slot signer of a slot led by `leader` against the gossip
+    /// binding. `signer` is the (level, public key) of the slot's verified
+    /// slot signature record, `None` if the slot has none.
+    ///
+    /// Only an **unanchored** leader with a **pinned** binding is checked: an
+    /// anchored leader is checked by replay against its on-chain anchor
+    /// (deterministic, every node), and a leader with no binding has no key
+    /// to check against. For the checked case the slot must carry a record
+    /// by the bound key: an Ed25519 forger can make complete blocks for an
+    /// unanchored leader, with a record by its own ML-DSA key or none, but
+    /// cannot sign with the key the leader bound in gossip.
+    pub fn check_slot_signer(
+        &self,
+        leader: &Pubkey,
+        signer: Option<(Level, &[u8])>,
+    ) -> Result<(), SlotSignerError> {
+        if !self.anchors(leader).is_empty() {
+            return Ok(());
+        }
+        let Some(bound) = self.get(leader) else {
+            return Ok(());
+        };
+        match signer {
+            None => Err(SlotSignerError::Missing),
+            Some((level, public_key))
+                if level == bound.level && public_key == bound.public_key.as_slice() =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(SlotSignerError::NotBoundKey),
+        }
+    }
+
     /// Verify `binding` (signed in gossip by `signer`) and apply it.
     pub fn insert(
         &mut self,
@@ -198,6 +251,91 @@ impl MlDsaIdentityCache {
         self.insert(signer, &binding)
     }
 
+    /// X1 SIGAUDIT GD5: the anchored entries in their persisted form (the
+    /// cache is saved under the ledger directory and restored at start, so
+    /// a restarted node does not wait for every binding to come back over
+    /// gossip). Only entries whose key opens one of the identity's on-chain
+    /// anchors are written: they are the ones [`Self::restore_anchored`]
+    /// accepts. Layout per entry: identity (32), level (1), issued_at (8 LE),
+    /// key length (2 LE), key.
+    pub fn encode_anchored(&self) -> Vec<u8> {
+        let mut identities: Vec<&Pubkey> = self.entries.keys().collect();
+        identities.sort();
+        let mut out = Vec::new();
+        for identity in identities {
+            let bound = &self.entries[identity];
+            if !self
+                .anchors(identity)
+                .iter()
+                .any(|a| a.matches(identity, bound.level, &bound.public_key))
+            {
+                continue;
+            }
+            let Ok(len) = u16::try_from(bound.public_key.len()) else {
+                continue;
+            };
+            out.extend_from_slice(identity.as_ref());
+            out.push(bound.level.as_u8());
+            out.extend_from_slice(&bound.issued_at.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&bound.public_key);
+        }
+        out
+    }
+
+    /// Decode [`Self::encode_anchored`]'s output (stops at the first
+    /// malformed entry). Nothing here is trusted: see
+    /// [`Self::restore_anchored`].
+    pub fn decode_persisted(mut bytes: &[u8]) -> Vec<(Pubkey, Level, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        while bytes.len() >= 43 {
+            let identity = Pubkey::try_from(&bytes[..32]).expect("32 bytes");
+            let Some(level) = Level::from_u8(bytes[32]) else {
+                break;
+            };
+            let issued_at = u64::from_le_bytes(bytes[33..41].try_into().expect("8 bytes"));
+            let len = usize::from(u16::from_le_bytes([bytes[41], bytes[42]]));
+            let Some(public_key) = bytes.get(43..43usize.saturating_add(len)) else {
+                break;
+            };
+            out.push((identity, level, issued_at, public_key.to_vec()));
+            bytes = &bytes[43usize.saturating_add(len)..];
+        }
+        out
+    }
+
+    /// X1 SIGAUDIT GD5: restore a persisted entry, only if `public_key`
+    /// opens one of `identity`'s current on-chain anchors (so the file is
+    /// not trusted: the chain authorizes the key, as for a gossip binding
+    /// of an anchored identity) and no entry is held for `identity`.
+    pub fn restore_anchored(
+        &mut self,
+        identity: &Pubkey,
+        level: Level,
+        issued_at: u64,
+        public_key: &[u8],
+    ) -> bool {
+        if self.entries.contains_key(identity)
+            || self.entries.len() >= MAX_CACHED_IDENTITIES
+            || !self
+                .anchors(identity)
+                .iter()
+                .any(|a| a.matches(identity, level, public_key))
+        {
+            return false;
+        }
+        self.entries.insert(
+            *identity,
+            BoundKey {
+                level,
+                public_key: Arc::new(public_key.to_vec()),
+                commitment: crate::key_commitment(level, public_key),
+                issued_at,
+            },
+        );
+        true
+    }
+
     /// Drop an identity (e.g. no longer in gossip and unstaked).
     pub fn remove(&mut self, identity: &Pubkey) -> Option<BoundKey> {
         self.entries.remove(identity)
@@ -238,6 +376,53 @@ mod tests {
         assert_eq!(bound.level, Level::MlDsa87);
         assert_eq!(bound.public_key.as_slice(), k.public_key());
         assert_eq!(bound.commitment, k.commitment());
+    }
+
+    #[test]
+    fn slot_signer_is_checked_against_the_binding_of_unanchored_leaders() {
+        let id = Pubkey::new_unique();
+        let k = key(Level::MlDsa44, 1);
+        let other = key(Level::MlDsa44, 2);
+        let mut cache = MlDsaIdentityCache::new();
+        let signer = |k: &MlDsaIdentityKeypair| Some((k.level(), k.public_key().to_vec()));
+        let check = |cache: &MlDsaIdentityCache, s: &Option<(Level, Vec<u8>)>| {
+            cache.check_slot_signer(&id, s.as_ref().map(|(l, pk)| (*l, pk.as_slice())))
+        };
+        // No binding: nothing to check against.
+        assert_eq!(check(&cache, &None), Ok(()));
+        assert_eq!(check(&cache, &signer(&other)), Ok(()));
+        cache
+            .insert(&id, &MlDsaIdentityBinding::new(id, &k, 100))
+            .unwrap();
+        // Bound, unanchored: the bound key only.
+        assert_eq!(check(&cache, &signer(&k)), Ok(()));
+        assert_eq!(check(&cache, &None), Err(SlotSignerError::Missing));
+        assert_eq!(
+            check(&cache, &signer(&other)),
+            Err(SlotSignerError::NotBoundKey)
+        );
+        // Same bytes at another level.
+        assert_eq!(
+            check(&cache, &Some((Level::MlDsa87, k.public_key().to_vec()))),
+            Err(SlotSignerError::NotBoundKey)
+        );
+        // Anchored: replay's on-chain rule decides, not the cache.
+        let vote = Pubkey::new_unique();
+        cache.set_onchain_anchors(HashMap::from([(
+            id,
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: 44,
+                commitment: x1_mldsa_program::identity_anchor::commitment(
+                    44,
+                    k.public_key(),
+                    &id,
+                    &vote,
+                ),
+            }],
+        )]));
+        assert_eq!(check(&cache, &None), Ok(()));
+        assert_eq!(check(&cache, &signer(&other)), Ok(()));
     }
 
     #[test]
@@ -374,6 +559,62 @@ mod tests {
             level: k.level().as_u8(),
             commitment: crate::anchor::anchor_commitment(k, id, vote),
         }
+    }
+
+    /// X1 SIGAUDIT GD5: anchored entries round-trip through the persisted
+    /// form; a restored key must open a current on-chain anchor, so an
+    /// unanchored, re-anchored or tampered entry is not restored.
+    #[test]
+    fn persisted_anchored_entries_restore_only_under_their_anchor() {
+        let (id, other) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let vote = Pubkey::new_unique();
+        let (anchored, unanchored_key, next) = (
+            key(Level::MlDsa44, 1),
+            key(Level::MlDsa87, 2),
+            key(Level::MlDsa44, 3),
+        );
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([(id, vec![anchor(&anchored, &id, &vote)])]));
+        cache
+            .insert(&id, &MlDsaIdentityBinding::new(id, &anchored, 7))
+            .unwrap();
+        cache
+            .insert(
+                &other,
+                &MlDsaIdentityBinding::new(other, &unanchored_key, 8),
+            )
+            .unwrap();
+        let bytes = cache.encode_anchored();
+        let entries = MlDsaIdentityCache::decode_persisted(&bytes);
+        // Only the anchored entry is written.
+        assert_eq!(
+            entries,
+            vec![(id, Level::MlDsa44, 7, anchored.public_key().to_vec())]
+        );
+        // A restarted node: anchors loaded, then the file restored.
+        let mut restarted = MlDsaIdentityCache::new();
+        let (identity, level, issued_at, public_key) = &entries[0];
+        // Before the anchors are known nothing is restored.
+        assert!(!restarted.restore_anchored(identity, *level, *issued_at, public_key));
+        restarted.set_onchain_anchors(HashMap::from([(id, vec![anchor(&anchored, &id, &vote)])]));
+        assert!(restarted.restore_anchored(identity, *level, *issued_at, public_key));
+        assert_eq!(restarted.get(&id), cache.get(&id));
+        // Not twice; a replay of the same binding is stale afterwards.
+        assert!(!restarted.restore_anchored(identity, *level, *issued_at, public_key));
+        assert_eq!(
+            restarted.insert(&id, &MlDsaIdentityBinding::new(id, &anchored, 7)),
+            Err(IdentityError::Stale)
+        );
+        // Re-anchored to another key while the node was down: refused.
+        let mut moved = MlDsaIdentityCache::new();
+        moved.set_onchain_anchors(HashMap::from([(id, vec![anchor(&next, &id, &vote)])]));
+        assert!(!moved.restore_anchored(identity, *level, *issued_at, public_key));
+        // Tampered key bytes: refused.
+        let mut tampered = public_key.clone();
+        tampered[0] ^= 1;
+        assert!(!restarted.restore_anchored(&other, *level, 1, &tampered));
+        // Truncated input decodes to nothing past the cut.
+        assert!(MlDsaIdentityCache::decode_persisted(&bytes[..bytes.len() - 1]).is_empty());
     }
 
     #[test]

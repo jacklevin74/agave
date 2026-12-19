@@ -135,21 +135,24 @@ impl StandardBroadcastRun {
     }
 
     /// X1: the configured ML-DSA key anchored for `bank`'s slot (the same
-    /// anchor replay checks: the slot's parent bank state) and the vote
-    /// account it speaks for; `None` without a configured key.
+    /// anchor replay checks: the slot's parent bank state, on the vote
+    /// account the leader schedule keyed the slot by) and the vote account
+    /// it speaks for; `None` without a configured key.
     fn select_mldsa_slot_signer(&self, bank: &Bank) -> Option<(MlDsaSlotKey, Pubkey)> {
         let signer = self.mldsa_slot_signer.read().unwrap().clone()?;
         let leader = *bank.leader_id();
-        let anchors = solana_ledger::blockstore_processor::leader_identity_anchors(bank, &leader);
+        let anchors =
+            solana_ledger::blockstore_processor::leader_identity_anchors(bank, bank.leader());
         let selected =
             select_slot_signing_key(&signer.keys, &leader, &anchors, &signer.vote_account)
                 .map(|(key, vote_account)| (key.clone(), vote_account));
         if selected.is_none() {
             error!(
-                "slot {}: no configured ML-DSA identity key is anchored for {leader}; the slot \
-                 will be rejected (configure the anchored key, or the next key with \
-                 --mldsa-identity-next before rotating)",
-                bank.slot()
+                "slot {}: no configured ML-DSA identity key is anchored for {leader} on its \
+                 scheduled vote account {}; the slot will be rejected (configure the anchored \
+                 key, or the next key with --mldsa-identity-next before rotating)",
+                bank.slot(),
+                bank.leader().vote_address,
             );
         }
         selected
@@ -626,6 +629,35 @@ impl StandardBroadcastRun {
             }
         }
 
+        // X1 gap 6 step 2 (`enable_mldsa_fec_signatures`): queue the root of
+        // every data FEC set of this batch for the leader's ML-DSA signature
+        // (the broadcast stage's FEC signer signs it and sends it on the
+        // shred path, phase 4).
+        if solana_ledger::mldsa_fec_roots::is_gate_active(&bank)
+            && self.mldsa_slot_signer.read().unwrap().is_some()
+        {
+            let fec_roots = blockstore.mldsa_shred_guard().fec_roots();
+            // The FEC set of the last-in-slot data shred (a batch holds
+            // whole FEC sets).
+            let last_set = shreds
+                .iter()
+                .find(|shred| shred.is_data() && shred.last_in_slot())
+                .map(|shred| (shred.slot(), shred.fec_set_index()));
+            for shred in shreds
+                .iter()
+                .filter(|shred| shred.is_data() && shred.index() == shred.fec_set_index())
+            {
+                if let Ok(merkle_root) = shred.merkle_root() {
+                    fec_roots.queue_own(solana_ledger::mldsa_fec_roots::OwnFecRoot {
+                        slot: shred.slot(),
+                        fec_set_index: shred.fec_set_index(),
+                        merkle_root,
+                        last_in_slot: last_set == Some((shred.slot(), shred.fec_set_index())),
+                    });
+                }
+            }
+        }
+
         // Insert the first data shred synchronously so that blockstore stores
         // that the leader started this block. This must be done before the
         // blocks are sent out over the wire, so that the slots we have already
@@ -875,7 +907,7 @@ mod test {
         super::*,
         rand::Rng,
         solana_clock::DEFAULT_NS_PER_TICK_400_MS,
-        solana_entry::entry::create_ticks,
+        solana_entry::entry::{Entry, create_ticks},
         solana_genesis_config::GenesisConfig,
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
         solana_hash::Hash,
@@ -1451,6 +1483,121 @@ mod test {
             )
             .unwrap();
         assert!(standard_broadcast_run.completed)
+    }
+
+    /// X1 gap 6 step 2 (`enable_mldsa_fec_signatures`): with the gate and an
+    /// ML-DSA key, the leader queues the root of every data FEC set it
+    /// broadcasts (the trailing slot signature set included) for signing;
+    /// without the gate or a key, nothing.
+    #[test_case(true, true; "gate_and_key")]
+    #[test_case(true, false; "gate_without_key")]
+    #[test_case(false, true; "key_without_gate")]
+    fn test_x1_fec_roots_queued_for_mldsa_signing(gate: bool, with_key: bool) {
+        use {
+            solana_gossip::cluster_info::MlDsaSlotSigner,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
+        };
+        let (
+            blockstore,
+            genesis_config,
+            cluster_info,
+            parent_bank,
+            leader_keypair,
+            socket,
+            bank_forks,
+        ) = setup(2);
+        let mut bank = Bank::new_from_parent(parent_bank.clone(), *parent_bank.leader(), 1);
+        if gate {
+            bank.activate_feature(&solana_ledger::mldsa_fec_roots::gate_id());
+        }
+        let bank = Arc::new(bank);
+        assert_eq!(solana_ledger::mldsa_fec_roots::is_gate_active(&bank), gate);
+        if with_key {
+            cluster_info.set_mldsa_slot_signer(Some(MlDsaSlotSigner {
+                keys: vec![Arc::new(
+                    MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[4; 32]).unwrap(),
+                )],
+                vote_account: Pubkey::new_unique(),
+            }));
+        }
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run = StandardBroadcastRun::new(
+            0,
+            Arc::new(MigrationStatus::default()),
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+        )
+        .with_mldsa_slot_signer(cluster_info.mldsa_slot_signer());
+        // A batch of transactions spanning several FEC sets, then the final
+        // ticks.
+        let entries: Vec<Entry> = (0..10)
+            .map(|_| {
+                let transactions = (0..64)
+                    .map(|_| {
+                        solana_system_transaction::transfer(
+                            &Keypair::new(),
+                            &Pubkey::new_unique(),
+                            1,
+                            Hash::default(),
+                        )
+                    })
+                    .collect();
+                Entry::new(&Hash::default(), 1, transactions)
+            })
+            .collect();
+        let ticks = create_ticks(genesis_config.ticks_per_slot, 0, genesis_config.hash());
+        for (batch, last_tick_height) in [
+            (entries, bank.tick_height()),
+            (ticks.clone(), bank.tick_height() + ticks.len() as u64),
+        ] {
+            run.test_process_receive_results(
+                &leader_keypair,
+                &cluster_info,
+                &socket,
+                &blockstore,
+                ReceiveResults {
+                    item: BroadcastItem::Component(BlockComponent::EntryBatch(batch)),
+                    bank: bank.clone(),
+                    last_tick_height,
+                },
+                &bank_forks,
+            )
+            .unwrap();
+        }
+        // Drain both signer queues as the signer does (`next_own`): a slot's
+        // last root has a queue of its own (review 16 S10).
+        let fec_roots = blockstore.mldsa_shred_guard().fec_roots();
+        let queued: Vec<_> =
+            std::iter::from_fn(|| fec_roots.next_own(Duration::ZERO).ok()).collect();
+        if !(gate && with_key) {
+            assert!(queued.is_empty());
+            return;
+        }
+        // Phase 4: the root of every data FEC set of the slot.
+        let shreds = blockstore.get_data_shreds_for_slot(1, 0).unwrap();
+        let mut expected: Vec<_> = shreds
+            .iter()
+            .filter(|shred| shred.index() == shred.fec_set_index())
+            .map(|shred| (1, shred.fec_set_index(), shred.merkle_root().unwrap()))
+            .collect();
+        expected.sort();
+        assert!(expected.len() >= 3, "{}", expected.len());
+        let mut got: Vec<_> = queued
+            .iter()
+            .map(|own| (own.slot, own.fec_set_index, own.merkle_root))
+            .collect();
+        got.sort();
+        assert_eq!(got, expected);
+        // Exactly the last data FEC set is marked last (review 4 S1).
+        let last = shreds.iter().find(|shred| shred.last_in_slot()).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|own| own.last_in_slot)
+                .map(|own| own.fec_set_index)
+                .collect::<Vec<_>>(),
+            vec![last.fec_set_index()]
+        );
     }
 
     /// X1 `enable_mldsa_slot_signatures`: a leader with an ML-DSA identity

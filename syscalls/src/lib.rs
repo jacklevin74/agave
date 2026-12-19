@@ -329,6 +329,7 @@ pub fn create_program_runtime_environment(
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
     let enable_mldsa_verify_syscall = feature_set.enable_mldsa_verify_syscall;
+    let disable_classical_signature_verifiers = feature_set.disable_classical_signature_verifiers;
     let min_sbpf_version =
         if !feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution {
             SBPFVersion::V0
@@ -382,8 +383,13 @@ pub fn create_program_runtime_environment(
     // Keccak256
     SyscallHash::<Keccak256Hasher>::register(&mut result, "sol_keccak256")?;
 
-    // Secp256k1 Recover
-    SyscallSecp256k1Recover::register(&mut result, "sol_secp256k1_recover")?;
+    // Secp256k1 Recover (X1: until disable_classical_signature_verifiers)
+    register_feature_gated_function!(
+        result,
+        !disable_classical_signature_verifiers,
+        "sol_secp256k1_recover",
+        SyscallSecp256k1Recover
+    )?;
 
     // Blake3
     register_feature_gated_function!(
@@ -997,7 +1003,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMlDsaVerify {
     ) -> Result<u64, Self::Error> {
         use x1_mldsa_program::{
             MlDsaParameterSet,
-            syscall::{SUCCESS as MLDSA_SUCCESS, SolMlDsaVerifyParams, MlDsaVerifyError},
+            syscall::{MlDsaVerifyError, SUCCESS as MLDSA_SUCCESS, SolMlDsaVerifyParams},
         };
 
         invoke_context
@@ -1056,9 +1062,8 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMlDsaVerify {
         // ML-DSA-87 (gate checked above) costs the extra ML-DSA-87 price,
         // charged before the verification, whatever the outcome.
         if parameter_set == MlDsaParameterSet::MlDsa87 {
-            invoke_context.consume_checked(
-                x1_mldsa_program::syscall::MLDSA_VERIFY_SYSCALL_87_EXTRA_COST,
-            )?;
+            invoke_context
+                .consume_checked(x1_mldsa_program::syscall::MLDSA_VERIFY_SYSCALL_87_EXTRA_COST)?;
         }
 
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -1131,6 +1136,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
         _: u64,
         _: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use {
             solana_curve25519::{edwards, ristretto},
             solana_define_syscall::curve_constants::*,
@@ -1277,6 +1291,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
         _: u64,
         _: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use {
             solana_bls12_381_syscall::{
                 PodG1Compressed as PodBLSG1Compressed, PodG1Point as PodBLSG1Point,
@@ -1416,6 +1439,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
         right_input_addr: u64,
         result_point_addr: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use {
             solana_bls12_381_syscall::{
                 PodG1Point as PodBLSG1Point, PodG2Point as PodBLSG2Point, PodScalar as PodBLSScalar,
@@ -1985,6 +2017,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
         points_len: u64,
         result_point_addr: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use {
             solana_curve25519::{
                 edwards::{self, PodEdwardsPoint},
@@ -2180,6 +2221,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePairingMap
         g2_points_addr: u64,
         result_addr: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use {
             solana_bls12_381_syscall::{
                 PodG1Point as PodBLSG1Point, PodG2Point as PodBLSG2Point,
@@ -2478,6 +2528,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128 {
         result_addr: u64,
         _arg5: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use solana_bn254::versioned::{
             ALT_BN128_G1_ADD_BE, ALT_BN128_G1_ADD_LE, ALT_BN128_G1_MUL_BE, ALT_BN128_G1_MUL_LE,
             ALT_BN128_G1_POINT_SIZE, ALT_BN128_G2_ADD_BE, ALT_BN128_G2_ADD_LE, ALT_BN128_G2_MUL_BE,
@@ -2638,6 +2697,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallBigModExp {
         _arg4: u64,
         _arg5: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         let check_aligned = invoke_context.get_check_aligned();
 
         // Charge the flat base cost of the syscall up front, before doing any
@@ -2803,6 +2871,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
         result_addr: u64,
         _arg5: u64,
     ) -> Result<u64, Error> {
+        // X1 SIGAUDIT GD9: classical curves (curve25519, secp256r1,
+        // BLS12-381, BN254) and RSA-style big-number exponentiation are
+        // refused under `disable_classical_curve_syscalls`.
+        if invoke_context
+            .get_feature_set()
+            .disable_classical_curve_syscalls
+        {
+            return Err(SyscallError::InvalidAttribute.into());
+        }
         use solana_bn254::{
             compression::prelude::{
                 ALT_BN128_G1_COMPRESS_BE, ALT_BN128_G1_COMPRESS_LE,
@@ -4180,6 +4257,34 @@ mod tests {
         assert!(!lookup(false));
     }
 
+    /// X1 `disable_classical_signature_verifiers` (gap 10): the gate
+    /// unregisters `sol_secp256k1_recover`; `sol_mldsa_verify` stays.
+    #[test]
+    fn secp256k1_recover_unregistered_by_the_disable_gate() {
+        use solana_sbpf::program::BuiltinProgram;
+        let lookup = |disabled: bool, name: &[u8]| {
+            let feature_set = SVMFeatureSet {
+                disable_classical_signature_verifiers: disabled,
+                ..SVMFeatureSet::all_enabled()
+            };
+            let environment = create_program_runtime_environment(
+                &feature_set,
+                &SVMTransactionExecutionBudget::default(),
+                true,
+                false,
+            )
+            .unwrap();
+            let loader: &BuiltinProgram<InvokeContext> = &environment;
+            loader
+                .get_function_registry()
+                .lookup_by_name(name)
+                .is_some()
+        };
+        assert!(lookup(false, b"sol_secp256k1_recover"));
+        assert!(!lookup(true, b"sol_secp256k1_recover"));
+        assert!(lookup(true, b"sol_mldsa_verify"));
+    }
+
     #[test]
     fn test_syscall_sha256() {
         let config = Config::default();
@@ -4267,6 +4372,108 @@ mod tests {
             result,
             Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
         );
+    }
+
+    /// X1 SIGAUDIT GD9: under `disable_classical_curve_syscalls` every
+    /// classical curve, pairing and big-mod-exp syscall fails with
+    /// `InvalidAttribute` (registered, so programs still load); without it a
+    /// valid point still validates.
+    #[test]
+    fn test_x1_disable_classical_curve_syscalls() {
+        use solana_curve25519::curve_syscall_traits::CURVE25519_EDWARDS;
+        let valid_bytes: [u8; 32] = [
+            201, 179, 241, 122, 180, 185, 239, 50, 183, 52, 221, 0, 153, 195, 43, 18, 22, 38, 187,
+            206, 179, 192, 210, 58, 53, 45, 150, 98, 89, 17, 158, 11,
+        ];
+        let valid_bytes_va = 0x100000000;
+        let names = [
+            "sol_curve_validate_point",
+            "sol_curve_decompress",
+            "sol_curve_group_op",
+            "sol_curve_multiscalar_mul",
+            "sol_curve_pairing_map",
+            "sol_alt_bn128_group_op",
+            "sol_alt_bn128_compression",
+            "sol_big_mod_exp",
+        ];
+        macro_rules! assert_refused {
+            ($invoke_context:ident, $($syscall:ident),+) => {$(
+                let result = $syscall::rust(&mut $invoke_context, CURVE25519_EDWARDS, 0, 0, 0, 0);
+                assert_matches!(
+                    result,
+                    Result::Err(error)
+                        if error.downcast_ref::<SyscallError>().unwrap()
+                            == &SyscallError::InvalidAttribute,
+                    "{}",
+                    stringify!($syscall)
+                );
+            )+};
+        }
+        for disabled in [false, true] {
+            let feature_set = SVMFeatureSet {
+                disable_classical_curve_syscalls: disabled,
+                ..SVMFeatureSet::all_enabled()
+            };
+            let feature_set = &feature_set;
+            prepare_mock_with_feature_set!(
+                invoke_context,
+                program_id,
+                bpf_loader::id(),
+                feature_set
+            );
+            let memory_mapping = unsafe {
+                MemoryMapping::new(
+                    vec![MemoryRegion::new(&raw const valid_bytes, valid_bytes_va)],
+                    &Config::default(),
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(1_000_000);
+            let result = SyscallCurvePointValidation::rust(
+                &mut invoke_context,
+                CURVE25519_EDWARDS,
+                valid_bytes_va,
+                0,
+                0,
+                0,
+            );
+            if !disabled {
+                assert_eq!(result.unwrap(), 0);
+                continue;
+            }
+            assert_refused!(
+                invoke_context,
+                SyscallCurvePointValidation,
+                SyscallCurveDecompress,
+                SyscallCurveGroupOps,
+                SyscallCurveMultiscalarMultiplication,
+                SyscallCurvePairingMap,
+                SyscallAltBn128,
+                SyscallAltBn128Compression,
+                SyscallBigModExp
+            );
+            // Still registered: a program importing them loads.
+            let environment = create_program_runtime_environment(
+                feature_set,
+                &SVMTransactionExecutionBudget::default(),
+                false,
+                false,
+            )
+            .unwrap();
+            for name in names {
+                assert!(
+                    environment
+                        .get_function_registry()
+                        .lookup_by_name(name.as_bytes())
+                        .is_some(),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

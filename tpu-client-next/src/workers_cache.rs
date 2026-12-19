@@ -17,6 +17,7 @@ use {
         task::{JoinHandle, JoinSet},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
 };
 
 /// [`WorkerInfo`] holds information about a worker responsible for sending
@@ -86,6 +87,28 @@ pub fn spawn_worker(
     handshake_timeout: Duration,
     stats: Arc<SendTransactionStats>,
 ) -> WorkerInfo {
+    spawn_worker_with_mldsa_peer_attestation(
+        endpoint,
+        peer,
+        worker_channel_size,
+        max_reconnect_attempts,
+        handshake_timeout,
+        stats,
+        None,
+    )
+}
+
+/// [`spawn_worker`], whose connections carry this node's ML-DSA peer
+/// attestation (X1 gap 8).
+pub fn spawn_worker_with_mldsa_peer_attestation(
+    endpoint: &Endpoint,
+    peer: &SocketAddr,
+    worker_channel_size: usize,
+    max_reconnect_attempts: usize,
+    handshake_timeout: Duration,
+    stats: Arc<SendTransactionStats>,
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+) -> WorkerInfo {
     let (transaction_sender, transaction_receiver) = mpsc::channel(worker_channel_size);
     let endpoint = endpoint.clone();
     let peer = *peer;
@@ -98,6 +121,7 @@ pub fn spawn_worker(
         stats,
         handshake_timeout,
     );
+    worker.set_mldsa_peer_attestation(mldsa_peer_attestation);
     let handle = tokio::spawn(async move {
         worker.run().await;
     });
@@ -113,6 +137,9 @@ pub struct WorkersCache {
     /// Indicates that the `WorkersCache` is being shut down, interrupting any
     /// outstanding `send_transaction_to_address()` invocations.
     cancel: CancellationToken,
+
+    /// X1 gap 8: passed to the workers it spawns.
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -139,7 +166,17 @@ impl WorkersCache {
         Self {
             workers: LruCache::new(capacity),
             cancel,
+            mldsa_peer_attestation: None,
         }
+    }
+
+    /// X1 gap 8: workers spawned from now on attest their connections with
+    /// the node's ML-DSA key.
+    pub fn set_mldsa_peer_attestation(
+        &mut self,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+    ) {
+        self.mldsa_peer_attestation = mldsa_peer_attestation;
     }
 
     /// Checks if the worker for a given peer exists and it hasn't been
@@ -189,13 +226,14 @@ impl WorkersCache {
         }
         trace!("No active worker for peer {peer}, respawning.");
 
-        let worker = spawn_worker(
+        let worker = spawn_worker_with_mldsa_peer_attestation(
             endpoint,
             &peer,
             worker_channel_size,
             max_reconnect_attempts,
             handshake_timeout,
             stats,
+            self.mldsa_peer_attestation.clone(),
         );
 
         self.push(peer, worker)

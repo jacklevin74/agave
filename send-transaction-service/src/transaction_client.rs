@@ -5,12 +5,13 @@ use {
     solana_measure::measure::Measure,
     solana_tls_utils::NotifyKeyUpdate,
     solana_tpu_client_next::{
-        Client, ClientBuilder, ClientError, TransactionSender, leader_updater::LeaderUpdater,
+        Client, ClientBuilder, ClientError, MlDsaPeerAttestation, TransactionSender,
+        leader_updater::LeaderUpdater,
     },
     std::{
         net::{SocketAddr, UdpSocket},
         num::NonZeroUsize,
-        sync::atomic::Ordering,
+        sync::{Arc, atomic::Ordering},
         time::{Duration, Instant},
     },
     tokio::runtime::Handle,
@@ -134,9 +135,11 @@ pub fn create_client(
     identity: Option<&Keypair>,
     bind_socket: UdpSocket,
     cancel: CancellationToken,
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 ) -> Result<(TpuSender, TpuClient), String> {
     let sender_runtime_handle = runtime_handle.clone();
     let client_builder = ClientBuilder::new(leader_updater)
+        .mldsa_peer_attestation(mldsa_peer_attestation)
         .runtime_handle(runtime_handle)
         .bind_socket(bind_socket)
         .leader_send_fanout(leader_forward_count as usize)

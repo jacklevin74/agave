@@ -36,6 +36,7 @@ use {
     agave_votor::{
         event::{LatestSwitchRequest, LeaderWindowInfo, VotorEventReceiver, VotorEventSender},
         peer_list_updater::PeerListService,
+        pq_checkpoint::{self, PqCheckpointService, PqCheckpointServiceConfig},
         slot_clock::SharedAlpenglowSlotClock,
         vote_history::VoteHistory,
         vote_history_storage::VoteHistoryStorage,
@@ -124,6 +125,7 @@ pub struct Tvu {
     duplicate_shred_listener: DuplicateShredListener,
     bls_sigverifier: JoinHandle<()>,
     votor: Votor,
+    x1_pq_checkpoint_service: PqCheckpointService,
     commitment_service: AggregateCommitmentService,
     votor_transport_endpoint: QuicDatagramEndpoint,
     // `None` when running on an ambient runtime.
@@ -153,6 +155,24 @@ pub struct TvuConfig {
     pub turbine_xdp_sender: Option<TurbineXdpSender>,
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files
+    /// (`--authorized-voter-bls-keypair`).
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
+    /// X1 (correction A of `docs/x1-pq`): the gossip ML-DSA identity binding
+    /// cache that `MlDsaIdentityService` fills; replay checks unanchored
+    /// leaders' slot signatures against it (`enforce_mldsa_identity_binding`).
+    pub mldsa_identity_cache:
+        Option<Arc<RwLock<crate::mldsa_identity_service::MlDsaIdentityCache>>>,
+    /// X1 gap 8 (`enable_mldsa_peer_attestation`): the node's ML-DSA peer
+    /// attestation state, for the Votor transport.
+    pub mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
+    /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
+    /// sessions, for its repair requests.
+    pub mldsa_repair_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
+    /// X1 gap 1 (`enable_mldsa_finality_checkpoints`): the node's PQ
+    /// finality, shared with snapshot gossip. The checkpoint service
+    /// advances it; the commitment service caps `finalized` at it.
+    pub x1_pq_finality: Arc<agave_votor::pq_checkpoint::PqFinalityStatus>,
 }
 
 impl Default for TvuConfig {
@@ -170,6 +190,11 @@ impl Default for TvuConfig {
             turbine_xdp_sender: None,
             repair_xdp_sender: None,
             replay_arena: None,
+            authorized_voter_bls_keypairs: Arc::default(),
+            mldsa_identity_cache: None,
+            mldsa_peer_attestation: None,
+            mldsa_repair_sessions: None,
+            x1_pq_finality: Arc::default(),
         }
     }
 }
@@ -325,7 +350,7 @@ impl Tvu {
             votor_peer_overrides,
             migration_status.clone(),
         );
-        let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn(
+        let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn_with_mldsa_peer_attestation(
             &votor_rt_handle,
             &cluster_info.keypair(),
             votor_server_sockets,
@@ -335,6 +360,7 @@ impl Tvu {
             *cluster_info.socket_addr_space(),
             votor_rate_limit_pps(),
             cancel,
+            tvu_config.mldsa_peer_attestation.clone(),
         )
         .map_err(|e| format!("alpenglow endpoint: {e:?}"))?;
         {
@@ -348,6 +374,14 @@ impl Tvu {
             );
         }
         let votor_ban_sender = endpoint.ban_sender();
+        // X1 (gap 1 of `docs/x1-pq`): ML-DSA finality checkpoints. The
+        // sigverifier routes checkpoint fragments and Votor reports root
+        // advances to the checkpoint service while
+        // `enable_mldsa_finality_checkpoints` is active on the root bank.
+        let (
+            (x1_pq_rooted_sender, x1_pq_rooted_receiver),
+            (x1_pq_datagram_sender, x1_pq_datagram_receiver),
+        ) = pq_checkpoint::channels();
         let bls_sigverifier = bls_sigverifier::spawn_service(
             exit.clone(),
             SigVerifierContext {
@@ -359,6 +393,7 @@ impl Tvu {
                 leader_schedule: leader_schedule_cache.clone(),
                 num_threads: tvu_config.bls_sigverify_threads.get(),
                 generated_cert_types: generated_cert_types.clone(),
+                x1_pq_checkpoint_sender: Some(x1_pq_datagram_sender),
             },
             SigVerifierChannels::new(
                 votor_ingress_receiver,
@@ -385,6 +420,7 @@ impl Tvu {
             cluster_info.clone(),
             outstanding_repair_requests.clone(),
             turbine_mode,
+            tvu_config.mldsa_repair_sessions.clone(),
             exit.clone(),
         );
 
@@ -419,6 +455,7 @@ impl Tvu {
                 }
             }),
             tvu_config.shred_sigverify_threads,
+            Some(blockstore.mldsa_shred_guard().fec_roots().clone()),
         );
 
         let (ancestor_duplicate_slots_sender, ancestor_duplicate_slots_receiver) = unbounded();
@@ -460,6 +497,7 @@ impl Tvu {
                 repair_whitelist: tvu_config.repair_whitelist,
                 cluster_info: cluster_info.clone(),
                 cluster_slots: cluster_slots.clone(),
+                mldsa_repair_sessions: tvu_config.mldsa_repair_sessions.clone(),
             };
             let repair_service_channels = RepairServiceChannels::new(
                 verified_voter_slots_receiver,
@@ -486,6 +524,7 @@ impl Tvu {
                 tvu_config.shred_version,
                 outstanding_repair_requests,
                 tvu_config.repair_xdp_sender,
+                leader_schedule_cache.clone(),
             )
         };
 
@@ -505,10 +544,11 @@ impl Tvu {
         let (bls_sender, bls_receiver) = bounded(MAX_BLS_MESSAGES_TO_SEND);
 
         let (lockouts_sender, votor_commitment_sender, commitment_service) =
-            AggregateCommitmentService::new(
+            AggregateCommitmentService::new_with_pq_finality(
                 exit.clone(),
                 block_commitment_cache.clone(),
                 rpc_subscriptions.clone(),
+                Some(tvu_config.x1_pq_finality.clone()),
             );
         let (own_votes_sender, own_votes_receiver) =
             EvictingSender::new_bounded(MAX_ALPENGLOW_PACKET_NUM);
@@ -523,6 +563,7 @@ impl Tvu {
             vote_history_storage: vote_history_storage.clone(),
             generated_cert_types,
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            authorized_voter_bls_keypairs: tvu_config.authorized_voter_bls_keypairs.clone(),
             blockstore: blockstore.clone(),
             bank_forks: bank_forks.clone(),
             cluster_info: cluster_info.clone(),
@@ -546,6 +587,8 @@ impl Tvu {
             own_votes_receiver,
             footer_certs_receiver,
             consensus_metrics_receiver,
+            x1_pq_rooted_sender: Some(x1_pq_rooted_sender),
+            x1_pq_finality: Some(tvu_config.x1_pq_finality.clone()),
         };
         let votor = Votor::new(votor_config);
 
@@ -589,6 +632,8 @@ impl Tvu {
         let replay_stage_config = ReplayStageConfig {
             vote_account: *vote_account,
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs: tvu_config.authorized_voter_bls_keypairs.clone(),
+            mldsa_identity_cache: tvu_config.mldsa_identity_cache.clone(),
             exit: exit.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             block_commitment_cache,
@@ -618,6 +663,25 @@ impl Tvu {
             tower_storage,
             vote_connection_cache.clone(),
         );
+
+        let x1_pq_checkpoint_service = PqCheckpointService::new(PqCheckpointServiceConfig {
+            exit: exit.clone(),
+            interval: pq_checkpoint::CHECKPOINT_INTERVAL,
+            sharable_banks: bank_forks.read().unwrap().sharable_banks(),
+            cluster_info: cluster_info.clone(),
+            mldsa_identity_cache: tvu_config.mldsa_identity_cache.clone(),
+            egress: votor_egress.clone(),
+            rooted_receiver: x1_pq_rooted_receiver,
+            datagram_receiver: x1_pq_datagram_receiver,
+            status: tvu_config.x1_pq_finality.clone(),
+            mldsa_fec_roots: Some(blockstore.mldsa_shred_guard().fec_roots().clone()),
+            parent_of: Some({
+                let blockstore = blockstore.clone();
+                Arc::new(move |slot, block_id: &[u8; 32]| {
+                    agave_votor::voting_utils::x1_committed_parent(&blockstore, slot, block_id)
+                })
+            }),
+        });
 
         let bls_voting_service = BLSVotingService::new(
             bls_receiver,
@@ -676,10 +740,17 @@ impl Tvu {
             duplicate_shred_listener,
             bls_sigverifier,
             votor,
+            x1_pq_checkpoint_service,
             commitment_service,
             votor_transport_endpoint: endpoint,
             votor_transport_runtime: votor_runtime,
         })
+    }
+
+    /// X1 gap 1: the node's PQ finality (the slot `finalized` is capped at
+    /// while `enable_mldsa_finality_checkpoints` is enforced).
+    pub fn x1_pq_finality(&self) -> &Arc<agave_votor::pq_checkpoint::PqFinalityStatus> {
+        self.x1_pq_checkpoint_service.status()
     }
 
     pub fn join(mut self) -> thread::Result<()> {
@@ -695,6 +766,7 @@ impl Tvu {
         self.cost_update_service.join()?;
         self.voting_service.join()?;
         self.bls_voting_service.join()?;
+        self.x1_pq_checkpoint_service.join()?;
         if let Some(warmup_service) = self.warm_quic_cache_service {
             warmup_service.join()?;
         }

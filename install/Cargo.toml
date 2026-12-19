@@ -39,6 +39,10 @@ solana-version = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 url = { workspace = true }
+x1-mldsa-verify = { workspace = true }
+
+[dev-dependencies]
+x1-mldsa-cli = { path = "../tools/mldsa-cli" }
 
 [target."cfg(windows)".dependencies]
 winapi = { workspace = true, features = ["minwindef", "winuser"] }

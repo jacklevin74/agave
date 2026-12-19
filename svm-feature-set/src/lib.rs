@@ -55,6 +55,15 @@ pub struct SVMFeatureSet {
     pub enable_mldsa_verify_syscall: bool,
     pub enable_mldsa_87: bool,
     pub enable_mldsa_identity_anchor: bool,
+    pub enable_mldsa_anchor_authority: bool,
+    pub require_mldsa_identity_anchor: bool,
+    pub disable_classical_signature_verifiers: bool,
+    pub require_mldsa_stake_authority: bool,
+    pub require_mldsa_rekey_signature: bool,
+    /// X1 SIGAUDIT NC8 (phase 16).
+    pub disable_classical_zk_elgamal_proof: bool,
+    /// X1 SIGAUDIT GD9 (phase 16).
+    pub disable_classical_curve_syscalls: bool,
 }
 
 impl SVMFeatureSet {
@@ -113,6 +122,15 @@ impl SVMFeatureSet {
             enable_mldsa_verify_syscall: true,
             enable_mldsa_87: true,
             enable_mldsa_identity_anchor: true,
+            enable_mldsa_anchor_authority: true,
+            // X1 opt-in gate (`agave_feature_set::X1_OPT_IN_FEATURES`): off,
+            // as in `FeatureSet::all_enabled`.
+            require_mldsa_identity_anchor: false,
+            disable_classical_signature_verifiers: false,
+            require_mldsa_stake_authority: false,
+            require_mldsa_rekey_signature: false,
+            disable_classical_zk_elgamal_proof: false,
+            disable_classical_curve_syscalls: false,
         }
     }
 }

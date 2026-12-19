@@ -23,8 +23,11 @@ REPO=$(cd "$MLDSA_TESTS_DIR/.." && pwd)
 : "${X1_MLDSA_DYNAMIC_PORTS:=61920-61990}"
 # Ledgers (contain the validator's identity keypair: never ship them) and the
 # scratch dir for the e2e key files (secret seeds, 0600; deleted at the end).
-: "${X1_MLDSA_LEDGER_ROOT:=${TMPDIR:-/tmp}/x1-mldsa-tests-ledgers}"
-: "${X1_MLDSA_KEYS_DIR:=$X1_MLDSA_LEDGER_ROOT/keys}"
+# External audit: unset, e2e.sh makes a fresh private directory per run
+# (mktemp -d, mode 0700) instead of a fixed, guessable path in a shared /tmp
+# that it would rm -rf.
+: "${X1_MLDSA_LEDGER_ROOT:=}"
+: "${X1_MLDSA_KEYS_DIR:=}"
 # Results (safe to publish: no ledgers, no key files).
 : "${X1_MLDSA_OUT:=$MLDSA_TESTS_DIR/out}"
 
@@ -40,7 +43,7 @@ VERIFY_EXAMPLE_DIR="$REPO/mldsa-program/verify-example"
 # ---- feature gates (public ids, feature-set/src/lib.rs) ----
 # Upstream key on 4.5 (X1 re-keyed it to 4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv on v4.1;
 # the 4.5 port keeps the upstream gate keys, docs/mldsa/ALPENGLOW-PORT.md Q5).
-G_TX_V1=txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL
+G_TX_V1=4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv
 G_TX_V1_8K=AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf
 G_PRECOMPILE=5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP
 G_ACCOUNTS=J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh

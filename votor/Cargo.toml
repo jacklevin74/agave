@@ -33,6 +33,7 @@ stable-abi = [
 
 [dependencies]
 agave-bls-sigverify = { workspace = true }
+agave-feature-set = { workspace = true }
 agave-logger = { workspace = true }
 agave-math-utils = { workspace = true }
 agave-votor-messages = { workspace = true }
@@ -59,6 +60,7 @@ solana-ledger = { workspace = true }
 solana-measure = { workspace = true }
 solana-metrics = { workspace = true }
 solana-pubkey = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-rpc = { workspace = true }
 solana-runtime = { workspace = true }
 solana-signature = { workspace = true }
@@ -72,17 +74,22 @@ solana-validator-exit = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 wincode = { workspace = true, features = ["alloc"] }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-pq = { workspace = true }
 
 [dev-dependencies]
 agave-votor = { path = ".", features = ["dev-context-only-utils"] }
 agave-votor-transport = { path = "../votor-transport", features = ["agave-unstable-api", "dev-context-only-utils"] }
 rand = { workspace = true }
+solana-entry = { workspace = true }
+solana-ledger = { path = "../ledger", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
 solana-perf = { path = "../perf", features = ["agave-unstable-api"] }
 solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio-util = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [lints]
 workspace = true
