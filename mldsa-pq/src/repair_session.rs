@@ -457,14 +457,18 @@ impl SessionTable {
         }
         ServerSession::precheck(grant, &self.me, now_ms, committee)?;
         // S11: a requester's grants expire later and later (each is cut
-        // with its creation time plus a fixed lifetime); one expiring before
-        // the live session is an older grant that never reached this server
-        // and is replayed now.
-        if self
-            .sessions
-            .get(&grant.requester)
-            .is_some_and(|session| grant.expiry_ms < session.expiry_ms)
-        {
+        // with its creation time plus a fixed lifetime); one expiring well
+        // before the live session is an older grant that never reached this
+        // server and is replayed now. NF2: within
+        // [`SUPERSEDED_GRANT_TOLERANCE_MS`] it is taken as the requester's
+        // wall clock having stepped back (or a failover to a host whose
+        // clock is behind), and accepted.
+        if self.sessions.get(&grant.requester).is_some_and(|session| {
+            grant
+                .expiry_ms
+                .saturating_add(SUPERSEDED_GRANT_TOLERANCE_MS)
+                < session.expiry_ms
+        }) {
             return Err(SessionError::Superseded);
         }
         if !budget() {
@@ -551,6 +555,11 @@ pub const REQUESTER_SESSION_LENGTH: u32 = 16_384;
 /// grant verification per requester and server every 20 s at most from
 /// this, well under the server's budgets.
 pub const REQUESTER_SESSION_MAX_AGE_MS: u64 = 20_000;
+/// NF2: a grant expiring up to this long before the requester's live session
+/// is still accepted (S11 refuses one expiring earlier still): the
+/// requester's clock may have stepped back. The renewal age: a requester's
+/// grants are normally at least this far apart.
+pub const SUPERSEDED_GRANT_TOLERANCE_MS: u64 = REQUESTER_SESSION_MAX_AGE_MS;
 /// Lifetime of a requester session (half the server's cap, leaving room
 /// for clock skew).
 pub const REQUESTER_SESSION_LIFETIME_MS: u64 = MAX_SESSION_LIFETIME_MS / 2;
@@ -2414,16 +2423,18 @@ mod tests {
         let (requester, key) = &keys[0];
         let server = keys[1].0;
         let mut table = SessionTable::new(server, 4);
+        // NF2: older by more than the tolerance (a renewal age and more).
+        let live_expiry = 100_000;
         let older = SessionGrant::sign(
             key,
             &GENESIS,
             *requester,
             server,
             &SessionChain::new([1; 32], 10),
-            1_000,
+            live_expiry - SUPERSEDED_GRANT_TOLERANCE_MS - 1,
         );
         let mut live_chain = SessionChain::new([2; 32], 10);
-        let live = SessionGrant::sign(key, &GENESIS, *requester, server, &live_chain, 2_000);
+        let live = SessionGrant::sign(key, &GENESIS, *requester, server, &live_chain, live_expiry);
         table.accept(&live, &GENESIS, 0, &committee).unwrap();
         assert_eq!(
             table.accept(&older, &GENESIS, 1, &committee),
@@ -2437,7 +2448,7 @@ mod tests {
             *requester,
             server,
             &SessionChain::new([3; 32], 10),
-            2_000,
+            live_expiry,
         );
         table.accept(&same, &GENESIS, 2, &committee).unwrap();
         let newer = SessionGrant::sign(
@@ -2446,9 +2457,73 @@ mod tests {
             *requester,
             server,
             &SessionChain::new([4; 32], 10),
-            3_000,
+            live_expiry + 1_000,
         );
         table.accept(&newer, &GENESIS, 3, &committee).unwrap();
+    }
+
+    /// NF2: the requester's wall clock stepped back (or it failed over to a
+    /// host whose clock is behind): its renewal expires before the live
+    /// session, by less than the tolerance, and is accepted; its tokens are
+    /// served. One expiring earlier than that is still refused (S11).
+    #[test]
+    fn nf2_renewal_after_a_backward_clock_step_is_accepted() {
+        let (committee, keys) = make_committee(Level::MlDsa44, &[10, 5]);
+        let (requester, key) = &keys[0];
+        let server = keys[1].0;
+        let mut table = SessionTable::new(server, 4);
+        let live_expiry = 100_000;
+        let live = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([1; 32], 10),
+            live_expiry,
+        );
+        table.accept(&live, &GENESIS, 0, &committee).unwrap();
+        // Clock 5 s behind: accepted, and the new chain's tokens count.
+        let mut stepped_chain = SessionChain::new([2; 32], 10);
+        let stepped = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &stepped_chain,
+            live_expiry - 5_000,
+        );
+        table.accept(&stepped, &GENESIS, 1, &committee).unwrap();
+        let (index, token) = stepped_chain.next_token().unwrap();
+        assert_eq!(table.check(requester, index, &token, 2), Ok(10));
+        // At the tolerance exactly: accepted.
+        let at_tolerance = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([3; 32], 10),
+            live_expiry - 5_000 - SUPERSEDED_GRANT_TOLERANCE_MS,
+        );
+        table
+            .accept(&at_tolerance, &GENESIS, 3, &committee)
+            .unwrap();
+        // Clearly older than the live session: refused, the live one kept.
+        let live_expiry = live_expiry - 5_000 - SUPERSEDED_GRANT_TOLERANCE_MS;
+        let mut kept_chain = SessionChain::new([3; 32], 10);
+        let older = SessionGrant::sign(
+            key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([4; 32], 10),
+            live_expiry - SUPERSEDED_GRANT_TOLERANCE_MS - 1,
+        );
+        assert_eq!(
+            table.accept(&older, &GENESIS, 4, &committee),
+            Err(SessionError::Superseded)
+        );
+        let (index, token) = kept_chain.next_token().unwrap();
+        assert_eq!(table.check(requester, index, &token, 5), Ok(10));
     }
 
     /// Review S3: a replayed grant cannot reset a session (its spent tokens
