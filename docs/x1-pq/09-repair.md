@@ -112,6 +112,10 @@ Status: **implemented** (§5, §6). Opt-in, two gates.
 * Grant fragments are reassembled per source IP (bounded) and accepted into the `SessionTable`. Accepting checks the
   replay and lifetime cap, then the requester's anchored key in the committee.
 * The table is rebuilt when the server's identity changes.
+* PR4 review SF-2: each session is bound to the requester's anchored key that verified its grant. Once the committee
+  no longer holds that key (a rotation, or the requester left the committee), the session is dropped at its next
+  token check or the requester's next grant, so the old key's tokens stop authenticating at once and the old
+  session cannot make S11 refuse the new key's grants as `Superseded`.
 * Envelopes are stripped, the inner request is verified as before (Ed25519, recipient, time window), and then:
   * for an anchored requester, the request keeps its stake and whitelisting only if its token checks (and is
     spent);

@@ -282,6 +282,10 @@ pub enum SessionError {
 pub struct ServerSession {
     pub requester: Pubkey,
     pub stake: u64,
+    /// PR4 review SF-2: the requester's anchored key that verified the
+    /// grant. The session lives only while the committee still holds it.
+    level: Level,
+    public_key: Arc<Vec<u8>>,
     expiry_ms: u64,
     last: [u8; 32],
     index: u32,
@@ -354,11 +358,22 @@ impl ServerSession {
         Ok(Self {
             requester: grant.requester,
             stake: member.stake,
+            level: member.level,
+            public_key: member.public_key.clone(),
             expiry_ms: grant.expiry_ms,
             last: grant.head,
             index: 0,
             length: grant.length,
             spent: 0,
+        })
+    }
+
+    /// PR4 review SF-2: whether `committee` still holds the requester's
+    /// key that accepted this session (not after a rotation, or once the
+    /// requester is no longer a member).
+    fn keyed_in(&self, committee: &Committee) -> bool {
+        committee.get(&self.requester).is_some_and(|member| {
+            member.level == self.level && *member.public_key == *self.public_key
         })
     }
 
@@ -456,6 +471,9 @@ impl SessionTable {
             return Err(SessionError::Full);
         }
         ServerSession::precheck(grant, &self.me, now_ms, committee)?;
+        // PR4 review SF-2: a session of the requester's rotated-out key is
+        // void, and does not make S11 refuse the new key's grants.
+        self.drop_if_rekeyed(&grant.requester, committee);
         // S11: a requester's grants expire later and later (each is cut
         // with its creation time plus a fixed lifetime); one expiring well
         // before the live session is an older grant that never reached this
@@ -481,20 +499,39 @@ impl SessionTable {
     }
 
     /// Check and spend the token of `requester`'s request number `index`;
-    /// returns the requester's stake.
+    /// returns the requester's stake (as when the session was accepted).
+    /// PR4 review SF-2: a session whose key `committee` no longer holds is
+    /// dropped first (`NoSession`).
     pub fn check(
         &mut self,
         requester: &Pubkey,
         index: u32,
         token: &[u8; 32],
         now_ms: u64,
+        committee: &Committee,
     ) -> Result<u64, SessionError> {
+        self.drop_if_rekeyed(requester, committee);
         let session = self
             .sessions
             .get_mut(requester)
             .ok_or(SessionError::NoSession)?;
         session.check(index, token, now_ms)?;
         Ok(session.stake)
+    }
+
+    /// PR4 review SF-2: drop `requester`'s session if `committee` no longer
+    /// holds the key that accepted it: a rotation revokes the old key's
+    /// session at once, not when its grant expires (up to
+    /// [`MAX_SESSION_LIFETIME_MS`] later). The heads of its grants stay
+    /// remembered (still no replay).
+    fn drop_if_rekeyed(&mut self, requester: &Pubkey, committee: &Committee) {
+        if self
+            .sessions
+            .get(requester)
+            .is_some_and(|session| !session.keyed_in(committee))
+        {
+            self.sessions.remove(requester);
+        }
     }
 
     /// Drop expired sessions and the heads of expired grants.
@@ -1520,7 +1557,8 @@ impl ServerSessions {
         token: &[u8; 32],
         now_ms: u64,
     ) -> Result<u64, SessionError> {
-        self.table(config).check(requester, index, token, now_ms)
+        self.table(config)
+            .check(requester, index, token, now_ms, &config.committee)
     }
 }
 
@@ -2441,7 +2479,7 @@ mod tests {
             Err(SessionError::Superseded)
         );
         let (index, token) = live_chain.next_token().unwrap();
-        assert_eq!(table.check(requester, index, &token, 1), Ok(10));
+        assert_eq!(table.check(requester, index, &token, 1, &committee), Ok(10));
         let same = SessionGrant::sign(
             key,
             &GENESIS,
@@ -2494,7 +2532,7 @@ mod tests {
         );
         table.accept(&stepped, &GENESIS, 1, &committee).unwrap();
         let (index, token) = stepped_chain.next_token().unwrap();
-        assert_eq!(table.check(requester, index, &token, 2), Ok(10));
+        assert_eq!(table.check(requester, index, &token, 2, &committee), Ok(10));
         // At the tolerance exactly: accepted.
         let at_tolerance = SessionGrant::sign(
             key,
@@ -2523,7 +2561,176 @@ mod tests {
             Err(SessionError::Superseded)
         );
         let (index, token) = kept_chain.next_token().unwrap();
-        assert_eq!(table.check(requester, index, &token, 5), Ok(10));
+        assert_eq!(table.check(requester, index, &token, 5, &committee), Ok(10));
+    }
+
+    /// PR4 review SF-2 tests: the committee of `keys` (with `stakes`), with
+    /// member `rotated`'s anchored key replaced by `key` (a key rotation).
+    fn rotated_committee(
+        keys: &[(Pubkey, MlDsaIdentityKeypair)],
+        stakes: &[u64],
+        rotated: usize,
+        key: &MlDsaIdentityKeypair,
+    ) -> Committee {
+        let mut committee = Committee::new(stakes.iter().sum());
+        for (i, ((identity, old), stake)) in keys.iter().zip(stakes).enumerate() {
+            let key = if i == rotated { key } else { old };
+            let vote = Pubkey::new_unique();
+            let anchor = x1_mldsa_identity::cache::AnchoredKey {
+                vote_account: vote,
+                level: key.level().as_u8(),
+                commitment: x1_mldsa_program::identity_anchor::commitment(
+                    key.level().as_u8(),
+                    key.public_key(),
+                    identity,
+                    &vote,
+                ),
+            };
+            committee
+                .insert_anchored(
+                    *identity,
+                    *stake,
+                    &anchor,
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        committee
+    }
+
+    /// PR4 review SF-2: once the requester's anchored key rotates, the
+    /// session its old key opened stops authenticating at once (before:
+    /// until its grant expired, up to `MAX_SESSION_LIFETIME_MS`), in the
+    /// table and through `MlDsaRepairSessions::authenticate`.
+    #[test]
+    fn sf2_key_rotation_ends_the_old_key_session() {
+        let stakes = [10, 5];
+        let (committee, keys) = make_committee(Level::MlDsa44, &stakes);
+        let (requester, old_key) = &keys[0];
+        let server = keys[1].0;
+        let new_key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[0x55; 32]).unwrap();
+        let rotated = rotated_committee(&keys, &stakes, 0, &new_key);
+        // Same level, another key: only the key tells them apart.
+        assert_eq!(rotated.get(requester).unwrap().level, Level::MlDsa44);
+        assert_ne!(
+            rotated.get(requester).unwrap().public_key,
+            committee.get(requester).unwrap().public_key
+        );
+
+        // In the table.
+        let mut table = SessionTable::new(server, 4);
+        let mut chain = SessionChain::new([1; 32], 10);
+        let grant = SessionGrant::sign(old_key, &GENESIS, *requester, server, &chain, 100_000);
+        table.accept(&grant, &GENESIS, 0, &committee).unwrap();
+        let (index, token) = chain.next_token().unwrap();
+        assert_eq!(table.check(requester, index, &token, 1, &committee), Ok(10));
+        let (index, token) = chain.next_token().unwrap();
+        assert_eq!(
+            table.check(requester, index, &token, 2, &rotated),
+            Err(SessionError::NoSession)
+        );
+        assert!(!table.sessions.contains_key(requester));
+        // Gone for good (the old committee back does not revive it), and
+        // its grant is still refused as a replay.
+        let (index, token) = chain.next_token().unwrap();
+        assert_eq!(
+            table.check(requester, index, &token, 3, &committee),
+            Err(SessionError::NoSession)
+        );
+        assert_eq!(
+            table.accept(&grant, &GENESIS, 3, &committee),
+            Err(SessionError::Replayed)
+        );
+
+        // Through `authenticate`, when the server's config takes the
+        // rotated committee.
+        let config =
+            |committee: &Committee, identity, key: MlDsaIdentityKeypair| PeerAttestationConfig {
+                genesis_hash: GENESIS,
+                identity,
+                key: Some(Arc::new(key)),
+                committee: committee.clone(),
+            };
+        let server_key = || MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap();
+        assert_eq!(server_key().public_key(), keys[1].1.public_key());
+        let requester_key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[0; 32]).unwrap();
+        assert_eq!(requester_key.public_key(), old_key.public_key());
+        let client_addr: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+        let serving = MlDsaRepairSessions::default();
+        serving.set(Some(config(&committee, server, server_key())));
+        let client = MlDsaRepairSessions::default();
+        client.set(Some(config(&committee, *requester, requester_key)));
+        let mut tokens = (0u8..).map(|i| [i; 32]);
+        let mut ping_token = || tokens.next().unwrap();
+        let w = client.wrap_request(&server, vec![1; 100], 1_000, || [1; 32]);
+        for f in fragment::fragment(&w.grant.unwrap(), fragment::PACKET_MTU).unwrap() {
+            serving.on_packet_from(client_addr, &f, 1_000, &mut ping_token);
+        }
+        assert_eq!(serving.num_grants_accepted.load(Ordering::Relaxed), 1);
+        let (index, token, _) = unwrap_request(&w.packet).unwrap();
+        assert!(serving.authenticate(requester, Some((index, token)), 1_000));
+        serving.set(Some(config(&rotated, server, server_key())));
+        let w = client.wrap_request(&server, vec![2; 100], 1_100, || [2; 32]);
+        assert!(w.grant.is_none());
+        let (index, token, _) = unwrap_request(&w.packet).unwrap();
+        assert!(!serving.authenticate(requester, Some((index, token)), 1_100));
+    }
+
+    /// PR4 review SF-2: a rotated validator's first new-key grant is
+    /// accepted at once, although the old key's live session (a grant of
+    /// the full `MAX_SESSION_LIFETIME_MS`) expires well after it: S11 would
+    /// otherwise refuse it as `Superseded` until that old session ran out.
+    #[test]
+    fn sf2_new_key_grant_is_not_superseded_by_the_old_key_session() {
+        let stakes = [10, 5];
+        let (committee, keys) = make_committee(Level::MlDsa44, &stakes);
+        let (requester, old_key) = &keys[0];
+        let server = keys[1].0;
+        let new_key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[0x55; 32]).unwrap();
+        let rotated = rotated_committee(&keys, &stakes, 0, &new_key);
+        let mut table = SessionTable::new(server, 4);
+        let old = SessionGrant::sign(
+            old_key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([1; 32], 10),
+            MAX_SESSION_LIFETIME_MS,
+        );
+        table.accept(&old, &GENESIS, 0, &committee).unwrap();
+        // An honest new-key grant (half the cap) right after the rotation.
+        let now = 1_000;
+        let new_expiry = now + REQUESTER_SESSION_LIFETIME_MS;
+        assert!(new_expiry + SUPERSEDED_GRANT_TOLERANCE_MS < MAX_SESSION_LIFETIME_MS);
+        let mut new_chain = SessionChain::new([2; 32], 10);
+        let new = SessionGrant::sign(
+            &new_key, &GENESIS, *requester, server, &new_chain, new_expiry,
+        );
+        // Under the old committee the same expiries are refused by S11 (and
+        // the new key's signature would not verify).
+        let other = SessionGrant::sign(
+            old_key,
+            &GENESIS,
+            *requester,
+            server,
+            &SessionChain::new([3; 32], 10),
+            new_expiry,
+        );
+        assert_eq!(
+            table.accept(&other, &GENESIS, now, &committee),
+            Err(SessionError::Superseded)
+        );
+        // Under the rotated committee: accepted, and its tokens count.
+        table.accept(&new, &GENESIS, now, &rotated).unwrap();
+        let (index, token) = new_chain.next_token().unwrap();
+        assert_eq!(table.check(requester, index, &token, now, &rotated), Ok(10));
+        // The old key's grant cannot come back: refused under the rotated
+        // committee (and as a replay).
+        assert_eq!(
+            table.accept(&old, &GENESIS, now, &rotated),
+            Err(SessionError::Replayed)
+        );
     }
 
     /// Review S3: a replayed grant cannot reset a session (its spent tokens
@@ -2538,19 +2745,19 @@ mod tests {
         let grant = SessionGrant::sign(key, &GENESIS, *requester, server, &chain, 1_000);
         table.accept(&grant, &GENESIS, 0, &committee).unwrap();
         let (i1, t1) = chain.next_token().unwrap();
-        assert_eq!(table.check(requester, i1, &t1, 1), Ok(10));
+        assert_eq!(table.check(requester, i1, &t1, 1, &committee), Ok(10));
         // Replayed grant: refused, and the spent token stays spent.
         assert_eq!(
             table.accept(&grant, &GENESIS, 2, &committee),
             Err(SessionError::Replayed)
         );
         assert_eq!(
-            table.check(requester, i1, &t1, 2),
+            table.check(requester, i1, &t1, 2, &committee),
             Err(SessionError::BadToken)
         );
         // Unknown requester; a full table.
         assert_eq!(
-            table.check(&keys[2].0, 1, &t1, 2),
+            table.check(&keys[2].0, 1, &t1, 2, &committee),
             Err(SessionError::NoSession)
         );
         let other_chain = SessionChain::new([8; 32], 10);
@@ -2564,7 +2771,7 @@ mod tests {
         let grant2 = SessionGrant::sign(key, &GENESIS, *requester, server, &chain2, 2_000);
         table.accept(&grant2, &GENESIS, 3, &committee).unwrap();
         let (j1, u1) = chain2.next_token().unwrap();
-        assert_eq!(table.check(requester, j1, &u1, 4), Ok(10));
+        assert_eq!(table.check(requester, j1, &u1, 4, &committee), Ok(10));
         // Lifetime cap.
         let far = SessionGrant::sign(
             key,
