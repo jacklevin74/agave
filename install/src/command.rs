@@ -197,6 +197,14 @@ fn check_release_commit(commit: &str) -> Result<(), String> {
     }
 }
 
+/// PR4 review N-2: the first 7 characters of a release commit, for display;
+/// the whole of a shorter one. A commit read from a local or cached
+/// version.yml is not checked by [`check_release_commit`], and a short one
+/// must not panic the installer.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
 /// Reads the supported TARGET triple for the given release
 fn load_release_target(release_dir: &Path) -> Result<String, String> {
     let mut version_yml = PathBuf::from(release_dir);
@@ -663,7 +671,7 @@ pub fn info(config_file: &str, local_info_only: bool, eval: bool) -> Result<(), 
         {
             println_name_value(
                 &format!("{BULLET}Release commit:"),
-                &release_version.commit[0..7],
+                short_commit(&release_version.commit),
             );
         }
     }
@@ -1058,7 +1066,7 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                         // Same version, no update required
                         println!(
                             "Install is up to date. {} is the latest commit for {}",
-                            &active_release_version.commit[0..7],
+                            short_commit(&active_release_version.commit),
                             release_channel
                         );
                         return Ok(false);
@@ -1079,7 +1087,7 @@ pub fn init_or_update(config_file: &str, is_init: bool, check_only: bool) -> Res
                         format!(
                             "{} (from {})",
                             &update_release_version.commit[0..7],
-                            &current_release_version.commit[0..7],
+                            short_commit(&current_release_version.commit),
                         ),
                         Some((download_url, None)),
                         release_dir,
@@ -1333,6 +1341,18 @@ mod x1_tests {
         ] {
             assert!(check_release_commit(commit).is_err(), "{commit:?}");
         }
+    }
+
+    /// PR4 review N-2: a short (or non-ASCII) commit is displayed whole
+    /// instead of panicking.
+    #[test]
+    fn x1_short_commit_does_not_panic() {
+        assert_eq!(short_commit(&"a".repeat(40)), "aaaaaaa");
+        assert_eq!(short_commit("0123456"), "0123456");
+        assert_eq!(short_commit("012345"), "012345");
+        assert_eq!(short_commit("abc"), "abc");
+        assert_eq!(short_commit(""), "");
+        assert_eq!(short_commit("abcdeféxyz"), "abcdeféxyz");
     }
 
     /// Review 16 S17 and S19: release URLs follow the X1 base URL, and a
