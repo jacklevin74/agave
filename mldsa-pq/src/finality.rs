@@ -693,6 +693,12 @@ impl CheckpointAggregator {
         Ok(())
     }
 
+    /// The lowest interval of the window (everything below is purged,
+    /// except the extra intervals).
+    pub fn lowest(&self) -> u64 {
+        self.lowest
+    }
+
     pub fn accepts(&self, interval_index: u64) -> bool {
         (interval_index >= self.lowest && interval_index < self.lowest.saturating_add(self.window))
             || self.extra.contains(&interval_index)

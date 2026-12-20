@@ -1239,6 +1239,7 @@ impl PqCheckpointState {
                 Ok(self.add_vote(vote, &committee)?.map(PqSend::All))
             }
             PqObject::Certificate(certificate) => {
+                self.precheck_old_certificate(&certificate.checkpoint)?;
                 self.accept_certificate(&certificate, &mut committee_for)?;
                 Ok(None)
             }
@@ -1523,6 +1524,33 @@ impl PqCheckpointState {
         certificate.verify(&self.domain, &committee)?;
         // Review r1 S8: kept and served without the signatures not checked.
         self.on_certified(&certificate.checked_only(&committee));
+        Ok(())
+    }
+
+    /// PR4 review SF-1: a received certificate for an interval below the
+    /// aggregator's window of which this node holds no own checkpoint is
+    /// refused before the committee lookup, which may rebuild an old
+    /// epoch's committee uncached, and before its ML-DSA verification:
+    /// useless work (the tracker ignores intervals below its floor), and a
+    /// genuine old certificate replayed would verify in full, uncharged.
+    /// `OutOfWindow` is not charged to the peer, as for a vote. Not
+    /// [`CheckpointAggregator::precheck_old_vote`]: its extra intervals are
+    /// only the newest
+    /// [`x1_mldsa_pq::finality::MAX_EXTRA_INTERVALS`] unproven ones, while the
+    /// certificate that clears an epoch gap may be older;
+    /// [`Self::own_checkpoint`] covers every unproven checkpoint. A
+    /// malformed checkpoint is refused first (charged), as
+    /// [`Self::accept_certificate`] would.
+    fn precheck_old_certificate(&self, checkpoint: &Checkpoint) -> Result<(), FinalityError> {
+        if !checkpoint.is_valid_for(self.interval) {
+            return Err(FinalityError::NotACheckpoint);
+        }
+        let interval_index = checkpoint.interval_index;
+        if interval_index < self.aggregator.lowest()
+            && self.own_checkpoint(interval_index).is_none()
+        {
+            return Err(FinalityError::OutOfWindow { interval_index });
+        }
         Ok(())
     }
 
@@ -3396,6 +3424,142 @@ mod tests {
             Ok(None)
         );
         assert_eq!(lookups.get(), 1);
+    }
+
+    /// PR4 review SF-1: a genuine certificate below the aggregator's window
+    /// of which this node holds no own checkpoint is refused before the
+    /// committee lookup (no committee rebuild, no ML-DSA verification) and
+    /// not charged to the peer; a malformed one is refused first and
+    /// charged; one in the window is looked up and certified.
+    #[test]
+    fn old_certificates_are_refused_before_the_committee_lookup() {
+        let net = Network::new(4);
+        let mut state = PqCheckpointState::new(GENESIS);
+        state.aggregator.purge_below(10);
+        let source = Pubkey::new_unique();
+        let lookups = std::cell::Cell::new(0);
+        let committee = net.committee.clone();
+        let committee_for = |_| {
+            lookups.set(lookups.get() + 1);
+            Ok(committee.clone())
+        };
+        let certificate = |c| {
+            PqObject::Certificate(
+                CheckpointCertificate::from_votes(
+                    net.validators[1..]
+                        .iter()
+                        .map(|v| CheckpointVote::sign(&v.key, &GENESIS, c, v.identity)),
+                )
+                .unwrap(),
+            )
+            .encode()
+        };
+        // A genuine certificate of an old interval, no own checkpoint.
+        let old = checkpoint(2, 2 * INTERVAL, 3);
+        assert_eq!(state.own_checkpoint(2), None);
+        for _ in 0..2 {
+            assert_eq!(
+                state.on_object(source, &certificate(old), committee_for),
+                Err(FinalityError::OutOfWindow { interval_index: 2 })
+            );
+        }
+        assert_eq!(lookups.get(), 0);
+        assert!(!state.failures.contains_key(&source));
+        assert!(state.certified.is_empty());
+        // Not a checkpoint of the interval (slot before its start).
+        assert_eq!(
+            state.on_object(source, &certificate(checkpoint(2, 5, 3)), committee_for),
+            Err(FinalityError::NotACheckpoint)
+        );
+        assert_eq!(lookups.get(), 0);
+        assert_eq!(state.failures.get(&source), Some(&1));
+        // In the window: looked up and certified.
+        let current = checkpoint(12, 12 * INTERVAL, 3);
+        assert_eq!(
+            state.on_object(source, &certificate(current), committee_for),
+            Ok(None)
+        );
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(state.certified.get(&12), Some(&current));
+    }
+
+    /// PR4 review SF-1: the certificate that clears an epoch gap still
+    /// passes the below-window refusal when its interval is older than the
+    /// newest [`x1_mldsa_pq::finality::MAX_EXTRA_INTERVALS`] unproven ones
+    /// (out of the aggregator's extra intervals, which a vote's precheck
+    /// would refuse): the own unproven checkpoint admits it.
+    #[test]
+    fn gap_certificate_older_than_the_extra_intervals_is_accepted() {
+        let schedule = EpochSchedule::custom(32, 32, false);
+        let bank0 = bank_chain(&[]).remove(0);
+        let mut net = Network::with_epoch_rule(4, &schedule);
+        for state in &net.states {
+            assert!(state.status().start_enforcing(&bank0));
+        }
+        let c0 = checkpoint(1, 4, 1);
+        for i in 0..4 {
+            let objects = net.root(i, 5, c0);
+            net.deliver(i, objects);
+        }
+        assert_eq!(net.pq_finalized(0), Some(4));
+        // Validator 0 roots every checkpoint of epochs 1 to 10 (intervals 8
+        // to 87) and receives none of their votes: 80 unproven intervals,
+        // the extra ones the newest 64 below the window (22 to 85).
+        net.offline[0] = true;
+        let own = |k: u64| checkpoint(k, k * INTERVAL, k as u8);
+        for k in 8..88 {
+            let _lost = net.root(0, k * INTERVAL + 1, own(k));
+        }
+        net.offline[0] = false;
+        let state = &mut net.states[0];
+        let unproven = state.status().unproven_intervals(INTERVAL);
+        assert_eq!(unproven.len(), 80);
+        assert!(unproven.len() > x1_mldsa_pq::finality::MAX_EXTRA_INTERVALS);
+        // The gap is epoch 1; catch-up asks for its newest checkpoint,
+        // interval 15: below the window and out of the extra intervals.
+        let gap = own(15);
+        assert_eq!(
+            state.status().oldest_gap(INTERVAL).map(|(epoch, _)| epoch),
+            Some(1)
+        );
+        assert_eq!(
+            state.catch_up(Instant::now()),
+            Some(PqObject::Request { interval_index: 15 })
+        );
+        assert!(15 < state.aggregator.lowest());
+        assert!(!state.aggregator.accepts(15));
+        assert_eq!(
+            state.aggregator.precheck_old_vote(&gap),
+            Err(FinalityError::OutOfWindow { interval_index: 15 })
+        );
+        // Its certificate is accepted and clears the gap.
+        let certificate = CheckpointCertificate::from_votes(
+            net.validators[1..]
+                .iter()
+                .map(|v| CheckpointVote::sign(&v.key, &GENESIS, gap, v.identity)),
+        )
+        .unwrap();
+        let committee = net.committee.clone();
+        let lookups = std::cell::Cell::new(0);
+        let source = net.validators[1].identity;
+        assert_eq!(
+            net.states[0].on_object(source, &PqObject::Certificate(certificate).encode(), |_| {
+                lookups.set(lookups.get() + 1);
+                Ok(committee.clone())
+            },),
+            Ok(None)
+        );
+        assert_eq!(lookups.get(), 1);
+        assert!(!net.states[0].failures.contains_key(&source));
+        assert_eq!(net.states[0].certified.get(&15), Some(&gap));
+        assert_eq!(net.pq_finalized(0), Some(15 * INTERVAL));
+        assert_ne!(
+            net.states[0]
+                .status()
+                .oldest_gap(INTERVAL)
+                .map(|(epoch, _)| epoch),
+            Some(1)
+        );
     }
 
     /// A node that only receives the certificate (an observer, or one that
