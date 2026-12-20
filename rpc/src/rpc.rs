@@ -1660,6 +1660,24 @@ impl JsonRpcRequestProcessor {
         )
     }
 
+    /// M1: bounds a `getBlocksWithLimit` answer from Bigtable, which holds
+    /// rooted slots and so may run past a PQ-capped `finalized` (F): while
+    /// capped, only slots up to [`Self::x1_rooted_history_slot`] are kept, as
+    /// the blockstore path and the other Bigtable fallbacks do. With the gate
+    /// off the answer is returned unchanged, as upstream.
+    fn x1_bound_bigtable_blocks(
+        &self,
+        commitment: CommitmentConfig,
+        mut blocks: Vec<Slot>,
+    ) -> Vec<Slot> {
+        let capped = x1_finalized_capped(&self.block_commitment_cache.read().unwrap());
+        if capped {
+            let rooted_history_slot = self.x1_rooted_history_slot(commitment);
+            blocks.retain(|slot| *slot <= rooted_history_slot);
+        }
+        blocks
+    }
+
     /// M1: [`Self::highest_complete_transaction_history_root`] for a request
     /// at `commitment` (see [`Self::x1_rooted_history_slot`]).
     fn x1_complete_transaction_history_root(&self, commitment: CommitmentConfig) -> Slot {
@@ -1945,10 +1963,11 @@ impl JsonRpcRequestProcessor {
             // range can be fetched from BigTable. This range should not ever run into unfinalized
             // confirmed blocks due to MAX_GET_CONFIRMED_BLOCKS_RANGE
             if let Some(bigtable_ledger_storage) = &self.bigtable_ledger_storage {
-                return Ok(bigtable_ledger_storage
+                let blocks = bigtable_ledger_storage
                     .get_confirmed_blocks(start_slot, limit)
                     .await
-                    .unwrap_or_default());
+                    .unwrap_or_default();
+                return Ok(self.x1_bound_bigtable_blocks(commitment, blocks));
             }
         }
 
@@ -9370,6 +9389,50 @@ pub mod tests {
         assert!(get_transaction("finalized").is_null());
         assert!(get_signatures_for_address("finalized").is_empty());
         assert!(get_signature_status("finalized").is_null());
+    }
+
+    /// M1 (SF-3): the Bigtable fallback of `getBlocksWithLimit` keeps a
+    /// `finalized` answer at a PQ-capped F, and a `confirmed` one at the
+    /// rooted history slot, like the blockstore path; with the gate off the
+    /// Bigtable answer is unchanged.
+    #[test]
+    fn test_x1_bigtable_blocks_with_limit_bounded_by_capped_finalized() {
+        use solana_runtime::x1_pq_finality::PqStatusReport;
+        let rpc = RpcHandler::start();
+        let (finalized, root) = (100, 1000);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(root, Ordering::SeqCst);
+        let set_cache = |enforced: bool| {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(root, root);
+            cache.set_highest_super_majority_root(finalized);
+            cache.set_x1_pq_status(enforced.then_some(PqStatusReport {
+                enforced: true,
+                bls_fallback: false,
+                halted: false,
+                pq_finalized_slot: finalized,
+                finalized_slot: Some(finalized),
+            }));
+        };
+        // Bigtable holds rooted slots on both sides of F and up past R.
+        let bigtable_blocks = vec![50, finalized, finalized + 1, 500, root, root + 1];
+        let bound = |level: CommitmentConfig| {
+            rpc.meta
+                .x1_bound_bigtable_blocks(level, bigtable_blocks.clone())
+        };
+
+        // Gate off: unchanged, as upstream.
+        set_cache(false);
+        assert_eq!(bound(CommitmentConfig::finalized()), bigtable_blocks);
+        assert_eq!(bound(CommitmentConfig::confirmed()), bigtable_blocks);
+
+        // Enforced: `finalized` stops at F, `confirmed` at the root.
+        set_cache(true);
+        assert_eq!(bound(CommitmentConfig::finalized()), vec![50, finalized]);
+        assert_eq!(
+            bound(CommitmentConfig::confirmed()),
+            vec![50, finalized, finalized + 1, 500, root]
+        );
     }
 
     #[test]
