@@ -56,7 +56,7 @@ are inactive, gossip, shreds, votes, vote accounts and bank hashes are identical
 | Identity change and close of an anchored vote account need the anchored key | BUILT (`enable_mldsa_identity_anchor`) | `programs/vote/src/{mldsa_identity_anchor,vote_processor}.rs`, `mldsa-cli identity-change`, `vote-close` | `runtime` `test_mldsa_identity_anchor_set_rotate_and_rejections`, `test_mldsa_identity_change_gate_off_unchanged`, local cluster, e2e `anchor-*` A6 |
 | Replay binds the signature to the slot's shreds (walks the FEC-set chain) | BUILT (`enable_mldsa_slot_signatures`) | `signed_slot_root` (`ledger/src/shred/mldsa_slot_root.rs`), `check_mldsa_slot_signature` | `signed_slot_root_walks_the_chain`, replay cases `*_reused_record`, `*_broken_middle_link` |
 | Leader key choice per slot, `--mldsa-identity-next` for rotations | BUILT | `select_slot_signing_key` (`ledger/src/shred/mldsa_slot_root.rs`), broadcast stage, `ValidatorConfig::mldsa_identity_next` | `test_select_slot_signing_key`, `x1_anchor_lookup::test_x1_anchor_rotation_in_the_leaders_own_slot`, validator arg tests, local cluster (node 0 rotates), e2e `anchor-on` A5 |
-| Slot signatures on the Alpenglow block path (block markers, double-merkle block id) | PHASED | – | – |
+| Slot signatures on the Alpenglow block path (block markers, double-merkle block id) | PHASED (PR #71; the Alpenglow (v4.5) port enforces them, signing and checking the entry block id: see [`ALPENGLOW-PORT.md`](ALPENGLOW-PORT.md) section 3e) | – | – |
 | Gossip values signed with ML-DSA (batched) | PHASED | – | – |
 | Votes signed with ML-DSA | DECIDED: wait for a post-quantum Alpenglow certificate | – | – |
 | QUIC TLS identity, repair requests, ping/pong on ML-DSA | PHASED | – | – |

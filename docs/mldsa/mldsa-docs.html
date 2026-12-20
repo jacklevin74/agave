@@ -4181,7 +4181,7 @@ are inactive, gossip, shreds, votes, vote accounts and bank hashes are identical
 </tr>
 <tr>
 <td>Slot signatures on the Alpenglow block path (block markers, double-merkle block id)</td>
-<td>PHASED</td>
+<td>PHASED (PR #71; the Alpenglow (v4.5) port enforces them, signing and checking the entry block id: see <a href="#alpenglow-port"><code>ALPENGLOW-PORT.md</code></a> section 3e)</td>
 <td>–</td>
 <td>–</td>
 </tr>
@@ -8718,7 +8718,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
 <li><strong>Slot signatures on the Alpenglow block path are phased.</strong> The trailing set and the replay rule apply to
   TowerBFT blocks; once <code>alpenglow</code> is active, blocks are built from block components with a double-merkle block id,
   which would need a marker variant. From the <code>alpenglow</code> activation on (also for TowerBFT blocks before the
-  migration slot) no slot signature is produced or checked; each node logs this once.</li>
+  migration slot) no slot signature is produced or checked; each node logs this once. (PR #71; the Alpenglow
+  (v4.5) port enforces slot signatures, signing and checking the entry block id: see
+  <a href="#alpenglow-port"><code>ALPENGLOW-PORT.md</code></a> section 3e.)</li>
 <li><strong>Leaders without an anchor are not required to sign</strong> (by design in this phase), so their blocks stay as
   forgeable as Ed25519. There is no cutoff epoch after which an anchor is mandatory.</li>
 <li><strong>Anchor-first lockout (DECIDED R8: kept).</strong> Whoever first anchors a key for an unanchored vote account decides
@@ -8850,7 +8852,8 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
   a liveness effect, not a forged block. Votes are still Ed25519, which gives such a forger stronger means anyway.</li>
 <li><strong>The slot signature covers the last entry FEC set's root, not the block id</strong> (the trailing set's root). Under
   TowerBFT a re-wrapped trailing set is a duplicate-block nuisance with the same entries; an Alpenglow port must sign
-  the block id instead.</li>
+  the block id instead. (PR #71; the Alpenglow (v4.5) port enforces slot signatures, signing and checking the entry
+  block id: see <a href="#alpenglow-port"><code>ALPENGLOW-PORT.md</code></a> section 3e.)</li>
 <li><strong>Signature set that does not fit</strong> (<code>TooManyShreds</code>, more than 32,736 data shreds of entries): the slot ends
   without a last-in-slot shred and is skipped, while the leader keeps broadcasting it. Documented, not fixed (a fix
   reserves one FEC set in the shredder's budget).</li>

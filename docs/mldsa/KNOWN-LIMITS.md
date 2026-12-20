@@ -78,7 +78,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 * **Slot signatures on the Alpenglow block path are phased.** The trailing set and the replay rule apply to
   TowerBFT blocks; once `alpenglow` is active, blocks are built from block components with a double-merkle block id,
   which would need a marker variant. From the `alpenglow` activation on (also for TowerBFT blocks before the
-  migration slot) no slot signature is produced or checked; each node logs this once.
+  migration slot) no slot signature is produced or checked; each node logs this once. (PR #71; the Alpenglow
+  (v4.5) port enforces slot signatures, signing and checking the entry block id: see
+  [`ALPENGLOW-PORT.md`](ALPENGLOW-PORT.md) section 3e.)
 * **Leaders without an anchor are not required to sign** (by design in this phase), so their blocks stay as
   forgeable as Ed25519. There is no cutoff epoch after which an anchor is mandatory.
 * **Anchor-first lockout (DECIDED R8: kept).** Whoever first anchors a key for an unanchored vote account decides
@@ -210,7 +212,8 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   a liveness effect, not a forged block. Votes are still Ed25519, which gives such a forger stronger means anyway.
 * **The slot signature covers the last entry FEC set's root, not the block id** (the trailing set's root). Under
   TowerBFT a re-wrapped trailing set is a duplicate-block nuisance with the same entries; an Alpenglow port must sign
-  the block id instead.
+  the block id instead. (PR #71; the Alpenglow (v4.5) port enforces slot signatures, signing and checking the entry
+  block id: see [`ALPENGLOW-PORT.md`](ALPENGLOW-PORT.md) section 3e.)
 * **Signature set that does not fit** (`TooManyShreds`, more than 32,736 data shreds of entries): the slot ends
   without a last-in-slot shred and is skipped, while the leader keeps broadcasting it. Documented, not fixed (a fix
   reserves one FEC set in the shredder's budget).
