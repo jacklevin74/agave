@@ -105,11 +105,11 @@ use {
     solana_vote::vote_transaction::VoteTransaction,
     solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY,
     std::{
-        collections::{BTreeSet, HashMap, HashSet},
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         num::{NonZeroUsize, Saturating},
         result,
         sync::{
-            Arc, RwLock,
+            Arc, Mutex, RwLock,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread::{self, Builder, JoinHandle},
@@ -283,6 +283,13 @@ struct ProcessActiveBanksContext {
     replay_mode: ForkReplayMode,
     replay_verification_worker_pool: ReplayVerificationWorkerPool,
     migration_status: Arc<MigrationStatus>,
+    /// X1: see `ReplayStageConfig::mldsa_identity_cache`.
+    mldsa_identity_cache: Option<Arc<RwLock<crate::mldsa_identity_service::MlDsaIdentityCache>>>,
+    /// X1 (`enforce_mldsa_identity_binding`): slots whose block this node
+    /// did not hand to votor (no notarize vote) because the slot signer did
+    /// not match the leader's gossip binding, with the leader. Released by
+    /// `release_mldsa_binding_pins` once the root passes them.
+    mldsa_binding_withheld: Mutex<BTreeMap<Slot, Pubkey>>,
 }
 
 struct ProcessBankForksContext {
@@ -441,6 +448,13 @@ impl PartitionInfo {
 pub struct ReplayStageConfig {
     pub vote_account: Pubkey,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS keypairs loaded from files, for the
+    /// Alpenglow genesis vote (see `VotorConfig`).
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
+    /// X1 (correction A of `docs/x1-pq`): the gossip ML-DSA identity binding
+    /// cache (`enforce_mldsa_identity_binding`).
+    pub mldsa_identity_cache:
+        Option<Arc<RwLock<crate::mldsa_identity_service::MlDsaIdentityCache>>>,
     pub exit: Arc<AtomicBool>,
     pub leader_schedule_cache: Arc<LeaderScheduleCache>,
     pub block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
@@ -765,6 +779,8 @@ impl ReplayStage {
         let ReplayStageConfig {
             vote_account,
             authorized_voter_keypairs,
+            authorized_voter_bls_keypairs,
+            mldsa_identity_cache,
             exit,
             leader_schedule_cache,
             block_commitment_cache,
@@ -949,6 +965,8 @@ impl ReplayStage {
                 replay_mode,
                 replay_verification_worker_pool,
                 migration_status: migration_status.clone(),
+                mldsa_identity_cache: mldsa_identity_cache.clone(),
+                mldsa_binding_withheld: Mutex::default(),
             };
             let process_bank_forks_context = ProcessBankForksContext {
                 bank_forks: bank_forks.clone(),
@@ -1304,6 +1322,7 @@ impl ReplayStage {
                             vote_account,
                             &identity_keypair,
                             &authorized_voter_keypairs,
+                            &authorized_voter_bls_keypairs,
                             &own_votes_sender,
                             &bls_sender,
                         )
@@ -1842,6 +1861,9 @@ impl ReplayStage {
         vote_account: Pubkey,
         identity_keypair: &Arc<Keypair>,
         authorized_voter_keypairs: &Arc<std::sync::RwLock<Vec<Arc<Keypair>>>>,
+        authorized_voter_bls_keypairs: &std::sync::RwLock<
+            Vec<Arc<solana_bls_signatures::keypair::Keypair>>,
+        >,
         own_vote_sender: &EvictingSender<VoteMessage>,
         bls_sender: &Sender<BLSOp>,
     ) -> bool {
@@ -1859,7 +1881,9 @@ impl ReplayStage {
             identity_keypair,
             authorized_voter_keypairs,
             None,
-            &mut HashMap::new(),
+            &mut voting_utils::bls_keypairs_with_configured(
+                &authorized_voter_bls_keypairs.read().unwrap(),
+            ),
         ) {
             GenerateVoteTxResult::Vote(vote_msg) => {
                 // Send vote to ConsensusPool and rest of cluster
@@ -3897,6 +3921,91 @@ impl ReplayStage {
         (replay_result, Some(replay_blockstore_time.as_us()))
     }
 
+    /// X1 (`enforce_mldsa_identity_binding`, correction A of `docs/x1-pq`):
+    /// the decision for a complete replayed slot. `Ok` unless the gate is
+    /// active (with `enable_mldsa_slot_signatures`), the slot is not ours,
+    /// its leader has no on-chain anchor (`leader_anchored`, evaluated only
+    /// when needed; anchored leaders are checked by replay against the
+    /// anchor), and the binding cache refuses the slot's verified signer
+    /// (`MlDsaIdentityCache::check_slot_signer`).
+    ///
+    /// A refusal is **not** a dead slot: the bank is frozen as usual and only
+    /// this node's notarize vote is withheld (see `replay_active_banks`), so
+    /// a block the cluster certifies is still followed and rooted.
+    fn mldsa_binding_decision(
+        gate_active: bool,
+        leader_is_me: bool,
+        leader_anchored: impl FnOnce() -> bool,
+        cache: Option<&crate::mldsa_identity_service::MlDsaIdentityCache>,
+        leader: &Pubkey,
+        signer: Option<(x1_mldsa_identity::Level, &[u8])>,
+    ) -> Result<(), x1_mldsa_identity::SlotSignerError> {
+        let Some(cache) = cache else {
+            return Ok(());
+        };
+        if !gate_active || leader_is_me || leader_anchored() {
+            return Ok(());
+        }
+        cache.check_slot_signer(leader, signer)
+    }
+
+    /// [`Self::mldsa_binding_decision`] on the replay inputs of `bank`.
+    fn check_mldsa_binding(
+        context: &ProcessActiveBanksContext,
+        bank: &Bank,
+        progress: &ProgressMap,
+        my_pubkey: &Pubkey,
+    ) -> Result<(), x1_mldsa_identity::SlotSignerError> {
+        let cache = context
+            .mldsa_identity_cache
+            .as_ref()
+            .map(|cache| cache.read().unwrap());
+        let leader = bank.leader_id();
+        let signer = progress
+            .get(&bank.slot())
+            .and_then(|p| p.replay_progress.read().unwrap().mldsa_slot_signer.clone());
+        Self::mldsa_binding_decision(
+            bank.feature_set
+                .is_active(&agave_feature_set::enforce_mldsa_identity_binding::id())
+                && blockstore_processor::mldsa_slot_signatures_active(bank),
+            Self::leader_is_me(leader, my_pubkey),
+            || !blockstore_processor::leader_identity_anchors(bank, bank.leader()).is_empty(),
+            cache.as_deref(),
+            leader,
+            signer.as_ref().map(|(level, key)| (*level, key.as_slice())),
+        )
+    }
+
+    /// X1 (`enforce_mldsa_identity_binding`): forget withheld slots at or
+    /// below `root`. A withheld slot that the cluster rooted anyway
+    /// (`is_rooted`: an ancestor of the root, or the root) proves this node's
+    /// pin for its leader wrong (a key change without a rotation binding, or
+    /// a leader that gossiped different bindings to different nodes): the
+    /// pin is dropped, so the leader's next binding is accepted again.
+    /// Returns the leaders whose pin was dropped.
+    fn release_mldsa_binding_pins(
+        withheld: &mut BTreeMap<Slot, Pubkey>,
+        root: Slot,
+        is_rooted: impl Fn(Slot) -> bool,
+        cache: &mut crate::mldsa_identity_service::MlDsaIdentityCache,
+    ) -> Vec<Pubkey> {
+        let above = withheld.split_off(&root.saturating_add(1));
+        let passed = std::mem::replace(withheld, above);
+        passed
+            .into_iter()
+            .filter(|(slot, _)| is_rooted(*slot))
+            .filter_map(|(slot, leader)| {
+                cache.remove(&leader).map(|_| {
+                    warn!(
+                        "slot {slot} of leader {leader} was rooted although its ML-DSA slot \
+                         signature did not match the pinned gossip binding: pin dropped"
+                    );
+                    leader
+                })
+            })
+            .collect()
+    }
+
     /// Returns whether `slot_leader` is this validator.
     fn leader_is_me(slot_leader: &Pubkey, my_pubkey: &Pubkey) -> bool {
         slot_leader == my_pubkey
@@ -4154,6 +4263,46 @@ impl ReplayStage {
                     })
                     .unwrap_or(false);
             if bank.is_complete() && !mldsa_slot_signature_pending {
+                // X1 (`enforce_mldsa_identity_binding`, correction A): an
+                // unanchored leader's slot signature against its gossip
+                // binding. A mismatch withholds this node's notarize vote
+                // (the block is not handed to votor below); the bank is
+                // frozen as usual, so a certified block is still followed.
+                if let Some(cache) = process_active_banks_context.mldsa_identity_cache.as_ref() {
+                    let mut withheld = process_active_banks_context
+                        .mldsa_binding_withheld
+                        .lock()
+                        .unwrap();
+                    if !withheld.is_empty() {
+                        let root = process_active_banks_context
+                            .bank_forks
+                            .read()
+                            .unwrap()
+                            .root();
+                        let blockstore = &process_active_banks_context.blockstore;
+                        Self::release_mldsa_binding_pins(
+                            &mut withheld,
+                            root,
+                            |slot| blockstore.is_root(slot),
+                            &mut cache.write().unwrap(),
+                        );
+                    }
+                }
+                let mldsa_binding_mismatch = Self::check_mldsa_binding(
+                    process_active_banks_context,
+                    bank,
+                    progress,
+                    my_pubkey,
+                )
+                .inspect_err(|err| {
+                    warn!(
+                        "slot {}: leader {}: {err}: notarize vote withheld \
+                         (enforce_mldsa_identity_binding)",
+                        bank.slot(),
+                        bank.leader_id()
+                    )
+                })
+                .is_err();
                 let mut bank_complete_time = Measure::start("bank_complete_time");
                 let bank_progress = progress
                     .get_mut(&bank.slot())
@@ -4357,7 +4506,13 @@ impl ReplayStage {
                 // 2) Shredding finishes before replay, we notify here
                 //
                 // For non leader banks (2) is always true, so notify here
-                if process_active_banks_context
+                if mldsa_binding_mismatch {
+                    process_active_banks_context
+                        .mldsa_binding_withheld
+                        .lock()
+                        .unwrap()
+                        .insert(bank.slot(), *bank.leader_id());
+                } else if process_active_banks_context
                     .migration_status
                     .should_send_votor_event(bank.slot())
                     && bank.block_id().is_some()

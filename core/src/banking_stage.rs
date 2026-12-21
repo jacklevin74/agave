@@ -38,6 +38,7 @@ use {
         bank::Bank, bank_forks::BankForks, prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::TransactionStatusSender, vote_sender_types::ReplayVoteSender,
     },
+    solana_streamer::nonblocking::quic::detach_large_packet_bytes,
     solana_time_utils::AtomicInterval,
     solana_unified_scheduler_logic::SchedulingMode,
     std::{
@@ -91,8 +92,15 @@ const TOTAL_BUFFERED_PACKETS: usize = 100_000;
 const SLOT_BOUNDARY_CHECK_PERIOD: Duration = Duration::from_millis(10);
 
 /// Returns the packet's payload, or None if the packet is discarded.
+///
+/// This is the sigverify -> banking handoff. A payload larger than
+/// `PACKET_DATA_SIZE` is copied into an owned buffer
+/// ([`detach_large_packet_bytes`]), so the QUIC connection's
+/// large-transaction in-flight slot is released once the sigverified batch is
+/// dropped, not when the transaction leaves the banking buffer. Smaller
+/// payloads stay zero-copy.
 fn packet_bytes(packet: &BytesPacket) -> Option<Bytes> {
-    (!packet.meta().discard()).then(|| packet.buffer().clone())
+    (!packet.meta().discard()).then(|| detach_large_packet_bytes(packet.buffer()))
 }
 
 fn bind_arena(assigned_arena: Option<Arena>) -> Option<DisableThreadTcacheOnDrop> {

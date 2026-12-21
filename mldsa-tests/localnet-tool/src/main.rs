@@ -10,13 +10,13 @@
 //! Each JSON line carries `expect_ok` and `pass`.
 
 use {
-    base64::{Engine, prelude::BASE64_STANDARD},
+    base64::{prelude::BASE64_STANDARD, Engine},
     ml_dsa::{KeyExport, MlDsa44, MlDsa87, SigningKey},
-    serde_json::{Value, json},
+    serde_json::{json, Value},
     solana_commitment_config::CommitmentConfig,
     solana_instruction::{AccountMeta, Instruction},
     solana_keypair::Keypair,
-    solana_message::{VersionedMessage, v1},
+    solana_message::{v1, VersionedMessage},
     solana_pubkey::Pubkey,
     solana_rpc_client::rpc_client::RpcClient,
     solana_rpc_client_api::{
@@ -27,7 +27,7 @@ use {
     solana_signer::Signer,
     solana_transaction::versioned::VersionedTransaction,
     std::{io::Write, str::FromStr, thread::sleep, time::Duration},
-    x1_mldsa_program::{MlDsaParameterSet, new_mldsa_instruction_with_signature},
+    x1_mldsa_program::{new_mldsa_instruction_with_signature, MlDsaParameterSet},
 };
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -96,7 +96,11 @@ impl Ctx {
 
     /// CU limit for syscall instructions (ML-DSA-87 costs 24,000 CU more).
     fn syscall_cu(&self) -> u32 {
-        if self.level == 87 { 100_000 } else { 40_000 }
+        if self.level == 87 {
+            100_000
+        } else {
+            40_000
+        }
     }
 
     fn record(&mut self, rec: &mut Value, expect_ok: bool) {
@@ -261,8 +265,8 @@ impl Ctx {
                 rec["logs"] = json!(logs[n.saturating_sub(4)..].to_vec());
             }
             // json encoding too (exercise the parsed path).
-            rec["json_encoding_ok"] = json!(
-                self.rpc_raw(
+            rec["json_encoding_ok"] = json!(self
+                .rpc_raw(
                     RpcRequest::GetTransaction,
                     json!([signature.to_string(), {
                         "encoding": "json",
@@ -271,8 +275,7 @@ impl Ctx {
                     }]),
                 )
                 .map(|v| !v.is_null())
-                .unwrap_or(false)
-            );
+                .unwrap_or(false));
         }
         println!(
             "{scenario}: sig={} slot={} ok={} size={} cu={} fee={} fee_for_message={}",

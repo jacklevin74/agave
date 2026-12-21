@@ -29,7 +29,7 @@ active on mainnet since epoch 1064 (2026-10-21; shipped in 4.3). **Base = upstre
 
 | gate | id | what |
 |---|---|---|
-| `alpenglow` | `A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS` | SIMD-0326, switches consensus to Votor (migration starts `MIGRATION_SLOT_OFFSET` = 5,000 slots into the activation epoch) |
+| `alpenglow` | `Akbg7s7jHkWBesstQvmYKgaErVo5115aL6etUxb33UJU` | SIMD-0326, switches consensus to Votor (migration starts `MIGRATION_SLOT_OFFSET` = 5,000 slots into the activation epoch) |
 | `alpenglow_fast_leader_handover` | `FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN` | SIMD-0326 fast leader handover (`UpdateParent`) |
 | `vote_state_v4` | `Gx4XFcrVMt4HUvPzTpTSVkdDVgcDSjKhDN1RqRS6KDuZ` | SIMD-0185, V4 vote state (needed for the BLS key) |
 | `bls_pubkey_management_in_vote_account` | `AnAP9zPV4KL7czAPQbFhpDKV2tx7g4UGNbK9wvXwjaRo` | SIMD-0387, BLS public key in the vote account |
@@ -119,7 +119,9 @@ What changed is the replay plumbing: in v4.5 replay is component-based for every
 
 **Unchanged.** Of the parent bank's vote accounts whose node identity is the slot leader and that hold an active record
 for it, the one with the smallest (anchored slot, address). The leader schedule under Alpenglow is still derived from
-vote accounts and node identities, so "the leader's vote accounts" has the same meaning.
+vote accounts and node identities, so "the leader's vote accounts" has the same meaning. **Replaced 2026-12-16
+(artifact T1/T2, accepted by the owner):** the anchor is read from the vote account the leader schedule keyed the
+slot by; see [`DECISIONS.md`](DECISIONS.md) and [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 6a.
 
 ### 3d. Votes stay classical until a post-quantum certificate exists
 
@@ -197,7 +199,15 @@ replay rule. The cost (one more slice per block) is the same as under Turbine.
   the X1 divergence, or follow upstream and accept v1 whenever `enable_x1_tx_v1_fees` is active?
 * **Q2 vote-buffer admission.** Not ported (section 4). Under TowerBFT (before migration) the stake floor for
   fee-exempt vote transactions still matters on X1. Port it in the release rebase as is, or replace it with VAT
-  (SIMD-0357) once Alpenglow is the plan for X1?
+  (SIMD-0357) once Alpenglow is the plan for X1? Votes keep the fee exemption while `alpenglow` is active until the
+  Alpenglow genesis certificate is reached (the migration needs them to land); after that a vote-program transaction,
+  legacy, v0 or v1, pays the normal fee (`FeeFeatures::alpenglow` and `alpenglow_genesis_reached`, read by every fee
+  path through `Bank::fee_features`), so junk TowerSync / Vote transactions are no longer free once the genesis
+  certificate is reached. Until then (TowerBFT, pending epoch, migration) they are free, as in PR #2: the audit's
+  finding #1 stays open for that window (see rollout.md). Exempting only legacy messages would narrow it; that is a
+  separate consensus change needing its own review.
+  The exemption has no stake check in the fee rule, as under TowerBFT; the leader's vote storage drops votes from
+  unstaked vote accounts.
 * **Q3 block id vs signed root.** Alpenglow blocks sign the entry block id (3e). Accept that a re-wrapped trailing set
   is an equivocation (liveness only), or make the trailing set canonical (replay re-derives it from the record and
   requires its root, so the block id is a function of the signed data alone; a format rule with its own gate)?

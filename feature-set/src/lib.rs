@@ -91,6 +91,14 @@ pub struct FeatureSnapshot {
     pub enable_mldsa_verify_syscall: bool,
     pub enable_mldsa_87: bool,
     pub enable_mldsa_identity_anchor: bool,
+    pub enable_mldsa_anchor_authority: bool,
+    pub require_mldsa_identity_anchor: bool,
+    pub disable_classical_signature_verifiers: bool,
+    pub require_mldsa_stake_authority: bool,
+    pub require_mldsa_rekey_signature: bool,
+    pub require_mldsa_transaction_signers: bool,
+    pub disable_classical_zk_elgamal_proof: bool,
+    pub disable_classical_curve_syscalls: bool,
 }
 
 impl FeatureSnapshot {
@@ -218,6 +226,16 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             enable_mldsa_verify_syscall: is_active(&enable_mldsa_verify_syscall::ID),
             enable_mldsa_87: is_active(&enable_mldsa_87::ID),
             enable_mldsa_identity_anchor: is_active(&enable_mldsa_identity_anchor::ID),
+            enable_mldsa_anchor_authority: is_active(&enable_mldsa_anchor_authority::ID),
+            require_mldsa_identity_anchor: is_active(&require_mldsa_identity_anchor::ID),
+            disable_classical_signature_verifiers: is_active(
+                &disable_classical_signature_verifiers::ID,
+            ),
+            require_mldsa_stake_authority: is_active(&require_mldsa_stake_authority::ID),
+            require_mldsa_rekey_signature: is_active(&require_mldsa_rekey_signature::ID),
+            require_mldsa_transaction_signers: is_active(&require_mldsa_transaction_signers::ID),
+            disable_classical_zk_elgamal_proof: is_active(&disable_classical_zk_elgamal_proof::ID),
+            disable_classical_curve_syscalls: is_active(&disable_classical_curve_syscalls::ID),
         }
     }
 }
@@ -228,6 +246,481 @@ pub struct FeatureSet {
     inactive: AHashSet<Pubkey>,
     snapshot: FeatureSnapshot,
 }
+
+/// X1: gates that turn off a classical (Ed25519-only) path for everyone, so a
+/// cluster can only activate them once its validators have migrated (see
+/// `docs/x1-pq/README.md`, activation plan). `FeatureSet::all_enabled` and
+/// dev genesis (`solana_runtime::genesis_utils::activate_all_features`) leave
+/// them inactive; X1 genesis activates them explicitly
+/// (`genesis_utils::activate_x1_pq_features`).
+pub const X1_OPT_IN_FEATURES: &[Pubkey] = &[
+    require_mldsa_identity_anchor::ID,
+    disable_classical_signature_verifiers::ID,
+    enforce_mldsa_identity_binding::ID,
+    require_mldsa_stake_authority::ID,
+    enable_mldsa_finality_checkpoints::ID,
+    enable_mldsa_account_rekey::ID,
+    require_mldsa_rekey_signature::ID,
+    enable_mldsa_shred_equivocation_proofs::ID,
+    enable_mldsa_crds_attestation::ID,
+    enable_mldsa_peer_attestation::ID,
+    enable_mldsa_repair_sessions::ID,
+    enable_mldsa_fec_signatures::ID,
+    enable_mlkem_hybrid_kex::ID,
+    enable_mldsa_server_attestation::ID,
+    enable_mldsa_repair_ping::ID,
+    // SIGAUDIT NC1, GD1, GD2 step 2: new gates, ids derived from the
+    // ML-DSA governance address (`x1_feature_governance`).
+    require_mldsa_feature_governance::ID,
+    enable_mldsa_checkpoint_consensus::ID,
+    require_mldsa_transaction_signers::ID,
+    require_standalone_bls_vote_key::ID,
+    disable_classical_zk_elgamal_proof::ID,
+    disable_classical_curve_syscalls::ID,
+    require_mldsa_repair_pong::ID,
+    require_mldsa_fec_signatures::ID,
+    require_mldsa_tpu_identity::ID,
+    require_mldsa_wfsm_attestation::ID,
+    x1_reissued::require_mldsa_identity_anchor::ID,
+    x1_reissued::disable_classical_signature_verifiers::ID,
+    x1_reissued::enforce_mldsa_identity_binding::ID,
+    x1_reissued::require_mldsa_stake_authority::ID,
+    x1_reissued::enable_mldsa_finality_checkpoints::ID,
+    x1_reissued::enable_mldsa_account_rekey::ID,
+    x1_reissued::require_mldsa_rekey_signature::ID,
+    x1_reissued::enable_mldsa_shred_equivocation_proofs::ID,
+    x1_reissued::enable_mldsa_crds_attestation::ID,
+    x1_reissued::enable_mldsa_peer_attestation::ID,
+    x1_reissued::enable_mldsa_repair_sessions::ID,
+    x1_reissued::enable_mldsa_fec_signatures::ID,
+    x1_reissued::enable_mlkem_hybrid_kex::ID,
+    x1_reissued::enable_mldsa_server_attestation::ID,
+    x1_reissued::enable_mldsa_repair_ping::ID,
+];
+
+/// X1 phase 16 (SIGAUDIT NC4-NC9, GD6-GD10): opt-in gates activated on a
+/// live cluster once its operators are ready (each gate's docs say for
+/// what); `--activate-x1-pq-features` (genesis) leaves them off.
+pub const X1_PHASE16_FEATURES: &[Pubkey] = &[
+    require_standalone_bls_vote_key::ID,
+    disable_classical_zk_elgamal_proof::ID,
+    disable_classical_curve_syscalls::ID,
+    require_mldsa_repair_pong::ID,
+    require_mldsa_fec_signatures::ID,
+    require_mldsa_tpu_identity::ID,
+    require_mldsa_wfsm_attestation::ID,
+];
+
+/// X1 SIGAUDIT NC1: whether `id` is in [`X1_GOVERNANCE_FEATURES`], the only
+/// ids `require_mldsa_feature_governance` lets activate without an approval
+/// (artifact T12: being off-curve is not enough). Used by the runtime
+/// (`solana_runtime::x1_feature_governance::approved`) and `mldsa-cli`.
+pub fn is_x1_governance_feature(id: &Pubkey) -> bool {
+    X1_GOVERNANCE_FEATURES
+        .iter()
+        .any(|(_, governance_id)| governance_id == id)
+}
+
+/// X1 SIGAUDIT NC1: the gates whose ids are derived from the governance
+/// address (name, id): the gates added for the signature audit and later
+/// phases, and the reissued ids. The id of `name` is the first off-curve
+/// `create_with_seed(GOVERNANCE, "<name, 28 chars>/<n>", feature program)`
+/// (`solana_runtime::x1_feature_governance::derive_feature_id`,
+/// `mldsa-cli governance ids`).
+pub const X1_GOVERNANCE_FEATURES: &[(&str, Pubkey)] = &[
+    (
+        "require_mldsa_feature_governance",
+        require_mldsa_feature_governance::ID,
+    ),
+    (
+        "enable_mldsa_checkpoint_consensus",
+        enable_mldsa_checkpoint_consensus::ID,
+    ),
+    (
+        "require_mldsa_transaction_signers",
+        require_mldsa_transaction_signers::ID,
+    ),
+    (
+        "require_mldsa_identity_anchor",
+        x1_reissued::require_mldsa_identity_anchor::ID,
+    ),
+    (
+        "disable_classical_signature_verifiers",
+        x1_reissued::disable_classical_signature_verifiers::ID,
+    ),
+    (
+        "enforce_mldsa_identity_binding",
+        x1_reissued::enforce_mldsa_identity_binding::ID,
+    ),
+    (
+        "require_mldsa_stake_authority",
+        x1_reissued::require_mldsa_stake_authority::ID,
+    ),
+    (
+        "enable_mldsa_finality_checkpoints",
+        x1_reissued::enable_mldsa_finality_checkpoints::ID,
+    ),
+    (
+        "enable_mldsa_account_rekey",
+        x1_reissued::enable_mldsa_account_rekey::ID,
+    ),
+    (
+        "require_mldsa_rekey_signature",
+        x1_reissued::require_mldsa_rekey_signature::ID,
+    ),
+    (
+        "enable_mldsa_shred_equivocation_proofs",
+        x1_reissued::enable_mldsa_shred_equivocation_proofs::ID,
+    ),
+    (
+        "enable_mldsa_crds_attestation",
+        x1_reissued::enable_mldsa_crds_attestation::ID,
+    ),
+    (
+        "enable_mldsa_peer_attestation",
+        x1_reissued::enable_mldsa_peer_attestation::ID,
+    ),
+    (
+        "enable_mldsa_repair_sessions",
+        x1_reissued::enable_mldsa_repair_sessions::ID,
+    ),
+    (
+        "enable_mldsa_fec_signatures",
+        x1_reissued::enable_mldsa_fec_signatures::ID,
+    ),
+    (
+        "enable_mlkem_hybrid_kex",
+        x1_reissued::enable_mlkem_hybrid_kex::ID,
+    ),
+    (
+        "enable_mldsa_server_attestation",
+        x1_reissued::enable_mldsa_server_attestation::ID,
+    ),
+    (
+        "enable_mldsa_repair_ping",
+        x1_reissued::enable_mldsa_repair_ping::ID,
+    ),
+    (
+        "require_standalone_bls_vote_key",
+        require_standalone_bls_vote_key::ID,
+    ),
+    (
+        "disable_classical_zk_elgamal_proof",
+        disable_classical_zk_elgamal_proof::ID,
+    ),
+    (
+        "disable_classical_curve_syscalls",
+        disable_classical_curve_syscalls::ID,
+    ),
+    ("require_mldsa_repair_pong", require_mldsa_repair_pong::ID),
+    (
+        "require_mldsa_fec_signatures",
+        require_mldsa_fec_signatures::ID,
+    ),
+    ("require_mldsa_tpu_identity", require_mldsa_tpu_identity::ID),
+    (
+        "require_mldsa_wfsm_attestation",
+        require_mldsa_wfsm_attestation::ID,
+    ),
+];
+
+/// X1 SIGAUDIT NC1: every X1 opt-in gate also has a reissued id
+/// ([`x1_reissued`]) that only the ML-DSA governance key can create
+/// (`x1_feature_governance`); a gate is active once either id is active
+/// (the runtime activates the original id with the reissued one). Pairs of
+/// (original id, reissued id).
+pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
+    (
+        require_mldsa_identity_anchor::ID,
+        x1_reissued::require_mldsa_identity_anchor::ID,
+    ),
+    (
+        disable_classical_signature_verifiers::ID,
+        x1_reissued::disable_classical_signature_verifiers::ID,
+    ),
+    (
+        enforce_mldsa_identity_binding::ID,
+        x1_reissued::enforce_mldsa_identity_binding::ID,
+    ),
+    (
+        require_mldsa_stake_authority::ID,
+        x1_reissued::require_mldsa_stake_authority::ID,
+    ),
+    (
+        enable_mldsa_finality_checkpoints::ID,
+        x1_reissued::enable_mldsa_finality_checkpoints::ID,
+    ),
+    (
+        enable_mldsa_account_rekey::ID,
+        x1_reissued::enable_mldsa_account_rekey::ID,
+    ),
+    (
+        require_mldsa_rekey_signature::ID,
+        x1_reissued::require_mldsa_rekey_signature::ID,
+    ),
+    (
+        enable_mldsa_shred_equivocation_proofs::ID,
+        x1_reissued::enable_mldsa_shred_equivocation_proofs::ID,
+    ),
+    (
+        enable_mldsa_crds_attestation::ID,
+        x1_reissued::enable_mldsa_crds_attestation::ID,
+    ),
+    (
+        enable_mldsa_peer_attestation::ID,
+        x1_reissued::enable_mldsa_peer_attestation::ID,
+    ),
+    (
+        enable_mldsa_repair_sessions::ID,
+        x1_reissued::enable_mldsa_repair_sessions::ID,
+    ),
+    (
+        enable_mldsa_fec_signatures::ID,
+        x1_reissued::enable_mldsa_fec_signatures::ID,
+    ),
+    (
+        enable_mlkem_hybrid_kex::ID,
+        x1_reissued::enable_mlkem_hybrid_kex::ID,
+    ),
+    (
+        enable_mldsa_server_attestation::ID,
+        x1_reissued::enable_mldsa_server_attestation::ID,
+    ),
+    (
+        enable_mldsa_repair_ping::ID,
+        x1_reissued::enable_mldsa_repair_ping::ID,
+    ),
+];
+
+/// X1 (external audit R2-LM1, L3): the gates an X1 gate needs active to work
+/// as documented. `solana-genesis --activate-x1-pq-features` refuses a
+/// genesis that breaks one.
+pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
+    (enable_x1_tx_v1_fees::ID, &[enable_tx_v1::ID]),
+    (
+        enable_mldsa_accounts::ID,
+        &[
+            enable_mldsa_precompile::ID,
+            enable_tx_v1::ID,
+            enable_x1_tx_v1_fees::ID,
+        ],
+    ),
+    (
+        enable_mldsa_anchor_authority::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (
+        require_mldsa_identity_anchor::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (enable_mldsa_account_rekey::ID, &[enable_mldsa_accounts::ID]),
+    (
+        require_mldsa_rekey_signature::ID,
+        &[enable_mldsa_account_rekey::ID],
+    ),
+    (
+        require_mldsa_transaction_signers::ID,
+        &[require_mldsa_rekey_signature::ID],
+    ),
+    (
+        require_mldsa_stake_authority::ID,
+        &[enable_mldsa_accounts::ID],
+    ),
+    (
+        enable_mldsa_shred_equivocation_proofs::ID,
+        &[
+            enable_mldsa_slot_signatures::ID,
+            require_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enforce_mldsa_identity_binding::ID,
+        &[
+            enable_mldsa_slot_signatures::ID,
+            enable_mldsa_identity_binding::ID,
+        ],
+    ),
+    (
+        enable_mldsa_finality_checkpoints::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (
+        enable_mldsa_checkpoint_consensus::ID,
+        &[enable_mldsa_finality_checkpoints::ID],
+    ),
+    // Review 15 nit 9: the governance key signs through ML-DSA accounts.
+    // Phase 16: a governance transaction (ML-DSA-44 auth entry plus a
+    // `create_account_with_seed`) is about 4.1 KB, over the 4096-byte v1
+    // limit.
+    (
+        require_mldsa_feature_governance::ID,
+        &[enable_mldsa_accounts::ID, enable_tx_v1_8k::ID],
+    ),
+    (
+        enable_mldsa_crds_attestation::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_peer_attestation::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_repair_sessions::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_server_attestation::ID,
+        &[
+            enable_mldsa_identity_binding::ID,
+            enable_mldsa_identity_anchor::ID,
+        ],
+    ),
+    (
+        enable_mldsa_repair_ping::ID,
+        &[enable_mldsa_repair_sessions::ID],
+    ),
+    (
+        enable_mldsa_fec_signatures::ID,
+        &[enable_mldsa_identity_anchor::ID],
+    ),
+    (
+        require_standalone_bls_vote_key::ID,
+        &[bls_pubkey_management_in_vote_account::ID],
+    ),
+    (
+        disable_classical_zk_elgamal_proof::ID,
+        &[disable_classical_signature_verifiers::ID],
+    ),
+    (
+        disable_classical_curve_syscalls::ID,
+        &[disable_classical_signature_verifiers::ID],
+    ),
+    (
+        require_mldsa_repair_pong::ID,
+        &[
+            enable_mldsa_repair_ping::ID,
+            enable_mldsa_repair_sessions::ID,
+        ],
+    ),
+    (
+        require_mldsa_fec_signatures::ID,
+        &[
+            enable_mldsa_fec_signatures::ID,
+            enable_mldsa_shred_equivocation_proofs::ID,
+        ],
+    ),
+    (
+        require_mldsa_tpu_identity::ID,
+        // Review 16 S13/S14: the pins are built only with the peer
+        // attestation committee, and a forged ContactInfo could unpin an
+        // address without CRDS attestation.
+        &[
+            enable_mldsa_server_attestation::ID,
+            enable_mlkem_hybrid_kex::ID,
+            enable_mldsa_peer_attestation::ID,
+            enable_mldsa_crds_attestation::ID,
+        ],
+    ),
+    (
+        require_mldsa_wfsm_attestation::ID,
+        // Review 16 S16: below about 80 % anchored and attested stake a
+        // wait-for-supermajority start waits forever; the anchor gate's
+        // activation guard needs 95 % anchored.
+        &[
+            enable_mldsa_crds_attestation::ID,
+            require_mldsa_identity_anchor::ID,
+        ],
+    ),
+];
+
+/// X1 (external audit L3): the prerequisites (`X1_GATE_PREREQUISITES`) the
+/// runtime holds an X1 opt-in gate to when its feature account activates
+/// mid-chain: it stays pending until every one of them was active before
+/// the epoch boundary (`Bank::compute_active_feature_set`), so a gate never
+/// activates without them or in the same epoch as them (e.g. the re-key
+/// sunset with or before `enable_mldsa_account_rekey`). Only the opt-in
+/// gates (`X1_OPT_IN_FEATURES`, never active on an existing cluster):
+/// gates shared with X1 v4.1 keep the upstream rule, so replaying their
+/// history is unchanged. A reissued id takes its original's
+/// prerequisites. Empty for any other id.
+pub fn x1_runtime_prerequisites(feature_id: &Pubkey) -> &'static [Pubkey] {
+    if !X1_OPT_IN_FEATURES.contains(feature_id) {
+        return &[];
+    }
+    let original = X1_REISSUED_FEATURES
+        .iter()
+        .find(|(_, reissued)| reissued == feature_id)
+        .map_or(*feature_id, |(original, _)| *original);
+    X1_GATE_PREREQUISITES
+        .iter()
+        .find(|(gate, _)| *gate == original)
+        .map_or(&[], |(_, prerequisites)| prerequisites)
+}
+
+/// X1 (external audit R2-M1): gates of X1 v4.1 (608203cef9) that this
+/// version does not implement. A node of this version on a chain where one of
+/// them has a feature account (pending or active) would ignore it and
+/// diverge, so the validator refuses to start there
+/// (`Bank::x1_unimplemented_v41_features`). Name and v4.1 id.
+pub const X1_V41_ONLY_FEATURES: &[(&str, Pubkey)] = &[
+    (
+        "stake_minimum_delegation_for_rewards",
+        Pubkey::from_str_const("Ee1LkFn6TgUXQ7Qem6D2peS8BFa2t8sHauuTi6LbjPk8"),
+    ),
+    (
+        "increase_tx_account_lock_limit",
+        Pubkey::from_str_const("A3Waa59UgY6mW9pVhtQmv8o5k1jqTwC8rB4ARL5BaZXD"),
+    ),
+    (
+        "enable_transaction_loading_failure_fees",
+        Pubkey::from_str_const("3Jj3ERJr5E5AwymStVQxwMRk18a9Csnugvf9CGq3VMCN"),
+    ),
+    (
+        "enable_turbine_extended_fanout_experiments",
+        Pubkey::from_str_const("DaDfuqRRqwYpeX1NfAGp84ExR6nUbDiRq8PTyC2h3891"),
+    ),
+    (
+        "create_slashing_program",
+        Pubkey::from_str_const("ABohhqKJdsdDKN1MoZCGinvAjHmaHVM8msDD8fnPYDYx"),
+    ),
+    (
+        "enshrine_slashing_program",
+        Pubkey::from_str_const("BoCtjTc2wXQtDXXDPLjEzqkecRgeXuYCv7Z9EMb1CZbY"),
+    ),
+    (
+        "enable_native_mint_wrap_account",
+        Pubkey::from_str_const("BeCY6VL4CKQR2QUwe9w3iRtNMN91FMW1sXbRzwfc3WYc"),
+    ),
+    (
+        "vote_min_stake_1_xnt",
+        Pubkey::from_str_const("9wZEoMSYpBs2BHrfTMbVV6cspAee2CGgNcMV9qQFHFSh"),
+    ),
+    (
+        "vote_min_stake_10_xnt",
+        Pubkey::from_str_const("AcWov9SoNFKTKDWKTXzqc9tVe38fUCZZuchUii8Ygcuy"),
+    ),
+    (
+        "vote_min_stake_100_xnt",
+        Pubkey::from_str_const("5uSM1tstLq7aeW9xctZPPhuUADtYhWDfbvVnPxr6ayF3"),
+    ),
+    (
+        "committed_update",
+        Pubkey::from_str_const("8fffkYTTU6Xiim2GwzAUcca7cp1E5Dzdyy7L3nuJqpum"),
+    ),
+    (
+        "committed_update::reveal",
+        Pubkey::from_str_const("mJMyHF1UK5vwi2oXq5Ag8VMDMnJgoFDP4KcYvURpHMy"),
+    ),
+];
 
 impl Default for FeatureSet {
     fn default() -> Self {
@@ -301,13 +794,21 @@ impl FeatureSet {
         hash_set
     }
 
-    /// All features enabled, useful for testing
+    /// All features enabled, useful for testing. X1: except the opt-in gates
+    /// of [`X1_OPT_IN_FEATURES`], which stay inactive (a test or a cluster
+    /// that wants them activates them explicitly).
     pub fn all_enabled() -> Self {
-        let active = AHashMap::from_iter((*FEATURE_NAMES).keys().cloned().map(|key| (key, 0)));
+        let active = AHashMap::from_iter(
+            (*FEATURE_NAMES)
+                .keys()
+                .filter(|key| !X1_OPT_IN_FEATURES.contains(key))
+                .cloned()
+                .map(|key| (key, 0)),
+        );
         let feature_snapshot = FeatureSnapshot::from(&active);
         Self {
             active,
-            inactive: AHashSet::new(),
+            inactive: AHashSet::from_iter(X1_OPT_IN_FEATURES.iter().cloned()),
             snapshot: feature_snapshot,
         }
     }
@@ -383,6 +884,13 @@ impl FeatureSet {
             enable_mldsa_verify_syscall: snapshot.enable_mldsa_verify_syscall,
             enable_mldsa_87: snapshot.enable_mldsa_87,
             enable_mldsa_identity_anchor: snapshot.enable_mldsa_identity_anchor,
+            enable_mldsa_anchor_authority: snapshot.enable_mldsa_anchor_authority,
+            require_mldsa_identity_anchor: snapshot.require_mldsa_identity_anchor,
+            disable_classical_signature_verifiers: snapshot.disable_classical_signature_verifiers,
+            require_mldsa_stake_authority: snapshot.require_mldsa_stake_authority,
+            require_mldsa_rekey_signature: snapshot.require_mldsa_rekey_signature,
+            disable_classical_zk_elgamal_proof: snapshot.disable_classical_zk_elgamal_proof,
+            disable_classical_curve_syscalls: snapshot.disable_classical_curve_syscalls,
         }
     }
 }
@@ -397,7 +905,7 @@ pub mod pico_inflation {
 
 pub mod full_inflation {
     pub mod devnet_and_testnet {
-        solana_pubkey::declare_id!("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
+        solana_pubkey::declare_id!("3qTfebr3GDnsBwiifmVsU6uPqfinCzwYqgCtN3FFjgJd");
     }
 
     pub mod mainnet {
@@ -453,7 +961,7 @@ pub mod system_transfer_zero_check {
 }
 
 pub mod blake3_syscall_enabled {
-    solana_pubkey::declare_id!("6CSztLtGqDRdqDK5j62DyUPoz3w1yQv2VyPhWvdjJaBF");
+    solana_pubkey::declare_id!("5VAACbCZispumFXMb9frTAFJwzLcFC39pKcWrpDdpu99");
 }
 
 pub mod dedupe_config_program_signers {
@@ -497,7 +1005,7 @@ pub mod stake_merge_with_unmatched_credits_observed {
 }
 
 pub mod zk_token_sdk_enabled {
-    solana_pubkey::declare_id!("3f7zVRmqxhN9Ca76fdt5YiDzpKHoR1o2BzeoD5Wb8Uu9");
+    solana_pubkey::declare_id!("43XuaFmpSgY6mejuttRGhXc8FsuUQxFZdBMG95bhv17M");
 }
 
 pub mod curve25519_syscall_enabled {
@@ -513,7 +1021,7 @@ pub mod versioned_tx_message_enabled {
 }
 
 pub mod libsecp256k1_fail_on_bad_count {
-    solana_pubkey::declare_id!("52oCWo3U9di8LdfjYFfGqg3ZvaCMLo8QFWxCA1uzPrfc");
+    solana_pubkey::declare_id!("6ugpUDwk4mm3oyhJPgzEerwNyeGqXT2c28xt1jpTD9JH");
 }
 
 pub mod libsecp256k1_fail_on_bad_count2 {
@@ -553,7 +1061,7 @@ pub mod sol_log_data_syscall_enabled {
 }
 
 pub mod stakes_remove_delegation_if_inactive {
-    solana_pubkey::declare_id!("HFpdDDNQjvcXnXKec697HDDsyk6tFoWS2o8fkxuhQZpL");
+    solana_pubkey::declare_id!("DPxADooexTiz7mJYdTjrXqB6qdVh6iFy7V1ZRUoptAte");
 }
 
 pub mod do_support_realloc {
@@ -725,7 +1233,7 @@ pub mod update_rewards_from_cached_accounts {
 }
 
 pub mod partitioned_epoch_rewards_superfeature {
-    solana_pubkey::declare_id!("PERzQrt5gBD1XEe2c9XdFWqwgHY3mr7cYWbm5V772V8");
+    solana_pubkey::declare_id!("6RV2Lg6pWaRoXXfmJuA13VYYs62Vh6aEm85TrAJha36i");
 }
 
 pub mod spl_token_v3_4_0 {
@@ -750,7 +1258,7 @@ pub mod require_static_program_ids_in_transaction {
 
 pub mod stake_raise_minimum_delegation_to_1_sol {
     // This is a feature-proposal *feature id*.  The feature keypair address is `GQXzC7YiSNkje6FFUk6sc2p53XRvKoaZ9VMktYzUMnpL`.
-    solana_pubkey::declare_id!("9onWzzvCzNC2jfhxxeqRgs5q7nFAAKpCUvkj6T6GJK9i");
+    solana_pubkey::declare_id!("C1xe15McRHEXgrPgwvXwFRjexp5Z6eCw5y4P91PddTa7");
 }
 
 pub mod add_set_compute_unit_price_ix {
@@ -826,7 +1334,7 @@ pub mod cap_bpf_program_instruction_accounts {
 }
 
 pub mod loosen_cpi_size_restriction {
-    solana_pubkey::declare_id!("GDH5TVdbTPUpRnXaRyQqiKUa7uZAbZ28Q2N9bhbKoMLm");
+    solana_pubkey::declare_id!("E58Zgc3dt388eJHxCbsUn5fqt1gxxJHwfxbMiVxgZZzo");
 }
 
 pub mod use_default_units_in_fee_calculation {
@@ -910,7 +1418,7 @@ pub mod enable_alt_bn128_compression_syscall {
 }
 
 pub mod fix_alt_bn128_multiplication_input_length {
-    solana_pubkey::declare_id!("bn2puAyxUx6JUabAxYdKdJ5QHbNNmKw8dCGuGCyRrFN");
+    solana_pubkey::declare_id!("AW1FXHU9bdoh17JkeGVFrEXJahk6sUXDNL82A38wh9Ch");
 }
 
 pub mod enable_program_redeployment_cooldown {
@@ -926,7 +1434,7 @@ pub mod enable_turbine_fanout_experiments {
 }
 
 pub mod disable_turbine_fanout_experiments {
-    solana_pubkey::declare_id!("turbnbNRp22nwZCmgVVXFSshz7H7V23zMzQgA46YpmQ");
+    solana_pubkey::declare_id!("Gs72Tfm4r2AHCTx5jZyYH1fb9W9uEskQFotUxkZgKbF");
 }
 
 pub mod move_serialized_len_ptr_in_cpi {
@@ -938,7 +1446,7 @@ pub mod update_hashes_per_tick {
 }
 
 pub mod enable_big_mod_exp_syscall {
-    solana_pubkey::declare_id!("AYZjUfsbjAnFmSAypngzFpYkHr6DbNU5WrJC6RXr6uDx");
+    solana_pubkey::declare_id!("AfhVLYsJaGJmkhoex1xJa3Me8hX8QUvoXBfecTqnc7rr");
 }
 
 pub mod disable_builtin_loader_ownership_chains {
@@ -966,19 +1474,19 @@ pub mod delay_visibility_of_program_deployment {
 }
 
 pub mod apply_cost_tracker_during_replay {
-    solana_pubkey::declare_id!("2ry7ygxiYURULZCrypHhveanvP5tzZ4toRwVp89oCNSj");
+    solana_pubkey::declare_id!("ASCW2GdNG2NL6yY6FxzA8qwMXck4F6sH27pbuWDVaF5R");
 }
 
 pub mod syscall_parameter_address_restrictions {
-    solana_pubkey::declare_id!("EDGMC5kxFxGk4ixsNkGt8bW7QL5hDMXnbwaZvYMwNfzF");
+    solana_pubkey::declare_id!("5Tx7ZWg1NXYMNZyXtvh7xZa5b82Z85SZ5vTFv9SuyN25");
 }
 
 pub mod virtual_address_space_adjustments {
-    solana_pubkey::declare_id!("7VgiehxNxu53KdxgLspGQY8myE6f7UokaWa4jsGcaSz");
+    solana_pubkey::declare_id!("Dww8cW11AnspwCYK75deMyRFAcHMpY3SAFLAdooiSDB");
 }
 
 pub mod account_data_direct_mapping {
-    solana_pubkey::declare_id!("CR3dVN2Yoo95Y96kLSTaziWDAQT2MNEpiWh5cqVq2pNE");
+    solana_pubkey::declare_id!("6xynfKaVRYRaVAC8MpDGdZcBX2iE7RDrFateMxAPFDLk");
 }
 
 pub mod add_set_tx_loaded_accounts_data_size_instruction {
@@ -998,7 +1506,7 @@ pub mod remove_bpf_loader_incorrect_program_id {
 }
 
 pub mod include_loaded_accounts_data_size_in_fee_calculation {
-    solana_pubkey::declare_id!("EaQpmC6GtRssaZ3PCUM5YksGqUdMLeZ46BQXYtHYakDS");
+    solana_pubkey::declare_id!("B13W9CVw5Y8aJz8hVeufEvkDnhsEN7vj3N4Hxutmec19");
 }
 
 pub mod native_programs_consume_cu {
@@ -1042,15 +1550,15 @@ pub mod enable_poseidon_syscall {
 }
 
 pub mod timely_vote_credits {
-    solana_pubkey::declare_id!("tvcF6b1TRz353zKuhBjinZkKzjmihXmBAHJdjNYw1sQ");
+    solana_pubkey::declare_id!("9KJNDPGuTnfn5s1GouSTacWLhPykiwWSKu4rM6VbRWJi");
 }
 
 pub mod remaining_compute_units_syscall_enabled {
-    solana_pubkey::declare_id!("69bSxfXrYacbC6zCSf4D9iAqtyQsSVC2mRGbFV3q6Pkd");
+    solana_pubkey::declare_id!("2nYzqcvNZL3ZSs1Pi1n6KV2J7FAsxkd8B3xxWX7Ef8Br");
 }
 
 pub mod enable_loader_v4 {
-    solana_pubkey::declare_id!("LoaderV4WasAbandoned11111111111111111111111");
+    solana_pubkey::declare_id!("HZro5bep1Dq8QAGXC7qdT6vxXSnzaE7BuGspyepJPHUG");
 }
 
 pub mod require_rent_exempt_split_destination {
@@ -1086,11 +1594,11 @@ pub mod validate_fee_collector_account {
 }
 
 pub mod disable_rent_fees_collection {
-    solana_pubkey::declare_id!("CJzY83ggJHqPGDq8VisV3U91jDJLuEaALZooBrXtnnLU");
+    solana_pubkey::declare_id!("7AGXomaRfTPdvQf2u8UcuYA2FvtjkHuA89JmwUEaDmkR");
 }
 
 pub mod enable_zk_transfer_with_fee {
-    solana_pubkey::declare_id!("zkNLP7EQALfC1TYeB3biDU7akDckj8iPkvh9y2Mt2K3");
+    solana_pubkey::declare_id!("CHmwMhpP6xzvDYmNhw4gnqRqXVh85WwP9BCDPCyVWPTE");
 }
 
 pub mod drop_legacy_shreds {
@@ -1098,11 +1606,11 @@ pub mod drop_legacy_shreds {
 }
 
 pub mod allow_commission_decrease_at_any_time {
-    solana_pubkey::declare_id!("decoMktMcnmiq6t3u7g5BfgcQu91nKZr6RvMYf9z1Jb");
+    solana_pubkey::declare_id!("4UfcHnpkGmXywhfc64GpcdMX9vvKqWRbCkhm5xa3s1kh");
 }
 
 pub mod add_new_reserved_account_keys {
-    solana_pubkey::declare_id!("8U4skmMVnF6k2kMvrWbQuRUT3qQSiTYpSjqmhmgfthZu");
+    solana_pubkey::declare_id!("BXX4YtTzSytrSVtQS9Z4QkzqigBbvCiCi2qxcrrNqigC");
 }
 
 pub mod consume_blockstore_duplicate_proofs {
@@ -1122,11 +1630,11 @@ pub mod disable_bpf_loader_instructions {
 }
 
 pub mod enable_zk_proof_from_account {
-    solana_pubkey::declare_id!("zkiTNuzBKxrCLMKehzuQeKZyLtX2yvFcEKMML8nExU8");
+    solana_pubkey::declare_id!("3N5XWwvVqYQoaaHe1GNjjKUkw7GJNp7vGbSQmeGNxAPk");
 }
 
 pub mod cost_model_requested_write_lock_cost {
-    solana_pubkey::declare_id!("wLckV1a64ngtcKPRGU4S4grVTestXjmNjxBjaKZrAcn");
+    solana_pubkey::declare_id!("DntdotNCp9vpUHuLnfaxmByBgXYTQqYnXLiUs72dWFTR");
 }
 
 pub mod enable_gossip_duplicate_proof_ingestion {
@@ -1134,19 +1642,19 @@ pub mod enable_gossip_duplicate_proof_ingestion {
 }
 
 pub mod chained_merkle_conflict_duplicate_proofs {
-    solana_pubkey::declare_id!("91LeCvGYAknA55ebadzKF8FjkESpwcXzNiDg8oKYogSg");
+    solana_pubkey::declare_id!("2CbuwkZK29P7xG3d2gSnAeXSQjXAqgGZYDTxAab1VWxc");
 }
 
 pub mod enable_chained_merkle_shreds {
-    solana_pubkey::declare_id!("7uZBkJXJ1HkuP6R3MJfZs7mLwymBcDbKdqbF51ZWLier");
+    solana_pubkey::declare_id!("8jZbyCfqexBiQAbAZGbzaJpMsjtquyBJfh9bs88m847b");
 }
 
 pub mod remove_rounding_in_fee_calculation {
-    solana_pubkey::declare_id!("BtVN7YjDzNE6Dk7kTT7YTDgMNUZTNgiSJgsdzAeTg2jF");
+    solana_pubkey::declare_id!("CqdEoqodBTXnMyiu7FsBb9E9RWNWgDoFjHeLGb9V647i");
 }
 
 pub mod enable_tower_sync_ix {
-    solana_pubkey::declare_id!("tSynMCspg4xFiCj1v3TDb4c7crMR5tSBhLz4sF7rrNA");
+    solana_pubkey::declare_id!("HUEndw3RHoHH4S53PbsRuxMGenyB1V2Wn9xA3tWqKjBK");
 }
 
 pub mod deprecate_unused_legacy_vote_plumbing {
@@ -1154,59 +1662,59 @@ pub mod deprecate_unused_legacy_vote_plumbing {
 }
 
 pub mod reward_full_priority_fee {
-    solana_pubkey::declare_id!("3opE3EzAKnUftUDURkzMgwpNgimBAypW1mNDYH4x4Zg7");
+    solana_pubkey::declare_id!("2XpLmpsc1hzebVpeLXRdeFV3dwSgDju19kPns7JMzU61");
 }
 
 pub mod get_sysvar_syscall_enabled {
-    solana_pubkey::declare_id!("CLCoTADvV64PSrnR6QXty6Fwrt9Xc6EdxSJE4wLRePjq");
+    solana_pubkey::declare_id!("FEgZJQb5dVHjrz54XTtT3qdjz7S75jJQcZ6LHHCmFhFi");
 }
 
 pub mod abort_on_invalid_curve {
-    solana_pubkey::declare_id!("FuS3FPfJDKSNot99ECLXtp3rueq36hMNStJkPJwWodLh");
+    solana_pubkey::declare_id!("6YnJWqMgY6VD9PL4uw5QsweoSDuTYmoHLsSHuFn7t7TH");
 }
 
 pub mod migrate_feature_gate_program_to_core_bpf {
-    solana_pubkey::declare_id!("4eohviozzEeivk1y9UbrnekbAFMDQyJz5JjA9Y6gyvky");
+    solana_pubkey::declare_id!("7TuSw9fK36GFDd1XCZTvYSztFY3B6hoA1RxcdNCxph64");
 }
 
 pub mod vote_only_full_fec_sets {
-    solana_pubkey::declare_id!("ffecLRhhakKSGhMuc6Fz2Lnfq4uT9q3iu9ZsNaPLxPc");
+    solana_pubkey::declare_id!("tVBwmaFrFsLU6TVMbUSxsbRGkbspH7EeBPqkpAL2iy9");
 }
 
 pub mod migrate_config_program_to_core_bpf {
-    solana_pubkey::declare_id!("2Fr57nzzkLYXW695UdDxDeR5fhnZWSttZeZYemrnpGFV");
+    solana_pubkey::declare_id!("HJQ15RuGc2jpdDhLGWQp3dJ4Tn4bKLAW1UdX3g38dfZe");
 }
 
 pub mod enable_get_epoch_stake_syscall {
-    solana_pubkey::declare_id!("FKe75t4LXxGaQnVHdUKM6DSFifVVraGZ8LyNo7oPwy1Z");
+    solana_pubkey::declare_id!("BfHftpufmhttQSbmaH98ArbsWwJoqY67MhH84yBALXdL");
 }
 
 pub mod migrate_address_lookup_table_program_to_core_bpf {
-    solana_pubkey::declare_id!("C97eKZygrkU4JxJsZdjgbUY7iQR7rKTr4NyDWo2E5pRm");
+    solana_pubkey::declare_id!("8fqszxYA2HscUsVHtGGrb1Kx6KxRbLbT3oo76BZ97kay");
 }
 
 pub mod zk_elgamal_proof_program_enabled {
-    solana_pubkey::declare_id!("zkhiy5oLowR7HY4zogXjCjeMXyruLqBwSWH21qcFtnv");
+    solana_pubkey::declare_id!("GQoUMg4TcmEcMP5GEpPZ6KAj5ZNJamCNi8S3XrdgNSSs");
 }
 
 pub mod verify_retransmitter_signature {
-    solana_pubkey::declare_id!("CLQ19gqzFSdHougKg3EQ7fRvajXrJWiqMQ4HAwzmDsHB");
+    solana_pubkey::declare_id!("5YR5DAcXTLuEaRXKij5xgqKrNYg9v7BMNKZJX7icZYPQ");
 }
 
 pub mod move_stake_and_move_lamports_ixs {
-    solana_pubkey::declare_id!("7bTK6Jis8Xpfrs8ZoUfiMDPazTcdPcTWheZFJTA5Z6X4");
+    solana_pubkey::declare_id!("FEyzUKsMzdQfZVFqkZsQPrKoa4Czry6UMLJNxBvnU2aN");
 }
 
 pub mod ed25519_precompile_verify_strict {
-    solana_pubkey::declare_id!("ed9tNscbWLYBooxWA7FE2B5KHWs8A6sxfY8EzezEcoo");
+    solana_pubkey::declare_id!("548TrfeYwJMbmWq6QnUQEzsc3TvRQjQFBwyW9kSW2PjT");
 }
 
 pub mod vote_only_retransmitter_signed_fec_sets {
-    solana_pubkey::declare_id!("BpyAbnf4QeGuwZ4PWk7GLudMdwPYJdsfDVeJCQyj5gfG");
+    solana_pubkey::declare_id!("EtBvWkoRp8PeYXLEzaJ1FTHhRtUhydeAgesvD6HFktL6");
 }
 
 pub mod move_precompile_verification_to_svm {
-    solana_pubkey::declare_id!("9ypxGLzkMxi89eDerRKXWDXe44UY2z4hBig4mDhNq5Dp");
+    solana_pubkey::declare_id!("DDpaE8hh47otx64Pn5win3XVj1jiQqqhYcBjK3sEf7XB");
 }
 
 pub mod relax_transaction_loading_constraints {
@@ -1214,7 +1722,7 @@ pub mod relax_transaction_loading_constraints {
 }
 
 pub mod deprecate_legacy_vote_ixs {
-    solana_pubkey::declare_id!("56mCtPL5Lfedyzpt1P7MLNNVP1WkYLbKi9wGZKyw8r1b");
+    solana_pubkey::declare_id!("29Zvc7JoHZeCMHMCHmNXde496UhgohU3gnFTxy6DMoQ2");
 }
 
 pub mod disable_sbpf_v0_execution {
@@ -1226,7 +1734,7 @@ pub mod reenable_sbpf_v0_execution {
 }
 
 pub mod enable_sbpf_v1_deployment_and_execution {
-    solana_pubkey::declare_id!("JE86WkYvTrzW8HgNmrHY7dFYpCmSptUpKupbo2AdQ9cG");
+    solana_pubkey::declare_id!("ErsgdwB83u5fke7DrDtq8BHdpxNbUrrzEbbB9ML3Xf6e");
 }
 
 pub mod enable_sbpf_v2_deployment_and_execution {
@@ -1234,119 +1742,119 @@ pub mod enable_sbpf_v2_deployment_and_execution {
 }
 
 pub mod enable_sbpf_v3_deployment_and_execution {
-    solana_pubkey::declare_id!("5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC");
+    solana_pubkey::declare_id!("HvS4VVbUxk74CeXnq57vWPh6W7UauJy1KSCHgXiGzHYX");
 }
 
 pub mod disable_sbpf_v0_v1_v2_deployment {
-    solana_pubkey::declare_id!("B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g");
+    solana_pubkey::declare_id!("H5tHG6Gm5C43MTxoqic4n4DCZsrn6XVCgPJmxgiPgmAF");
 }
 
 pub mod remove_accounts_executable_flag_checks {
-    solana_pubkey::declare_id!("FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM");
+    solana_pubkey::declare_id!("2k9v3itqEGYLuazyzLu9bueUfbgTpBGTHijLG7R7mGCB");
 }
 
 pub mod disable_account_loader_special_case {
-    solana_pubkey::declare_id!("EQUMpNFr7Nacb1sva56xn1aLfBxppEoSBH8RRVdkcD1x");
+    solana_pubkey::declare_id!("7QkayNydJtEKXghHvc4EqedXWsadK3crvFs732jruVXM");
 }
 
 pub mod enable_secp256r1_precompile {
-    solana_pubkey::declare_id!("srremy31J5Y25FrAApwVb9kZcfXbusYMMsvTK9aWv5q");
+    solana_pubkey::declare_id!("37yU7yEZ8Xevha57jw4vBWg5ibeMarMFtuRsn57VBADs");
 }
 
 pub mod accounts_lt_hash {
-    solana_pubkey::declare_id!("LTHasHQX6661DaDD4S6A2TFi6QBuiwXKv66fB1obfHq");
+    solana_pubkey::declare_id!("4bpWWYTgJ2au6cxEZX9i4sCWV63ntMKttQpLohDHTEGN");
 }
 
 pub mod snapshots_lt_hash {
-    solana_pubkey::declare_id!("LTsNAP8h1voEVVToMNBNqoiNQex4aqfUrbFhRH3mSQ2");
+    solana_pubkey::declare_id!("DGuntUN9xUXxCVYjmqZjLV11RvGtdwgD1sAZ6QveCsff");
 }
 
 pub mod remove_accounts_delta_hash {
-    solana_pubkey::declare_id!("LTdLt9Ycbyoipz5fLysCi1NnDnASsZfmJLJXts5ZxZz");
+    solana_pubkey::declare_id!("KYYUhEVUkBhw6d3pZmh3FEP7tuDhkT2aL9wqHg2bnxa");
 }
 
 pub mod migrate_stake_program_to_core_bpf {
-    solana_pubkey::declare_id!("6M4oQ6eXneVhtLoiAr4yRYQY43eVLjrKbiDZDJc892yk");
+    solana_pubkey::declare_id!("8v4oWsx9gG9rXREnejzNYyjpYF5oTP1igE7pqLDt9bKe");
 }
 
 pub mod deplete_cu_meter_on_vm_failure {
-    solana_pubkey::declare_id!("B7H2caeia4ZFcpE3QcgMqbiWiBtWrdBRBSJ1DY6Ktxbq");
+    solana_pubkey::declare_id!("AzyiPiimVY1t36eTKGW25nV6e6mHiJLraaab8myHc967");
 }
 
 pub mod reserve_minimal_cus_for_builtin_instructions {
-    solana_pubkey::declare_id!("C9oAhLxDBm3ssWtJx1yBGzPY55r2rArHmN1pbQn6HogH");
+    solana_pubkey::declare_id!("6mdWCzYcD9yrUoTXhBZo5Pq8Ngx3Yv7QR4vuzpakC4ny");
 }
 
 pub mod raise_block_limits_to_50m {
-    solana_pubkey::declare_id!("5oMCU3JPaFLr8Zr4ct7yFA7jdk6Mw1RmB8K4u9ZbS42z");
+    solana_pubkey::declare_id!("vvVa3d4zrkcncsUdSNmSnHuDAq3GGkLLi6FwLS8fF4g");
 }
 
 pub mod drop_unchained_merkle_shreds {
-    solana_pubkey::declare_id!("5KLGJSASDVxKPjLCDWNtnABLpZjsQSrYZ8HKwcEdAMC8");
+    solana_pubkey::declare_id!("9N93hx5aB1XwqrHfdhDaQRm3masEToJRoqUX9Pavjbia");
 }
 
 pub mod relax_intrabatch_account_locks {
-    solana_pubkey::declare_id!("4WeHX6QoXCCwqbSFgi6dxnB6QsPo6YApaNTH7P4MLQ99");
+    solana_pubkey::declare_id!("FEXUN9pvrihWND26rtFbigKhipakxPegNtkSPDWBCo8k");
 }
 
 pub mod disable_partitioned_rent_collection {
-    solana_pubkey::declare_id!("2B2SBNbUcr438LtGXNcJNBP2GBSxjx81F945SdSkUSfC");
+    solana_pubkey::declare_id!("8sfsbvSaKerJgQWrA7631wH39XndqLfmGNXVw8wvefmk");
 }
 
 pub mod enable_vote_address_leader_schedule {
-    solana_pubkey::declare_id!("5JsG4NWH8Jbrqdd8uL6BNwnyZK3dQSoieRXG5vmofj9y");
+    solana_pubkey::declare_id!("5xSmCtbqUE1b7SDNYrf9kBw5xwdEnTPnEhHPdGp5Kufg");
 }
 
 pub mod require_static_nonce_account {
-    solana_pubkey::declare_id!("7VVhpg5oAjAmnmz1zCcSHb2Z9ecZB2FQqpnEwReka9Zm");
+    solana_pubkey::declare_id!("6xZkFd5hiuFNQzV5YBCW2WWV9CWfwRNTbcYeZ7oc1skw");
 }
 
 pub mod raise_block_limits_to_60m {
-    solana_pubkey::declare_id!("6oMCUgfY6BzZ6jwB681J6ju5Bh6CjVXbd7NeWYqiXBSu");
+    solana_pubkey::declare_id!("CvX8LpFnAZcPEFrfR7jsMWMNhf8wYgD9keLhL6xnYL7q");
 }
 
 pub mod mask_out_rent_epoch_in_vm_serialization {
-    solana_pubkey::declare_id!("RENtePQcDLrAbxAsP3k8dwVcnNYQ466hi2uKvALjnXx");
+    solana_pubkey::declare_id!("PQ2UuqjikpyASB7hUQ14BJLmLpbiTpe7tMF5QgbihLp");
 }
 
 pub mod enable_extend_program_checked {
-    solana_pubkey::declare_id!("ExtendProgCheckedWi11BeDe1eted11111111111111");
+    solana_pubkey::declare_id!("5NtyxaarjuKSfFCs6Kxm4pVHKSHsW1hATDyFdu53TiW8");
 }
 
 pub mod formalize_loaded_transaction_data_size {
-    solana_pubkey::declare_id!("DeS7sR48ZcFTUmt5FFEVDr1v1bh73aAbZiZq3SYr8Eh8");
+    solana_pubkey::declare_id!("HPLZs7RXVL7QW8wJmvzspEsvQi8FF5wNdv5ek9vBdENZ");
 }
 
 pub mod alpenglow {
-    solana_pubkey::declare_id!("A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS");
+    solana_pubkey::declare_id!("Akbg7s7jHkWBesstQvmYKgaErVo5115aL6etUxb33UJU");
 }
 
 pub mod disable_zk_elgamal_proof_program {
-    solana_pubkey::declare_id!("zkdoVwnSFnSLtGJG7irJPEYUpmb4i7sGMGcnN6T9rnC");
+    solana_pubkey::declare_id!("6nFDWCp647F9i76eFfZeEDGfotA4BarvM8KhxHGTkeB3");
 }
 
 pub mod reenable_zk_elgamal_proof_program {
-    solana_pubkey::declare_id!("zkexuyPRdyTVbZqEAREueqL2xvvoBhRgth9xGSc1tMN");
+    solana_pubkey::declare_id!("Dr89rckLS2qXmN8H68BTB4MGKHx3524yuLGAt8DRqgcP");
 }
 
 pub mod raise_block_limits_to_100m {
-    solana_pubkey::declare_id!("P1BCUMpAC7V2GRBRiJCNUgpMyWZhoqt3LKo712ePqsz");
+    solana_pubkey::declare_id!("6bEZLncrDVunEc6z9LY4KxPLwvfLnKaEL3JUWa9vwFDe");
 }
 
 pub mod raise_account_cu_limit {
-    solana_pubkey::declare_id!("htsptAwi2yRoZH83SKaUXykeZGtZHgxkS2QwW1pssR8");
+    solana_pubkey::declare_id!("F7isprqVVtvatDXRivFxCvMUemXzxrWdPJk2nxZhM1VZ");
 }
 
 pub mod delay_commission_updates {
-    solana_pubkey::declare_id!("76dHtohc2s5dR3ahJyBxs7eJJVipFkaPdih9CLgTTb4B");
+    solana_pubkey::declare_id!("4BZd1L3xdx4yqhoB5x64xM4MFEN96A2MLpFjjkyKosUF");
 }
 
 pub mod raise_cpi_nesting_limit_to_8 {
-    solana_pubkey::declare_id!("5mT3JqdhEGvkwQWJo7ZhdDyBybq4tQ4paVuy88EQbXUG");
+    solana_pubkey::declare_id!("BdiNewmjsR3a2whzb5zPSgyHbGQVToEGPd8XY6NuCphf");
 }
 
 pub mod enforce_fixed_fec_set {
-    solana_pubkey::declare_id!("fixfecLZYMfkGzwq6NJA11Yw6KYztzXiK9QcL3K78in");
+    solana_pubkey::declare_id!("6NXRkicnLYLaegj5iSHb2mXg7K6Jk1xgXvDDVYm73BvL");
 }
 
 pub mod enforce_correct_proof_size {
@@ -1358,53 +1866,53 @@ pub mod stricter_shred_validation {
 }
 
 pub mod provide_instruction_data_offset_in_vm_r2 {
-    solana_pubkey::declare_id!("5xXZc66h4UdB6Yq7FzdBxBiRAFMMScMLwHxk2QZDaNZL");
+    solana_pubkey::declare_id!("CfQXtkcbvDfW2rdKUrnWjEdDiWmt6at3NUutqndeBGSn");
 }
 
 pub mod create_account_allow_prefund {
-    solana_pubkey::declare_id!("6sPDzwyARRExKH52LECxcGoqziH8G7SZofwuxi8Ja331");
+    solana_pubkey::declare_id!("CEcWg4qpTS3fzAXaZM2Si4XeKSpzEhX5ra6tjuwU26DB");
 }
 
 pub mod static_instruction_limit {
-    solana_pubkey::declare_id!("64ixypL1HPu8WtJhNSMb9mSgfFaJvsANuRkTbHyuLfnx");
+    solana_pubkey::declare_id!("H1xfzk8BQr7B2msaMFPYKpMnDgBatWHKMYM9NnEDiuLG");
 }
 
 pub mod discard_unexpected_data_complete_shreds {
-    solana_pubkey::declare_id!("disCA4efguFL6Wqa4pGdG7jpjC7C5uiKzKnhEBqchBe");
+    solana_pubkey::declare_id!("HCAVQ23dmngwuBbVhR3tuKH3ePmtCXH3eKaNxs577UBS");
 }
 
 pub mod vote_state_v4 {
-    solana_pubkey::declare_id!("Gx4XFcrVMt4HUvPzTpTSVkdDVgcDSjKhDN1RqRS6KDuZ");
+    solana_pubkey::declare_id!("3FiVTM8kwsQ8gqdpBuhKoQUGRZPfKMVsKC6YbrcfjB4i");
 
     pub mod stake_program_buffer {
-        solana_pubkey::declare_id!("BM11F4hqrpinQs28sEZfzQ2fYddivYs4NEAHF6QMjkJF");
+        solana_pubkey::declare_id!("3mxN2qXYsGMMQbpW13Gq2pZGEFvAwVwa84kNeVtug8B3");
     }
 }
 
 pub mod switch_to_chacha8_turbine {
-    solana_pubkey::declare_id!("CHaChatUnR3s6cPyPMMGNJa3VdQQ8PNH2JqdD4LpCKnB");
+    solana_pubkey::declare_id!("4ir27Ux1hhcnFGPZK4MKoEmMsyYfrbGCPznP9LSHaBXi");
 }
 
 pub mod increase_cpi_account_info_limit {
-    solana_pubkey::declare_id!("H6iVbVaDZgDphcPbcZwc5LoznMPWQfnJ1AM7L1xzqvt5");
+    solana_pubkey::declare_id!("8KyJ4c8skAFPcq8BKwxWPAuM6btEp8HYpr9qYDrKAGTw");
 }
 
 pub mod deprecate_rent_exemption_threshold {
-    solana_pubkey::declare_id!("rent6iVy6PDoViPBeJ6k5EJQrkj62h7DPyLbWGHwjrC");
+    solana_pubkey::declare_id!("CUVnURvdxMeFo3pZ22C5WpYGNXaAdgCZpfGyFuPBreEp");
 }
 
 pub mod poseidon_enforce_padding {
-    solana_pubkey::declare_id!("poUdAqRXXsNmfqAZ6UqpjbeYgwBygbfQLEvWSqVhSnb");
+    solana_pubkey::declare_id!("6vdzYte1QFtLR8aLW6mo1zGDn1kW8etkPNAuanF43mVB");
 }
 
 pub mod fix_alt_bn128_pairing_length_check {
-    solana_pubkey::declare_id!("bnYzodLwmybj7e1HAe98yZrdJTd7we69eMMLgCXqKZm");
+    solana_pubkey::declare_id!("C8iqU2B7o42rHReUQvKxDDyqajpgCPWmMdwxnp1rqYDS");
 }
 
 pub mod replace_spl_token_with_p_token {
     use super::Pubkey;
 
-    solana_pubkey::declare_id!("ptokFjwyJtrwCa9Kgo9xoDS59V4QccBGEaRFnRPnSdP");
+    solana_pubkey::declare_id!("AHK6QUkHPbom1bFpJi45qzKVGh3E12dVqEh5NSE7c1Up");
 
     pub const SPL_TOKEN_PROGRAM_ID: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -1414,74 +1922,74 @@ pub mod replace_spl_token_with_p_token {
 }
 
 pub mod alt_bn128_little_endian {
-    solana_pubkey::declare_id!("bn2oPgpkzQPT3tohMaAsMVGjhDmmDa4jCaVPqCFmtxM");
+    solana_pubkey::declare_id!("27nGQNFnLrrYnq7UjqLdaCrSvHKB9e1sssx35ouP7sN5");
 }
 
 pub mod bls_pubkey_management_in_vote_account {
-    solana_pubkey::declare_id!("AnAP9zPV4KL7czAPQbFhpDKV2tx7g4UGNbK9wvXwjaRo");
+    solana_pubkey::declare_id!("9WhdYX1mYoXR5KFdrp8qaMrmTokMS8ikUCdMH6cuf6Mi");
 }
 
 pub mod relax_programdata_account_check_migration {
-    solana_pubkey::declare_id!("rexav5eNTUSNT1K2N7cfRjnthwhcP5BC25v2tA4rW4h");
+    solana_pubkey::declare_id!("Cb2uYmcksVhd9G7ksTh7cksXfeDdPoKSe4bdukD72cRc");
 }
 
 pub mod enable_alt_bn128_g2_syscalls {
-    solana_pubkey::declare_id!("bn1hKNURMGQaQoEVxahcEAcqiX3NwRs6hgKKNSLeKxH");
+    solana_pubkey::declare_id!("C14PtjP5LwUVtRsDrnQ8rHwigKe7uPsFHxZqtaihHrCs");
 }
 
 pub mod commission_rate_in_basis_points {
-    solana_pubkey::declare_id!("Eg7tXEwMZzS98xaZ1YHUbdRHsaYZiCsSaR6sKgxreoaj");
+    solana_pubkey::declare_id!("61bEFTdhEVGJCzoXtqjDEhVijHBswRPfdJNGZnGCMa5X");
 }
 
 pub mod custom_commission_collector {
-    solana_pubkey::declare_id!("3HcSrCTGXTUnrTueHi4DAwNuMxZSsm5xui2Ax3mgxHqf");
+    solana_pubkey::declare_id!("CustomCommissionCo11ector111111111111111111");
 }
 
 pub mod enable_bls12_381_syscall {
-    solana_pubkey::declare_id!("b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ");
+    solana_pubkey::declare_id!("6omPdxUbzYBosMxYKa9dNUjLxdRkCi3MvHto3NhVcacW");
 }
 
 // SIMD-0437 feature gates
 pub mod set_lamports_per_byte_to_6333 {
-    solana_pubkey::declare_id!("4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC");
+    solana_pubkey::declare_id!("HmcciRCmsB9v3tjXAL4mb7GDnrkbC7tc5JDjPBPuPCtZ");
 
     pub const LAMPORTS_PER_BYTE: u64 = 6333;
 }
 
 pub mod set_lamports_per_byte_to_5080 {
-    solana_pubkey::declare_id!("61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81");
+    solana_pubkey::declare_id!("EXKux9PTQjqtY3cxKkEc8j5GfEDC8YndDa951hZ3qejE");
 
     pub const LAMPORTS_PER_BYTE: u64 = 5080;
 }
 
 pub mod set_lamports_per_byte_to_2575 {
-    solana_pubkey::declare_id!("rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D");
+    solana_pubkey::declare_id!("DJbhLx8CKmpx38xKgdg8NWJZLUHR92msKm4VvHeDKcsB");
 
     pub const LAMPORTS_PER_BYTE: u64 = 2575;
 }
 
 pub mod set_lamports_per_byte_to_1322 {
-    solana_pubkey::declare_id!("4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6");
+    solana_pubkey::declare_id!("FPvxo5zfFk5wc2G6Hea5ci77rDT7EuPMj5BXjRd4t8C8");
 
     pub const LAMPORTS_PER_BYTE: u64 = 1322;
 }
 
 pub mod set_lamports_per_byte_to_696 {
-    solana_pubkey::declare_id!("4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME");
+    solana_pubkey::declare_id!("E5i4Tuuz9V9yEEVtfwB48w5a1fiC8YbKHfXD6a2vk2Ct");
 
     pub const LAMPORTS_PER_BYTE: u64 = 696;
 }
 
 pub mod remove_simple_vote_from_cost_model {
-    solana_pubkey::declare_id!("2GCrNXbzmt4xrwdcKS2RdsLzsgu4V5zHAemW57pcHT6a");
+    solana_pubkey::declare_id!("946a3XE1npFDfcsHFBEN4PN9peh3hDxt6EXeBfS4uhzj");
 }
 
 pub mod limit_instruction_accounts {
-    solana_pubkey::declare_id!("6aHuNsUmwSzCEMjrBzBCYaxHAyAcQBjVES92JigHBDuC");
+    solana_pubkey::declare_id!("DmcKp66WAU54yDkek3UqV9oM15trqx4mFkgJRzY7YN75");
 }
 
 pub mod block_revenue_sharing {
-    solana_pubkey::declare_id!("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX");
+    solana_pubkey::declare_id!("B1ockRevenueSharing111111111111111111111111");
 }
 
 pub mod vote_account_initialize_v2 {
@@ -1489,35 +1997,35 @@ pub mod vote_account_initialize_v2 {
 }
 
 pub mod validate_chained_block_id {
-    solana_pubkey::declare_id!("vcmrbYbiMVKaq1snKP6eCacNDcr6qZvpCNUjmk6gxvZ");
+    solana_pubkey::declare_id!("5rtouXrdfZ3tbcAWXf7bzuRuakYNULHmsSBR8DEkSjne");
 }
 
 pub mod validate_chained_block_id_2 {
-    solana_pubkey::declare_id!("vcmrw431aNM8ngQ46derkZXipoTGQdbHkEygBDh12dA");
+    solana_pubkey::declare_id!("7gzRhLKVH7AgZkPrzBFXEt6MA1EPiWbw8bdZgYWSeLfa");
 }
 
 pub mod validator_admission_ticket {
-    solana_pubkey::declare_id!("VAT9huvhPjRN9cyrPytq9rwvEJ3J4ADtjdncgZRyANJ");
+    solana_pubkey::declare_id!("EcDswJzDkgDXD1TYKyWdXBheeGjjzqocNVzx2gRiWhth");
 }
 
 pub mod direct_account_pointers_in_program_input {
-    solana_pubkey::declare_id!("ptr9umikaeAS7ZBBp2fsfRhie16F1V2jCKA2y6gXNAK");
+    solana_pubkey::declare_id!("GQvVfaUfRVL1eRQh6tsNxBTvqPt2SMyP2ga8cYBQPjBG");
 }
 
 pub mod loader_v3_minimum_extend_program_size {
-    solana_pubkey::declare_id!("YbbRLkvenrocjGPGyoQE4wjnvYzTgfsk38NFmcYK7a5");
+    solana_pubkey::declare_id!("8V2wkLxjq8fNRwi16ZXokpCyBTqD88fQNSqmG93bY52p");
 }
 
 pub mod upgrade_bpf_stake_program_to_v5 {
-    solana_pubkey::declare_id!("STk5Xj8hdAx3sTzmtJ3QysKkq6X2A3yj73JtxttiRyk");
+    solana_pubkey::declare_id!("EuvKrWuxk9Dtu448etY554V1iU7CXXnT3gS6drqQwByc");
 }
 
 pub mod enable_sha512_syscall {
-    solana_pubkey::declare_id!("s512oDwgx8hjMnaQjXfqqrZroVj4HvC6TkN3iSSWXCh");
+    solana_pubkey::declare_id!("HTkY1GTvpcZVGnTVkT9JqL6vgtHgARHkXus2JGN5PAMy");
 }
 
 pub mod relax_post_exec_min_balance_check {
-    solana_pubkey::declare_id!("BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME");
+    solana_pubkey::declare_id!("Fcm2NFLGq8Z4iXPhcAPeWRAfUBSDx4eeXw9oemmCLyve");
 }
 
 /// SIMD-0385 transaction v1. Upstream Agave removed every check of this gate
@@ -1527,7 +2035,7 @@ pub mod relax_post_exec_min_balance_check {
 /// block byte budget (`MAX_BLOCK_TX_BYTES`, see
 /// `solana_cost_model::block_cost_limits`).
 pub mod enable_tx_v1 {
-    solana_pubkey::declare_id!("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL");
+    solana_pubkey::declare_id!("4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv");
 }
 
 // ---- X1 gates (not in upstream Agave) ----
@@ -1738,9 +2246,613 @@ pub mod enable_mldsa_slot_signatures {
     solana_pubkey::declare_id!("36uSbzAU1zyGFgWkkUSeoKo1QcDsfLJfyDmgSZmCBm5u");
 }
 
+pub mod enable_mldsa_finality_checkpoints {
+    //! X1 (gap 1 of `docs/x1-pq`, opt-in): post-quantum finality
+    //! checkpoints. Every `CHECKPOINT_INTERVAL` slots each staked validator
+    //! signs the finalized (slot, block id, bank hash) with its anchored ML-DSA
+    //! identity key; a checkpoint certificate is the list of those signatures
+    //! for at least 60 % of the epoch stake, keyed by the on-chain identity
+    //! anchors (`x1_mldsa_pq::finality`). It sits next to the BLS certificates
+    //! (a hybrid): BLS keeps finalizing every slot, and a node treats a BLS
+    //! finalization as irreversible against a quantum attacker only once a
+    //! checkpoint certificate covers it. Once active (read on the root bank):
+    //! Votor signs the checkpoint of each interval when it roots it and sends
+    //! the vote in fragments over its QUIC datagrams; the BLS sigverifier
+    //! routes the fragments to the checkpoint service, which reassembles them
+    //! per peer, verifies votes and certificates against the anchored
+    //! committee and advances the PQ-finalized slot only for a certified
+    //! checkpoint on its own rooted chain (`agave_votor::pq_checkpoint`).
+    //! **Enforced** (phase 3, review 2 M2 option 1): while active and Votor
+    //! roots, the `finalized` commitment (RPC, signature statuses,
+    //! subscriptions) and the SnapshotHashes the node advertises are capped
+    //! at the bank of the latest PQ-final checkpoint
+    //! (`solana_runtime::x1_pq_finality`), and stop for good when a
+    //! certified checkpoint contradicts the rooted chain (halt; recorded in
+    //! the ledger directory, and the validator refuses to restart until the
+    //! operator deletes the marker, review 3 S1). Rooting keeps following
+    //! BLS (liveness). `finalized` then trails the root by up
+    //! to an interval: account reads at it are served from the kept bank
+    //! with accounts cleaning held at its slot (at most 2,700 slots; then, or
+    //! after a halt, they are refused, never answered from later state),
+    //! scans at it are refused, and blockhash and transaction methods called
+    //! without a commitment use the root bank (review 3 M1). A node that
+    //! missed an interval's votes asks its Votor peers for them
+    //! (rate-limited catch-up). Inactive,
+    //! nothing is signed or sent, fragments are dropped as malformed and
+    //! `finalized` follows the root, as today. Opt-in
+    //! (`X1_OPT_IN_FEATURES`). See `docs/x1-pq/01-votor-certificates.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("CtKiGvHW3wU8soDu7pduzQ8rdijwxpXZXuhR7VAjLqV5");
+}
+
+pub mod enable_mldsa_anchor_authority {
+    //! X1 (gap 2 of `docs/x1-pq`): with `enable_mldsa_identity_anchor`, an
+    //! anchored vote account (one with an active identity anchor record) also
+    //! needs the anchored ML-DSA key for every change of its authorities and
+    //! funds, next to the Ed25519 authority the vote program already checks:
+    //! `Authorize*` (voter, withdrawer, voter with BLS key, all variants),
+    //! `UpdateCommission`, `UpdateCommissionBps`, `UpdateCommissionCollector`
+    //! and a partial `Withdraw` (a full withdraw already needs it). The anchored
+    //! key signs (ML-DSA precompile instruction, context
+    //! `x1-mldsa-identity-anchor-v1`, op `OP_AUTHORITY`) a message that commits
+    //! to the exact vote instruction (data and account keys), the cluster and
+    //! the record's position; the record's sequence then advances, so the
+    //! signature cannot be replayed. Before activation, and for unanchored vote
+    //! accounts, nothing changes. See `docs/x1-pq/02-vote-stake-authorities.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("HABndsr17XaTERxUZWorQYaMUevc8mRqdzW1yyj999NC");
+}
+
+pub mod require_mldsa_identity_anchor {
+    //! X1 (gap 4 of `docs/x1-pq`): ML-DSA identity anchoring becomes mandatory.
+    //! * Replay: a slot whose leader has no active identity anchor on the parent
+    //!   bank is invalid (dead, `BlockError::UnanchoredMlDsaLeader`), so an
+    //!   Ed25519 forger can no longer produce complete blocks for an unanchored
+    //!   leader.
+    //! * Vote program: `OP_SET` (the first anchor of a vote account) needs the
+    //!   account's authorized withdrawer to be an ML-DSA account address
+    //!   (off-curve, signing at transaction level, i.e. authenticated by the
+    //!   ML-DSA account-auth precompile), so an Ed25519 forger cannot anchor
+    //!   its own key first on an unanchored account.
+    //!
+    //! Activate only once every leader of the schedule is anchored (see the
+    //! activation plan in `docs/x1-pq/README.md`): an unanchored leader's slots
+    //! are dead afterwards. Left off by `FeatureSet::all_enabled` and dev
+    //! genesis (`X1_OPT_IN_FEATURES`).
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("Hot6kgo7tgx7eKVo9XCpoddXvebBgb4mcJx99bQgRuai");
+}
+
+pub mod enable_mldsa_account_rekey {
+    //! X1 (gap 5 of `docs/x1-pq`, opt-in): re-key commitments. Activating it
+    //! adds the re-key builtin (`x1_mldsa_rekey_program`): the owner of an
+    //! on-curve (Ed25519) address registers, with its Ed25519 signature and a
+    //! proof of possession, a commitment to an ML-DSA key in a record account
+    //! (a PDA of the program); the committed key alone can re-point it. ML-DSA
+    //! signature verification then also accepts an auth entry for an Ed25519
+    //! signer (both signatures verified). The record is enforced by the later
+    //! sunset gate `require_mldsa_rekey_signature`. Needs
+    //! `enable_mldsa_accounts`. See `docs/x1-pq/05-user-transactions.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("DUknCRDU52VjBJjT4dBhJbGcV7ciAyL3cVHME6ypEqC9");
+}
+
+pub mod enable_mldsa_shred_equivocation_proofs {
+    //! X1 (gap 6 of `docs/x1-pq`, opt-in): for an anchored leader, an invalid
+    //! or conflicting shred (which carries only an Ed25519 signature) no
+    //! longer marks the slot dead at shred insertion (an Ed25519 forger could
+    //! kill any slot with one shred); replay's ML-DSA slot signature check
+    //! decides, and an ML-DSA equivocation proof (two slot signatures by the
+    //! anchored key over different roots of the slot) restores the upstream
+    //! rule for the slot. Read on the root bank by the window service
+    //! (`solana_ledger::mldsa_shred_guard`). Needs
+    //! `enable_mldsa_slot_signatures`; meant with
+    //! `require_mldsa_identity_anchor`. See `docs/x1-pq/06-shreds.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("ECRxonyvyNpTEv2NeMp3Z3P3RqzE2T2hVWLBrwQiksD4");
+}
+
+pub mod enable_mldsa_crds_attestation {
+    //! X1 (gap 7 of `docs/x1-pq`, opt-in): an anchored validator attests its
+    //! ContactInfo and SnapshotHashes gossip values with its ML-DSA identity key
+    //! (`x1_mldsa_pq::attestation::CrdsAttestation`, chunked gossip values of
+    //! their own, `CrdsData::MlDsaCrdsAttestationChunk`); gossip accepts such a
+    //! value of an anchored origin (binding known) only with a matching
+    //! attestation. Read on the root bank by the ML-DSA identity service
+    //! (needs `enable_mldsa_identity_binding`). Changes the gossip wire format
+    //! (a new value type): activate once every node runs a binary that knows
+    //! it. See `docs/x1-pq/07-gossip-crds.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("4ZfT6SrAYp8X4Cupvz4tRgdmNntr6qmshaJNMu7Mfojt");
+}
+
+pub mod enable_mldsa_peer_attestation {
+    //! X1 (gap 8 of `docs/x1-pq`, opt-in): after the TLS 1.3 handshake the
+    //! client of a QUIC connection (TPU, TPU-forward, TPU-vote, Votor transport)
+    //! sends, on its first stream, an ML-DSA signature by its anchored identity
+    //! key over the session's TLS exporter value
+    //! (`x1_mldsa_pq::peer_attestation`); a server gives an anchored identity's
+    //! connection its stake (TPU, TPU-forward) or admits it (TPU-vote, Votor
+    //! transport) only with a valid one. Read on the root bank by the ML-DSA
+    //! identity service (needs `enable_mldsa_identity_binding`). Activate once
+    //! every validator runs a binary that sends it. See
+    //! `docs/x1-pq/08-quic-tls.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("8te86DRJ54mHGnaHWNuxqHt53on1EBHf1soHvwu7K2dE");
+}
+
+pub mod enable_mldsa_repair_sessions {
+    //! X1 (gap 9 of `docs/x1-pq`, opt-in): a repair requester with an anchored
+    //! ML-DSA identity key signs one session grant per server (a hash-chain
+    //! head, sent as fragments) and puts a 32-byte session token in front of
+    //! each signed repair request (`x1_mldsa_pq::repair_session`); a repair
+    //! server gives an anchored requester's request its stake and whitelisting
+    //! only with a valid token (otherwise it is served as unstaked). Read on
+    //! the root bank by the ML-DSA identity service (needs
+    //! `enable_mldsa_identity_binding`). Changes the repair wire format (an
+    //! envelope older servers cannot parse): activate once every node runs a
+    //! binary that knows it. See `docs/x1-pq/09-repair.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("9XEMQuuMpLRxEJppPR6qWzR16147nBPxxnuuKy2j3Jfr");
+}
+
+pub mod disable_classical_signature_verifiers {
+    //! X1 (gap 10 of `docs/x1-pq`): the classical signature verifiers available
+    //! to programs are turned off: the ed25519, secp256k1 and secp256r1
+    //! precompiles are no longer precompiles (an instruction to one fails) and
+    //! `sol_secp256k1_recover` is no longer registered. The ML-DSA precompile,
+    //! the ML-DSA account auth and `sol_mldsa_verify` remain. Breaking for
+    //! programs that use them, by design: an opt-in gate
+    //! (`X1_OPT_IN_FEATURES`), left off by `FeatureSet::all_enabled` and dev
+    //! genesis. See `docs/x1-pq/10-classical-precompiles.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("D1dApkwM4FkcxB49h4M75f7XLnR9sXQwiGUXVA7snQnX");
+}
+
+pub mod enforce_mldsa_identity_binding {
+    //! X1 (correction A of `docs/x1-pq`): with `enable_mldsa_slot_signatures`,
+    //! replay checks the slot signature of a slot whose leader has no on-chain
+    //! identity anchor against the ML-DSA key the leader bound in gossip
+    //! (`MlDsaIdentityCache`, filled by `MlDsaIdentityService`): with a binding
+    //! pinned, the slot must carry a record by the bound key, else this node
+    //! withholds its notarize vote for the block. The bank is still frozen and
+    //! followed if the cluster certifies it (nothing is marked dead), and a pin
+    //! the cluster proves wrong by rooting such a block is dropped. The binding
+    //! is local gossip state, so this is a local, transitional protection for
+    //! unanchored leaders until `require_mldsa_identity_anchor`; an opt-in gate
+    //! (`X1_OPT_IN_FEATURES`).
+    //! See `docs/x1-pq/A-binding-in-consensus.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("FfQwGNwncEPGCZ3Pytv7y8U4T3WnmVeJboTh6AZD2HTJ");
+}
+
+pub mod require_mldsa_stake_authority {
+    //! X1 (gap 2, stake; phase 2): the stake program (core BPF, out of tree)
+    //! keeps its own signer checks; the runtime adds, on every invocation of the
+    //! stake program (top-level or CPI), two rules (`solana_program_runtime::
+    //! x1_stake_authority`):
+    //!
+    //! * an instruction account that signs and is the staker, withdrawer or
+    //!   lockup custodian of a writable stake account in the instruction must be
+    //!   off-curve (a native ML-DSA address or a PDA): an on-curve signer is an
+    //!   Ed25519 key, so its signature is refused (`MissingRequiredSignature`);
+    //! * the instruction may not leave a stake account with a *changed* on-curve
+    //!   staker, withdrawer or custodian (`InvalidAccountData`).
+    //!
+    //! Stake accounts must therefore move their authorities to native ML-DSA
+    //! addresses before activation. An opt-in gate (`X1_OPT_IN_FEATURES`). See
+    //! `docs/x1-pq/02-vote-stake-authorities.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("HbcPN9a6xAhuzt88AfvjkwR16ycFfQBP8xQqEha28PFx");
+}
+
+pub mod require_mldsa_rekey_signature {
+    //! X1 (gap 5 of `docs/x1-pq`, opt-in): the re-key sunset. With it active:
+    //! a transaction whose on-curve (Ed25519) signer has a re-key record
+    //! (`x1_mldsa_rekey_program`, registered under `enable_mldsa_account_rekey`)
+    //! is processed only if it also carries an ML-DSA auth entry for that signer
+    //! by the key the record commits to and references the record account;
+    //! otherwise it fails `check_transactions` with `SignatureFailure` (not
+    //! processed, no fee), fee payer included. New registrations are refused
+    //! (an Ed25519 signature is no longer proof of ownership); a record can
+    //! still be re-pointed by its committed ML-DSA key. Addresses without a
+    //! record are unaffected. Opt-in (`X1_OPT_IN_FEATURES`). See
+    //! `docs/x1-pq/05-user-transactions.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("BjWf6tnYETv5X6ohbpVLFuTtL51VnntniWTZkEiXVX7X");
+}
+
+pub mod enable_mldsa_fec_signatures {
+    //! X1 (gap 6 step 2 of `docs/x1-pq`, opt-in): ML-DSA signatures on shred
+    //! FEC sets, checked at ingest. Once active (read on the root bank), a
+    //! leader that runs `--mldsa-identity` signs the merkle root of **every**
+    //! data FEC set it broadcasts with its anchored ML-DSA identity key
+    //! (`x1_mldsa_pq::fec_signature`, context `x1-mldsa-fec-root-v1`, bound to
+    //! the cluster's genesis hash, the slot, the FEC set index and the
+    //! leader) and sends it on the shred path, not Votor: 3 packets
+    //! (ML-DSA-44) or 5 (ML-DSA-87) of at most 1,232 bytes per turbine tree,
+    //! to the roots of the FEC set's data and coding shred trees (and the next
+    //! leader), relayed node to node down those trees after each node has
+    //! verified them. Byte 64 of a packet is no shred variant, so nodes without
+    //! the change drop them. At shred sigverify, before retransmit and
+    //! insertion, a node verifies each signature against the leader's
+    //! anchored key (the committee the Votor checkpoint service publishes),
+    //! records the root (`solana_ledger::mldsa_fec_roots`), drops every shred
+    //! of that FEC set with another merkle root and every FEC set past the
+    //! leader's verified last set, and holds a signing leader's turbine shreds
+    //! of a set until it is decided, by its signature or by the next set's
+    //! verified chained root (`solana_turbine::x1_fec_ingest`). Liveness: a
+    //! held set is never released unchecked before the slot's expected end
+    //! (projected from verified signatures of that slot or earlier ones, and
+    //! the root); after it a set the leader reached goes on after 100 ms (3
+    //! such in a slot end holding for it), any other after a second once its
+    //! slot or a later one is signed, else after 10 s, and a leader with no
+    //! verified signature in such a slot is no longer held to signing; over
+    //! the hold caps shreds are dropped, never passed; a leader that signs
+    //! two roots for one FEC set stops the filtering for that slot.
+    //! Signatures are not refused because others for the same FEC set failed
+    //! (only verified last); a full verification queue still refuses its
+    //! lowest class. A node replaying behind the tip keeps verifying current
+    //! signatures (the lead limit follows wall time from the root plus the
+    //! root bank's age, not its lagging root, and comes back when signed
+    //! slots show it ahead; a late signature of a missed slot can lower it
+    //! at a node whose clock is slow); a signing leader's turbine shreds for
+    //! a slot past that limit are dropped, and so are those for a slot not
+    //! tracked (past 4,096 slots ahead of the root, or no room among 1,024)
+    //! while the root moved in the last 512 slots.
+    //! Nodes need the Votor checkpoint service and anchored identity cache,
+    //! which publish the committees. A certified block always gets through:
+    //! the filter stops for a slot (and releases what it holds) once block-id
+    //! repair is asked for a certified block of it the node does not hold,
+    //! and never applies to the shreds block-id repair fetches. The Votor
+    //! vote budget is untouched. Inactive, nothing is signed, sent, held or
+    //! dropped. See `docs/x1-pq/06-shreds.md`.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("GCdSzhd1UpJp1UXbv8bdGbxwN3gv12hSyo9RPPQTpKvt");
+}
+
+pub mod enable_mlkem_hybrid_kex {
+    //! X1 (gap 8 of `docs/x1-pq`, phase 3, opt-in): the hybrid post-quantum
+    //! TLS 1.3 key exchange X25519MLKEM768 on the validator's QUIC endpoints.
+    //! Once active (read on the root bank by the ML-DSA identity service), a
+    //! node's QUIC clients offer X25519MLKEM768 first, with the X25519 share
+    //! as well, and its servers accept it (`solana_tls_utils::x1_hybrid_kex`,
+    //! ML-KEM-768 from AWS-LC, X25519 from rustls' ring provider). A peer
+    //! without it (gate off or an older binary) negotiates X25519 without a
+    //! retry. While inactive, the TLS handshake is the upstream one (X25519
+    //! only), byte for byte. No keys and no consensus state.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("81FBkZ99R3fULAPWFYEuejW2x8tLYkPRS32yMDfFUa23");
+}
+
+pub mod enable_mldsa_server_attestation {
+    //! X1 (gap 8 of `docs/x1-pq`, phase 3, opt-in): ML-DSA attestation of
+    //! QUIC *servers*. Once active (read on the root bank, with
+    //! `enable_mldsa_identity_binding`), a QUIC server (TPU, TPU forward,
+    //! TPU vote, Votor) whose ML-DSA identity key is anchored sends each
+    //! staked client, on one stream it opens right after the handshake, its
+    //! attestation of the session (`x1_mldsa_pq::attestation::PeerAttestation`,
+    //! role `Server`, over the TLS exporter and the genesis hash). A client
+    //! whose own key is anchored and that is staked (this epoch or the next),
+    //! connecting to an anchored server, waits for it (at most 2 s) and
+    //! verifies it against the server's anchored key before it sends
+    //! anything; without a valid attestation it closes the connection
+    //! (`tpu-client-next`, Votor). Clients start to require it in the epoch
+    //! after the activation epoch (`SERVER_ATTESTATION_GRACE_EPOCHS`), so
+    //! that servers whose roots lag by up to an epoch already send it. While
+    //! inactive, nothing is sent or expected.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("8PndGL8YZFtv5m3gpfvqDLQkjeWnSvh49H9obXrDV5tR");
+}
+
+pub mod x1_feature_governance {
+    //! X1 SIGAUDIT NC1: feature activation without Ed25519. A feature gate
+    //! activates when an account owned by the feature program exists at its
+    //! id; creating one at an on-curve id needs the id's Ed25519 signature,
+    //! which a quantum attacker can forge. The X1 governance key is an
+    //! ML-DSA-44 key whose native ML-DSA address ([`GOVERNANCE`], off-curve)
+    //! only an ML-DSA signature can act for. The gates added for the
+    //! signature audit, and a reissued id of every X1 opt-in gate
+    //! ([`super::x1_reissued`]), are `create_with_seed(GOVERNANCE, seed,
+    //! feature program)` addresses chosen off-curve, so only the governance
+    //! key can create them (`system_instruction::create_account_with_seed`,
+    //! base = [`GOVERNANCE`], in a v1 transaction it signs). See
+    //! `docs/x1-pq/README.md` (feature activation) and
+    //! `solana_runtime::x1_feature_governance`.
+    //!
+    //! **Key** (phase 16): the native ML-DSA-44 address of the X1 governance
+    //! key generated for this branch. Only the address is in the repository;
+    //! the key file is held on the build box. Whoever holds it can activate
+    //! every governance-derived gate on any chain running this code,
+    //! `require_mldsa_feature_governance` included; once that gate is active
+    //! they also decide every other activation.
+    //!
+    //! **This address is a placeholder for test clusters and must be
+    //! replaced before a real genesis** (owner decision D4,
+    //! `docs/mldsa/rollout.md`): generate a fresh governance key offline,
+    //! set its address here, re-derive every governance-derived id
+    //! (`cargo test -p solana-runtime --lib print_governance_feature_ids --
+    //! --ignored` with `X1_GOVERNANCE_ADDRESS` set, or `mldsa-cli governance
+    //! ids --address <address>`) and set [`GOVERNANCE_IS_PLACEHOLDER`] to
+    //! false. Every governance-derived id is derived from this address, so
+    //! it can be replaced only before a chain uses it (for a PQ genesis:
+    //! before genesis); moving the branch key to offline custody does not
+    //! replace it.
+    solana_pubkey::declare_id!("3yTF4TXXTbMnLngCAsdNq3dHCBk3vEVqgVRA7WFaUqLL");
+
+    /// The governance key's native ML-DSA address.
+    pub const GOVERNANCE: solana_pubkey::Pubkey = ID;
+
+    /// Review 15 S1: whether [`GOVERNANCE`] is a placeholder. While true,
+    /// `solana-genesis --activate-x1-pq-features` refuses to run unless
+    /// `--x1-allow-placeholder-governance` is passed (test clusters only):
+    /// such a genesis would activate `require_mldsa_feature_governance`
+    /// against an address that is not the chain's governance key.
+    /// PR4 e2e S1: true until the branch address is replaced with the
+    /// address of a key generated offline for the chain (see the module
+    /// doc); set it to false together with that replacement.
+    pub const GOVERNANCE_IS_PLACEHOLDER: bool = true;
+
+    #[cfg(test)]
+    mod tests {
+        /// Review 15 S1: a release build must not carry the placeholder
+        /// (run before a release: `cargo test -p agave-feature-set
+        /// governance_address_is_set -- --ignored`).
+        #[test]
+        #[ignore]
+        #[allow(clippy::assertions_on_constants)]
+        fn governance_address_is_set() {
+            assert!(!super::GOVERNANCE_IS_PLACEHOLDER);
+        }
+    }
+}
+
+pub mod require_mldsa_feature_governance {
+    //! X1 SIGAUDIT NC1 (opt-in): once active, a **pending** feature account
+    //! at any id outside `X1_GOVERNANCE_FEATURES` (every upstream feature,
+    //! on-curve or off-curve, and the original X1 ids) activates only if the
+    //! governance key approved it: an account exists at the first off-curve
+    //! `create_with_seed(GOVERNANCE, "x1-feature-approval/<n>", feature id)`
+    //! (n = 0..=255), which only the governance key can create. Without
+    //! approval it stays pending. The governance-derived ids need nothing
+    //! more (artifact T12: being off-curve is not enough). Seed
+    //! `require_mldsa_feature_govern/1`.
+    solana_pubkey::declare_id!("GsJxUA3Qfmo74Gzun8HxxHneBfCheXfbmqnu1VKpXMqN");
+}
+
+pub mod enable_mldsa_checkpoint_consensus {
+    //! X1 SIGAUDIT GD1 (opt-in, with `enable_mldsa_finality_checkpoints`):
+    //! the ML-DSA finality checkpoint binds consensus. On a contradiction
+    //! the node stops voting and rooting; it roots no more than
+    //! `MAX_ROOT_INTERVALS_PAST_PQ_FINAL` checkpoint intervals past the last
+    //! PQ-final checkpoint (once the checkpoint of its root's interval is
+    //! certified, the lowest finalized block past that cap, so a finalization
+    //! gap longer than the cap does not stall rooting); fork choice skips
+    //! blocks that do not descend from it. See
+    //! `docs/x1-pq/01-votor-certificates.md`. Seed
+    //! `enable_mldsa_checkpoint_cons/0`.
+    solana_pubkey::declare_id!("8CfJETakr3ujkNu68NjZhMnqvKYpA5w47MqJUb7i4nJx");
+}
+
+pub mod require_mldsa_transaction_signers {
+    //! X1 SIGAUDIT GD2 step 2 (opt-in, final; needs
+    //! `require_mldsa_rekey_signature`): every on-curve (Ed25519) transaction
+    //! signer, fee payer included, must have a re-key record (and so, under
+    //! the sunset, its committed ML-DSA auth entry). A plain Ed25519
+    //! transaction fails `check_transactions` with `SignatureFailure` (not
+    //! processed, no fee). See `docs/x1-pq/05-user-transactions.md`. Seed
+    //! `require_mldsa_transaction_si/1`.
+    solana_pubkey::declare_id!("Daw5YF3LTbdRwh4nm7Wqo78nzfDUSyRjJLwfrsZsnYXT");
+}
+
+pub mod require_standalone_bls_vote_key {
+    //! X1 SIGAUDIT GD8 (opt-in, phase 16): a validator votes only with a BLS
+    //! keypair loaded from a file (`--authorized-voter-bls-keypair`, or admin
+    //! RPC `addAuthorizedVoterBls`), never with one derived from its Ed25519
+    //! voter key (a forger of the Ed25519 key would also have the BLS key).
+    //! Node-side rule (`votor::voting_utils::generate_vote_tx`): with the gate
+    //! active a validator whose on-chain BLS key matches only a derived key does
+    //! not vote. Activate only after every staked validator has registered a
+    //! standalone key (`mldsa-cli bls keygen`, `mldsa-cli vote authorize-bls`).
+    //! Seed `require_standalone_bls_vote_/0`.
+    solana_pubkey::declare_id!("CJd75Z3H5kfxJRjR7suJ5UdkTSHFEwiSbGSY8naxJPEY");
+}
+
+pub mod disable_classical_zk_elgamal_proof {
+    //! X1 SIGAUDIT NC8 (opt-in, phase 16): the `zk-elgamal-proof` builtin refuses
+    //! every instruction (its proofs rest on the curve25519 discrete log, which a
+    //! quantum attacker solves), whatever the upstream disable / re-enable gates
+    //! say. A new gate rather than a change of
+    //! `disable_classical_signature_verifiers`, whose meaning on clusters that
+    //! activated it must not change. Breaks confidential token balances (Token-2022
+    //! confidential transfers): see `docs/x1-pq/10-classical-precompiles.md`.
+    //! Seed `disable_classical_zk_elgamal/3`.
+    solana_pubkey::declare_id!("EYwHw9wN47n6wkzek1GfBZv5M2ygzgfs7XHc3uq2qeaG");
+}
+
+pub mod disable_classical_curve_syscalls {
+    //! X1 SIGAUDIT GD9 (opt-in, phase 16; the second, later gate after
+    //! `disable_classical_signature_verifiers`): the curve and pairing syscalls
+    //! (`sol_curve_validate_point`, `sol_curve_group_op`,
+    //! `sol_curve_multiscalar_mul`, `sol_curve_decompress`,
+    //! `sol_curve_pairing_map`: curve25519, secp256r1, BLS12-381;
+    //! `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`: BN254; and
+    //! `sol_big_mod_exp`: RSA) fail when called (`InvalidAttribute`). They stay
+    //! registered, so a program that imports one still loads and only the call
+    //! fails. Program inventory: `docs/x1-pq/10-classical-precompiles.md`.
+    //! Seed `disable_classical_curve_sysc/0`.
+    solana_pubkey::declare_id!("D1GLyLJUdiBDH6nPWycpiawDsf5e8oUpcyAH1At7dfAL");
+}
+
+pub mod require_mldsa_repair_pong {
+    //! X1 SIGAUDIT GD10 (opt-in, phase 16): a repair server whose ML-DSA key is
+    //! anchored, with `enable_mldsa_repair_ping` active, no longer accepts the
+    //! upstream Ed25519 repair pong from an anchored requester. Such a requester
+    //! proves its address with the ML-DSA ping/pong of gap 9 phase 3 only, and its
+    //! requests pass the upstream ping check only with a valid session token from
+    //! an address it ML-DSA-ponged from. Unanchored requesters keep the Ed25519
+    //! pong. See `docs/x1-pq/09-repair.md`.
+    //! Seed `require_mldsa_repair_pong/0`.
+    solana_pubkey::declare_id!("AbkFZkvrPoUDwiaqbj6A5o5oHWCABGfrVjVZ8t7Yjs2A");
+}
+
+pub mod require_mldsa_fec_signatures {
+    //! X1 SIGAUDIT GD6 (opt-in, phase 16; after `enable_mldsa_fec_signatures`):
+    //! whether a leader signs is decided by its anchor, not by having seen one of
+    //! its signatures. Every anchored leader (in the slot's Votor committee) must
+    //! ML-DSA-sign its FEC set roots: its turbine **and repair** shreds are held
+    //! until their set is verified, a set still unverified past its deadline is
+    //! dropped (not released), the leader is never demoted, and a malformed
+    //! parent marker of its slot no longer marks the slot dead without an ML-DSA
+    //! equivocation proof. Slots released by block-id repair (the certified block)
+    //! are not filtered, as before. See `docs/x1-pq/06-shreds.md`.
+    //! Seed `require_mldsa_fec_signatures/2`.
+    solana_pubkey::declare_id!("MsuuTsHHpu7vxGH5f65APahDGhbZfPbR31xvLqb37sE");
+}
+
+pub mod require_mldsa_tpu_identity {
+    //! X1 SIGAUDIT GD7 (opt-in, phase 16). Two client-side rules.
+    //! Pin: tpu-client-next closes a connection to the gossip TPU address
+    //! (TPU, TPU forward, TPU vote, QUIC) of a staked anchored validator whose
+    //! certificate names another identity, so an attacker at a leader's address
+    //! cannot present its own, unanchored identity (for which no ML-DSA server
+    //! attestation is required). Hybrid only: this node's QUIC clients refuse plain
+    //! X25519 (`solana_tls_utils::x1_hybrid_kex::set_required`). Servers are
+    //! unchanged. See `docs/x1-pq/08-quic-tls.md`.
+    //! Seed `require_mldsa_tpu_identity/0`.
+    solana_pubkey::declare_id!("76wT4e6mwxrCmjufDbwJo3eLBdcikuW7raDd4csTq3XT");
+}
+
+pub mod require_mldsa_wfsm_attestation {
+    //! X1 SIGAUDIT NC4 (opt-in, phase 16): `--wait-for-supermajority` counts a
+    //! staked validator as online only if its ContactInfo in gossip matches a
+    //! recorded ML-DSA attestation (gap 7) signed within the attestation refresh
+    //! interval plus a margin; this node counts itself. Without it any Ed25519
+    //! ContactInfo with a fresh gossip wallclock counts, which a quantum attacker
+    //! forges for offline validators. Unanchored stake no longer counts: activate
+    //! only when well over 80% of the stake is anchored. See
+    //! `docs/x1-pq/07-gossip-crds.md`.
+    //! Seed `require_mldsa_wfsm_attestati/0`.
+    solana_pubkey::declare_id!("4A1rtBtyhGMo1YzS9rC2u5xk1xAa8cFLcSFzitqjieoC");
+}
+
+pub mod x1_reissued {
+    //! X1 SIGAUDIT NC1: reissued ids of the X1 opt-in gates, derived from the
+    //! governance address (`super::x1_feature_governance`, seed in each
+    //! module); see [`super::X1_REISSUED_FEATURES`].
+
+    pub mod require_mldsa_identity_anchor {
+        //! Reissued `require_mldsa_identity_anchor`; seed `require_mldsa_identity_ancho/1`.
+        solana_pubkey::declare_id!("2roVMYoRABUuRop1z3zAav1VNipXGtCaaNWzi8ZNz7X8");
+    }
+
+    pub mod disable_classical_signature_verifiers {
+        //! Reissued `disable_classical_signature_verifiers`; seed `disable_classical_signature_/2`.
+        solana_pubkey::declare_id!("4dZw9SPJyAH2Vs2uhbayp1hw8WpCYm68QQnZtzho86vn");
+    }
+
+    pub mod enforce_mldsa_identity_binding {
+        //! Reissued `enforce_mldsa_identity_binding`; seed `enforce_mldsa_identity_bindi/2`.
+        solana_pubkey::declare_id!("C6xFYVbbHCferKjyYuhgcX8efUainfTLCG6ttUfngGye");
+    }
+
+    pub mod require_mldsa_stake_authority {
+        //! Reissued `require_mldsa_stake_authority`; seed `require_mldsa_stake_authorit/0`.
+        solana_pubkey::declare_id!("AkfqKvHG8jPMLDNg7yZpaciCtr3H9uJdWATqYjS1nfuH");
+    }
+
+    pub mod enable_mldsa_finality_checkpoints {
+        //! Reissued `enable_mldsa_finality_checkpoints`; seed `enable_mldsa_finality_checkp/0`.
+        solana_pubkey::declare_id!("5D21ooJtVQ9KTgJ445KD62MyLBtL7rUUexKWRp5det2t");
+    }
+
+    pub mod enable_mldsa_account_rekey {
+        //! Reissued `enable_mldsa_account_rekey`; seed `enable_mldsa_account_rekey/5`.
+        solana_pubkey::declare_id!("31cmUr5gZsEDFvSVXu4FwabYSjpp4PMiSrKeLuDqmax4");
+    }
+
+    pub mod require_mldsa_rekey_signature {
+        //! Reissued `require_mldsa_rekey_signature`; seed `require_mldsa_rekey_signatur/0`.
+        solana_pubkey::declare_id!("HoAvkJqgVU5v8M9w8AhEjgty2ELMRC3Y2EMCFfG62WKo");
+    }
+
+    pub mod enable_mldsa_shred_equivocation_proofs {
+        //! Reissued `enable_mldsa_shred_equivocation_proofs`; seed `enable_mldsa_shred_equivocat/0`.
+        solana_pubkey::declare_id!("Gn1xJEWkqd4t5RDopiNkaqygXDs8WhHw8v1yKHyJMG3F");
+    }
+
+    pub mod enable_mldsa_crds_attestation {
+        //! Reissued `enable_mldsa_crds_attestation`; seed `enable_mldsa_crds_attestatio/1`.
+        solana_pubkey::declare_id!("9MCa4UUpi7Cfy1LKJR2S8TmKRPELsAWq6agDsKQnrKFN");
+    }
+
+    pub mod enable_mldsa_peer_attestation {
+        //! Reissued `enable_mldsa_peer_attestation`; seed `enable_mldsa_peer_attestatio/0`.
+        solana_pubkey::declare_id!("4uDG76mWSpWWKBA7kJovWC5Tj75jpVpxN3cwbZ4RCfB7");
+    }
+
+    pub mod enable_mldsa_repair_sessions {
+        //! Reissued `enable_mldsa_repair_sessions`; seed `enable_mldsa_repair_sessions/0`.
+        solana_pubkey::declare_id!("5esMEecnfwKjYJieNdZ61NRoHYSXsoGoBdzKYSKiD4MZ");
+    }
+
+    pub mod enable_mldsa_fec_signatures {
+        //! Reissued `enable_mldsa_fec_signatures`; seed `enable_mldsa_fec_signatures/0`.
+        solana_pubkey::declare_id!("EM49zWktKrx7HvTkEbSRJm7h5vxrzW9kCzYFary3RMK7");
+    }
+
+    pub mod enable_mlkem_hybrid_kex {
+        //! Reissued `enable_mlkem_hybrid_kex`; seed `enable_mlkem_hybrid_kex/0`.
+        solana_pubkey::declare_id!("2KsKjdE4VuTmesgUBWGKTc9saxF3DYNGQjnZbeCv39M2");
+    }
+
+    pub mod enable_mldsa_server_attestation {
+        //! Reissued `enable_mldsa_server_attestation`; seed `enable_mldsa_server_attestat/0`.
+        solana_pubkey::declare_id!("DaHfRfUx67aNLS9E5LSovnEqkJESV2Rndr6LgcSMdeXP");
+    }
+
+    pub mod enable_mldsa_repair_ping {
+        //! Reissued `enable_mldsa_repair_ping`; seed `enable_mldsa_repair_ping/1`.
+        solana_pubkey::declare_id!("7Sst8VL8QF18iYw6rZNsZxi7BN228K3Vc2fHWbkh4jAw");
+    }
+}
+
+pub mod enable_mldsa_repair_ping {
+    //! X1 (gap 9 of `docs/x1-pq`, phase 3, opt-in; with
+    //! `enable_mldsa_repair_sessions`): ping gating of repair session grants
+    //! (review 2 S3). Once active (read on the root bank), a repair server
+    //! verifies an ML-DSA session grant only if the grant's requester has
+    //! answered a repair ping from the grant's source address: the upstream
+    //! Ed25519 pong, or the ML-DSA ping/pong (`x1_mldsa_pq::repair_ping`,
+    //! contexts `x1-mldsa-repair-ping-v1` / `x1-mldsa-repair-pong-v1`, bound
+    //! to the genesis hash, the server, the requester and a fresh token).
+    //! A grant from an address without one is refused unverified and, if the
+    //! server's key is anchored, answered with an ML-DSA ping (3 packets of at
+    //! most 1,232 bytes at ML-DSA-44); the requester answers with its pong and
+    //! the grant. Pings are bounded by the grant verification budget. While
+    //! inactive, grants are verified as before.
+    //!
+    //! Feature key held by the X1 dev team (keypair kept off-repo).
+    solana_pubkey::declare_id!("25LZQmV8Lt9QzADA9rJkw1Y3VsQomUzAVXkDLaMcaJjQ");
+}
 
 pub mod define_ltds_fee_only_semantics {
-    solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
+    solana_pubkey::declare_id!("4SXsTS1DG3tLHjvNnXeyFBaHmczku6yHT1HD5R9Gc5r8");
 }
 
 pub mod set_lamports_per_byte_to_6960 {
@@ -1855,7 +2967,7 @@ pub mod invoke_signed_v2 {
 }
 
 pub mod loaderv3_programdata_size_floor {
-    solana_pubkey::declare_id!("8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1");
+    solana_pubkey::declare_id!("6EEGb3bMQeaTNn3G1v983dDh6NnBHZFkMWWFiQojxor4");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
@@ -2968,6 +4080,177 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_mldsa_slot_signatures::id(),
             "X1: per-slot ML-DSA leader signatures in a trailing FEC set, checked in replay",
+        ),
+        (
+            enable_mldsa_finality_checkpoints::id(),
+            "X1: ML-DSA finality checkpoint certificates next to the BLS certificates (PQ \
+             finality)",
+        ),
+        (
+            enable_mldsa_anchor_authority::id(),
+            "X1: authority changes of an anchored vote account need the anchored ML-DSA key",
+        ),
+        (
+            require_mldsa_identity_anchor::id(),
+            "X1: every leader needs an ML-DSA identity anchor; an anchor can only be set by an \
+             ML-DSA withdrawer",
+        ),
+        (
+            enable_mldsa_account_rekey::id(),
+            "X1: re-key commitments from Ed25519 addresses to ML-DSA keys (re-key builtin)",
+        ),
+        (
+            enable_mldsa_shred_equivocation_proofs::id(),
+            "X1: only ML-DSA equivocation proofs mark an anchored leader's slot dead",
+        ),
+        (
+            enable_mldsa_crds_attestation::id(),
+            "X1: ML-DSA attestations of ContactInfo and SnapshotHashes gossip values",
+        ),
+        (
+            enable_mldsa_peer_attestation::id(),
+            "X1: ML-DSA peer attestation over the TLS exporter of QUIC connections",
+        ),
+        (
+            enable_mldsa_repair_sessions::id(),
+            "X1: ML-DSA-granted hash-chain repair sessions",
+        ),
+        (
+            disable_classical_signature_verifiers::id(),
+            "X1: turn off the ed25519, secp256k1 and secp256r1 precompiles and \
+             sol_secp256k1_recover",
+        ),
+        (
+            enforce_mldsa_identity_binding::id(),
+            "X1: replay checks unanchored leaders' slot signatures against their gossip ML-DSA \
+             binding",
+        ),
+        (
+            require_mldsa_stake_authority::id(),
+            "X1: stake authorities must be ML-DSA (no Ed25519 stake authority signer)",
+        ),
+        (
+            require_mldsa_rekey_signature::id(),
+            "X1: re-keyed Ed25519 signers need their committed ML-DSA key (re-key sunset)",
+        ),
+        (
+            enable_mldsa_fec_signatures::id(),
+            "X1: ML-DSA per-FEC-set shred signatures checked at ingest (gap 6 step 2, opt-in)",
+        ),
+        (
+            enable_mlkem_hybrid_kex::id(),
+            "X1: hybrid X25519MLKEM768 TLS key exchange on QUIC (opt-in)",
+        ),
+        (
+            enable_mldsa_server_attestation::id(),
+            "X1: QUIC servers attest to anchored clients with ML-DSA (opt-in)",
+        ),
+        (
+            enable_mldsa_repair_ping::id(),
+            "X1: ML-DSA repair ping/pong and ping-gated session grants (opt-in)",
+        ),
+        (
+            require_mldsa_feature_governance::id(),
+            "X1: pending feature activations outside X1_GOVERNANCE_FEATURES need the ML-DSA \
+             governance approval (opt-in)",
+        ),
+        (
+            enable_mldsa_checkpoint_consensus::id(),
+            "X1: ML-DSA finality checkpoints bind voting, rooting and fork choice (opt-in)",
+        ),
+        (
+            require_mldsa_transaction_signers::id(),
+            "X1: every Ed25519 transaction signer needs a re-key record (opt-in, final)",
+        ),
+        (
+            require_mldsa_wfsm_attestation::id(),
+            "X1: wait-for-supermajority counts only ML-DSA-attested stake (opt-in)",
+        ),
+        (
+            require_mldsa_tpu_identity::id(),
+            "X1: TPU clients pin the anchored leader's identity and refuse plain X25519 (opt-in)",
+        ),
+        (
+            require_mldsa_fec_signatures::id(),
+            "X1: anchored leaders must ML-DSA-sign every FEC set; their turbine and repair shreds \
+             wait for it (opt-in)",
+        ),
+        (
+            require_mldsa_repair_pong::id(),
+            "X1: anchored repair requesters prove their address with an ML-DSA pong, not the \
+             Ed25519 one (opt-in)",
+        ),
+        (
+            disable_classical_curve_syscalls::id(),
+            "X1: classical curve, pairing and big-mod-exp syscalls fail when called (opt-in)",
+        ),
+        (
+            disable_classical_zk_elgamal_proof::id(),
+            "X1: refuse the zk-elgamal-proof program (curve25519 proofs) (opt-in)",
+        ),
+        (
+            require_standalone_bls_vote_key::id(),
+            "X1: vote only with a standalone BLS key file, never an Ed25519-derived one (opt-in)",
+        ),
+        (
+            x1_reissued::require_mldsa_identity_anchor::id(),
+            "X1: reissued id of require_mldsa_identity_anchor (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::disable_classical_signature_verifiers::id(),
+            "X1: reissued id of disable_classical_signature_verifiers (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enforce_mldsa_identity_binding::id(),
+            "X1: reissued id of enforce_mldsa_identity_binding (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::require_mldsa_stake_authority::id(),
+            "X1: reissued id of require_mldsa_stake_authority (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_finality_checkpoints::id(),
+            "X1: reissued id of enable_mldsa_finality_checkpoints (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_account_rekey::id(),
+            "X1: reissued id of enable_mldsa_account_rekey (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::require_mldsa_rekey_signature::id(),
+            "X1: reissued id of require_mldsa_rekey_signature (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_shred_equivocation_proofs::id(),
+            "X1: reissued id of enable_mldsa_shred_equivocation_proofs (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_crds_attestation::id(),
+            "X1: reissued id of enable_mldsa_crds_attestation (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_peer_attestation::id(),
+            "X1: reissued id of enable_mldsa_peer_attestation (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_repair_sessions::id(),
+            "X1: reissued id of enable_mldsa_repair_sessions (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_fec_signatures::id(),
+            "X1: reissued id of enable_mldsa_fec_signatures (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mlkem_hybrid_kex::id(),
+            "X1: reissued id of enable_mlkem_hybrid_kex (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_server_attestation::id(),
+            "X1: reissued id of enable_mldsa_server_attestation (ML-DSA governance)",
+        ),
+        (
+            x1_reissued::enable_mldsa_repair_ping::id(),
+            "X1: reissued id of enable_mldsa_repair_ping (ML-DSA governance)",
         ),
         (
             define_ltds_fee_only_semantics::id(),

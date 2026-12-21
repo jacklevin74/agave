@@ -22,6 +22,7 @@ use {
         consensus_message::{Block, BlockId},
         migration::MigrationStatus,
     },
+    bytes::Bytes,
     crossbeam_channel::{Receiver, RecvTimeoutError},
     lazy_lru::LruCache,
     rand::{
@@ -73,6 +74,7 @@ use {
         time::{Duration, Instant},
     },
     wincode::{SchemaRead, SchemaWrite, serialize},
+    x1_mldsa_pq::repair_session::{self, MlDsaRepairSessions},
 };
 
 /// the number of slots to respond with when responding to `Orphan` requests
@@ -437,6 +439,13 @@ struct ServeRepairStats {
     err_unsigned: usize,
     err_id_mismatch: usize,
     err_unmatched_pong: usize,
+    /// X1 gap 9: requests of anchored requesters without a valid session
+    /// token, served as unstaked.
+    x1_unauthenticated_requests: usize,
+    /// X1 SIGAUDIT GD10: Ed25519 pongs of anchored requesters refused.
+    x1_refused_ed25519_pongs: usize,
+    /// Review 16 M2: of those, verified (a round trip from that address).
+    x1_ed25519_pong_round_trips: usize,
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, PartialEq))]
@@ -616,6 +625,32 @@ const MAX_PONGS_PER_ITERATION: usize = 256;
 
 const MIN_RESPONSE_SIZE: usize = PACKET_DATA_SIZE + SIZE_OF_NONCE;
 
+/// X1 gap 9: `None` for a fragment of a session grant (or, phase 3, of an
+/// ML-DSA pong), taken by `sessions`; otherwise the request, without its
+/// session token envelope, and the token.
+fn x1_intake(
+    sessions: Option<&MlDsaRepairSessions>,
+    packet: &BytesPacket,
+    now_ms: u64,
+) -> Option<(BytesPacket, Option<SessionToken>)> {
+    let Some(sessions) = sessions else {
+        return Some((packet.clone(), None));
+    };
+    let data = packet.data(..)?;
+    if sessions.on_packet_from(packet.meta().socket_addr(), data, now_ms, &mut rand::random) {
+        return None;
+    }
+    let Some((index, token, inner)) = repair_session::unwrap_request(data) else {
+        return Some((packet.clone(), None));
+    };
+    let mut meta = packet.meta().clone();
+    meta.size = inner.len();
+    Some((
+        BytesPacket::new(Bytes::copy_from_slice(inner), meta),
+        Some((index, token)),
+    ))
+}
+
 fn is_well_formed_repair_request(packet: &BytesPacket, stats: &mut ServeRepairStats) -> bool {
     let well_formed = packet
         .data(..)
@@ -638,6 +673,92 @@ fn is_well_formed_repair_request(packet: &BytesPacket, stats: &mut ServeRepairSt
 #[derive(Debug, SchemaRead, SchemaWrite)]
 pub(crate) enum RepairResponse {
     Ping(Ping),
+}
+
+/// X1 Review 18 M1, Review 19 M1, requester side: this node answered
+/// `server`'s Ed25519 repair ping with a pong of hash `pong_hash` (the
+/// cookie for that pong); with a session with `server` it is sent at once,
+/// from the node's grant socket to `server`'s repair address in gossip, so a
+/// replayed ping of `server` cannot displace it (it only costs `server` one
+/// refused packet). Review 20 S1: either way it is kept, and sent again with
+/// later requests until this node answers an ML-DSA ping of `server`.
+pub(crate) fn x1_send_cookie(
+    sessions: &MlDsaRepairSessions,
+    cluster_info: &ClusterInfo,
+    server: &Pubkey,
+    pong_hash: [u8; 32],
+) {
+    let Some(cookie) = sessions.on_ed25519_pong(server, pong_hash, timestamp()) else {
+        return;
+    };
+    let sent = cluster_info
+        .lookup_contact_info(server, |node| node.serve_repair(Protocol::UDP))
+        .flatten()
+        .zip(sessions.grant_socket(x1_bind_grant_socket(cluster_info)))
+        .is_some_and(|(addr, socket)| socket.send_to(&cookie, addr).is_ok());
+    if !sent {
+        debug!("ML-DSA repair cookie to {server} not sent");
+    }
+}
+
+/// X1 gap 9: `request` to `recipient` behind the next token of this node's
+/// session with it, sending the session grant (and kept cookies) to the
+/// recipient's repair address from the grant socket when needed; unchanged
+/// while `enable_mldsa_repair_sessions` is off or without an anchored key.
+/// Also used by the admin repair path (external audit L6 (c)).
+pub(crate) fn x1_wrap_repair_request(
+    sessions: &MlDsaRepairSessions,
+    cluster_info: &ClusterInfo,
+    recipient: &Pubkey,
+    request: Vec<u8>,
+) -> Vec<u8> {
+    let wrapped = sessions.wrap_request(recipient, request, timestamp(), rand::random);
+    // Review 18 M1, Review 20 S1: kept cookies go out from the grant
+    // socket after the grant: at once for pongs answered before the
+    // session existed, then every 2 s until an ML-DSA ping of the
+    // recipient is answered.
+    let cookies = sessions.take_cookie_packets(recipient, timestamp());
+    if wrapped.grant.is_some() || !cookies.is_empty() {
+        match cluster_info
+            .lookup_contact_info(recipient, |node| node.serve_repair(Protocol::UDP))
+            .flatten()
+        {
+            Some(addr) => {
+                // Review 18 S1: the node's one grant socket.
+                let socket = sessions.grant_socket(x1_bind_grant_socket(cluster_info));
+                if let Some(grant) = &wrapped.grant
+                    && !socket.is_some_and(|socket| sessions.send_grant(socket, addr, grant))
+                {
+                    debug!("ML-DSA repair session grant to {recipient} not sent");
+                }
+                for cookie in &cookies {
+                    if !socket.is_some_and(|socket| socket.send_to(cookie, addr).is_ok()) {
+                        debug!("ML-DSA repair cookie to {recipient} not sent");
+                    }
+                }
+            }
+            None => debug!("no repair address for {recipient}: grant not sent"),
+        }
+    }
+    wrapped.packet
+}
+
+/// X1 Review 20 nit 4, Review 21 nit 2: the grant socket is bound to the
+/// address the node's repair sockets are bound to (the first bind address:
+/// `Node` binds them at startup, before any multihoming switch, and never
+/// rebinds them), so a cookie leaves from the IP its Ed25519 pong left from
+/// (with `--bind-address` on a non-default interface too).
+pub(crate) fn x1_bind_grant_socket(
+    cluster_info: &ClusterInfo,
+) -> impl FnOnce() -> std::io::Result<UdpSocket> + '_ {
+    move || {
+        let bind_ip_addrs = cluster_info.bind_ip_addrs();
+        let ip = bind_ip_addrs
+            .first()
+            .copied()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        solana_net_utils::sockets::bind_to(ip, 0)
+    }
 }
 
 /// Repair response pings held until we have time to answer them.
@@ -693,6 +814,7 @@ impl PendingRepairPingRingBuffer {
         repair_socket: &UdpSocket,
         keypair: &Keypair,
         stats: &mut ShredFetchStats,
+        x1_cookies: Option<(&MlDsaRepairSessions, &ClusterInfo)>,
     ) {
         let Some((ping, addr)) = self.pings.pop_front() else {
             return;
@@ -702,14 +824,20 @@ impl PendingRepairPingRingBuffer {
             return;
         }
         stats.ping_count += 1;
-        let pong = RepairProtocol::Pong(Pong::new(&ping, keypair));
-        let Ok(bytes) = wincode::serialize(&pong) else {
+        let pong = Pong::new(&ping, keypair);
+        let pong_hash = pong.hash().to_bytes();
+        let Ok(bytes) = wincode::serialize(&RepairProtocol::Pong(pong)) else {
             debug_assert!(false, "Pong serialization should never fail");
             return;
         };
         if let Err(err) = repair_socket.send_to(&bytes, addr) {
             stats.pong_send_error_count += 1;
             debug!("failed to send pong to {addr}: {err:?}");
+        }
+        // X1 Review 18 M1, Review 19 M1: the cookie for this pong, right
+        // behind it.
+        if let Some((sessions, cluster_info)) = x1_cookies {
+            x1_send_cookie(sessions, cluster_info, &ping.pubkey(), pong_hash);
         }
     }
 }
@@ -787,7 +915,14 @@ pub struct ServeRepair {
     repair_handler: Box<dyn RepairHandler + Send + Sync>,
     leader_state: Option<SharedLeaderState>,
     migration_status: Arc<MigrationStatus>,
+    /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
+    /// sessions. Requesting, requests carry a session token; serving, an
+    /// anchored requester keeps its stake only with a valid one.
+    mldsa_repair_sessions: Option<Arc<MlDsaRepairSessions>>,
 }
+
+/// X1 gap 9: a repair session token (request index, token).
+type SessionToken = (u32, [u8; 32]);
 
 // Cache entry for repair peers for a slot.
 pub(crate) struct RepairPeers {
@@ -878,6 +1013,10 @@ struct RepairRequestWithMeta {
     from_addr: SocketAddr,
     stake: u64,
     whitelisted: bool,
+    /// X1 SIGAUDIT GD10: an anchored requester, with a valid session token,
+    /// from an address it answered an ML-DSA repair ping from: passes the
+    /// upstream ping check, whose Ed25519 pong is refused for it.
+    x1_ping_verified: bool,
 }
 
 impl ServeRepair {
@@ -895,6 +1034,63 @@ impl ServeRepair {
             repair_handler,
             leader_state: None,
             migration_status,
+            mldsa_repair_sessions: None,
+        }
+    }
+
+    /// X1 gap 9: use the node's ML-DSA repair sessions.
+    pub fn with_mldsa_repair_sessions(
+        mut self,
+        mldsa_repair_sessions: Option<Arc<MlDsaRepairSessions>>,
+    ) -> Self {
+        self.mldsa_repair_sessions = mldsa_repair_sessions;
+        self
+    }
+
+    /// X1 gap 9: `request` to `recipient` behind the next token of this
+    /// node's session with it (sending the session grant to the recipient's
+    /// repair address first when the session is new); unchanged while
+    /// `enable_mldsa_repair_sessions` is off or without an anchored key.
+    fn x1_wrap_request(&self, recipient: &Pubkey, request: Vec<u8>) -> Vec<u8> {
+        let Some(sessions) = &self.mldsa_repair_sessions else {
+            return request;
+        };
+        let packet = x1_wrap_repair_request(sessions, &self.cluster_info, recipient, request);
+        self.x1_answer_pings(sessions);
+        packet
+    }
+
+    /// X1 Review 18 M1, requester side: this node answered `server`'s
+    /// Ed25519 repair ping with a pong of hash `pong_hash`; see
+    /// [`x1_send_cookie`].
+    pub(crate) fn x1_note_ed25519_pong(&self, server: &Pubkey, pong_hash: [u8; 32]) {
+        if let Some(sessions) = &self.mldsa_repair_sessions {
+            x1_send_cookie(sessions, &self.cluster_info, server, pong_hash);
+        }
+    }
+
+    /// X1 gap 9, phase 3: answer the ML-DSA pings waiting on the grant
+    /// socket (a few per request: the socket is polled on the request path,
+    /// and a requester verifies at most 32 pings a second) with the pong and
+    /// the session's grant.
+    fn x1_answer_pings(&self, sessions: &MlDsaRepairSessions) {
+        const MAX_PACKETS_PER_POLL: usize = 16;
+        if !sessions.is_ping_gating() {
+            return;
+        }
+        let Some(socket) = sessions.grant_socket(x1_bind_grant_socket(&self.cluster_info)) else {
+            return;
+        };
+        let mut buf = [0u8; PACKET_DATA_SIZE];
+        for _ in 0..MAX_PACKETS_PER_POLL {
+            let Ok((size, from)) = socket.recv_from(&mut buf) else {
+                return;
+            };
+            for packet in sessions.on_requester_packet(from, &buf[..size], timestamp()) {
+                if socket.send_to(&packet, from).is_err() {
+                    debug!("ML-DSA repair pong to {from} not sent");
+                }
+            }
         }
     }
 
@@ -913,6 +1109,7 @@ impl ServeRepair {
             repair_handler,
             leader_state: Some(leader_state),
             migration_status,
+            mldsa_repair_sessions: None,
         }
     }
 
@@ -1245,6 +1442,7 @@ impl ServeRepair {
             from_addr,
             stake,
             whitelisted,
+            x1_ping_verified: false,
         })
     }
 
@@ -1280,8 +1478,39 @@ impl ServeRepair {
         }
     }
 
+    #[cfg(test)]
     fn decode_requests(
         requests: Vec<BytesPacket>,
+        epoch_staked_nodes: &Option<Arc<HashMap<Pubkey, u64>>>,
+        whitelist: &HashSet<Pubkey>,
+        my_id: &Pubkey,
+        socket_addr_space: &SocketAddrSpace,
+        remaining_budget_estimate: usize,
+        ping_cache: &mut PingCache,
+        stats: &mut ServeRepairStats,
+    ) -> Vec<RepairRequestWithMeta> {
+        let requests = requests.into_iter().map(|packet| (packet, None)).collect();
+        Self::decode_requests_with_tokens(
+            requests,
+            None,
+            epoch_staked_nodes,
+            whitelist,
+            my_id,
+            socket_addr_space,
+            remaining_budget_estimate,
+            ping_cache,
+            stats,
+        )
+    }
+
+    /// Decode and verify `requests`, each with the session token it came
+    /// with (X1 gap 9): with `x1_sessions` active, a request of an anchored
+    /// requester keeps the requester's stake (and whitelisting) only with a
+    /// valid token.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_requests_with_tokens(
+        requests: Vec<(BytesPacket, Option<SessionToken>)>,
+        x1_sessions: Option<&MlDsaRepairSessions>,
         epoch_staked_nodes: &Option<Arc<HashMap<Pubkey, u64>>>,
         whitelist: &HashSet<Pubkey>,
         my_id: &Pubkey,
@@ -1291,7 +1520,8 @@ impl ServeRepair {
         stats: &mut ServeRepairStats,
     ) -> Vec<RepairRequestWithMeta> {
         let mut remaining_pong_budget = MAX_PONGS_PER_ITERATION;
-        let decode_request = |remote_request: BytesPacket| {
+        let now_ms = timestamp();
+        let decode_request = |(remote_request, token): (BytesPacket, Option<SessionToken>)| {
             let Ok(request) = deserialize_request::<RepairProtocol>(&remote_request) else {
                 stats.err_malformed += 1;
                 return None;
@@ -1304,7 +1534,33 @@ impl ServeRepair {
                 stats.dropped_requests_load_shed_sigverify += 1;
                 return None;
             }
-            let result = Self::decode_request(
+            // X1 SIGAUDIT GD10: an anchored requester's Ed25519 pong never
+            // marks it ping-verified (it is not added to the ping cache).
+            // Review 16 M2: verified, it still shows that its address is
+            // real, which gives the ML-DSA ping to that address a budget a
+            // grant flood from spoofed sources cannot use up.
+            if let (RepairProtocol::Pong(pong), Some(sessions)) = (&request, x1_sessions)
+                && sessions.refuses_ed25519_pong(pong.from())
+            {
+                stats.x1_refused_ed25519_pongs += 1;
+                let from_addr = remote_request.meta().socket_addr();
+                // Review 17 S1: the challenge is consumed before the
+                // verification, so a copy of the pong is unmatched.
+                if remaining_pong_budget > 0 && ping_cache.take_matching_ping(pong, from_addr) {
+                    remaining_pong_budget -= 1;
+                    if pong.verify() {
+                        sessions.record_round_trip(
+                            pong.from(),
+                            from_addr.ip(),
+                            pong.hash().to_bytes(),
+                            now_ms,
+                        );
+                        stats.x1_ed25519_pong_round_trips += 1;
+                    }
+                }
+                return None;
+            }
+            let mut result = Self::decode_request(
                 remote_request,
                 request,
                 epoch_staked_nodes,
@@ -1314,6 +1570,28 @@ impl ServeRepair {
                 ping_cache,
                 &mut remaining_pong_budget,
             );
+            // X1 gap 9, phase 3: a verified (Ed25519) pong lets the
+            // requester's session grants in from its address.
+            if let (Ok(req), Some(sessions)) = (&result, x1_sessions)
+                && let RepairProtocol::Pong(pong) = &req.request
+            {
+                sessions.record_pong(pong.from(), req.from_addr.ip(), now_ms);
+            }
+            // X1 gap 9: after the Ed25519 check, an anchored requester's
+            // stake needs its ML-DSA session token.
+            if let (Ok(req), Some(sessions)) = (&mut result, x1_sessions)
+                && !matches!(req.request, RepairProtocol::Pong(_))
+                && let Some(sender) = req.request.sender().copied()
+            {
+                if !sessions.authenticate(&sender, token, now_ms) {
+                    req.stake = 0;
+                    req.whitelisted = false;
+                    stats.x1_unauthenticated_requests += 1;
+                } else if sessions.refuses_ed25519_pong(&sender) {
+                    // SIGAUDIT GD10: its address check is the ML-DSA pong.
+                    req.x1_ping_verified = sessions.is_ponged(&sender, req.from_addr.ip(), now_ms);
+                }
+            }
             match &result {
                 Ok(req) => {
                     if req.stake == 0 {
@@ -1364,17 +1642,29 @@ impl ServeRepair {
             2 * MAX_REQUESTS_PER_ITERATION
         };
 
-        let mut requests = Vec::<BytesPacket>::with_capacity(64);
+        // X1 gap 9: session grants are taken here, session tokens set aside.
+        let x1_sessions = self
+            .mldsa_repair_sessions
+            .as_deref()
+            .filter(|sessions| sessions.is_active());
+        let now_ms = timestamp();
+        let mut requests = Vec::<(BytesPacket, Option<SessionToken>)>::with_capacity(64);
         for packet in initial_batch.iter() {
-            if is_well_formed_repair_request(packet, stats) {
-                requests.push(packet.clone());
+            let Some((packet, token)) = x1_intake(x1_sessions, packet, now_ms) else {
+                continue;
+            };
+            if is_well_formed_repair_request(&packet, stats) {
+                requests.push((packet, token));
             }
         }
         while let Ok(batch) = requests_receiver.try_recv() {
             total_requests += batch.len();
             for packet in batch.into_iter() {
-                if is_well_formed_repair_request(packet, stats) {
-                    requests.push(packet.clone());
+                let Some((packet, token)) = x1_intake(x1_sessions, packet, now_ms) else {
+                    continue;
+                };
+                if is_well_formed_repair_request(&packet, stats) {
+                    requests.push((packet, token));
                 }
             }
 
@@ -1412,8 +1702,9 @@ impl ServeRepair {
                 (data_budget.current_tokens() as usize).saturating_mul(2) / byte_cost_multiplier;
             // staked requests (as those get filtered after sigverify)
             let whitelist = self.repair_whitelist.read().unwrap();
-            Self::decode_requests(
+            Self::decode_requests_with_tokens(
                 requests,
+                x1_sessions,
                 &epoch_staked_nodes,
                 &whitelist,
                 &my_id,
@@ -1423,6 +1714,36 @@ impl ServeRepair {
                 stats,
             )
         };
+        // X1 gap 9, phase 3: the ML-DSA pings answering grants from
+        // addresses without a pong (sent from the repair socket). Review 19
+        // S1: after the Ed25519 pongs are decoded, so a cookie that came in
+        // this iteration before its pong's round trip is checked again
+        // first.
+        if let Some(sessions) = x1_sessions {
+            sessions.recheck_cookies(timestamp(), &mut rand::random);
+            let outbox = sessions.take_outbox();
+            if !outbox.is_empty() {
+                let packets: Vec<_> = outbox
+                    .into_iter()
+                    .map(|(addr, packet)| {
+                        // `BytesPacket::from_bytes` is dev-context only.
+                        let buffer = bytes::Bytes::from(packet);
+                        let mut meta = solana_perf::packet::Meta::default();
+                        meta.size = buffer.len();
+                        meta.set_socket_addr(&addr);
+                        BytesPacket::new(buffer, meta)
+                    })
+                    .collect();
+                let num_packets = packets.len();
+                if response_sender
+                    .try_send(BytesPacketBatch::from(packets).into())
+                    .is_err()
+                {
+                    stats.total_dropped_response_packets += num_packets;
+                }
+            }
+        }
+
         let whitelisted_request_count = decoded_requests.iter().filter(|r| r.whitelisted).count();
         stats.decode_time_us += decode_start.elapsed().as_micros() as u64;
         stats.whitelisted_requests += whitelisted_request_count.min(MAX_REQUESTS_PER_ITERATION);
@@ -1555,6 +1876,21 @@ impl ServeRepair {
             ("err_unsigned", stats.err_unsigned, i64),
             ("err_id_mismatch", stats.err_id_mismatch, i64),
             ("err_unmatched_pong", stats.err_unmatched_pong, i64),
+            (
+                "x1_unauthenticated_requests",
+                stats.x1_unauthenticated_requests,
+                i64
+            ),
+            (
+                "x1_refused_ed25519_pongs",
+                stats.x1_refused_ed25519_pongs,
+                i64
+            ),
+            (
+                "x1_ed25519_pong_round_trips",
+                stats.x1_ed25519_pong_round_trips,
+                i64
+            ),
         );
 
         *stats = ServeRepairStats::default();
@@ -1743,6 +2079,7 @@ impl ServeRepair {
             from_addr,
             stake,
             whitelisted: _,
+            x1_ping_verified,
         } in requests.into_iter()
         {
             // we deliberately consume early assuming that request succeeds,
@@ -1755,7 +2092,7 @@ impl ServeRepair {
                 stats.dropped_requests_outbound_bandwidth += 1;
                 continue;
             }
-            if !matches!(&request, RepairProtocol::Pong(_)) {
+            if !matches!(&request, RepairProtocol::Pong(_)) && !x1_ping_verified {
                 let (check, ping_pkt) =
                     Self::check_ping_cache(ping_cache, &request, &from_addr, &identity_keypair);
                 if let Some(ping_pkt) = ping_pkt {
@@ -1825,7 +2162,8 @@ impl ServeRepair {
             header,
             slot: request_slot,
         };
-        Self::repair_proto_to_bytes(&request, keypair)
+        let bytes = Self::repair_proto_to_bytes(&request, keypair)?;
+        Ok(self.x1_wrap_request(repair_peer_id, bytes))
     }
 
     /// Finds a peer to send this repair request to and returns their address and the raw bytes to send.
@@ -2026,7 +2364,8 @@ impl ServeRepair {
                 block_id: *block_id,
             },
         };
-        Self::repair_proto_to_bytes(&request_proto, identity_keypair)
+        let bytes = Self::repair_proto_to_bytes(&request_proto, identity_keypair)?;
+        Ok(self.x1_wrap_request(repair_peer_id, bytes))
     }
 
     /// Transforms a [`BlockIdRepairType`] into a signed repair protocol message.
@@ -2064,7 +2403,8 @@ impl ServeRepair {
                 fec_set_index: *fec_set_index,
             },
         };
-        Self::repair_proto_to_bytes(&request_proto, identity_keypair)
+        let bytes = Self::repair_proto_to_bytes(&request_proto, identity_keypair)?;
+        Ok(self.x1_wrap_request(repair_peer_id, bytes))
     }
 
     pub fn repair_proto_to_bytes(request: &RepairProtocol, keypair: &Keypair) -> Result<Vec<u8>> {
@@ -2235,7 +2575,7 @@ mod tests {
         pending_pings.take_pings_from_batch(&mut packet_batch, &mut stats);
 
         while !pending_pings.is_empty() {
-            pending_pings.maybe_handle_oldest_ping(&repair_socket, &keypair, &mut stats);
+            pending_pings.maybe_handle_oldest_ping(&repair_socket, &keypair, &mut stats, None);
         }
         assert_eq!(stats.ping_err_verify_count, 1);
         assert_eq!(stats.ping_count, 4);
@@ -2789,6 +3129,7 @@ mod tests {
             ancestor_duplicate_slots_sender,
             repair_validators,
             repair_whitelist: Arc::new(RwLock::new(HashSet::default())),
+            mldsa_repair_sessions: None,
         }
     }
 
@@ -3950,5 +4291,537 @@ mod tests {
             RepairProtocol::WindowIndex { .. }
         ));
         assert_eq!(stats.dropped_requests_load_shed_sigverify, 0);
+    }
+
+    /// X1 gap 9: a requester with an anchored ML-DSA key sends its session
+    /// grant (over UDP, fragments of at most 1,232 bytes) and wraps its
+    /// requests in session tokens; the server keeps an anchored requester's
+    /// stake and whitelisting only with a valid, unspent token.
+    #[test]
+    fn test_x1_mldsa_repair_sessions() {
+        use {
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee, fragment, peer_attestation::PeerAttestationConfig,
+                repair_session::TOKEN_ENVELOPE_SIZE,
+            },
+        };
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let cluster_info = Arc::new(new_test_cluster_info());
+        let requester = cluster_info.keypair();
+        let server_keypair = Keypair::new();
+        let server_pk = server_keypair.pubkey();
+        // The server's repair socket, as the requester knows it from gossip.
+        let server_socket = bind_to_localhost_unique().unwrap();
+        server_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut server_info = ContactInfo::new_localhost(&server_pk, timestamp());
+        server_info
+            .set_serve_repair(Protocol::UDP, server_socket.local_addr().unwrap())
+            .unwrap();
+        cluster_info.insert_info(server_info);
+
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        let mut committee = Committee::new(100);
+        committee
+            .insert_anchored(
+                requester.pubkey(),
+                100,
+                &AnchoredKey {
+                    vote_account: vote,
+                    level: key.level().as_u8(),
+                    commitment: anchor::anchor_commitment(&key, &requester.pubkey(), &vote),
+                },
+                key.level(),
+                Arc::new(key.public_key().to_vec()),
+            )
+            .unwrap();
+        let config = |identity, key| PeerAttestationConfig {
+            genesis_hash: [4; 32],
+            identity,
+            key,
+            committee: committee.clone(),
+        };
+        let client_sessions = Arc::new(MlDsaRepairSessions::default());
+        client_sessions.set(Some(config(requester.pubkey(), Some(key))));
+        let server_sessions = MlDsaRepairSessions::default();
+        server_sessions.set(Some(config(server_pk, None)));
+
+        let serve_repair = ServeRepair::new_for_test(
+            cluster_info.clone(),
+            bank_forks,
+            Arc::new(RwLock::new(HashSet::default())),
+        )
+        .with_mldsa_repair_sessions(Some(client_sessions.clone()));
+        let request = |shred_index| {
+            serve_repair
+                .map_repair_request(
+                    &ShredRepairType::ShredForBlockId {
+                        slot: 5,
+                        index: shred_index,
+                        fec_set_merkle_root: Hash::default().into(),
+                        block_id: Hash::new_unique().into(),
+                    },
+                    &server_pk,
+                    &mut RepairStats::default(),
+                    1,
+                    &requester,
+                )
+                .unwrap()
+        };
+        // The first request: a grant (3 fragments) to the server's repair
+        // socket, and an enveloped request that fits a packet.
+        let first = request(1);
+        assert!(first.len() <= PACKET_DATA_SIZE);
+        let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
+        let mut buf = [0u8; 2048];
+        for _ in 0..3 {
+            let (size, _) = server_socket.recv_from(&mut buf).unwrap();
+            assert!(size <= PACKET_DATA_SIZE);
+            assert!(fragment::is_fragment(&buf[..size]));
+            let packet = BytesPacket::from_bytes(Some(&from_addr), buf[..size].to_vec());
+            assert!(x1_intake(Some(&server_sessions), &packet, timestamp()).is_none());
+        }
+        assert_eq!(client_sessions.num_grants_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            server_sessions.num_grants_accepted.load(Ordering::Relaxed),
+            1
+        );
+
+        let stakes = Some(Arc::new(HashMap::from([(requester.pubkey(), 100)])));
+        let whitelist = HashSet::from([requester.pubkey()]);
+        let mut ping_cache = ping_cache_for_tests();
+        let mut stats = ServeRepairStats::default();
+        let mut decode = |packet: Vec<u8>, sessions: Option<&MlDsaRepairSessions>| {
+            let packet = BytesPacket::from_bytes(Some(&from_addr), packet);
+            let requests = x1_intake(sessions, &packet, timestamp())
+                .into_iter()
+                .collect();
+            ServeRepair::decode_requests_with_tokens(
+                requests,
+                sessions,
+                &stakes,
+                &whitelist,
+                &server_pk,
+                &SocketAddrSpace::Unspecified,
+                usize::MAX,
+                &mut ping_cache,
+                &mut stats,
+            )
+            .into_iter()
+            .map(|r| (r.stake, r.whitelisted))
+            .collect::<Vec<_>>()
+        };
+        // With its token: the requester's stake and whitelisting.
+        assert_eq!(
+            decode(first.clone(), Some(&server_sessions)),
+            vec![(100, true)]
+        );
+        // The same packet again: the token is spent, served as unstaked.
+        assert_eq!(
+            decode(first.clone(), Some(&server_sessions)),
+            vec![(0, false)]
+        );
+        // A request without a token (Ed25519 only, as a quantum attacker
+        // could forge): unstaked.
+        let inner = first[TOKEN_ENVELOPE_SIZE..].to_vec();
+        assert_eq!(
+            decode(inner.clone(), Some(&server_sessions)),
+            vec![(0, false)]
+        );
+        // The next request keeps the stake.
+        assert_eq!(
+            decode(request(2), Some(&server_sessions)),
+            vec![(100, true)]
+        );
+        assert_eq!(
+            server_sessions
+                .num_requests_unauthenticated
+                .load(Ordering::Relaxed),
+            2
+        );
+        // Gate off on the server: as upstream (an envelope does not parse).
+        assert_eq!(decode(inner, None), vec![(100, true)]);
+        assert_eq!(decode(request(3), None), vec![]);
+        // Gate off on the requester: plain requests.
+        client_sessions.set(None);
+        let plain = request(4);
+        assert!(!plain.starts_with(b"XT"));
+        assert_eq!(decode(plain, None), vec![(100, true)]);
+    }
+
+    /// X1 gap 9, phase 3 (`enable_mldsa_repair_ping`, review 2 S3), over
+    /// real UDP sockets: the server refuses a grant from an address without
+    /// a pong and sends an ML-DSA ping (3 packets of at most 1,232 bytes) to
+    /// the requester's grant socket; the requester's next request answers
+    /// it with its ML-DSA pong and the grant, which the server then accepts,
+    /// and the requester's tokens keep its stake. An Ed25519 pong verified
+    /// by the server lets grants in as well.
+    ///
+    /// SIGAUDIT GD10: the server runs with `require_mldsa_repair_pong`: the
+    /// anchored requester's Ed25519 pong is refused before sigverify (and
+    /// does not enter the ping cache), and its token-carrying requests from
+    /// the ML-DSA-ponged address pass the upstream ping check
+    /// (`x1_ping_verified`). A server without an anchored key keeps the
+    /// Ed25519 pong.
+    #[test]
+    fn test_x1_mldsa_repair_ping_gating() {
+        use {
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee, fragment, peer_attestation::PeerAttestationConfig,
+                repair_session::MAX_PINGS_PER_SECOND,
+            },
+        };
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let cluster_info = Arc::new(new_test_cluster_info());
+        let requester = cluster_info.keypair();
+        let server_keypair = Keypair::new();
+        let server_pk = server_keypair.pubkey();
+        let server_socket = bind_to_localhost_unique().unwrap();
+        server_socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut server_info = ContactInfo::new_localhost(&server_pk, timestamp());
+        server_info
+            .set_serve_repair(Protocol::UDP, server_socket.local_addr().unwrap())
+            .unwrap();
+        cluster_info.insert_info(server_info);
+
+        let key =
+            |seed| Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap());
+        let (requester_key, server_key) = (key(1), key(2));
+        let mut committee = Committee::new(200);
+        for (identity, key) in [
+            (requester.pubkey(), &requester_key),
+            (server_pk, &server_key),
+        ] {
+            let vote = Pubkey::new_unique();
+            committee
+                .insert_anchored(
+                    identity,
+                    100,
+                    &AnchoredKey {
+                        vote_account: vote,
+                        level: key.level().as_u8(),
+                        commitment: anchor::anchor_commitment(key, &identity, &vote),
+                    },
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        let config = |identity, key| PeerAttestationConfig {
+            genesis_hash: [4; 32],
+            identity,
+            key,
+            committee: committee.clone(),
+        };
+        let client_sessions = Arc::new(MlDsaRepairSessions::default());
+        client_sessions.set(Some(config(requester.pubkey(), Some(requester_key))));
+        client_sessions.set_ping_gating(true);
+        client_sessions.set_refuse_ed25519_pong(true);
+        let server_sessions = MlDsaRepairSessions::default();
+        server_sessions.set(Some(config(server_pk, Some(server_key))));
+        server_sessions.set_ping_gating(true);
+        server_sessions.set_refuse_ed25519_pong(true);
+
+        let serve_repair = ServeRepair::new_for_test(
+            cluster_info.clone(),
+            bank_forks,
+            Arc::new(RwLock::new(HashSet::default())),
+        )
+        .with_mldsa_repair_sessions(Some(client_sessions.clone()));
+        let request = |shred_index| {
+            serve_repair
+                .map_repair_request(
+                    &ShredRepairType::ShredForBlockId {
+                        slot: 5,
+                        index: shred_index,
+                        fec_set_merkle_root: Hash::default().into(),
+                        block_id: Hash::new_unique().into(),
+                    },
+                    &server_pk,
+                    &mut RepairStats::default(),
+                    1,
+                    &requester,
+                )
+                .unwrap()
+        };
+        let mut buf = [0u8; 2048];
+        // Server side: receive `count` packets and feed them in at `now` (as
+        // `run_listen` does): all are fragments of the grant path. Review 20
+        // S1: a cookie resent by a later request (if this test runs past the
+        // 2 s resend interval) is skipped (grants and pongs are 3 fragments;
+        // a cookie is one), except where the test expects cookies.
+        let mut serve = |count, now, cookies: bool| {
+            let mut from = None;
+            let mut fed = 0;
+            while fed < count {
+                let (size, source) = server_socket.recv_from(&mut buf).unwrap();
+                assert!(size <= PACKET_DATA_SIZE);
+                assert!(fragment::is_fragment(&buf[..size]));
+                if !cookies && buf[20] == 1 {
+                    continue;
+                }
+                fed += 1;
+                let packet = BytesPacket::from_bytes(Some(&source), buf[..size].to_vec());
+                assert!(x1_intake(Some(&server_sessions), &packet, now).is_none());
+                from = Some(source);
+            }
+            from.unwrap()
+        };
+        let stakes = Some(Arc::new(HashMap::from([(requester.pubkey(), 100)])));
+        let whitelist = HashSet::default();
+        let mut ping_cache = ping_cache_for_tests();
+        let mut stats = ServeRepairStats::default();
+        let mut decode =
+            |packet: BytesPacket, ping_cache: &mut PingCache, sessions: &MlDsaRepairSessions| {
+                let requests = x1_intake(Some(sessions), &packet, timestamp())
+                    .into_iter()
+                    .collect();
+                ServeRepair::decode_requests_with_tokens(
+                    requests,
+                    Some(sessions),
+                    &stakes,
+                    &whitelist,
+                    &server_pk,
+                    &SocketAddrSpace::Unspecified,
+                    usize::MAX,
+                    ping_cache,
+                    &mut stats,
+                )
+                .into_iter()
+                .map(|r| (r.stake, r.x1_ping_verified))
+                .collect::<Vec<_>>()
+            };
+
+        // Review 17 S4: forged grants naming the requester from spoofed
+        // sources use up the general ping budget of this second (`t0`).
+        let t0 = timestamp();
+        let forged = {
+            let forger = MlDsaRepairSessions::default();
+            forger.set(Some(config(requester.pubkey(), Some(key(99)))));
+            forger
+                .wrap_request(&server_pk, vec![], t0, || [9; 32])
+                .grant
+                .unwrap()
+        };
+        let num_forged = MAX_PINGS_PER_SECOND + 16;
+        for i in 0..num_forged {
+            let source = SocketAddr::new(Ipv4Addr::new(10, 7, (i >> 8) as u8, i as u8).into(), 9);
+            for packet in fragment::fragment(&forged, fragment::PACKET_MTU).unwrap() {
+                let packet = BytesPacket::from_bytes(Some(&source), packet);
+                assert!(x1_intake(Some(&server_sessions), &packet, t0).is_none());
+            }
+            // Listen iterations send the outbox (Review 19 S2: general
+            // pings fill at most half of it per iteration).
+            server_sessions.take_outbox();
+        }
+        assert_eq!(
+            server_sessions.num_pings_sent.load(Ordering::Relaxed),
+            u64::from(MAX_PINGS_PER_SECOND)
+        );
+
+        // The first grant, in the same second: refused unverified, and no
+        // ping (the budget is spent, and its address has no round trip).
+        let _first = request(1);
+        let grant_socket = serve(3, t0, false);
+        assert_eq!(
+            server_sessions
+                .num_grants_not_ponged
+                .load(Ordering::Relaxed),
+            u64::from(num_forged) + 1
+        );
+        assert!(server_sessions.take_outbox().is_empty());
+
+        // GD10: the server pings the requester (Ed25519, upstream) at its
+        // repair socket. The requester answers through the shred fetch
+        // path (`maybe_handle_oldest_ping`): the pong, and (Review 19 M1)
+        // right behind it, from its grant socket, the cookie for that pong.
+        let from_addr = socketaddr!(Ipv4Addr::LOCALHOST, 1234);
+        let real_ping = {
+            let request = RepairProtocol::WindowIndex {
+                header: RepairRequestHeader::new(requester.pubkey(), server_pk, timestamp(), 0),
+                slot: 1,
+                shred_index: 0,
+            };
+            let (check, ping_packet) = ServeRepair::check_ping_cache(
+                &mut ping_cache,
+                &request,
+                &from_addr,
+                &server_keypair,
+            );
+            assert!(!check);
+            let RepairResponse::Ping(ping) = ping_packet
+                .unwrap()
+                .data(..)
+                .map(wincode::deserialize)
+                .unwrap()
+                .unwrap();
+            ping
+        };
+        // Review 19 M1: a ping the server signed for someone else (any
+        // node can collect them), replayed to the requester right after.
+        let replayed_ping = Ping::new([0x5a; REPAIR_PING_TOKEN_SIZE], &server_keypair);
+        let pong_sink = bind_to_localhost_unique().unwrap();
+        pong_sink
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let repair_socket = bind_to_localhost_unique().unwrap();
+        let mut pending = PendingRepairPingRingBuffer::new();
+        let sink = pong_sink.local_addr().unwrap();
+        pending.pings.push_back((real_ping, sink));
+        pending.pings.push_back((replayed_ping, sink));
+        let mut fetch_stats = ShredFetchStats::default();
+        for _ in 0..2 {
+            pending.maybe_handle_oldest_ping(
+                &repair_socket,
+                &requester,
+                &mut fetch_stats,
+                Some((&client_sessions, &*cluster_info)),
+            );
+        }
+        let mut pong_buf = [0u8; 2048];
+        let (size, _) = pong_sink.recv_from(&mut pong_buf).unwrap();
+        let pong = BytesPacket::from_bytes(Some(&from_addr), pong_buf[..size].to_vec());
+        // Review 19 S1: both cookies reach the server in the same listen
+        // iteration as the pong, before the pong is decoded: kept until
+        // the iteration's end.
+        assert_eq!(serve(2, timestamp(), true), grant_socket);
+        assert_eq!(
+            server_sessions.num_cookies_accepted.load(Ordering::Relaxed)
+                + server_sessions.num_cookies_refused.load(Ordering::Relaxed),
+            0
+        );
+        // Review 16 M2: the verified pong is refused as a pong (not in the
+        // ping cache), and is a round trip of the requester at its address.
+        assert!(decode(pong.clone(), &mut ping_cache, &server_sessions).is_empty());
+        assert_eq!(
+            server_sessions
+                .num_ed25519_round_trips
+                .load(Ordering::Relaxed),
+            1
+        );
+        // Review 17 S1: a copy of the pong is unmatched, not verified again.
+        assert!(decode(pong, &mut ping_cache, &server_sessions).is_empty());
+        assert_eq!(
+            server_sessions
+                .num_ed25519_round_trips
+                .load(Ordering::Relaxed),
+            1
+        );
+        let (verified, _) = ping_cache.check(
+            &mut rand::rng(),
+            &server_keypair,
+            Instant::now(),
+            (requester.pubkey(), from_addr),
+        );
+        assert!(!verified);
+        // At the iteration's end the cookies are checked again: the real
+        // one matches the round trip and the server pings the requester's
+        // grant socket from the cookie budget, which the flood cannot
+        // reach; the replayed ping's cookie is refused and displaced
+        // nothing.
+        server_sessions.recheck_cookies(timestamp(), &mut rand::random);
+        assert_eq!(
+            server_sessions.num_cookies_accepted.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            server_sessions.num_cookies_refused.load(Ordering::Relaxed),
+            1
+        );
+        // Review 18 M1: a forged cookie from the requester's address is
+        // refused before any budget.
+        let forged_cookie = x1_mldsa_pq::repair_session::RepairCookie {
+            requester: requester.pubkey(),
+            server: server_pk,
+            cookie: [7; 32],
+        }
+        .encode();
+        for packet in fragment::fragment(&forged_cookie, fragment::PACKET_MTU).unwrap() {
+            let packet = BytesPacket::from_bytes(Some(&grant_socket), packet);
+            assert!(x1_intake(Some(&server_sessions), &packet, timestamp()).is_none());
+        }
+        server_sessions.recheck_cookies(timestamp(), &mut rand::random);
+        assert_eq!(
+            server_sessions.num_cookies_refused.load(Ordering::Relaxed),
+            2
+        );
+        let pings = server_sessions.take_outbox();
+        assert_eq!(pings.len(), 3);
+        for (to, packet) in &pings {
+            assert_eq!(*to, grant_socket);
+            assert!(packet.len() <= PACKET_DATA_SIZE);
+            server_socket.send_to(packet, to).unwrap();
+        }
+        // The requester answers on its next request: pong and grant.
+        let mut answered = false;
+        for index in 3..50 {
+            request(index);
+            if client_sessions.num_pongs_sent.load(Ordering::Relaxed) == 1 {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(answered, "the requester never answered the ML-DSA ping");
+        serve(6, timestamp(), false);
+        assert_eq!(
+            server_sessions.num_pongs_accepted.load(Ordering::Relaxed),
+            1
+        );
+        // Review 20 S1: the ML-DSA ping is answered, so the requester's kept
+        // cookies for the server are done (no more resends).
+        assert!(
+            client_sessions
+                .take_cookie_packets(&server_pk, timestamp() + 60_000)
+                .is_empty()
+        );
+        assert_eq!(
+            server_sessions.num_grants_accepted.load(Ordering::Relaxed),
+            1
+        );
+
+        // The session is live: a token keeps the requester's stake, and its
+        // address check is the ML-DSA pong: it is served.
+        let next = BytesPacket::from_bytes(Some(&from_addr), request(60));
+        assert_eq!(
+            decode(next, &mut ping_cache, &server_sessions),
+            vec![(100, true)]
+        );
+
+        // The upstream (Ed25519) pong: a server that verifies one lets the
+        // requester's grants in from that address without an ML-DSA ping.
+        let upstream = MlDsaRepairSessions::default();
+        upstream.set(Some(config(server_pk, None)));
+        upstream.set_ping_gating(true);
+        upstream.set_refuse_ed25519_pong(true);
+        assert!(!upstream.refuses_ed25519_pong(&requester.pubkey()));
+        let pong = mint_pong(&mut ping_cache, &server_keypair, &requester, &grant_socket);
+        assert_eq!(
+            decode(pong_packet(pong, &grant_socket), &mut ping_cache, &upstream).len(),
+            1
+        );
+        // A fresh grant to this server (another session of the requester).
+        let fresh = MlDsaRepairSessions::default();
+        fresh.set(Some(config(requester.pubkey(), Some(key(1)))));
+        let grant = fresh
+            .wrap_request(&server_pk, vec![], timestamp(), || [3; 32])
+            .grant
+            .unwrap();
+        for packet in fragment::fragment(&grant, fragment::PACKET_MTU).unwrap() {
+            let packet = BytesPacket::from_bytes(Some(&grant_socket), packet);
+            assert!(x1_intake(Some(&upstream), &packet, timestamp()).is_none());
+        }
+        assert_eq!(upstream.num_grants_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream.num_grants_not_ponged.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.x1_refused_ed25519_pongs, 2);
+        assert_eq!(stats.x1_ed25519_pong_round_trips, 1);
     }
 }

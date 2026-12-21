@@ -216,6 +216,29 @@ impl ClusterNodes<BroadcastStage> {
         let index = self.weighted_shuffle.first(&mut rng)?;
         self.nodes[index].contact_info()
     }
+
+    /// X1 gap 6 step 2 (review 4 S1): the first node of `shred`'s turbine
+    /// shuffle (the tree's root, or the next one down when that one has no
+    /// contact info or no usable TVU address) for a FEC set signature.
+    /// Looks at most `MAX` nodes.
+    pub(crate) fn x1_get_signature_peer(
+        &self,
+        shred: &ShredId,
+        usable: impl Fn(&std::net::SocketAddr) -> bool,
+    ) -> Option<std::net::SocketAddr> {
+        const MAX: usize = 32;
+        let mut rng = turbine_rng(&self.pubkey, shred);
+        let mut weighted_shuffle = self.weighted_shuffle.clone();
+        weighted_shuffle
+            .shuffle(&mut rng)
+            .take(MAX)
+            .find_map(|index| {
+                self.nodes[index]
+                    .contact_info()?
+                    .tvu(solana_gossip::contact_info::Protocol::UDP)
+                    .filter(|addr| usable(addr))
+            })
+    }
 }
 
 impl ClusterNodes<RetransmitStage> {
@@ -675,7 +698,7 @@ mod tests {
         itertools::Itertools,
         rand::prelude::IndexedRandom as _,
         solana_hash::Hash as SolanaHash,
-        solana_ledger::shred::{ProcessShredsStats, Shredder},
+        solana_ledger::shred::{ProcessShredsStats, ShredType, Shredder},
         std::{assert_matches, collections::VecDeque, fmt::Debug, hash::Hash},
         test_case::test_case,
     };
@@ -764,6 +787,34 @@ mod tests {
         // Convert cluster_nodes into hashset of pubkeys
         let all_nodes: HashSet<_> = cluster_nodes.nodes.iter().map(|n| *n.pubkey()).collect();
         assert_eq!(all_nodes, covered, "All nodes must be covered");
+    }
+
+    /// X1 review 4 S1: a FEC set signature goes to the tree's root when it
+    /// has a TVU address, else to the next node of the shuffle that has one
+    /// (`make_test_cluster` has staked nodes without contact info).
+    #[test]
+    fn test_x1_signature_peer_skips_nodes_without_contact_info() {
+        let mut rng = rand::rng();
+        let (_nodes, stakes, cluster_info) = make_test_cluster(&mut rng, 200, None);
+        let cluster_nodes =
+            new_cluster_nodes::<BroadcastStage>(&cluster_info, ClusterType::Development, &stakes);
+        let (mut root_offline, mut same) = (0, 0);
+        for index in 0..2_000u32 {
+            let shred = ShredId::new(5, index, ShredType::Data);
+            let peer = cluster_nodes.x1_get_signature_peer(&shred, |_| true);
+            assert!(peer.is_some());
+            match cluster_nodes
+                .get_broadcast_peer(&shred)
+                .and_then(|node| node.tvu(Protocol::UDP))
+            {
+                Some(root) => {
+                    assert_eq!(peer, Some(root));
+                    same += 1;
+                }
+                None => root_offline += 1,
+            }
+        }
+        assert!(root_offline > 0 && same > 0, "{root_offline} {same}");
     }
 
     #[test]

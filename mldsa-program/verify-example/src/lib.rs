@@ -38,11 +38,11 @@ use {
     solana_program_error::{ProgramError, ProgramResult},
     solana_pubkey::Pubkey,
     x1_mldsa_program::{
-        MlDsaParameterSet,
         syscall::{
-            MlDsaVerifyError, REGISTERED_PUBLIC_KEY_HEADER_LEN, mldsa_verify,
-            parse_registered_public_key, registered_public_key_data,
+            mldsa_verify, parse_registered_public_key, registered_public_key_data,
+            MlDsaVerifyError, REGISTERED_PUBLIC_KEY_HEADER_LEN,
         },
+        MlDsaParameterSet,
     },
 };
 

@@ -413,11 +413,87 @@ pub fn activate_all_features_tower(genesis_config: &mut GenesisConfig) {
 
 fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut GenesisConfig) {
     // Activate all features at genesis in development mode
+    // (X1: except the opt-in gates, see `activate_x1_pq_features`)
     for feature_id in FeatureSet::default().inactive() {
-        if IS_ALPENGLOW || *feature_id != agave_feature_set::alpenglow::id() {
+        if (IS_ALPENGLOW || *feature_id != agave_feature_set::alpenglow::id())
+            && !agave_feature_set::X1_OPT_IN_FEATURES.contains(feature_id)
+        {
             activate_feature(genesis_config, *feature_id);
         }
     }
+}
+
+/// X1: activate the opt-in post-quantum gates
+/// (`agave_feature_set::X1_OPT_IN_FEATURES`) at genesis, for a cluster whose
+/// genesis validators are all set up for them (ML-DSA identity anchors in
+/// their genesis vote accounts, ML-DSA withdrawers, ...). Plain dev genesis
+/// leaves them off. Returns the gates activated. Not the reissued ids
+/// (`X1_REISSUED_FEATURES`, aliases of gates activated here) and not
+/// `require_mldsa_transaction_signers` (the final sunset, activated on a
+/// live cluster once users have re-keyed; SIGAUDIT GD2 step 2), not the
+/// re-key sunset `require_mldsa_rekey_signature` (external audit L3 (c):
+/// it needs re-key active in an earlier epoch), and not the
+/// phase 16 gates (`X1_PHASE16_FEATURES`, activated on a live cluster once
+/// its operators are ready).
+pub fn activate_x1_pq_features(genesis_config: &mut GenesisConfig) -> Vec<Pubkey> {
+    x1_pq_genesis_features()
+        .into_iter()
+        .inspect(|feature_id| activate_feature(genesis_config, *feature_id))
+        .collect()
+}
+
+/// The gates [`activate_x1_pq_features`] activates.
+pub fn x1_pq_genesis_features() -> Vec<Pubkey> {
+    agave_feature_set::X1_OPT_IN_FEATURES
+        .iter()
+        .filter(|feature_id| {
+            // External audit L3 (c): not the re-key sunset either (as
+            // `solana-genesis`): a sunset at genesis closes registration
+            // before any record can exist.
+            **feature_id != agave_feature_set::require_mldsa_transaction_signers::id()
+                && **feature_id != agave_feature_set::require_mldsa_rekey_signature::id()
+                && !agave_feature_set::X1_PHASE16_FEATURES.contains(feature_id)
+                && !agave_feature_set::X1_REISSUED_FEATURES
+                    .iter()
+                    .any(|(_, reissued)| reissued == *feature_id)
+        })
+        .copied()
+        .collect()
+}
+
+/// X1 (phase 2, review S1): anchor an ML-DSA identity key in a genesis vote
+/// account. Writes the active record [`AnchorRecord::genesis`] (sequence 1,
+/// anchored slot 0) for the account's node identity, so that a cluster can
+/// start with `require_mldsa_identity_anchor` active: from slot 1 on, replay
+/// finds the leader anchored in the parent bank. Fails if `vote_pubkey` is
+/// not a V4 vote account in `genesis_config`, or the level / key size is
+/// wrong. Returns the record written.
+///
+/// [`AnchorRecord::genesis`]: x1_mldsa_program::identity_anchor::AnchorRecord::genesis
+pub fn anchor_genesis_vote_account(
+    genesis_config: &mut GenesisConfig,
+    vote_pubkey: &Pubkey,
+    level: u8,
+    public_key: &[u8],
+) -> Result<x1_mldsa_program::identity_anchor::AnchorRecord, String> {
+    use x1_mldsa_program::identity_anchor::{AnchorRecord, vote_account_node_identity};
+    let account = genesis_config
+        .accounts
+        .get_mut(vote_pubkey)
+        .ok_or_else(|| format!("{vote_pubkey} is not a genesis account"))?;
+    if account.owner != solana_sdk_ids::vote::id() {
+        return Err(format!("{vote_pubkey} is not a vote account"));
+    }
+    let node_identity = vote_account_node_identity(&account.data)
+        .ok_or_else(|| format!("{vote_pubkey} is not a V4 vote account"))?;
+    let record =
+        AnchorRecord::genesis(level, public_key, &node_identity, vote_pubkey).ok_or_else(|| {
+            "ML-DSA identity keys are level 44 or 87 with a key of that level's size".to_string()
+        })?;
+    record
+        .write_to_vote_account_data(&mut account.data)
+        .ok_or_else(|| format!("{vote_pubkey} is not a V4 vote account"))?;
+    Ok(record)
 }
 
 pub fn deactivate_features(
@@ -824,5 +900,131 @@ mod tests {
         let mut activated_genesis = GenesisConfig::default();
         activate_all_features_tower(&mut activated_genesis);
         assert_tower_genesis(&activated_genesis);
+    }
+
+    /// X1 (correction B of `docs/x1-pq`): dev genesis and
+    /// `FeatureSet::all_enabled` leave the opt-in post-quantum gates off;
+    /// `activate_x1_pq_features` turns on exactly those.
+    #[test]
+    fn test_anchor_genesis_vote_account() {
+        use {
+            crate::bank::Bank,
+            solana_account::ReadableAccount,
+            x1_mldsa_program::identity_anchor::{AnchorRecord, commitment},
+        };
+        let leader = Pubkey::new_unique();
+        let GenesisConfigInfo {
+            mut genesis_config,
+            voting_keypair,
+            ..
+        } = create_genesis_config_with_leader(1_000_000_000_000, &leader, 1_000_000_000);
+        let vote = voting_keypair.pubkey();
+        let key = vec![5u8; 2592];
+        let record = anchor_genesis_vote_account(&mut genesis_config, &vote, 87, &key).unwrap();
+        assert_eq!(record.node_identity, leader);
+        assert_eq!(record.commitment, commitment(87, &key, &leader, &vote));
+        // Not a vote account / bad level / wrong key size.
+        assert!(anchor_genesis_vote_account(&mut genesis_config, &leader, 87, &key).is_err());
+        assert!(anchor_genesis_vote_account(&mut genesis_config, &vote, 65, &key).is_err());
+        assert!(anchor_genesis_vote_account(&mut genesis_config, &vote, 44, &key).is_err());
+        // The bank built from this genesis holds the anchor where replay
+        // looks for it: the leader's vote account in the stakes cache.
+        let bank = Bank::new_for_tests(&genesis_config);
+        let vote_accounts = bank.vote_accounts();
+        let (_, account) = vote_accounts.get(&vote).unwrap();
+        assert_eq!(account.node_pubkey(), &leader);
+        assert_eq!(
+            AnchorRecord::for_identity(account.account().data(), &leader),
+            Some(record)
+        );
+    }
+
+    #[test]
+    fn test_x1_opt_in_features_need_explicit_activation() {
+        use agave_feature_set::{
+            X1_OPT_IN_FEATURES, X1_REISSUED_FEATURES, disable_classical_signature_verifiers,
+            enable_mldsa_account_rekey, enable_mldsa_anchor_authority,
+            enable_mldsa_checkpoint_consensus, enable_mldsa_crds_attestation,
+            enable_mldsa_fec_signatures, enable_mldsa_finality_checkpoints,
+            enable_mldsa_peer_attestation, enable_mldsa_repair_ping, enable_mldsa_repair_sessions,
+            enable_mldsa_server_attestation, enable_mldsa_shred_equivocation_proofs,
+            enable_mlkem_hybrid_kex, enforce_mldsa_identity_binding,
+            require_mldsa_feature_governance, require_mldsa_identity_anchor,
+            require_mldsa_rekey_signature, require_mldsa_stake_authority,
+            require_mldsa_transaction_signers,
+        };
+        // The opt-in list: the genesis gates, the final sunset, the
+        // reissued ids (SIGAUDIT NC1, GD2 step 2).
+        assert_eq!(
+            X1_OPT_IN_FEATURES.len(),
+            17 + 1 + agave_feature_set::X1_PHASE16_FEATURES.len() + X1_REISSUED_FEATURES.len()
+        );
+        for id in agave_feature_set::X1_PHASE16_FEATURES {
+            assert!(X1_OPT_IN_FEATURES.contains(id));
+        }
+        assert!(X1_OPT_IN_FEATURES.contains(&require_mldsa_transaction_signers::id()));
+        for (original, reissued) in X1_REISSUED_FEATURES {
+            assert!(X1_OPT_IN_FEATURES.contains(original));
+            assert!(X1_OPT_IN_FEATURES.contains(reissued));
+        }
+        let genesis_features = x1_pq_genesis_features();
+        assert_eq!(
+            genesis_features,
+            &[
+                require_mldsa_identity_anchor::id(),
+                disable_classical_signature_verifiers::id(),
+                enforce_mldsa_identity_binding::id(),
+                require_mldsa_stake_authority::id(),
+                enable_mldsa_finality_checkpoints::id(),
+                enable_mldsa_account_rekey::id(),
+                enable_mldsa_shred_equivocation_proofs::id(),
+                enable_mldsa_crds_attestation::id(),
+                enable_mldsa_peer_attestation::id(),
+                enable_mldsa_repair_sessions::id(),
+                enable_mldsa_fec_signatures::id(),
+                enable_mlkem_hybrid_kex::id(),
+                enable_mldsa_server_attestation::id(),
+                enable_mldsa_repair_ping::id(),
+                require_mldsa_feature_governance::id(),
+                enable_mldsa_checkpoint_consensus::id(),
+            ]
+        );
+        // External audit L3 (c): not the re-key sunset (as solana-genesis).
+        assert!(!genesis_features.contains(&require_mldsa_rekey_signature::id()));
+        let all = FeatureSet::all_enabled();
+        for id in X1_OPT_IN_FEATURES {
+            assert!(FEATURE_NAMES.contains_key(id));
+            assert!(!all.is_active(id));
+            assert!(all.inactive().contains(id));
+        }
+        // Additive X1 gates stay in all_enabled.
+        assert!(all.is_active(&enable_mldsa_anchor_authority::id()));
+
+        for alpenglow in [true, false] {
+            let mut genesis = GenesisConfig::default();
+            if alpenglow {
+                activate_all_features(&mut genesis);
+            } else {
+                activate_all_features_tower(&mut genesis);
+            }
+            for id in X1_OPT_IN_FEATURES {
+                assert!(!genesis.accounts.contains_key(id));
+            }
+            assert!(
+                genesis
+                    .accounts
+                    .contains_key(&enable_mldsa_anchor_authority::id())
+            );
+            let before = genesis.accounts.len();
+            assert_eq!(activate_x1_pq_features(&mut genesis), genesis_features);
+            assert_eq!(genesis.accounts.len(), before + genesis_features.len());
+            for id in &genesis_features {
+                let account = genesis.accounts.get(id).unwrap();
+                assert_eq!(
+                    feature::from_account(account).unwrap().activated_at,
+                    Some(0)
+                );
+            }
+        }
     }
 }

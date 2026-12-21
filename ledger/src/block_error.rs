@@ -48,4 +48,9 @@ pub enum BlockError {
     /// is malformed, does not verify, or is not by the leader's anchored key.
     #[error("invalid ML-DSA slot signature")]
     InvalidMlDsaSlotSignature,
+
+    /// X1 (`require_mldsa_identity_anchor`): the slot leader has no ML-DSA
+    /// identity anchor.
+    #[error("slot leader has no ML-DSA identity anchor")]
+    UnanchoredMlDsaLeader,
 }

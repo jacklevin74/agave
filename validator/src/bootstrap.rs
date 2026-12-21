@@ -67,6 +67,10 @@ pub struct RpcBootstrapConfig {
     pub max_genesis_archive_unpacked_size: u64,
     pub check_vote_account: Option<String>,
     pub incremental_snapshot_fetch: bool,
+    /// SIGAUDIT NC3: `--known-validator-mldsa` pins (empty: as upstream).
+    pub known_validator_mldsa_pins: Vec<crate::x1_bootstrap_pins::MlDsaPin>,
+    /// SIGAUDIT NC3: `--require-pq-checkpoint-certificate`.
+    pub require_pq_checkpoint_certificate: bool,
 }
 
 fn verify_reachable_ports(
@@ -144,6 +148,7 @@ fn start_gossip_node(
     expected_shred_version: u16,
     gossip_validators: Option<HashSet<Pubkey>>,
     should_check_duplicate_instance: bool,
+    mldsa_identity_configured: bool,
     socket_addr_space: SocketAddrSpace,
 ) -> (Arc<ClusterInfo>, Arc<AtomicBool>, GossipService) {
     let contact_info = ClusterInfo::gossip_contact_info(
@@ -159,6 +164,13 @@ fn start_gossip_node(
     }
     cluster_info.set_entrypoints(cluster_entrypoints.to_vec());
     cluster_info.restore_contact_info(ledger_path, 0);
+    // X1 MF-1: this gossip node has no bank and no ML-DSA identity service,
+    // so the gate and anchor state stays unknown: with `--mldsa-identity`, a
+    // duplicate ContactInfo of this identity is dropped and remembered, not
+    // fatal, for as long as the snapshot fetch runs.
+    if mldsa_identity_configured {
+        cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+    }
     let cluster_info = Arc::new(cluster_info);
 
     let gossip_exit_flag = Arc::new(AtomicBool::new(false));
@@ -375,6 +387,7 @@ pub fn attempt_download_genesis_and_snapshot(
     identity_keypair: &Arc<Keypair>,
     vote_account: &Pubkey,
     authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
+    x1_known_pinned_keys: &mut HashMap<Pubkey, (x1_mldsa_identity::Level, Vec<u8>)>,
 ) -> Result<(), String> {
     download_then_check_genesis_hash(
         &rpc_contact_info
@@ -387,6 +400,19 @@ pub fn attempt_download_genesis_and_snapshot(
         use_progress_bar,
         rpc_client,
     )?;
+
+    // SIGAUDIT NC3: the pinned keys, read while gossip still runs. Review 15
+    // S8: kept across attempts (gossip restarts with an empty table after a
+    // failed one).
+    let x1_pinned_keys = (!bootstrap_config.known_validator_mldsa_pins.is_empty()).then(|| {
+        if let Some((cluster_info, _, _)) = gossip.as_ref() {
+            x1_known_pinned_keys.extend(crate::x1_bootstrap_pins::pinned_keys(
+                cluster_info,
+                &bootstrap_config.known_validator_mldsa_pins,
+            ));
+        }
+        x1_known_pinned_keys.clone()
+    });
 
     if let Some(gossip) = gossip.take() {
         shutdown_gossip_service(gossip);
@@ -409,6 +435,20 @@ pub fn attempt_download_genesis_and_snapshot(
         snapshot_hash,
         rpc_contact_info,
     )?;
+
+    if let (Some(keys), Some(snapshot_hash)) = (x1_pinned_keys, snapshot_hash) {
+        x1_check_boot_certificate(
+            rpc_contact_info,
+            ledger_path,
+            validator_config,
+            bootstrap_config,
+            &keys,
+            snapshot_hash
+                .incr
+                .map(|(slot, _)| slot)
+                .unwrap_or(snapshot_hash.full.0),
+        )?;
+    }
 
     if let Some(url) = bootstrap_config.check_vote_account.as_ref() {
         let rpc_client = RpcClient::new(url);
@@ -434,6 +474,101 @@ pub fn attempt_download_genesis_and_snapshot(
             exit(1);
         });
     }
+    Ok(())
+}
+
+/// SIGAUDIT NC3: fetch the RPC node's latest PQ-final checkpoint certificate
+/// and verify it against the pinned keys (`x1_bootstrap_pins`); a verified
+/// one is left in the ledger for the checkpoint service. An invalid
+/// certificate fails this RPC node. A missing one, one below the snapshot or
+/// one too few pinned validators signed (Review 15 M7: an honest node's
+/// latest certificate can be any of these) fails it only with
+/// `--require-pq-checkpoint-certificate`.
+fn x1_check_boot_certificate(
+    rpc_contact_info: &ContactInfo,
+    ledger_path: &Path,
+    validator_config: &ValidatorConfig,
+    bootstrap_config: &RpcBootstrapConfig,
+    keys: &HashMap<Pubkey, (x1_mldsa_identity::Level, Vec<u8>)>,
+    snapshot_slot: Slot,
+) -> Result<(), String> {
+    use solana_runtime::x1_pq_finality::BOOT_CERTIFICATE_FILE;
+    let boot_certificate = ledger_path.join(BOOT_CERTIFICATE_FILE);
+    let _ = std::fs::remove_file(&boot_certificate);
+    let rpc_addr = rpc_contact_info
+        .rpc()
+        .ok_or_else(|| String::from("Invalid RPC address"))?;
+    let downloaded = ledger_path.join(format!("tmp-{BOOT_CERTIFICATE_FILE}"));
+    let encoded = match solana_download_utils::download_x1_pq_certificate(&rpc_addr, &downloaded)
+        .and_then(|()| std::fs::read(&downloaded).map_err(|err| err.to_string()))
+    {
+        Ok(encoded) => encoded,
+        Err(err) if bootstrap_config.require_pq_checkpoint_certificate => {
+            return Err(format!(
+                "no PQ checkpoint certificate from {rpc_addr} (required): {err}"
+            ));
+        }
+        Err(err) => {
+            warn!(
+                "X1: no PQ checkpoint certificate from {rpc_addr}: {err}; starting from the \
+                 snapshot its pinned ML-DSA attestations vouch for"
+            );
+            return Ok(());
+        }
+    };
+    let genesis_hash = validator_config
+        .expected_genesis_hash
+        .ok_or_else(|| String::from("--known-validator-mldsa needs --expected-genesis-hash"))?;
+    let certificate = match crate::x1_bootstrap_pins::verify_boot_certificate(
+        &encoded,
+        &bootstrap_config.known_validator_mldsa_pins,
+        keys,
+        &genesis_hash,
+        validator_config
+            .expected_shred_version
+            .ok_or_else(|| String::from("no expected shred version"))?,
+        // SIMD-0772: every interval the cluster's epoch schedule can cut
+        // (short epochs use a quarter of the epoch).
+        &solana_genesis_utils::open_genesis_config(
+            ledger_path,
+            bootstrap_config.max_genesis_archive_unpacked_size,
+        )
+        .map(|genesis_config| {
+            agave_votor::pq_checkpoint::possible_checkpoint_intervals(
+                &genesis_config.epoch_schedule,
+            )
+        })
+        .unwrap_or_else(|_| {
+            vec![
+                agave_votor::pq_checkpoint::CHECKPOINT_INTERVAL,
+                agave_votor::pq_checkpoint::CONSENSUS_CHECKPOINT_INTERVAL,
+            ]
+        }),
+        snapshot_slot,
+    ) {
+        Ok(certificate) => certificate,
+        Err(crate::x1_bootstrap_pins::BootCertificateError::Unusable(err))
+            if !bootstrap_config.require_pq_checkpoint_certificate =>
+        {
+            let _ = std::fs::remove_file(&downloaded);
+            warn!(
+                "X1: the PQ checkpoint certificate from {rpc_addr} cannot vouch for the snapshot \
+                 ({err}); starting from the snapshot its pinned ML-DSA attestations vouch for"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&downloaded);
+            return Err(format!(
+                "PQ checkpoint certificate from {rpc_addr} refused: {err}"
+            ));
+        }
+    };
+    std::fs::rename(&downloaded, &boot_certificate).map_err(|err| err.to_string())?;
+    info!(
+        "X1: PQ checkpoint certificate for slot {} verified against the pinned ML-DSA keys",
+        certificate.checkpoint.slot
+    );
     Ok(())
 }
 
@@ -589,6 +724,8 @@ pub fn rpc_bootstrap(
     let mut get_rpc_nodes_time = Duration::new(0, 0);
     let mut snapshot_download_time = Duration::new(0, 0);
     let mut blacklisted_rpc_nodes = HashSet::new();
+    // SIGAUDIT NC3, Review 15 S8: pinned keys seen in any attempt.
+    let mut x1_known_pinned_keys = HashMap::new();
     let mut gossip = None;
     let mut vetted_rpc_nodes = vec![];
     let mut download_abort_count = 0;
@@ -611,8 +748,12 @@ pub fn rpc_bootstrap(
                     .expect("expected_shred_version should not be None"),
                 validator_config.gossip_validators.clone(),
                 validator_config.should_check_duplicate_instance,
+                validator_config.mldsa_identity.is_some(),
                 socket_addr_space,
             ));
+            if !bootstrap_config.known_validator_mldsa_pins.is_empty() {
+                crate::x1_bootstrap_pins::enable_pinned_gossip(&gossip.as_ref().unwrap().0);
+            }
         }
 
         let get_rpc_nodes_start = Instant::now();
@@ -646,6 +787,7 @@ pub fn rpc_bootstrap(
             identity_keypair,
             vote_account,
             authorized_voter_keypairs.clone(),
+            &mut x1_known_pinned_keys,
         );
         snapshot_download_time += snapshot_download_start.elapsed();
         match download_result {
@@ -736,12 +878,17 @@ fn get_rpc_nodes(
         } else {
             KnownValidatorsToWaitFor::Any
         };
+        let x1_genesis_hash = validator_config.expected_genesis_hash.unwrap_or_default();
         let peer_snapshot_hashes = get_peer_snapshot_hashes(
             cluster_info,
             &rpc_peers,
             validator_config.known_validators.as_ref(),
             known_validators_to_wait_for,
             bootstrap_config.incremental_snapshot_fetch,
+            (!bootstrap_config.known_validator_mldsa_pins.is_empty()).then_some((
+                bootstrap_config.known_validator_mldsa_pins.as_slice(),
+                &x1_genesis_hash,
+            )),
         );
         if peer_snapshot_hashes.is_empty() {
             match newer_cluster_snapshot_timeout {
@@ -823,9 +970,48 @@ fn get_peer_snapshot_hashes(
     known_validators: Option<&HashSet<Pubkey>>,
     known_validators_to_wait_for: KnownValidatorsToWaitFor,
     incremental_snapshot_fetch: bool,
+    x1_pins: Option<(&[crate::x1_bootstrap_pins::MlDsaPin], &Hash)>,
 ) -> Vec<PeerSnapshotHash> {
     let mut peer_snapshot_hashes = get_eligible_peer_snapshot_hashes(cluster_info, rpc_peers);
-    if let Some(known_validators) = known_validators {
+    if let Some((pins, genesis_hash)) = x1_pins {
+        // SIGAUDIT NC3: the pinned validators are the known validators, and
+        // only their ML-DSA-attested SnapshotHashes count.
+        let pinned: HashSet<Pubkey> = pins.iter().map(|pin| pin.identity).collect();
+        let now = solana_time_utils::timestamp();
+        let get_snapshot_hashes_for_node = |node: &Pubkey| {
+            let pin = pins.iter().find(|pin| pin.identity == *node)?;
+            match crate::x1_bootstrap_pins::pinned_snapshot_hashes(
+                cluster_info,
+                pin,
+                genesis_hash,
+                now,
+            ) {
+                Ok(crds_data::SnapshotHashes {
+                    full, incremental, ..
+                }) => Some(SnapshotHash {
+                    full,
+                    incr: incremental.into_iter().max(),
+                }),
+                Err(err) => {
+                    debug!("X1: SnapshotHashes of {node} not accepted: {err}");
+                    None
+                }
+            }
+        };
+        let known_snapshot_hashes = if do_known_validators_have_all_snapshot_hashes(
+            &pinned,
+            known_validators_to_wait_for,
+            get_snapshot_hashes_for_node,
+        ) {
+            build_known_snapshot_hashes(&pinned, get_snapshot_hashes_for_node)
+        } else {
+            KnownSnapshotHashes::default()
+        };
+        retain_peer_snapshot_hashes_that_match_known_snapshot_hashes(
+            &known_snapshot_hashes,
+            &mut peer_snapshot_hashes,
+        );
+    } else if let Some(known_validators) = known_validators {
         let known_snapshot_hashes = get_snapshot_hashes_from_known_validators(
             cluster_info,
             known_validators,
@@ -1359,6 +1545,63 @@ mod tests {
                 },
             }
         }
+    }
+
+    /// MF-1, the bootstrap snapshot-fetch phase: the bootstrap gossip node
+    /// of a validator started with `--mldsa-identity` (no bank, no ML-DSA
+    /// identity service) keeps running when a newer ContactInfo of its own
+    /// identity, only Ed25519 signed, arrives over gossip: it is dropped and
+    /// remembered. Before the fix the gossip listen thread exits the process.
+    #[test]
+    fn mf1_bootstrap_gossip_node_survives_an_unattested_duplicate() {
+        agave_logger::setup();
+        let identity = Arc::new(Keypair::new());
+        let socket = solana_net_utils::sockets::bind_to_localhost_unique().unwrap();
+        let gossip_addr = socket.local_addr().unwrap();
+        let ledger = tempfile::tempdir().unwrap();
+        let shred_version = 42;
+        let (cluster_info, gossip_exit, gossip_service) = start_gossip_node(
+            identity.clone(),
+            &[],
+            None,
+            ledger.path(),
+            &gossip_addr,
+            Arc::from([socket]),
+            shred_version,
+            None,
+            true, // should_check_duplicate_instance
+            true, // mldsa_identity_configured
+            SocketAddrSpace::Unspecified,
+        );
+        let start = Instant::now();
+        while cluster_info.num_unverified_duplicate_instances() == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "duplicate not received"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            // A newer instance of this identity (newer outset).
+            let duplicate = ClusterInfo::gossip_contact_info(
+                identity.pubkey(),
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                shred_version,
+            );
+            solana_gossip::cluster_info::push_messages_to_peer_for_tests(
+                vec![solana_gossip::crds_value::CrdsValue::new(
+                    crds_data::CrdsData::ContactInfo(duplicate),
+                    &identity,
+                )],
+                identity.pubkey(),
+                gossip_addr,
+                &SocketAddrSpace::Unspecified,
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Still running: the gossip threads are alive and stop on request.
+        assert!(!gossip_exit.load(Ordering::Relaxed));
+        gossip_exit.store(true, Ordering::Relaxed);
+        gossip_service.join().unwrap();
     }
 
     fn default_contact_info_for_tests() -> ContactInfo {

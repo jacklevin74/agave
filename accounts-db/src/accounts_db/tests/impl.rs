@@ -7110,3 +7110,50 @@ fn test_lt_hash_account_matches_streamed_input() {
         );
     }
 }
+
+/// X1 gap 1: a pinned root keeps the account state as of that slot readable
+/// through ancestors at it, across a cache flush with cleaning and a clean
+/// past it; without the pin that state is cleaned away. A pin is refused once
+/// a clean root above the slot has been handed out.
+#[test]
+fn test_x1_pinned_clean_root_keeps_state() {
+    let db = Arc::new(AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        DEFAULT_ACCOUNTS_DB_CONFIG,
+    ));
+    let pubkey = Pubkey::new_unique();
+    let account = |lamports| AccountSharedData::new(lamports, 0, &Pubkey::default());
+    let load = |slot| {
+        db.load(
+            &Ancestors::from(vec![slot]),
+            &pubkey,
+            PopulateReadCache::False,
+            NO_LOAD_FILTER,
+        )
+        .map(|(account, _)| account.lamports())
+    };
+    db.store_for_tests((1, [(&pubkey, &account(10))].as_slice()));
+    db.add_root_for_tests(1);
+    let pin = db.try_pin_clean_root(1).unwrap();
+    assert_eq!(pin.slot(), 1);
+    for slot in 2..=4 {
+        db.store_for_tests((slot, [(&pubkey, &account(10 + slot))].as_slice()));
+        db.add_root_for_tests(slot);
+    }
+    db.flush_accounts_cache(true, Some(4));
+    db.clean_accounts(4);
+    // The state as of slot 1 is still there, and the newest one too.
+    assert_eq!(load(1), Some(10));
+    assert_eq!(load(4), Some(14));
+    // Nothing above slot 1 was cleaned: a later slot can still be pinned.
+    let pin3 = db.try_pin_clean_root(3).unwrap();
+    drop(pin);
+    drop(pin3);
+    // Unpinned, the next clean removes the old state ...
+    db.clean_accounts(4);
+    assert_eq!(load(1), None);
+    assert_eq!(load(4), Some(14));
+    // ... and slots below the handed-out clean root can no longer be pinned.
+    assert!(db.try_pin_clean_root(3).is_none());
+    assert!(db.try_pin_clean_root(4).is_some());
+}

@@ -47,6 +47,7 @@ use {
         time::{sleep, timeout},
     },
     tokio_util::{sync::CancellationToken, task::TaskTracker},
+    x1_mldsa_pq::peer_attestation::quic::{receive_client_attestation, send_server_attestation},
 };
 
 pub const DEFAULT_WAIT_FOR_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -75,9 +76,29 @@ const CONNECTION_CLOSE_REASON_INVALID_STREAM: &[u8] = b"invalid_stream";
 /// `enable_tx_v1`. The transaction in a stopped stream is dropped, not queued.
 /// A client sees the stop as a stream write error carrying code 6 (quinn
 /// `WriteError::Stopped(6)`); it should treat it as back-pressure and resend
-/// later or on another connection. Existing clients (`tpu-client-next`,
-/// `quic-client`) only count it as a generic stopped write.
+/// later or on another connection (`tpu-client-next` retries it).
 pub const STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT: u32 = 6;
+
+/// Returns packet bytes that do not hold a large-transaction in-flight slot.
+///
+/// A received transaction larger than `PACKET_DATA_SIZE` keeps its
+/// connection's large-transaction slot for as long as any clone of its bytes
+/// exists. Consumers that may hold a transaction for a long time (the banking
+/// stage buffer and the forwarding stage, up to the transaction's max age)
+/// must take its bytes through this function at the sigverify handoff: a
+/// large payload (at most 8 KiB) is copied into an owned buffer, so the slot
+/// is released as soon as the sigverified batch is dropped. Otherwise one
+/// sender could keep `max_large_transactions_in_flight_per_connection`
+/// transactions parked downstream and get every other large transaction on
+/// the same connection stopped. Payloads of `PACKET_DATA_SIZE` bytes or less
+/// never hold a slot and are returned without copying.
+pub fn detach_large_packet_bytes(bytes: &Bytes) -> Bytes {
+    if bytes.len() > PACKET_DATA_SIZE {
+        Bytes::copy_from_slice(bytes)
+    } else {
+        bytes.clone()
+    }
+}
 
 /// Total new connection counts per second. Heuristically taken from
 /// the default staked and unstaked connection limits. Might be adjusted
@@ -176,10 +197,11 @@ impl PacketAccumulator {
 /// One instance is shared by all streams of a connection. A
 /// [`LargeTransactionGuard`] is taken when a stream crosses
 /// `PACKET_DATA_SIZE` bytes and is released when the last reference to the
-/// resulting packet buffer is dropped (or when the stream fails), so the count
-/// covers the whole time the validator holds the transaction bytes: stream
-/// reassembly, the sigverify channel, sigverify, and the banking / forwarding
-/// ingest buffers.
+/// resulting packet buffer is dropped (or when the stream fails). The banking
+/// and forwarding stages copy large payloads at the sigverify handoff
+/// ([`detach_large_packet_bytes`]), so the count covers stream reassembly, the
+/// sigverify channel and sigverify, not the time a transaction waits in a
+/// downstream buffer.
 #[derive(Clone)]
 struct LargeTransactionLimiter {
     in_flight: Arc<AtomicUsize>,
@@ -619,7 +641,51 @@ async fn setup_connection<Q, C>(
 
                 stats.total_new_connections.fetch_add(1, Ordering::Relaxed);
 
-                let mut conn_context = qos.build_connection_context(&new_connection);
+                // X1 gap 8, phase 3: this server's ML-DSA attestation to a
+                // staked client (`enable_mldsa_server_attestation`), off the
+                // connection's path; the client reads it before it sends.
+                if let (Some(handle), Some(client)) = (
+                    &server_params.mldsa_peer_attestation,
+                    get_remote_pubkey(&new_connection),
+                ) && handle.server_config().is_some()
+                {
+                    let (handle, connection) = (handle.clone(), new_connection.clone());
+                    tokio::spawn(async move {
+                        send_server_attestation(&handle, &connection, &client).await;
+                    });
+                }
+
+                // X1 gap 8: an anchored identity's stake only with its
+                // ML-DSA client attestation (read off the first stream).
+                let unattested = match (
+                    &server_params.mldsa_peer_attestation,
+                    get_remote_pubkey(&new_connection),
+                ) {
+                    (Some(handle), Some(client)) => {
+                        let outcome = receive_client_attestation(
+                            handle,
+                            &new_connection,
+                            &client,
+                            // No streams are granted before the QoS admits
+                            // the connection: grant the attestation's.
+                            true,
+                        )
+                        .await;
+                        if outcome.is_refused() {
+                            debug!(
+                                "ML-DSA peer attestation of {client} from {from:?} refused: \
+                                 {outcome:?}"
+                            );
+                        }
+                        outcome.is_refused()
+                    }
+                    _ => false,
+                };
+                let mut conn_context = if unattested {
+                    qos.build_unattested_connection_context(&new_connection)
+                } else {
+                    qos.build_connection_context(&new_connection)
+                };
                 if let Some(cancel_connection) = qos
                     .try_add_connection(
                         client_connection_tracker,
@@ -2650,6 +2716,39 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
+    /// The validator's TPU configuration (the audit's finding 8): an
+    /// 8,192-byte stream completes with a 4,096-byte per-stream receive
+    /// window, since the window is extended as the server reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_connection_accepts_8192_byte_stream_with_4096_window() {
+        let SpawnTestServerResult {
+            join_handle,
+            receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig {
+                stream_receive_window_size: 4096,
+                max_stream_data_bytes: 8192,
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+
+        let client_connection = make_client_endpoint(&server_address, None).await;
+        let mut send_stream = client_connection.open_uni().await.unwrap();
+        send_stream.write_all(&[42; 8192]).await.unwrap();
+        send_stream.finish().unwrap();
+
+        check_received_packets(receiver, 1, 8192).await;
+        assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
     /// Feed one complete stream of `len` bytes (in ~1200-byte chunks, as QUIC
     /// delivers them) through `handle_chunks`.
     fn feed_stream(
@@ -2827,6 +2926,72 @@ pub mod test {
         assert_eq!(limiter.in_flight(), 0);
     }
 
+    /// The audit's finding 2: with the default limit, 64 large transactions
+    /// whose packets stay alive downstream (as a banking or forwarding buffer
+    /// would keep them) get the 65th large stream on the connection stopped.
+    /// Taking the bytes through `detach_large_packet_bytes` at the handoff, as
+    /// the banking and forwarding stages do, releases every slot once the
+    /// received batches are dropped, while the copies stay readable.
+    #[test]
+    fn test_large_transaction_slots_released_at_handoff() {
+        use crate::quic::DEFAULT_MAX_LARGE_TRANSACTIONS_IN_FLIGHT_PER_CONNECTION as LIMIT;
+
+        let (sender, receiver) = unbounded();
+        let stats = StreamerStats::default();
+        let limiter = LargeTransactionLimiter::new(LIMIT);
+        let feed = |len| feed_stream(len, &sender, &stats, &limiter);
+
+        // Without the copy: the held packets pin every slot.
+        for _ in 0..LIMIT {
+            assert_matches!(feed(8192), Ok(StreamState::Finished));
+        }
+        let held: Vec<PacketBatch> = receiver.try_iter().collect();
+        assert_eq!(held.len(), LIMIT);
+        assert_eq!(limiter.in_flight(), LIMIT);
+        assert_eq!(feed(8192).err(), Some(StreamError::LargeTransactionLimit));
+        assert_eq!(
+            feed(PACKET_DATA_SIZE + 1).err(),
+            Some(StreamError::LargeTransactionLimit)
+        );
+        drop(held);
+        assert_eq!(limiter.in_flight(), 0);
+
+        // With the copy at the handoff: the downstream buffer owns its bytes,
+        // so the slots come back as soon as the received batches are dropped.
+        let mut downstream = Vec::new();
+        for round in 0..3 {
+            for _ in 0..LIMIT {
+                assert_matches!(feed(8192), Ok(StreamState::Finished));
+            }
+            assert_matches!(feed(PACKET_DATA_SIZE), Ok(StreamState::Finished));
+            for batch in receiver.try_iter() {
+                for packet in batch.iter() {
+                    let detached = detach_large_packet_bytes(packet.buffer());
+                    if packet.buffer().len() > PACKET_DATA_SIZE {
+                        assert_ne!(detached.as_ptr(), packet.buffer().as_ptr());
+                    } else {
+                        // Small payloads stay zero-copy.
+                        assert_eq!(detached.as_ptr(), packet.buffer().as_ptr());
+                    }
+                    downstream.push(detached);
+                }
+            }
+            assert_eq!(limiter.in_flight(), 0, "round {round}");
+            assert_eq!(downstream.len(), (LIMIT + 1) * (round + 1));
+        }
+        assert!(
+            downstream
+                .iter()
+                .all(|bytes| bytes.iter().all(|byte| *byte == 7))
+        );
+        assert_eq!(
+            stats
+                .large_transaction_in_flight_limit_exceeded
+                .load(Ordering::Relaxed),
+            2
+        );
+    }
+
     #[test]
     fn test_large_transaction_guard_released_on_stream_error() {
         let (sender, _receiver) = unbounded();
@@ -2983,6 +3148,414 @@ pub mod test {
         assert_eq!(limited(), 1);
         assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
         assert!(client_connection.close_reason().is_none());
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
+    /// X1 gap 8, phase 3 (`enable_mldsa_server_attestation`): the TPU
+    /// server sends a staked client its ML-DSA attestation of the session on
+    /// a stream it opens; the client verifies it against the server's
+    /// anchored key. Another key (a forged Ed25519 certificate) or an
+    /// unstaked client: nothing valid, the client refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_quic_server_mldsa_server_attestation() {
+        use {
+            solana_tls_utils::get_remote_pubkey,
+            std::collections::HashSet,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{
+                    MlDsaPeerAttestation, PeerAttestationConfig, PeerAttestationOutcome,
+                    ServerAttestationConfig, quic::receive_server_attestation,
+                },
+            },
+        };
+        agave_logger::setup();
+        let client_keypair = Keypair::new();
+        let client = client_keypair.pubkey();
+        let staked_nodes = StakedNodes::new(
+            Arc::new(HashMap::from([(client, 100_000)])),
+            HashMap::<Pubkey, u64>::default(),
+        );
+        let handle = Arc::new(MlDsaPeerAttestation::default());
+        let SpawnTestServerResult {
+            join_handle,
+            receiver: _receiver,
+            server_address,
+            stats: _stats,
+            cancel,
+        } = setup_quic_server(
+            Some(staked_nodes),
+            QuicStreamerConfig {
+                mldsa_peer_attestation: Some(handle.clone()),
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+        // Gate off: nothing sent (and learn the server's identity).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        conn.close(0u32.into(), b"done");
+
+        let key = |seed: u8| {
+            Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+        };
+        let (server_key, client_key) = (key(1), key(2));
+        let mut committee = Committee::new(200_000);
+        for (identity, key) in [(server, &server_key), (client, &client_key)] {
+            let vote = Pubkey::new_unique();
+            committee
+                .insert_anchored(
+                    identity,
+                    100_000,
+                    &AnchoredKey {
+                        vote_account: vote,
+                        level: key.level().as_u8(),
+                        commitment: anchor::anchor_commitment(key, &identity, &vote),
+                    },
+                    key.level(),
+                    Arc::new(key.public_key().to_vec()),
+                )
+                .unwrap();
+        }
+        let genesis_hash = [5u8; 32];
+        let config = |identity, key| ServerAttestationConfig {
+            peer: PeerAttestationConfig {
+                genesis_hash,
+                identity,
+                key: Some(key),
+                committee: committee.clone(),
+            },
+            attested_clients: HashSet::from([client]),
+            enforce: true,
+        };
+        handle.set_server(Some(config(server, server_key.clone())));
+        let client_handle = MlDsaPeerAttestation::default();
+        client_handle.set_server(Some(config(client, client_key.clone())));
+
+        // Verified, and the connection carries a transaction afterwards.
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert_eq!(
+            receive_server_attestation(&client_handle, &conn, &server).await,
+            PeerAttestationOutcome::Verified
+        );
+        assert_eq!(handle.num_server_sent.load(Ordering::Relaxed), 1);
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&[7u8; 200]).await.unwrap();
+        stream.finish().unwrap();
+        conn.close(0u32.into(), b"done");
+
+        // The server signs with another ML-DSA key: refused.
+        handle.set_server(Some(config(server, key(3))));
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert_eq!(
+            receive_server_attestation(&client_handle, &conn, &server).await,
+            PeerAttestationOutcome::Refused("invalid")
+        );
+        conn.close(0u32.into(), b"done");
+
+        // No attestation for an unstaked client (bounded signing), and an
+        // anchored but unstaked client does not require one, so it does not
+        // refuse the honest server (review 3 S2).
+        handle.set_server(Some(config(server, server_key.clone())));
+        let other_keypair = Keypair::new();
+        let other_handle = MlDsaPeerAttestation::default();
+        other_handle.set_server(Some(config(other_keypair.pubkey(), client_key)));
+        let conn = make_client_endpoint(&server_address, Some(&other_keypair)).await;
+        assert_eq!(
+            receive_server_attestation(&other_handle, &conn, &server).await,
+            PeerAttestationOutcome::NotRequired
+        );
+        assert_eq!(handle.num_server_sent.load(Ordering::Relaxed), 2);
+        conn.close(0u32.into(), b"done");
+        assert_eq!(client_handle.num_server_verified.load(Ordering::Relaxed), 1);
+        assert_eq!(client_handle.num_server_refused.load(Ordering::Relaxed), 1);
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
+    /// X1 gap 8: an anchored client's connection gets its stake only with a
+    /// valid ML-DSA client attestation on the first stream; without one, or
+    /// with one by another key, it is unstaked. The attestation stream is not
+    /// delivered as a transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_quic_server_mldsa_peer_attestation() {
+        use {
+            solana_tls_utils::get_remote_pubkey,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{
+                    MlDsaPeerAttestation, PeerAttestationConfig, quic::send_client_attestation,
+                },
+            },
+        };
+        agave_logger::setup();
+        let client_keypair = Keypair::new();
+        let client = client_keypair.pubkey();
+        let staked_nodes = StakedNodes::new(
+            Arc::new(HashMap::from([(client, 100_000)])),
+            HashMap::<Pubkey, u64>::default(),
+        );
+        let handle = Arc::new(MlDsaPeerAttestation::default());
+        let SpawnTestServerResult {
+            join_handle,
+            receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            Some(staked_nodes),
+            QuicStreamerConfig {
+                mldsa_peer_attestation: Some(handle.clone()),
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+        let staked = || {
+            stats
+                .connection_added_from_staked_peer
+                .load(Ordering::Relaxed)
+        };
+        let unstaked = || {
+            stats
+                .connection_added_from_unstaked_peer
+                .load(Ordering::Relaxed)
+        };
+        async fn wait_for(what: impl Fn() -> bool) {
+            for _ in 0..100 {
+                if what() {
+                    return;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            panic!("timed out");
+        }
+
+        // Gate off: as upstream (and learn the server's identity).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        wait_for(|| staked() == 1).await;
+        conn.close(0u32.into(), b"done");
+
+        // The client's anchored ML-DSA key, and the server's committee.
+        let vote = Pubkey::new_unique();
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let mut committee = Committee::new(100_000);
+        committee
+            .insert_anchored(
+                client,
+                100_000,
+                &AnchoredKey {
+                    vote_account: vote,
+                    level: key.level().as_u8(),
+                    commitment: anchor::anchor_commitment(&key, &client, &vote),
+                },
+                key.level(),
+                Arc::new(key.public_key().to_vec()),
+            )
+            .unwrap();
+        let genesis_hash = [5u8; 32];
+        handle.set(Some(PeerAttestationConfig {
+            genesis_hash,
+            identity: server,
+            key: None,
+            committee,
+        }));
+        let client_handle = |key: Arc<MlDsaIdentityKeypair>| {
+            let h = MlDsaPeerAttestation::default();
+            h.set(Some(PeerAttestationConfig {
+                genesis_hash,
+                identity: client,
+                key: Some(key),
+                committee: Committee::default(),
+            }));
+            h
+        };
+
+        // Attested: staked, and the transaction after it is delivered alone.
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(send_client_attestation(&client_handle(key.clone()), &conn, &server).await);
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&[7u8; 200]).await.unwrap();
+        stream.finish().unwrap();
+        wait_for(|| staked() == 2).await;
+        let batch = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.first().unwrap().meta().size, 200);
+        assert_eq!(handle.num_verified.load(Ordering::Relaxed), 1);
+        conn.close(0u32.into(), b"done");
+
+        // No attestation (times out): unstaked.
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        wait_for(|| unstaked() == 1).await;
+        assert_eq!(staked(), 2);
+        conn.close(0u32.into(), b"done");
+
+        // Attested by another ML-DSA key (a quantum attacker holding the
+        // Ed25519 key): unstaked.
+        let other = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[2; 32]).unwrap());
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(send_client_attestation(&client_handle(other), &conn, &server).await);
+        wait_for(|| unstaked() == 2).await;
+        assert_eq!(staked(), 2);
+        assert_eq!(handle.num_refused.load(Ordering::Relaxed), 2);
+        conn.close(0u32.into(), b"done");
+
+        // Unanchored clients are not asked for one.
+        let conn = make_client_endpoint(&server_address, None).await;
+        wait_for(|| unstaked() == 3).await;
+        assert_eq!(handle.num_refused.load(Ordering::Relaxed), 2);
+        conn.close(0u32.into(), b"done");
+
+        // Review 2 S1: an anchored client that is not wired (sends no
+        // attestation) has its first stream, a transaction, read as the
+        // attestation: refused, unstaked, and that transaction is lost
+        // (doc 08 section 5).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&[7u8; 200]).await.unwrap();
+        stream.finish().unwrap();
+        wait_for(|| unstaked() == 4).await;
+        assert_eq!(staked(), 2);
+        assert_eq!(handle.num_refused.load(Ordering::Relaxed), 3);
+        assert!(receiver.recv_timeout(Duration::from_millis(500)).is_err());
+        conn.close(0u32.into(), b"done");
+
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
+    /// MF-2: a staked client anchored on chain whose gossip binding the
+    /// server does not hold yet (fresh node, lost bindings file, a forger
+    /// delaying the Ed25519-signed binding chunks) gets its stake only once
+    /// its attestation can be verified: a forger presenting its Ed25519
+    /// certificate without an attestation is unstaked, and so is the honest
+    /// client until the binding arrives (fail closed, as gossip, SIGAUDIT
+    /// GD5). Once the binding arrives the honest client is staked again
+    /// (cold start recovers).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_quic_server_mldsa_unknown_binding_fails_closed() {
+        use {
+            solana_tls_utils::get_remote_pubkey,
+            x1_mldsa_identity::{
+                Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, anchor,
+                cache::AnchoredKey,
+            },
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::{
+                    MlDsaPeerAttestation, PeerAttestationConfig, quic::send_client_attestation,
+                },
+            },
+        };
+        agave_logger::setup();
+        let client_keypair = Keypair::new();
+        let client = client_keypair.pubkey();
+        let staked_nodes = StakedNodes::new(
+            Arc::new(HashMap::from([(client, 100_000)])),
+            HashMap::<Pubkey, u64>::default(),
+        );
+        let handle = Arc::new(MlDsaPeerAttestation::default());
+        let SpawnTestServerResult {
+            join_handle,
+            receiver: _receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            Some(staked_nodes),
+            QuicStreamerConfig {
+                mldsa_peer_attestation: Some(handle.clone()),
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+        let staked = || {
+            stats
+                .connection_added_from_staked_peer
+                .load(Ordering::Relaxed)
+        };
+        let unstaked = || {
+            stats
+                .connection_added_from_unstaked_peer
+                .load(Ordering::Relaxed)
+        };
+        async fn wait_for(what: impl Fn() -> bool) {
+            for _ in 0..100 {
+                if what() {
+                    return;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            panic!("timed out");
+        }
+
+        // Learn the server's identity (gate off).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        wait_for(|| staked() == 1).await;
+        conn.close(0u32.into(), b"done");
+
+        // The client's key is anchored on chain; the server's identity
+        // cache holds the anchor but not (yet) the client's gossip binding.
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        let mut cache = MlDsaIdentityCache::new();
+        cache.set_onchain_anchors(HashMap::from([(
+            client,
+            vec![AnchoredKey {
+                vote_account: vote,
+                level: key.level().as_u8(),
+                commitment: anchor::anchor_commitment(&key, &client, &vote),
+            }],
+        )]));
+        let genesis_hash = [5u8; 32];
+        let server_config = |cache: &MlDsaIdentityCache| PeerAttestationConfig {
+            genesis_hash,
+            identity: server,
+            key: None,
+            committee: Committee::from_identity_cache([(client, 100_000)], cache),
+        };
+        handle.set(Some(server_config(&cache)));
+        let client_handle = MlDsaPeerAttestation::default();
+        client_handle.set(Some(PeerAttestationConfig {
+            genesis_hash,
+            identity: client,
+            key: Some(key.clone()),
+            committee: Committee::default(),
+        }));
+
+        // The forger: the client's Ed25519 certificate, no attestation.
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        wait_for(|| staked() + unstaked() == 2).await;
+        assert_eq!(staked(), 1, "an unattested connection got the stake");
+        assert_eq!(unstaked(), 1);
+        conn.close(0u32.into(), b"done");
+
+        // The honest client attests, but its key is not known here yet:
+        // unstaked too (fail closed).
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(send_client_attestation(&client_handle, &conn, &server).await);
+        wait_for(|| staked() + unstaked() == 3).await;
+        assert_eq!(staked(), 1);
+        assert_eq!(unstaked(), 2);
+        assert!(handle.num_refused.load(Ordering::Relaxed) >= 2);
+        conn.close(0u32.into(), b"done");
+
+        // The binding arrives (identity service refresh): verified, staked.
+        cache
+            .insert(&client, &MlDsaIdentityBinding::new(client, &key, 1))
+            .unwrap();
+        handle.set(Some(server_config(&cache)));
+        let conn = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(send_client_attestation(&client_handle, &conn, &server).await);
+        wait_for(|| staked() == 2).await;
+        assert_eq!(handle.num_verified.load(Ordering::Relaxed), 1);
+        conn.close(0u32.into(), b"done");
 
         cancel.cancel();
         join_handle.await.unwrap();

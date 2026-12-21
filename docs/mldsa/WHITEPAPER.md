@@ -280,9 +280,12 @@ replay, start-up replay and `agave-ledger-tool verify` alike. Leaders without an
 * **One block.** The key a slot must be signed with is read from the slot's **parent bank**. A set or rotation in
   block *a* applies to every block built on *a*; *a* itself and other forks use the state before it. The verdict
   depends only on the fork, so every honest node reaches the same one, also after a restart from a snapshot.
-* **The pin.** Of the vote accounts that name the leader and hold an active record, the one anchored **first**
-  (smallest anchored slot, then address) speaks for the leader. Stake is not an input, so moving stake to another
-  vote account, or anchoring a further one (for example by a forger), never switches the key.
+* **The pin.** Only the vote account the leader schedule keyed the slot by, the one that holds the leader's stake,
+  speaks for the leader. Its active record (under `require_mldsa_identity_anchor` also its retired record for the
+  leader) is the slot's anchor. A vote account someone else creates for the leader's identity, anchored before or
+  after, earns none of its slots and is never consulted for them. Gossip and the other identity-keyed users take the
+  identity's most staked vote account (artifact T1/T2; this replaced "the first anchored account" of 2026-12-08,
+  accepted by the owner).
 * **Rotation without a window.** During a rotation the leader runs with both keys (`--mldsa-identity-next`) and
   signs each slot with whichever is anchored for it.
 
@@ -306,14 +309,19 @@ validator runs this release (§10).
   vote account stay dead. Recovery is a new node identity and vote account. Back up the key. A
   withdrawer-authorized reset is deferred until withdrawers can be ML-DSA accounts.
 * **Anchor first.** Whoever first anchors a key for an unanchored vote account decides the key. Because a set
-  needs the authorized withdrawer, a thief of the validator's hot node identity key alone can no longer do it; an
-  attacker who can forge Ed25519 forges the withdrawer too. Anchoring **early**, while Ed25519 holds, is the
-  protection.
+  needs the authorized withdrawer, a thief of the validator's hot node identity key alone cannot do it on the
+  validator's vote account. A vote account the thief creates itself (choosing the withdrawer) does not count for the
+  validator's slots, since only the account that holds the validator's stake is consulted for them (§8.4; on the
+  identity-keyed side, one with more stake than the validator's takes over, see `KNOWN-LIMITS.md`, "Moving stake
+  moves the pin"). An attacker who can forge Ed25519 forges the
+  withdrawer too, but only before `require_mldsa_identity_anchor`: under that gate the withdrawer is an ML-DSA
+  account, which a forger of Ed25519 cannot sign for. Anchoring **early**, while Ed25519 holds, is the protection.
 
 **Known limits.**
 
 * **Identity-change gap.** After a node identity change, the old identity's remaining leader slots (current and
-  next epoch) and the new identity's slots until its own set lands need no signature. Change and set do not fit
+  next epoch; without `require_mldsa_identity_anchor`, under which the changed account's retired record still anchors
+  them) and the new identity's slots until its own set lands need no signature. Change and set do not fit
   one transaction with a separate withdrawer: 15,236 bytes at -87 and 8,262 bytes at -44, both over 8,192 (at -44
   with the new identity also the withdrawer it is 8,166 bytes and fits). Send the set right after the change and
   keep the old keys two epochs. Decided: the gap stays documented; no combined instruction.
@@ -329,8 +337,9 @@ validator runs this release (§10).
 * **Costs** (release build): signing 866 µs per own slot at the leader, one 62 µs verify per slot at every node.
   Replay of a full-size signed slot (32,096 data shreds) adds 16-22 ms for the second read of its shreds and the
   chain walk with one merkle proof per FEC set (a warm read; start-up replay and a node's own slots use one proof
-  per shred, 55-63 ms). Finding the leader's anchor scans the parent bank's vote accounts: 0.18-0.36 ms at 10,000
-  vote accounts, 2.3-3.9 ms at 100,000.
+  per shred, 55-63 ms). Finding the leader's anchor is one map lookup of the slot's vote account in the parent bank
+  (artifact T1/T2; the earlier scan of every vote account cost 0.18-0.36 ms at 10,000 vote accounts, 2.3-3.9 ms at
+  100,000).
 * **Test clusters** that activated the anchor gate on an earlier build of this PR must be reset: record and
   message versions changed under the same gate ids.
 
@@ -364,7 +373,7 @@ or the `sol_mldsa_verify` syscall.
 
 | gate | public key | enables |
 |---|---|---|
-| `enable_tx_v1` (upstream id on v4.5) | `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL` | v1 transactions ≤ 4,096 B, per-block byte budget on v1 bytes |
+| `enable_tx_v1` (the X1 v4.1 id, not the upstream one) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, per-block byte budget on v1 bytes |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the v1 fee rules for every v1 message |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | per-signature ML-DSA price and the minimum fee also for legacy / v0, and the v1 fee rules |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the precompile (levels 44, 65; v1 only) and its block cost, and the v1 fee rules |

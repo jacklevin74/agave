@@ -28,6 +28,9 @@ pub struct SigverifyFeatures {
     pub enable_mldsa_accounts: bool,
     /// X1 `enable_mldsa_87`: native ML-DSA-87 signers.
     pub enable_mldsa_87: bool,
+    /// X1 `enable_mldsa_account_rekey` (gap 5): auth entries for Ed25519
+    /// (re-keyed) signers are verified too.
+    pub enable_mldsa_account_rekey: bool,
 }
 
 /// `agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE` (perf does not
@@ -50,6 +53,7 @@ impl SigverifyFeatures {
     /// The native ML-DSA account gates.
     pub fn mldsa_account_features(&self) -> x1_mldsa_account::AccountFeatures {
         x1_mldsa_account::AccountFeatures::new(self.enable_mldsa_accounts, self.enable_mldsa_87)
+            .with_rekey_auth(self.enable_mldsa_accounts && self.enable_mldsa_account_rekey)
     }
 }
 
@@ -83,6 +87,19 @@ fn verify_packet(
             && features
                 .max_v1_transaction_size()
                 .is_none_or(|max_size| data.len() > max_size)
+        {
+            return false;
+        }
+
+        // X1 (external audit M3): an Ed25519-only v1 transaction with an auth
+        // instruction is verified here without its auth entries while re-key
+        // auth is off (and refused by the bank then). Drop it: held across
+        // the activation epoch it would reach a block whose replay verifies
+        // the entries.
+        if matches!(view.version(), TransactionVersion::V1)
+            && !features.mldsa_account_features().enable_rekey_auth
+            && !x1_mldsa_account::has_mldsa_slots(view.signatures())
+            && x1_mldsa_account::has_auth_instruction(view.message_data())
         {
             return false;
         }
@@ -728,6 +745,45 @@ mod tests {
         assert!(verify_packet(&mut packet, false, v1_features(true, false)));
     }
 
+    /// X1 (external audit M3): an Ed25519-only v1 transaction carrying an
+    /// auth instruction (junk entry) is dropped while re-key auth is off; with
+    /// it on, its entry is verified (and the junk one fails).
+    #[test]
+    fn test_verify_packet_drops_unverified_rekey_auth() {
+        let payer = Keypair::new();
+        let mut data = vec![1u8, x1_mldsa_account::AUTH_VERSION, 0, 1];
+        data.resize(
+            x1_mldsa_account::AUTH_HEADER_SIZE + x1_mldsa_account::AUTH_ENTRY_SIZE,
+            0,
+        );
+        let message = solana_message::v1::Message::try_compile_with_config(
+            &payer.pubkey(),
+            &[Instruction::new_with_bytes(
+                x1_mldsa_account::id(),
+                &data,
+                vec![],
+            )],
+            Hash::new_unique(),
+            solana_message::v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+        let bytes = wincode::serialize(&tx).unwrap();
+        let features = |rekey: bool| SigverifyFeatures {
+            enable_mldsa_accounts: true,
+            enable_mldsa_account_rekey: rekey,
+            ..v1_features(true, true)
+        };
+        for rekey in [false, true] {
+            let mut packet = BytesPacket::from_bytes(None, Bytes::from(bytes.clone()));
+            assert!(!verify_packet(&mut packet, false, features(rekey)));
+        }
+        // Without the auth instruction the same payer's transaction passes.
+        let tx = test_tx_v1();
+        let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
+        assert!(verify_packet(&mut packet, false, features(false)));
+    }
+
     /// X1: v1 transactions are dropped while v1 is not accepted
     /// (`FeatureSnapshot::accepts_tx_v1`).
     #[test]
@@ -852,6 +908,60 @@ mod tests {
         BytesPacket::from_bytes(None, Bytes::from(wincode::serialize(tx).unwrap()))
     }
 
+    /// X1 gap 5: an Ed25519 fee payer with a re-key auth entry. With
+    /// `enable_mldsa_account_rekey` the entry's ML-DSA signature is verified
+    /// (a corrupted one is dropped); without it the auth instruction of an
+    /// Ed25519-only transaction is not verified here (the bank rejects it).
+    #[test]
+    fn test_rekey_auth_entries_are_verified_with_the_gate() {
+        let payer = Keypair::new();
+        let key = x1_mldsa_account::builder::MlDsaAccountKeypair::from_seed_44(&[7u8; 32]);
+        let mut tx = x1_mldsa_account::builder::build_v1_rekeyed_transaction(
+            &payer,
+            &key,
+            &[Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[1],
+                vec![AccountMeta::new(payer.pubkey(), true)],
+            )],
+            &[],
+            Hash::default(),
+            solana_message::v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let rekey = SigverifyFeatures {
+            enable_tx_v1: true,
+            enable_mldsa_accounts: true,
+            enable_mldsa_account_rekey: true,
+            ..SigverifyFeatures::default()
+        };
+        assert!(rekey.mldsa_account_features().enable_rekey_auth);
+        // Needs the accounts gate too.
+        assert!(
+            !SigverifyFeatures {
+                enable_mldsa_accounts: false,
+                ..rekey
+            }
+            .mldsa_account_features()
+            .enable_rekey_auth
+        );
+        assert!(verify_packet(&mut packet_of(&tx), false, rekey));
+        if let VersionedMessage::V1(message) = &mut tx.message {
+            let auth = message.instructions.last_mut().unwrap();
+            let last = auth.data.len() - 1;
+            auth.data[last] ^= 1;
+        }
+        tx.signatures[0] = payer.sign_message(&tx.message.serialize());
+        assert!(!verify_packet(&mut packet_of(&tx), false, rekey));
+        let no_rekey = SigverifyFeatures {
+            enable_mldsa_account_rekey: false,
+            ..rekey
+        };
+        // External audit M3: without re-key auth such a transaction is
+        // dropped (before, it passed on its Ed25519 signature alone).
+        assert!(!verify_packet(&mut packet_of(&tx), false, no_rekey));
+    }
+
     /// A native ML-DSA-44 transfer verifies with `enable_tx_v1_8k` on and
     /// off (it is under 4096 bytes).
     #[test_case(false; "8k_off")]
@@ -864,6 +974,7 @@ mod tests {
             enable_tx_v1_8k,
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
+            enable_mldsa_account_rekey: false,
         };
         assert!(verify_packet(&mut packet_of(&tx), false, features));
     }
@@ -886,6 +997,7 @@ mod tests {
             enable_tx_v1_8k,
             enable_mldsa_accounts: true,
             enable_mldsa_87,
+            enable_mldsa_account_rekey: false,
         };
         let tx87 = mldsa_87_transfer_tx();
         assert_eq!(wincode::serialize(&tx87).unwrap().len(), 7487);
@@ -907,6 +1019,7 @@ mod tests {
             enable_tx_v1_8k: true,
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
+            enable_mldsa_account_rekey: false,
         };
         let mut tx = mldsa_87_transfer_tx();
         if let VersionedMessage::V1(message) = &mut tx.message {

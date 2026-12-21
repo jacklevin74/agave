@@ -79,6 +79,7 @@ use {
         non_circulating_supply::{NonCirculatingSupply, calculate_non_circulating_supply},
         prioritization_fee_cache::PrioritizationFeeCache,
         stake_utils,
+        x1_pq_finality::{CleanRootPin, FinalizedState},
     },
     solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
     solana_send_transaction_service::send_transaction_service::TransactionInfo,
@@ -182,6 +183,14 @@ fn rank_map_response(epoch: Epoch, stakes: &VersionedEpochStakes) -> Arc<RpcVatA
         total_stake: rank_map.total_stake().get(),
         validators,
     })
+}
+
+/// M1: whether `finalized` is capped at ML-DSA finality (enforced), so it may
+/// stand below the root. Never with the gate off.
+fn x1_finalized_capped(block_commitment_cache: &BlockCommitmentCache) -> bool {
+    block_commitment_cache
+        .x1_pq_status()
+        .is_some_and(|status| status.enforced)
 }
 
 fn is_finalized(
@@ -307,13 +316,56 @@ impl JsonRpcRequestProcessor {
     }
 }
 
+/// X1 gap 1: how a method reads account state through the bank it is
+/// served (see [`JsonRpcRequestProcessor::get_account_bank_with_config`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X1AccountRead {
+    /// Reads of given accounts (exact through the kept finalized bank while
+    /// its state is pinned).
+    Point,
+    /// Index scans: they read the latest roots, never a bank's own slot below
+    /// the root.
+    Scan,
+}
+
+/// X1 gap 1: an account read at `finalized` that the kept finalized bank
+/// below the root cannot serve (enforced ML-DSA finality checkpoints).
+pub const X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE: i64 = -32090;
+
+fn x1_finalized_state_message(slot: Slot, read: X1AccountRead) -> String {
+    match read {
+        X1AccountRead::Scan => format!(
+            "account scans are not served at the finalized slot {slot}: it is below this node's \
+             root while ML-DSA finality checkpoints are enforced; use commitment \"confirmed\""
+        ),
+        X1AccountRead::Point => format!(
+            "the account state at the finalized slot {slot} is no longer available on this node \
+             (no ML-DSA finality certificate for too long, or PQ finality halted); use commitment \
+             \"confirmed\""
+        ),
+    }
+}
+
+fn x1_finalized_state_error(slot: Slot, read: X1AccountRead) -> Error {
+    Error {
+        code: error::ErrorCode::ServerError(X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE),
+        message: x1_finalized_state_message(slot, read),
+        data: None,
+    }
+}
+
 impl JsonRpcRequestProcessor {
     fn get_bank_with_config(&self, config: RpcContextConfig) -> Result<Arc<Bank>> {
         let RpcContextConfig {
             commitment,
             min_context_slot,
         } = config;
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
+        Self::check_min_context_slot(&bank, min_context_slot)?;
+        Ok(bank)
+    }
+
+    fn check_min_context_slot(bank: &Bank, min_context_slot: Option<Slot>) -> Result<()> {
         if let Some(min_context_slot) = min_context_slot
             && bank.slot() < min_context_slot
         {
@@ -322,7 +374,99 @@ impl JsonRpcRequestProcessor {
             }
             .into());
         }
-        Ok(bank)
+        Ok(())
+    }
+
+    /// X1 gap 1: [`Self::get_bank_with_config`] for a method that reads
+    /// account state. When the bank is the finalized bank kept below the root
+    /// (enforced PQ finality), point reads get the pin that keeps its state
+    /// readable (hold it while reading), or an explicit error once that state
+    /// may be gone; scans always get the error (they would read the root's
+    /// state). Any other bank: as upstream, no pin.
+    fn get_account_bank_with_config(
+        &self,
+        config: RpcContextConfig,
+        read: X1AccountRead,
+    ) -> Result<(Arc<Bank>, Option<Arc<CleanRootPin>>)> {
+        if let Some(slot) = self.x1_finalized_unavailable(config.commitment) {
+            return Err(x1_finalized_state_error(slot, read));
+        }
+        let (bank, x1_finalized) = self.bank_and_x1_finalized(config.commitment);
+        Self::check_min_context_slot(&bank, config.min_context_slot)?;
+        let Some(FinalizedState { state_pin, .. }) = x1_finalized else {
+            return Ok((bank, None));
+        };
+        match (read, state_pin) {
+            (X1AccountRead::Point, Some(pin)) => Ok((bank, Some(pin))),
+            _ => Err(x1_finalized_state_error(bank.slot(), read)),
+        }
+    }
+
+    /// X1 gap 1: the bank for a blockhash method (`getLatestBlockhash`,
+    /// `isBlockhashValid`). Called without a commitment while `finalized` is
+    /// the kept bank below the root, whose blockhash is usually past the
+    /// maximum age, or has no bank after a restart: the root bank instead
+    /// ([`Self::x1_root_bank_for_default`]). Otherwise as upstream.
+    fn get_blockhash_bank_with_config(&self, config: RpcContextConfig) -> Result<Arc<Bank>> {
+        if let Some(root_bank) = self.x1_root_bank_for_default(config.commitment) {
+            Self::check_min_context_slot(&root_bank, config.min_context_slot)?;
+            return Ok(root_bank);
+        }
+        self.get_bank_with_config(config)
+    }
+
+    /// X1 gap 1: the bank for a method that runs or prices a transaction
+    /// (`simulateTransaction`, `sendTransaction` preflight,
+    /// `getFeeForMessage`): the root bank when called without a commitment
+    /// while `finalized` is the kept bank below the root or has no bank
+    /// after a restart (see
+    /// [`Self::get_blockhash_bank_with_config`]); otherwise
+    /// [`Self::get_account_bank_with_config`] for point reads.
+    fn get_transaction_bank_with_config(
+        &self,
+        config: RpcContextConfig,
+    ) -> Result<(Arc<Bank>, Option<Arc<CleanRootPin>>)> {
+        if let Some(root_bank) = self.x1_root_bank_for_default(config.commitment) {
+            Self::check_min_context_slot(&root_bank, config.min_context_slot)?;
+            return Ok((root_bank, None));
+        }
+        self.get_account_bank_with_config(config, X1AccountRead::Point)
+    }
+
+    /// X1 gap 1: [`Self::bank`] for the scans of `getLargestAccounts` and
+    /// `getSupply` (custom-error methods): refused through the kept
+    /// finalized bank below the root, as in
+    /// [`Self::get_account_bank_with_config`].
+    #[allow(clippy::result_large_err)]
+    fn x1_scan_bank(&self, commitment: Option<CommitmentConfig>) -> RpcCustomResult<Arc<Bank>> {
+        if let Some(slot) = self.x1_finalized_unavailable(commitment) {
+            return Err(RpcCustomError::ScanError {
+                message: x1_finalized_state_message(slot, X1AccountRead::Scan),
+            });
+        }
+        match self.bank_and_x1_finalized(commitment) {
+            (bank, None) => Ok(bank),
+            (bank, Some(_)) => Err(RpcCustomError::ScanError {
+                message: x1_finalized_state_message(bank.slot(), X1AccountRead::Scan),
+            }),
+        }
+    }
+
+    /// The root bank when `commitment` is unspecified and the default
+    /// (`finalized`) bank is the kept finalized bank below the root, or
+    /// `finalized` stands at a restored slot without a bank (after a
+    /// restart, SIMD-0772; review item #3): a blockhash or fee is not a
+    /// finality claim, so default clients still land transactions. An
+    /// explicit `finalized` is still refused.
+    fn x1_root_bank_for_default(&self, commitment: Option<CommitmentConfig>) -> Option<Arc<Bank>> {
+        if commitment.is_some() {
+            return None;
+        }
+        if self.x1_finalized_unavailable(None).is_some() {
+            return Some(self.bank_forks.read().unwrap().root_bank());
+        }
+        let (_, x1_finalized) = self.bank_and_x1_finalized(None);
+        x1_finalized.map(|_| self.bank_forks.read().unwrap().root_bank())
     }
 
     fn check_if_transaction_history_enabled(&self) -> Result<()> {
@@ -383,8 +527,42 @@ impl JsonRpcRequestProcessor {
         Ok(accounts)
     }
 
-    #[allow(deprecated)]
     fn bank(&self, commitment: Option<CommitmentConfig>) -> Arc<Bank> {
+        self.bank_and_x1_finalized(commitment).0
+    }
+
+    /// SIMD-0772: the `finalized` slot this node reports while it stands at
+    /// a restored PQ-final slot whose bank is gone (after a restart), if
+    /// `commitment` asks for `finalized`.
+    fn x1_finalized_unavailable(&self, commitment: Option<CommitmentConfig>) -> Option<Slot> {
+        let commitment = commitment.unwrap_or_default();
+        if !commitment.is_finalized() {
+            return None;
+        }
+        let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+        let slot = block_commitment_cache.slot_with_commitment(commitment.commitment);
+        block_commitment_cache
+            .x1_finalized_unavailable(slot)
+            .then_some(slot)
+    }
+
+    /// [`Self::bank`], refusing `finalized` with the "finalized state
+    /// unavailable" error while it stands at a restored slot without a bank
+    /// (SIMD-0772): never the root bank instead.
+    fn bank_checked(&self, commitment: Option<CommitmentConfig>) -> Result<Arc<Bank>> {
+        if let Some(slot) = self.x1_finalized_unavailable(commitment) {
+            return Err(x1_finalized_state_error(slot, X1AccountRead::Point));
+        }
+        Ok(self.bank(commitment))
+    }
+
+    /// [`Self::bank`], and whether it is the finalized bank kept below the
+    /// root (X1 gap 1, enforced PQ finality), with its state pin.
+    #[allow(deprecated)]
+    fn bank_and_x1_finalized(
+        &self,
+        commitment: Option<CommitmentConfig>,
+    ) -> (Arc<Bank>, Option<FinalizedState>) {
         debug!("RPC commitment_config: {commitment:?}");
 
         let commitment = commitment.unwrap_or_default();
@@ -396,14 +574,18 @@ impl JsonRpcRequestProcessor {
                 .bank
                 .clone();
             debug!("RPC using optimistically confirmed slot: {:?}", bank.slot());
-            return bank;
+            return (bank, None);
         }
 
-        let slot = self
-            .block_commitment_cache
-            .read()
-            .unwrap()
-            .slot_with_commitment(commitment.commitment);
+        let (slot, x1_finalized) = {
+            let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+            let slot = block_commitment_cache.slot_with_commitment(commitment.commitment);
+            let x1_finalized = commitment
+                .is_finalized()
+                .then(|| block_commitment_cache.x1_finalized_state(slot))
+                .flatten();
+            (slot, x1_finalized)
+        };
 
         match commitment.commitment {
             CommitmentLevel::Processed => {
@@ -415,8 +597,13 @@ impl JsonRpcRequestProcessor {
             CommitmentLevel::Confirmed => unreachable!(), // SingleGossip variant is deprecated
         };
 
+        // X1 gap 1 (enforced PQ finality): `finalized` may stand below the
+        // root, at a bank BankForks has pruned and the commitment cache kept.
+        if let Some(x1_finalized) = x1_finalized {
+            return (x1_finalized.bank.clone(), Some(x1_finalized));
+        }
         let r_bank_forks = self.bank_forks.read().unwrap();
-        r_bank_forks.get(slot).unwrap_or_else(|| {
+        let bank = r_bank_forks.get(slot).unwrap_or_else(|| {
             // We log a warning instead of returning an error, because all known error cases
             // are due to known bugs that should be fixed instead.
             //
@@ -433,7 +620,8 @@ impl JsonRpcRequestProcessor {
                 commitment.commitment, slot
             );
             r_bank_forks.root_bank()
-        })
+        });
+        (bank, None)
     }
 
     fn genesis_creation_time(&self) -> UnixTimestamp {
@@ -585,10 +773,13 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
+        let (bank, _x1_state_pin) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot,
+            },
+            X1AccountRead::Point,
+        )?;
         let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
 
         let response = self
@@ -613,10 +804,13 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
+        let (bank, _x1_state_pin) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot,
+            },
+            X1AccountRead::Point,
+        )?;
         let encoding = encoding.unwrap_or(UiAccountEncoding::Base64);
 
         let mut accounts = Vec::with_capacity(pubkeys.len());
@@ -657,10 +851,13 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
+        let (bank, _) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot,
+            },
+            X1AccountRead::Scan,
+        )?;
         let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
         optimize_filters(&mut filters);
         let keyed_accounts = {
@@ -964,37 +1161,41 @@ impl JsonRpcRequestProcessor {
         Ok(rewards_response)
     }
 
+    /// Review r1 S6: refused at `finalized` while it stands at a restored
+    /// slot without a bank (SIMD-0772), never the root bank's answer.
     pub fn get_inflation_governor(
         &self,
         commitment: Option<CommitmentConfig>,
-    ) -> RpcInflationGovernor {
-        self.bank(commitment).inflation().into()
+    ) -> Result<RpcInflationGovernor> {
+        Ok(self.bank_checked(commitment)?.inflation().into())
     }
 
-    pub fn get_inflation_rate(&self) -> RpcInflationRate {
-        let bank = self.bank(None);
+    /// Review r1 S6: as [`Self::get_inflation_governor`] (the default
+    /// commitment is `finalized`).
+    pub fn get_inflation_rate(&self) -> Result<RpcInflationRate> {
+        let bank = self.bank_checked(None)?;
         let epoch = bank.epoch();
         if bank.feature_set.snapshot().remove_runtime_float_ops {
             let rate = bank
                 .integer_inflation_rate()
                 .expect("inflation rate calculation failed") as f64
                 / agave_math_utils::inflation::RATE_SCALE as f64;
-            return RpcInflationRate {
+            return Ok(RpcInflationRate {
                 total: rate,
                 validator: rate,
                 foundation: 0.0,
                 epoch,
-            };
+            });
         }
         let inflation = bank.inflation();
         let slot_in_year = bank.slot_in_year_for_inflation();
 
-        RpcInflationRate {
+        Ok(RpcInflationRate {
             total: inflation.total(slot_in_year),
             validator: inflation.validator(slot_in_year),
             foundation: inflation.foundation(slot_in_year),
             epoch,
-        }
+        })
     }
 
     pub fn get_epoch_schedule(&self) -> EpochSchedule {
@@ -1069,7 +1270,8 @@ impl JsonRpcRequestProcessor {
         pubkey: &Pubkey,
         config: RpcContextConfig,
     ) -> Result<RpcResponse<u64>> {
-        let bank = self.get_bank_with_config(config)?;
+        let (bank, _x1_state_pin) =
+            self.get_account_bank_with_config(config, X1AccountRead::Point)?;
         Ok(new_response(&bank, bank.get_balance(pubkey)))
     }
 
@@ -1078,7 +1280,7 @@ impl JsonRpcRequestProcessor {
         signature: &Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<bool>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         let status = bank.get_signature_status(signature);
         match status {
             Some(status) => Ok(new_response(&bank, status.is_ok())),
@@ -1125,7 +1327,7 @@ impl JsonRpcRequestProcessor {
         start_slot: Slot,
         limit: usize,
     ) -> Result<Vec<Pubkey>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
 
         let (mut epoch, mut slot_index) =
             bank.epoch_schedule().get_epoch_and_slot_index(start_slot);
@@ -1197,7 +1399,7 @@ impl JsonRpcRequestProcessor {
         config: Option<RpcLargestAccountsConfig>,
     ) -> RpcCustomResult<RpcResponse<Vec<RpcAccountBalance>>> {
         let config = config.unwrap_or_default();
-        let bank = self.bank(config.commitment);
+        let bank = self.x1_scan_bank(config.commitment)?;
 
         if let Some((slot, accounts)) = self.get_cached_largest_accounts(&config.filter) {
             Ok(RpcResponse {
@@ -1252,7 +1454,7 @@ impl JsonRpcRequestProcessor {
         config: Option<RpcSupplyConfig>,
     ) -> RpcCustomResult<RpcResponse<RpcSupply>> {
         let config = config.unwrap_or_default();
-        let bank = self.bank(config.commitment);
+        let bank = self.x1_scan_bank(config.commitment)?;
         let non_circulating_supply =
             self.calculate_non_circulating_supply(&bank)
                 .await
@@ -1293,7 +1495,7 @@ impl JsonRpcRequestProcessor {
             None
         };
 
-        let bank = self.bank(config.commitment);
+        let bank = self.bank_checked(config.commitment)?;
         let vote_accounts = bank.vote_accounts();
         let epoch_vote_accounts = bank
             .epoch_vote_accounts(bank.get_epoch_and_slot_index(bank.slot()).0)
@@ -1437,6 +1639,54 @@ impl JsonRpcRequestProcessor {
             )
     }
 
+    /// M1: the highest slot a history request at `commitment` serves from
+    /// the rooted blockstore. While ML-DSA finality checkpoints are enforced,
+    /// `finalized` (F) may stand far below the root (about 900 slots, more
+    /// during a stall or halt), past the confirmed bank's status cache: a
+    /// non-`finalized` request then reads the rooted blockstore up to the
+    /// root, bounded by complete transaction status. `finalized` requests,
+    /// and every request while not enforced (gate off), keep F as upstream.
+    fn x1_rooted_history_slot(&self, commitment: CommitmentConfig) -> Slot {
+        let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+        let finalized = block_commitment_cache.highest_super_majority_root();
+        if commitment.is_finalized() || !x1_finalized_capped(&block_commitment_cache) {
+            return finalized;
+        }
+        finalized.max(
+            block_commitment_cache.root().min(
+                self.max_complete_and_rooted_transaction_status_slot
+                    .load(Ordering::SeqCst),
+            ),
+        )
+    }
+
+    /// M1: bounds a `getBlocksWithLimit` answer from Bigtable, which holds
+    /// rooted slots and so may run past a PQ-capped `finalized` (F): while
+    /// capped, only slots up to [`Self::x1_rooted_history_slot`] are kept, as
+    /// the blockstore path and the other Bigtable fallbacks do. With the gate
+    /// off the answer is returned unchanged, as upstream.
+    fn x1_bound_bigtable_blocks(
+        &self,
+        commitment: CommitmentConfig,
+        mut blocks: Vec<Slot>,
+    ) -> Vec<Slot> {
+        let capped = x1_finalized_capped(&self.block_commitment_cache.read().unwrap());
+        if capped {
+            let rooted_history_slot = self.x1_rooted_history_slot(commitment);
+            blocks.retain(|slot| *slot <= rooted_history_slot);
+        }
+        blocks
+    }
+
+    /// M1: [`Self::highest_complete_transaction_history_root`] for a request
+    /// at `commitment` (see [`Self::x1_rooted_history_slot`]).
+    fn x1_complete_transaction_history_root(&self, commitment: CommitmentConfig) -> Slot {
+        self.x1_rooted_history_slot(commitment).min(
+            self.max_complete_and_rooted_transaction_status_slot
+                .load(Ordering::SeqCst),
+        )
+    }
+
     #[allow(clippy::result_large_err)]
     pub async fn get_block(
         &self,
@@ -1461,14 +1711,9 @@ impl JsonRpcRequestProcessor {
         let commitment = config.commitment.unwrap_or_default();
         check_is_at_least_confirmed(commitment)?;
 
-        // Block is old enough to be finalized
-        if slot
-            <= self
-                .block_commitment_cache
-                .read()
-                .unwrap()
-                .highest_super_majority_root()
-        {
+        // Block is old enough to be finalized (M1: or rooted, for a
+        // non-`finalized` request while `finalized` is PQ-capped)
+        if slot <= self.x1_rooted_history_slot(commitment) {
             Self::check_blockstore_writes_complete(
                 slot,
                 &self.max_complete_and_rooted_transaction_status_slot,
@@ -1641,17 +1886,19 @@ impl JsonRpcRequestProcessor {
             }
         }
 
-        // Finalized blocks.
+        // Finalized blocks (M1: rooted blocks, for a `confirmed` request
+        // while `finalized` is PQ-capped).
         //
         // `rooted_slot_iterator` yields roots in ascending order with no upper
         // bound, so `take_while` (not `filter`) must be used to stop as soon as a
         // root exceeds the requested range. This mirrors `get_blocks_with_limit`,
         // which bounds the same iterator with `take(limit)`.
+        let rooted_history_slot = self.x1_rooted_history_slot(commitment);
         let mut blocks: Vec<_> = self
             .blockstore
             .rooted_slot_iterator(max(start_slot, lowest_blockstore_slot))
             .map_err(|_| Error::internal_error())?
-            .take_while(|&slot| slot <= end_slot && slot <= highest_super_majority_root)
+            .take_while(|&slot| slot <= end_slot && slot <= rooted_history_slot)
             .collect();
         let last_element = blocks
             .last()
@@ -1716,20 +1963,23 @@ impl JsonRpcRequestProcessor {
             // range can be fetched from BigTable. This range should not ever run into unfinalized
             // confirmed blocks due to MAX_GET_CONFIRMED_BLOCKS_RANGE
             if let Some(bigtable_ledger_storage) = &self.bigtable_ledger_storage {
-                return Ok(bigtable_ledger_storage
+                let blocks = bigtable_ledger_storage
                     .get_confirmed_blocks(start_slot, limit)
                     .await
-                    .unwrap_or_default());
+                    .unwrap_or_default();
+                return Ok(self.x1_bound_bigtable_blocks(commitment, blocks));
             }
         }
 
-        // Finalized blocks
+        // Finalized blocks (M1: rooted blocks, for a `confirmed` request
+        // while `finalized` is PQ-capped)
+        let rooted_history_slot = self.x1_rooted_history_slot(commitment);
         let mut blocks: Vec<_> = self
             .blockstore
             .rooted_slot_iterator(max(start_slot, lowest_blockstore_slot))
             .map_err(|_| Error::internal_error())?
             .take(limit)
-            .filter(|&slot| slot <= highest_super_majority_root)
+            .filter(|&slot| slot <= rooted_history_slot)
             .collect();
 
         // Maybe add confirmed blocks
@@ -1757,13 +2007,18 @@ impl JsonRpcRequestProcessor {
         if slot == 0 {
             return Ok(Some(self.genesis_creation_time()));
         }
-        if slot
-            <= self
-                .block_commitment_cache
-                .read()
-                .unwrap()
-                .highest_super_majority_root()
-        {
+        // M1: while `finalized` is PQ-capped below the root, every rooted
+        // slot is served from the blockstore (its bank is pruned).
+        let rooted_slot = {
+            let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+            let finalized = block_commitment_cache.highest_super_majority_root();
+            if x1_finalized_capped(&block_commitment_cache) {
+                finalized.max(block_commitment_cache.root())
+            } else {
+                finalized
+            }
+        };
+        if slot <= rooted_slot {
             Self::check_blockstore_writes_complete(
                 slot,
                 &self.max_complete_and_rooted_transaction_status_slot,
@@ -1796,7 +2051,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<RpcSignatureConfirmation>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         Ok(self
             .get_transaction_status(signature, &bank)
             .map(|transaction_status| {
@@ -1815,7 +2070,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<transaction::Result<()>>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank_checked(commitment)?;
         Ok(bank
             .get_signature_status_slot(&signature)
             .map(|(_, status)| status))
@@ -1837,6 +2092,15 @@ impl JsonRpcRequestProcessor {
             .unwrap_or_else(CommitmentConfig::processed);
         let highest_complete_transaction_history_root =
             self.highest_complete_transaction_history_root();
+        // M1: a non-`finalized` history search also finds rooted statuses
+        // above a PQ-capped `finalized` (labelled `confirmed`); otherwise this
+        // is `highest_complete_transaction_history_root`.
+        let rooted_history_root = self.x1_complete_transaction_history_root(commitment);
+        let highest_super_majority_root = self
+            .block_commitment_cache
+            .read()
+            .unwrap()
+            .highest_super_majority_root();
         let gate_transaction_history = search_transaction_history && commitment.is_finalized();
         if gate_transaction_history
             && highest_complete_transaction_history_root
@@ -1866,17 +2130,20 @@ impl JsonRpcRequestProcessor {
                     .blockstore
                     .get_rooted_transaction_status(signature)
                     .map_err(|_| Error::internal_error())?
-                    .filter(|(slot, _status_meta)| {
-                        *slot <= highest_complete_transaction_history_root
-                    })
+                    .filter(|(slot, _status_meta)| *slot <= rooted_history_root)
                     .map(|(slot, status_meta)| {
                         let err = status_meta.status.clone().err();
+                        let confirmation_status = if slot <= highest_super_majority_root {
+                            TransactionConfirmationStatus::Finalized
+                        } else {
+                            TransactionConfirmationStatus::Confirmed
+                        };
                         TransactionStatus {
                             slot,
                             status: status_meta.status,
                             confirmations: None,
                             err,
-                            confirmation_status: Some(TransactionConfirmationStatus::Finalized),
+                            confirmation_status: Some(confirmation_status),
                         }
                     })
                 {
@@ -1963,8 +2230,10 @@ impl JsonRpcRequestProcessor {
         check_is_at_least_confirmed(commitment)?;
 
         let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
+        // M1: for a `confirmed` request while `finalized` is PQ-capped, the
+        // rooted history up to the root (see `x1_rooted_history_slot`).
         let highest_complete_transaction_history_root =
-            self.highest_complete_transaction_history_root();
+            self.x1_complete_transaction_history_root(commitment);
         // Fail fast, before consulting the blockstore or bigtable, when this
         // node's view at the requested commitment is behind the caller's
         // minimum. Mirrors getSignaturesForAddress.
@@ -2071,10 +2340,11 @@ impl JsonRpcRequestProcessor {
             .read()
             .unwrap()
             .highest_super_majority_root();
-        let highest_complete_transaction_history_root = highest_super_majority_root.min(
-            self.max_complete_and_rooted_transaction_status_slot
-                .load(Ordering::SeqCst),
-        );
+        // M1: for a `confirmed` request while `finalized` is PQ-capped, the
+        // rooted history up to the root; the `Finalized` label stays at
+        // `highest_super_majority_root`.
+        let highest_complete_transaction_history_root =
+            self.x1_complete_transaction_history_root(commitment);
         let confirmed_bank = if commitment.is_confirmed() {
             Some(self.get_bank_with_config(config)?)
         } else {
@@ -2279,7 +2549,13 @@ impl JsonRpcRequestProcessor {
         pubkey: &Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<UiTokenAmount>> {
-        let bank = self.bank(commitment);
+        let (bank, _x1_state_pin) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot: None,
+            },
+            X1AccountRead::Point,
+        )?;
         let account = bank.get_account(pubkey).ok_or_else(|| {
             Error::invalid_params("Invalid param: could not find account".to_string())
         })?;
@@ -2303,7 +2579,13 @@ impl JsonRpcRequestProcessor {
         mint: &Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<UiTokenAmount>> {
-        let bank = self.bank(commitment);
+        let (bank, _x1_state_pin) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot: None,
+            },
+            X1AccountRead::Point,
+        )?;
         let mint_account = bank.get_account(mint).ok_or_else(|| {
             Error::invalid_params("Invalid param: could not find account".to_string())
         })?;
@@ -2342,7 +2624,13 @@ impl JsonRpcRequestProcessor {
         mint: Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<Vec<RpcTokenAccountBalance>>> {
-        let bank = self.bank(commitment);
+        let (bank, _) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot: None,
+            },
+            X1AccountRead::Scan,
+        )?;
         let (mint_owner, data) = get_mint_owner_and_additional_data(&bank, &mint)?;
         if !is_known_spl_token_id(&mint_owner) {
             return Err(Error::invalid_params(
@@ -2407,10 +2695,13 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
+        let (bank, _) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot,
+            },
+            X1AccountRead::Scan,
+        )?;
         let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
         let (token_program_id, mint) = get_token_program_id_and_mint(&bank, token_account_filter)?;
 
@@ -2461,10 +2752,13 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
+        let (bank, _) = self.get_account_bank_with_config(
+            RpcContextConfig {
+                commitment,
+                min_context_slot,
+            },
+            X1AccountRead::Scan,
+        )?;
         let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
         let (token_program_id, mint) = get_token_program_id_and_mint(&bank, token_account_filter)?;
 
@@ -2672,7 +2966,7 @@ impl JsonRpcRequestProcessor {
     }
 
     fn get_latest_blockhash(&self, config: RpcContextConfig) -> Result<RpcResponse<RpcBlockhash>> {
-        let bank = self.get_bank_with_config(config)?;
+        let bank = self.get_blockhash_bank_with_config(config)?;
         let blockhash = bank.last_blockhash();
         let last_valid_block_height = bank
             .get_blockhash_last_valid_block_height(&blockhash)
@@ -2691,7 +2985,7 @@ impl JsonRpcRequestProcessor {
         blockhash: &Hash,
         config: RpcContextConfig,
     ) -> Result<RpcResponse<bool>> {
-        let bank = self.get_bank_with_config(config)?;
+        let bank = self.get_blockhash_bank_with_config(config)?;
         let is_valid = bank.is_blockhash_valid(blockhash);
         Ok(new_response(&bank, is_valid))
     }
@@ -3086,6 +3380,16 @@ pub mod rpc_minimal {
         #[rpc(meta, name = "getIdentity")]
         fn get_identity(&self, meta: Self::Metadata) -> Result<RpcIdentity>;
 
+        /// X1 (SIMD-0772, owner decision 3): whether `finalized` is capped
+        /// at PQ finality or BLS-only right now (keyed stake below the
+        /// margin), with the PQ-finalized slot; `null` on a node without PQ
+        /// finality.
+        #[rpc(meta, name = "getX1PqFinality")]
+        fn get_x1_pq_finality(
+            &self,
+            meta: Self::Metadata,
+        ) -> Result<Option<solana_runtime::x1_pq_finality::PqStatusReport>>;
+
         #[rpc(meta, name = "getSlot")]
         fn get_slot(&self, meta: Self::Metadata, config: Option<RpcContextConfig>) -> Result<Slot>;
 
@@ -3216,6 +3520,14 @@ pub mod rpc_minimal {
             }
         }
 
+        fn get_x1_pq_finality(
+            &self,
+            meta: Self::Metadata,
+        ) -> Result<Option<solana_runtime::x1_pq_finality::PqStatusReport>> {
+            debug!("get_x1_pq_finality rpc request received");
+            Ok(meta.block_commitment_cache.read().unwrap().x1_pq_status())
+        }
+
         fn get_identity(&self, meta: Self::Metadata) -> Result<RpcIdentity> {
             debug!("get_identity rpc request received");
             Ok(RpcIdentity {
@@ -3316,7 +3628,8 @@ pub mod rpc_minimal {
                 .transpose()?;
             let key_by_vote_account = config.key_by_vote_account.unwrap_or_default();
 
-            let bank = meta.bank(config.commitment);
+            // Review r1 S6: never the root bank for `finalized`.
+            let bank = meta.bank_checked(config.commitment)?;
             let slot = slot.unwrap_or_else(|| bank.slot());
             let epoch = bank.epoch_schedule().get_epoch(slot);
 
@@ -3445,12 +3758,12 @@ pub mod rpc_bank {
             commitment: Option<CommitmentConfig>,
         ) -> Result<RpcInflationGovernor> {
             debug!("get_inflation_governor rpc request received");
-            Ok(meta.get_inflation_governor(commitment))
+            meta.get_inflation_governor(commitment)
         }
 
         fn get_inflation_rate(&self, meta: Self::Metadata) -> Result<RpcInflationRate> {
             debug!("get_inflation_rate rpc request received");
-            Ok(meta.get_inflation_rate())
+            meta.get_inflation_rate()
         }
 
         fn get_epoch_schedule(&self, meta: Self::Metadata) -> Result<EpochSchedule> {
@@ -3525,7 +3838,8 @@ pub mod rpc_bank {
                 None
             };
 
-            let bank = meta.bank(config.commitment);
+            // Review r1 S6: never the root bank for `finalized`.
+            let bank = meta.bank_checked(config.commitment)?;
             let (first_slot, last_slot) = match config.range {
                 None => (
                     bank.epoch_schedule().get_first_slot_in_epoch(bank.epoch()),
@@ -4147,7 +4461,8 @@ pub mod rpc_full {
             let pubkey = verify_pubkey(&pubkey_str)?;
 
             let config = config.unwrap_or_default();
-            let bank = meta.bank(config.commitment);
+            // Review r1 S6: never the root bank for `finalized`.
+            let bank = meta.bank_checked(config.commitment)?;
 
             let blockhash = if let Some(blockhash) = config.recent_blockhash {
                 verify_hash(&blockhash)?
@@ -4221,10 +4536,12 @@ pub mod rpc_full {
             } else {
                 preflight_commitment.map(|commitment| CommitmentConfig { commitment })
             };
-            let preflight_bank = &*meta.get_bank_with_config(RpcContextConfig {
-                commitment: preflight_commitment,
-                min_context_slot,
-            })?;
+            let (preflight_bank, _x1_state_pin) =
+                meta.get_transaction_bank_with_config(RpcContextConfig {
+                    commitment: preflight_commitment,
+                    min_context_slot,
+                })?;
+            let preflight_bank = &*preflight_bank;
             // X1: checked even with `skipPreflight`, since TPU sigverify
             // would drop such a transaction silently.
             verify_transaction_size(
@@ -4385,10 +4702,12 @@ pub mod rpc_full {
                 SanitizedTransactionView::try_new_sanitized(wire_transaction)
                     .map_err(map_transaction_view_error)?;
 
-            let bank = &*meta.get_bank_with_config(RpcContextConfig {
-                commitment,
-                min_context_slot,
-            })?;
+            let (bank, _x1_state_pin) =
+                meta.get_transaction_bank_with_config(RpcContextConfig {
+                    commitment,
+                    min_context_slot,
+                })?;
+            let bank = &*bank;
             verify_transaction_size(
                 sanitized_transaction_view.version(),
                 sanitized_transaction_view.data().len(),
@@ -4689,7 +5008,9 @@ pub mod rpc_full {
             let message_view = SanitizedMessageView::try_new_sanitized(message_wire)
                 .map_err(|_| Error::invalid_params("invalid transaction message"))?;
 
-            let bank = &*meta.get_bank_with_config(config.unwrap_or_default())?;
+            let (bank, _x1_state_pin) =
+                meta.get_transaction_bank_with_config(config.unwrap_or_default())?;
+            let bank = &*bank;
             verify_transaction_size(message_view.version(), message_view.data().len(), bank)?;
             let fee = bank.get_fee_for_message_view(&message_view);
             Ok(new_response(bank, fee))
@@ -6047,6 +6368,153 @@ pub mod tests {
         assert_eq!(response, expected);
     }
 
+    /// X1 gap 1 (enforced PQ finality): `finalized` may stand below the
+    /// root, at a bank BankForks has pruned; RPC serves it from the
+    /// commitment cache instead of falling back to the root.
+    #[test]
+    fn test_x1_finalized_bank_below_root() {
+        use solana_runtime::x1_pq_finality::{MAX_PINNED_STATE_SLOTS, PqFinalityStatus};
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(1_000_000_000);
+        let processor = JsonRpcRequestProcessor::new_from_bank(
+            Bank::new_for_tests(&genesis_config),
+            SocketAddrSpace::Unspecified,
+        );
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let pq = PqFinalityStatus::default();
+        let new_bank = |parent: Arc<Bank>, slot, lamports| {
+            let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+            bank.store_account(&key, &AccountSharedData::new(lamports, 0, &owner));
+            bank.freeze();
+            processor
+                .bank_forks
+                .write()
+                .unwrap()
+                .insert(bank)
+                .clone_without_scheduler()
+        };
+        let root_and_clean = |bank: &Arc<Bank>| {
+            processor
+                .bank_forks
+                .write()
+                .unwrap()
+                .set_root(bank.slot(), None, None);
+            let accounts_db = &bank.rc.accounts.accounts_db;
+            accounts_db.flush_accounts_cache(true, Some(bank.slot() - 1));
+            accounts_db.clean_accounts(bank.slot() - 1);
+            pq.on_root(bank);
+        };
+        let set_commitment = |root, finalized| {
+            let mut cache = processor.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(root, root);
+            cache.set_highest_super_majority_root(finalized);
+            cache.set_x1_finalized_state(pq.finalized_state());
+        };
+        // Enforcement starts at root 1, where `key` holds 10 lamports.
+        let root = processor.bank_forks.read().unwrap().root_bank();
+        let bank1 = new_bank(root, 1, 10);
+        processor
+            .bank_forks
+            .write()
+            .unwrap()
+            .set_root(1, None, None);
+        assert!(pq.start_enforcing(&bank1));
+        // `key` is written in every later rooted slot; cleaning runs on the
+        // root, as the background service does.
+        let mut tip = bank1.clone();
+        for slot in 2..=4 {
+            tip = new_bank(tip, slot, 10 + slot);
+        }
+        root_and_clean(&tip);
+        assert!(processor.bank_forks.read().unwrap().get(1).is_none());
+        set_commitment(4, 1);
+        let finalized = Some(CommitmentConfig::finalized());
+        let config = |commitment| RpcContextConfig {
+            commitment,
+            min_context_slot: None,
+        };
+        let error_code = |result: Result<()>| result.unwrap_err().code;
+        let unavailable =
+            ErrorCode::ServerError(X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE);
+        // Review 3 M1: the finalized bank reads the state as of its slot, at
+        // the default commitment too; other commitments read the tip.
+        assert_eq!(processor.get_slot(config(finalized)).unwrap(), 1);
+        for commitment in [finalized, None] {
+            let balance = processor.get_balance(&key, config(commitment)).unwrap();
+            assert_eq!((balance.context.slot, balance.value), (1, 10));
+        }
+        assert_eq!(
+            processor
+                .get_balance(&key, config(Some(CommitmentConfig::processed())))
+                .unwrap()
+                .value,
+            14
+        );
+        // Scans would read the root's state: refused at `finalized`.
+        assert_eq!(
+            error_code(
+                processor
+                    .get_account_bank_with_config(config(finalized), X1AccountRead::Scan)
+                    .map(|_| ())
+            ),
+            unavailable
+        );
+        assert!(processor.x1_scan_bank(finalized).is_err());
+        assert!(
+            processor
+                .x1_scan_bank(Some(CommitmentConfig::processed()))
+                .is_ok()
+        );
+        // Blockhash and transaction methods without a commitment use the
+        // root; with an explicit `finalized`, the finalized bank.
+        let blockhash = |commitment| {
+            processor
+                .get_latest_blockhash(config(commitment))
+                .unwrap()
+                .value
+                .blockhash
+        };
+        assert_eq!(blockhash(None), tip.last_blockhash().to_string());
+        assert_eq!(blockhash(finalized), bank1.last_blockhash().to_string());
+        assert_eq!(
+            processor
+                .get_transaction_bank_with_config(config(None))
+                .unwrap()
+                .0
+                .slot(),
+            4
+        );
+        // No certificate for longer than the bound: the state is no longer
+        // kept, and account reads at `finalized` are refused, not 0. The slot
+        // is still served.
+        let far = new_bank(tip.clone(), 1 + MAX_PINNED_STATE_SLOTS + 2, 30);
+        root_and_clean(&far);
+        set_commitment(far.slot(), 1);
+        assert_eq!(processor.get_slot(config(finalized)).unwrap(), 1);
+        assert_eq!(
+            error_code(processor.get_balance(&key, config(finalized)).map(|_| ())),
+            unavailable
+        );
+        assert_eq!(
+            processor
+                .get_balance(&key, config(Some(CommitmentConfig::processed())))
+                .unwrap()
+                .value,
+            30
+        );
+        // Not enforced: as upstream.
+        pq.stop_enforcing();
+        set_commitment(far.slot(), far.slot());
+        assert_eq!(processor.get_slot(config(finalized)).unwrap(), far.slot());
+        assert_eq!(
+            processor
+                .get_balance(&key, config(finalized))
+                .unwrap()
+                .value,
+            30
+        );
+    }
+
     #[test]
     fn test_rpc_get_slot_leader() {
         let rpc = RpcHandler::start();
@@ -6325,7 +6793,7 @@ pub mod tests {
                 .unwrap()
                 .set_highest_super_majority_root(slot);
             assert_eq!(
-                meta.get_inflation_rate(),
+                meta.get_inflation_rate().unwrap(),
                 RpcInflationRate {
                     total: expected_rate,
                     validator: expected_rate,
@@ -8392,6 +8860,179 @@ pub mod tests {
         assert_eq!(result, expected);
     }
 
+    /// SIMD-0772 (owner decision 3): `getX1PqFinality` reports whether
+    /// `finalized` is PQ-capped or BLS-only (`null` without PQ finality).
+    #[test]
+    fn test_rpc_get_x1_pq_finality() {
+        use solana_runtime::x1_pq_finality::PqStatusReport;
+        let rpc = RpcHandler::start();
+        let request = create_test_request("getX1PqFinality", None);
+        let result: Value = parse_success_result(rpc.handle_request_sync(request));
+        assert_eq!(result, Value::Null);
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_x1_pq_status(Some(PqStatusReport {
+                enforced: false,
+                bls_fallback: true,
+                halted: false,
+                pq_finalized_slot: 20,
+                finalized_slot: None,
+            }));
+        let request = create_test_request("getX1PqFinality", None);
+        let result: Value = parse_success_result(rpc.handle_request_sync(request));
+        assert_eq!(
+            result,
+            json!({
+                "enforced": false,
+                "blsFallback": true,
+                "halted": false,
+                "pqFinalizedSlot": 20,
+                "finalizedSlot": null,
+            })
+        );
+    }
+
+    /// Review r1 S7: while `finalized` stands at a restored slot without a
+    /// bank (SIMD-0772), reads at `finalized` are refused with -32090
+    /// (never answered from the root bank); other commitments are not.
+    #[test]
+    fn test_x1_finalized_unavailable_is_refused() {
+        let rpc = RpcHandler::start();
+        let address = rpc.mint_keypair.pubkey().to_string();
+        {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_highest_super_majority_root(7);
+            cache.set_x1_finalized_unavailable(Some(7));
+        }
+        let finalized = json!([{"commitment": "finalized"}]);
+        for (method, params) in [
+            (
+                "getBalance",
+                Some(json!([address, {"commitment": "finalized"}])),
+            ),
+            ("getAccountInfo", Some(json!([address]))),
+            (
+                "getLeaderSchedule",
+                Some(json!([null, {"commitment": "finalized"}])),
+            ),
+            ("getBlockProduction", Some(finalized.clone())),
+            ("getInflationGovernor", Some(finalized)),
+            ("getInflationRate", None),
+        ] {
+            let request = create_test_request(method, params);
+            let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+            assert_eq!(
+                code, X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE,
+                "{method}: {message}"
+            );
+        }
+        let request = create_test_request(
+            "getBalance",
+            Some(json!([address, {"commitment": "confirmed"}])),
+        );
+        let _: Value = parse_success_result(rpc.handle_request_sync(request));
+        // Review item #3: the blockhash and transaction methods answer from
+        // the root bank without a commitment (a blockhash or fee is not a
+        // finality claim), and still refuse an explicit `finalized`.
+        rpc.meta
+            .health
+            .stub_set_health_status(Some(RpcHealthStatus::Ok));
+        let root = rpc.bank_forks.read().unwrap().root_bank();
+        root.freeze();
+        let blockhash = root.last_blockhash();
+        let rent_exempt = root.get_minimum_balance_for_rent_exemption(0);
+        let transaction = |lamports| {
+            let tx = solana_system_transaction::transfer(
+                &rpc.mint_keypair,
+                &Pubkey::new_unique(),
+                rent_exempt + lamports,
+                blockhash,
+            );
+            BASE64_STANDARD.encode(wincode::serialize(&tx).unwrap())
+        };
+        let message = VersionedMessage::Legacy(Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                ..MessageHeader::default()
+            },
+            recent_blockhash: blockhash,
+            account_keys: vec![rpc.mint_keypair.pubkey()],
+            ..Message::default()
+        });
+        let message = BASE64_STANDARD.encode(wincode::serialize(&message).unwrap());
+        let base64 = json!({"encoding": "base64"});
+        let base64_finalized = json!({"encoding": "base64", "preflightCommitment": "finalized"});
+        let cases = |default: bool| {
+            let with = |config: Value| {
+                if default {
+                    config
+                } else {
+                    let mut config = config;
+                    config["commitment"] = json!("finalized");
+                    config
+                }
+            };
+            [
+                ("getLatestBlockhash", json!([with(json!({}))])),
+                (
+                    "isBlockhashValid",
+                    json!([blockhash.to_string(), with(json!({}))]),
+                ),
+                (
+                    "simulateTransaction",
+                    json!([transaction(1), with(base64.clone())]),
+                ),
+                (
+                    "sendTransaction",
+                    json!([
+                        transaction(2),
+                        if default {
+                            base64.clone()
+                        } else {
+                            base64_finalized.clone()
+                        }
+                    ]),
+                ),
+                (
+                    "getFeeForMessage",
+                    json!([message.clone(), with(json!({}))]),
+                ),
+            ]
+        };
+        for (method, params) in cases(true) {
+            let request = create_test_request(method, Some(params));
+            if method == "sendTransaction" {
+                let _: String = parse_success_result(rpc.handle_request_sync(request));
+                continue;
+            }
+            let response: RpcResponse<Value> =
+                parse_success_result(rpc.handle_request_sync(request));
+            assert_eq!(response.context.slot, root.slot(), "{method}");
+            match method {
+                "isBlockhashValid" => assert_eq!(response.value, json!(true)),
+                "simulateTransaction" => assert_eq!(response.value["err"], Value::Null),
+                "getFeeForMessage" => assert_eq!(response.value, json!(TEST_SIGNATURE_FEE)),
+                _ => {}
+            }
+        }
+        for (method, params) in cases(false) {
+            let request = create_test_request(method, Some(params));
+            let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+            assert_eq!(
+                code, X1_JSON_RPC_SERVER_ERROR_FINALIZED_STATE_UNAVAILABLE,
+                "{method}: {message}"
+            );
+        }
+        // A slot `finalized` holds a bank at again: answered.
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_x1_finalized_unavailable(None);
+        let request = create_test_request("getBalance", Some(json!([address])));
+        let _: Value = parse_success_result(rpc.handle_request_sync(request));
+    }
+
     #[test]
     fn test_rpc_get_max_slots() {
         let rpc = RpcHandler::start();
@@ -8619,6 +9260,179 @@ pub mod tests {
             let result: Value = parse_success_result(rpc.handle_request_sync(request));
             assert!(!result.is_null());
         }
+    }
+
+    /// M1: while `finalized` (F) is capped at ML-DSA finality far below the
+    /// root R, history requests at `confirmed` still serve rooted blocks and
+    /// transactions in (F, R - 300], which the confirmed bank's status cache
+    /// no longer covers; `finalized` requests and the `Finalized` label stay
+    /// at F, and with the gate off nothing changes.
+    #[test]
+    fn test_x1_confirmed_history_serves_rooted_blocks_above_capped_finalized() {
+        use solana_runtime::x1_pq_finality::PqStatusReport;
+        let rpc = RpcHandler::start();
+        // Genesis in the blockstore: the first available block stays 0.
+        fill_blockstore_slot_with_ticks(&rpc.blockstore, 1, 0, 0, Hash::default());
+        // A transaction rooted at slot 1.
+        let bank1 = rpc.advance_bank_to_confirmed_slot(1);
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0];
+        // A rooted block at 350 without a bank (pruned below the root).
+        let (rooted_slot, rooted_block_time) = (350, 1_700_000_000);
+        fill_blockstore_slot_with_ticks(&rpc.blockstore, 5, rooted_slot, 1, Hash::default());
+        rpc.blockstore.set_roots([0, rooted_slot].iter()).unwrap();
+        rpc.blockstore
+            .set_block_time(rooted_slot, rooted_block_time)
+            .unwrap();
+        // The root and the confirmed bank at R = 1000; slot 1 has left the
+        // status cache. F = 0: far below R - 300.
+        let root = 1000;
+        let confirmed = rpc.advance_bank_to_confirmed_slot(root);
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = confirmed;
+        bank1.clear_slot_signatures(1);
+        rpc.max_complete_transaction_status_slot
+            .store(root, Ordering::SeqCst);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(root, Ordering::SeqCst);
+        let set_cache = |enforced: bool| {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(root, root);
+            cache.set_highest_super_majority_root(0);
+            cache.set_x1_pq_status(enforced.then_some(PqStatusReport {
+                enforced: true,
+                bls_fallback: false,
+                halted: false,
+                pq_finalized_slot: 0,
+                finalized_slot: Some(0),
+            }));
+        };
+        let request = |method: &str, params: Value| -> Response {
+            rpc.handle_request_sync(create_test_request(method, Some(params)))
+        };
+        let commitment = |level: &str| json!({ "commitment": level });
+        let get_blocks = |level: &str| -> Vec<Slot> {
+            parse_success_result(request(
+                "getBlocks",
+                json!([2u64, root - 1, commitment(level)]),
+            ))
+        };
+        let get_blocks_with_limit = |level: &str| -> Vec<Slot> {
+            parse_success_result(request(
+                "getBlocksWithLimit",
+                json!([2u64, 1u64, commitment(level)]),
+            ))
+        };
+        let get_block = |level: &str| {
+            request(
+                "getBlock",
+                json!([rooted_slot, {"commitment": level, "transactionDetails": "none"}]),
+            )
+        };
+        let get_transaction = |level: &str| -> Value {
+            parse_success_result(request(
+                "getTransaction",
+                json!([signature.to_string(), commitment(level)]),
+            ))
+        };
+        let get_signatures_for_address = |level: &str| -> Vec<Value> {
+            parse_success_result(request(
+                "getSignaturesForAddress",
+                json!([rpc.mint_keypair.pubkey().to_string(), commitment(level)]),
+            ))
+        };
+        let get_signature_status = |level: &str| -> Value {
+            let result: Value = parse_success_result(request(
+                "getSignatureStatuses",
+                json!([
+                    [signature.to_string()],
+                    {"commitment": level, "searchTransactionHistory": true},
+                ]),
+            ));
+            result["value"][0].clone()
+        };
+
+        // Gate off (no PQ status): as upstream, nothing above F is served
+        // from the rooted blockstore.
+        set_cache(false);
+        assert_eq!(get_blocks("confirmed"), Vec::<Slot>::new());
+        assert_eq!(
+            parse_failure_response(get_block("confirmed")).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+        assert!(get_transaction("confirmed").is_null());
+        assert!(get_signature_status("confirmed").is_null());
+
+        // Enforced: `confirmed` serves the rooted history up to the root.
+        set_cache(true);
+        assert_eq!(get_blocks("confirmed"), vec![rooted_slot]);
+        assert_eq!(get_blocks_with_limit("confirmed"), vec![rooted_slot]);
+        let block: Value = parse_success_result(get_block("confirmed"));
+        assert_eq!(block["blockTime"], rooted_block_time);
+        let block_time: Option<UnixTimestamp> =
+            parse_success_result(request("getBlockTime", json!([rooted_slot])));
+        assert_eq!(block_time, Some(rooted_block_time));
+        assert_eq!(get_transaction("confirmed")["slot"], 1);
+        let signatures = get_signatures_for_address("confirmed");
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0]["signature"], signature.to_string());
+        assert_eq!(signatures[0]["confirmationStatus"], "confirmed");
+        let status = get_signature_status("confirmed");
+        assert_eq!(status["slot"], 1);
+        assert_eq!(status["confirmationStatus"], "confirmed");
+
+        // `finalized` stays at F.
+        assert_eq!(get_blocks("finalized"), Vec::<Slot>::new());
+        assert_eq!(get_blocks_with_limit("finalized"), Vec::<Slot>::new());
+        assert_eq!(
+            parse_failure_response(get_block("finalized")).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+        assert!(get_transaction("finalized").is_null());
+        assert!(get_signatures_for_address("finalized").is_empty());
+        assert!(get_signature_status("finalized").is_null());
+    }
+
+    /// M1 (SF-3): the Bigtable fallback of `getBlocksWithLimit` keeps a
+    /// `finalized` answer at a PQ-capped F, and a `confirmed` one at the
+    /// rooted history slot, like the blockstore path; with the gate off the
+    /// Bigtable answer is unchanged.
+    #[test]
+    fn test_x1_bigtable_blocks_with_limit_bounded_by_capped_finalized() {
+        use solana_runtime::x1_pq_finality::PqStatusReport;
+        let rpc = RpcHandler::start();
+        let (finalized, root) = (100, 1000);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(root, Ordering::SeqCst);
+        let set_cache = |enforced: bool| {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(root, root);
+            cache.set_highest_super_majority_root(finalized);
+            cache.set_x1_pq_status(enforced.then_some(PqStatusReport {
+                enforced: true,
+                bls_fallback: false,
+                halted: false,
+                pq_finalized_slot: finalized,
+                finalized_slot: Some(finalized),
+            }));
+        };
+        // Bigtable holds rooted slots on both sides of F and up past R.
+        let bigtable_blocks = vec![50, finalized, finalized + 1, 500, root, root + 1];
+        let bound = |level: CommitmentConfig| {
+            rpc.meta
+                .x1_bound_bigtable_blocks(level, bigtable_blocks.clone())
+        };
+
+        // Gate off: unchanged, as upstream.
+        set_cache(false);
+        assert_eq!(bound(CommitmentConfig::finalized()), bigtable_blocks);
+        assert_eq!(bound(CommitmentConfig::confirmed()), bigtable_blocks);
+
+        // Enforced: `finalized` stops at F, `confirmed` at the root.
+        set_cache(true);
+        assert_eq!(bound(CommitmentConfig::finalized()), vec![50, finalized]);
+        assert_eq!(
+            bound(CommitmentConfig::confirmed()),
+            vec![50, finalized, finalized + 1, 500, root]
+        );
     }
 
     #[test]

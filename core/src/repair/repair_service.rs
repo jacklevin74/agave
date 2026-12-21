@@ -13,7 +13,7 @@ use {
             repair_weight::RepairWeight,
             serve_repair::{
                 REPAIR_PEERS_CACHE_CAPACITY, RepairPeers, RepairProtocol, RepairRequestHeader,
-                ServeRepair, ShredRepairType,
+                ServeRepair, ShredRepairType, x1_wrap_repair_request,
             },
         },
     },
@@ -548,6 +548,9 @@ pub struct RepairInfo {
     pub repair_validators: Option<HashSet<Pubkey>>,
     // Validators which should be given priority when serving
     pub repair_whitelist: Arc<RwLock<HashSet<Pubkey>>>,
+    /// X1 gap 9 (`enable_mldsa_repair_sessions`): the node's ML-DSA repair
+    /// sessions; requests carry their tokens.
+    pub mldsa_repair_sessions: Option<Arc<x1_mldsa_pq::repair_session::MlDsaRepairSessions>>,
 }
 
 pub struct RepairSlotRange {
@@ -1035,6 +1038,7 @@ impl RepairService {
                     Box::new(StandardRepairHandler::new(blockstore.clone())),
                     migration_status.clone(),
                 )
+                .with_mldsa_repair_sessions(repair_info.mldsa_repair_sessions.clone())
             },
             repair_metrics: RepairMetrics::default(),
             peers_cache: LruCache::new(REPAIR_PEERS_CACHE_CAPACITY),
@@ -1167,6 +1171,7 @@ impl RepairService {
         shred_index: u64,
         repair_socket: &UdpSocket,
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
+        mldsa_repair_sessions: Option<&x1_mldsa_pq::repair_session::MlDsaRepairSessions>,
     ) -> bool {
         let peer_repair_addr =
             cluster_info.lookup_contact_info(&pubkey, |node| node.serve_repair(Protocol::UDP));
@@ -1185,6 +1190,7 @@ impl RepairService {
             shred_index,
             repair_socket,
             outstanding_repair_requests,
+            mldsa_repair_sessions,
         );
         true
     }
@@ -1197,6 +1203,7 @@ impl RepairService {
         shred_index: u64,
         repair_socket: &UdpSocket,
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
+        mldsa_repair_sessions: Option<&x1_mldsa_pq::repair_session::MlDsaRepairSessions>,
     ) {
         // Setup repair request
         let identity_keypair = cluster_info.keypair();
@@ -1216,6 +1223,13 @@ impl RepairService {
         };
         let packet_buf =
             ServeRepair::repair_proto_to_bytes(&request_proto, &identity_keypair).unwrap();
+        // External audit L6 (c): behind an ML-DSA session token, as the repair
+        // service's own requests (servers serve bare requests as unstaked
+        // while `enable_mldsa_repair_sessions` is active).
+        let packet_buf = match mldsa_repair_sessions {
+            Some(sessions) => x1_wrap_repair_request(sessions, &cluster_info, &pubkey, packet_buf),
+            None => packet_buf,
+        };
 
         // Prepare packet batch to send
         let reqs = [(&packet_buf, address)];
@@ -1604,6 +1618,7 @@ mod test {
             shred_index,
             &sender,
             outstanding_repair_requests,
+            None,
         );
 
         // Receive and translate repair packet
@@ -1627,6 +1642,91 @@ mod test {
             }
             _ => panic!("unexpected repair protocol"),
         }
+    }
+
+    /// External audit L6 (c): with ML-DSA repair sessions on, an admin repair
+    /// request goes out behind a session token (after the session grant),
+    /// as the repair service's own requests.
+    #[test]
+    fn test_admin_repair_request_uses_mldsa_session() {
+        use {
+            solana_gossip::contact_info::ContactInfo,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+            x1_mldsa_pq::{
+                committee::Committee,
+                peer_attestation::PeerAttestationConfig,
+                repair_session::{MlDsaRepairSessions, TOKEN_ENVELOPE_SIZE, unwrap_request},
+            },
+        };
+        let cluster_info = Arc::new(new_test_cluster_info());
+        let requester = cluster_info.keypair();
+        let server = Pubkey::new_unique();
+        let reader = bind_to_localhost_unique().expect("should bind");
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut server_info = ContactInfo::new_localhost(&server, timestamp());
+        server_info
+            .set_serve_repair(Protocol::UDP, reader.local_addr().unwrap())
+            .unwrap();
+        cluster_info.insert_info(server_info);
+        let key = Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap());
+        let vote = Pubkey::new_unique();
+        let mut committee = Committee::new(100);
+        committee
+            .insert_anchored(
+                requester.pubkey(),
+                100,
+                &AnchoredKey {
+                    vote_account: vote,
+                    level: key.level().as_u8(),
+                    commitment: anchor::anchor_commitment(&key, &requester.pubkey(), &vote),
+                },
+                key.level(),
+                Arc::new(key.public_key().to_vec()),
+            )
+            .unwrap();
+        let sessions = MlDsaRepairSessions::default();
+        sessions.set(Some(PeerAttestationConfig {
+            genesis_hash: [4; 32],
+            identity: requester.pubkey(),
+            key: Some(key),
+            committee,
+        }));
+        let sender = bind_to_localhost_unique().expect("should bind");
+        assert!(RepairService::request_repair_for_shred_from_peer(
+            cluster_info,
+            server,
+            100,
+            50,
+            &sender,
+            Arc::new(RwLock::new(OutstandingShredRepairs::default())),
+            Some(&sessions),
+        ));
+        // The grant's fragments (from the grant socket), then the request
+        // (from the repair socket) in a token envelope.
+        let mut buffer = vec![0u8; 2 * PACKET_DATA_SIZE];
+        let request = loop {
+            let (nrecv, from) = reader
+                .recv_from(&mut buffer)
+                .expect("should receive the request");
+            if from == sender.local_addr().unwrap() {
+                break buffer[..nrecv].to_vec();
+            }
+        };
+        let (_, _, inner) = unwrap_request(&request).expect("a session token envelope");
+        assert_eq!(request.len(), inner.len() + TOKEN_ENVELOPE_SIZE);
+        let remote_request = BytesPacket::from_bytes(None, inner.to_vec());
+        let deserialized =
+            serve_repair::deserialize_request::<RepairProtocol>(&remote_request).unwrap();
+        assert!(matches!(
+            deserialized,
+            RepairProtocol::WindowIndex {
+                slot: 100,
+                shred_index: 50,
+                ..
+            }
+        ));
     }
 
     #[test]

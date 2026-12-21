@@ -262,7 +262,7 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 
 | gate | public key | what the wallet needs it for |
 |---|---|---|
-| `enable_tx_v1` | `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL` | any v1 transaction (≤ 4,096 B) |
+| `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | any v1 transaction (≤ 4,096 B) |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA signers and the auth program |
 | `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 up to 8,192 B (every -87 transaction) |
@@ -376,7 +376,7 @@ interface X1SignTransactionOutput {
 
 ### 9.3 signMessage
 
-- The native context `"x1-mldsa-account-v1"` is **reserved for transactions**. Never let a dApp get a signature under it on arbitrary bytes. `signMldsa` and any message-signing method **must refuse reserved contexts** (`RESERVED_SIGNING_CONTEXTS`, `isReservedSigningContext(ctx)`); `keypair.sign` already throws for them. The precompile (`InvalidSignature`) and `sol_mldsa_verify` (`ReservedContext`, 6) refuse that context anyway, so such a signature is never accepted as an app signature, but the wallet must refuse before signing.
+- The native context `"x1-mldsa-account-v1"` is **reserved for transactions**, and `"x1-mldsa-rekey-v1"` for re-key records: a signature over chosen bytes under it is a valid re-key `replace`, which moves the address's re-key record to another key for good. The validator identity contexts (`x1-mldsa-identity-*`, `x1-mldsa-pq-*`, `x1-mldsa-slot-root-v1`, `x1-mldsa-fec-root-v1`, `x1-mldsa-repair-ping-v1`, `x1-mldsa-repair-pong-v1`) are reserved too. Never let a dApp get a signature under any of them on arbitrary bytes. `signMldsa` and any message-signing method **must refuse reserved contexts** (`RESERVED_SIGNING_CONTEXTS`, `isReservedSigningContext(ctx)`); `keypair.sign` already throws for them. The precompile (`InvalidSignature`) and `sol_mldsa_verify` (`ReservedContext`, 6) refuse the native context, so such a signature is never accepted as an app signature; they do **not** refuse the re-key or identity contexts (adding them there changes precompile results and needs a gate), so the wallet's refusal is what protects the re-key record.
 - 📝 PROPOSED: for off-chain messages, sign with a distinct wallet context such as `"x1-wallet-signmessage-v1"`, and prefix the message with a domain string, as Solana's off-chain message format does. The context is at most 255 bytes.
 - Show the context and a decoded view to the user.
 
@@ -398,7 +398,7 @@ export type X1MldsaFeature = {
 };
 ```
 
-`signMldsa` refuses a context longer than 255 bytes, an unsupported parameter set and a reserved context (`x1-mldsa-account-v1`), and signs deterministically. A transaction carries exactly one ML-DSA signer.
+`signMldsa` refuses a context longer than 255 bytes, an unsupported parameter set and a reserved context (`RESERVED_SIGNING_CONTEXTS`: `x1-mldsa-account-v1`, `x1-mldsa-rekey-v1` and the validator identity contexts), and signs deterministically. A transaction carries exactly one ML-DSA signer.
 
 Proposed error codes: 4001 UserRejected, 4100 Unauthorized, 4200 UnsupportedParameterSet, 4201 ContextTooLong (> 255), 4202 TransactionTooLarge, 4203 ClusterFeatureInactive, 4204 ReservedContext.
 

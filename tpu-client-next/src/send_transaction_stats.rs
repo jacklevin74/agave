@@ -32,6 +32,14 @@ pub struct SendTransactionStats {
     pub write_error_connection_lost: AtomicU64,
     pub write_error_stopped: AtomicU64,
     pub write_error_zero_rtt_rejected: AtomicU64,
+    /// Streams the server stopped with
+    /// `STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT` (6): its large-transaction
+    /// in-flight limit for this connection was reached. The connection is
+    /// kept and the transaction is resent after a back-off.
+    pub large_transaction_limit_stopped: AtomicU64,
+    /// Transactions dropped after `large_transaction_limit_stopped` stops on
+    /// every resend attempt.
+    pub large_transaction_limit_dropped: AtomicU64,
 }
 
 #[allow(clippy::arithmetic_side_effects)]
@@ -163,6 +171,8 @@ impl fmt::Display for SendTransactionStats {
             write_error_stopped,
             write_error_zero_rtt_rejected,
             transport_congestion_events,
+            large_transaction_limit_stopped,
+            large_transaction_limit_dropped,
         )
     }
 }
@@ -216,5 +226,7 @@ define_non_atomic_struct_for!(
         write_error_connection_lost,
         write_error_stopped,
         write_error_zero_rtt_rejected,
+        large_transaction_limit_stopped,
+        large_transaction_limit_dropped,
     }
 );

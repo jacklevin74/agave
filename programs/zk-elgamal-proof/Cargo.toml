@@ -29,6 +29,10 @@ solana-zk-sdk = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+solana-account = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-program-runtime = { path = "../../program-runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-svm-feature-set = { path = "../../svm-feature-set", features = ["agave-unstable-api"] }
 
 [[bench]]
 name = "verify_proofs"

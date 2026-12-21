@@ -9,6 +9,7 @@ pub mod transaction_client;
 
 pub use {
     send_transaction_service_stats::SendTransactionServiceStats,
+    solana_tpu_client_next::MlDsaPeerAttestation,
     transaction_client::{CurrentLeaderInfo, LEADER_INFO_REFRESH_RATE_MS},
 };
 

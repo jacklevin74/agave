@@ -94,6 +94,7 @@ static_assertions = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 x1-mldsa-identity = { workspace = true }
+x1-mldsa-pq = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

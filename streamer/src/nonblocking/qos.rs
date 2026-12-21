@@ -43,6 +43,11 @@ pub(crate) trait QosController<C: ConnectionContext> {
     /// Build the ConnectionContext for a connection
     fn build_connection_context(&self, connection: &Connection) -> C;
 
+    /// X1 gap 8: the context of a connection whose certificate names an
+    /// anchored identity but whose ML-DSA peer attestation is missing or
+    /// invalid: as a connection without a known identity (no stake).
+    fn build_unattested_connection_context(&self, connection: &Connection) -> C;
+
     /// Returns whether the peer still retains enough stake relative to the value cached in
     /// the connection context, i.e. whether the connection may stay alive.
     fn has_sufficient_stake(&self, context: &C) -> bool;

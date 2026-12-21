@@ -142,10 +142,8 @@ impl SolMlDsaVerifyParams {
     /// without requiring the bytes to be aligned.
     pub fn from_le_bytes(bytes: &[u8; SOL_MLDSA_VERIFY_PARAMS_SIZE]) -> Self {
         let mut fields = [0u64; 9];
-        for (field, chunk) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(chunk);
-            *field = u64::from_le_bytes(word);
+        for (field, chunk) in fields.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *field = u64::from_le_bytes(*chunk);
         }
         let [
             signature_addr,
@@ -350,8 +348,8 @@ mod tests {
     #[test]
     fn test_params_from_le_bytes() {
         let mut bytes = [0u8; SOL_MLDSA_VERIFY_PARAMS_SIZE];
-        for (i, word) in bytes.chunks_exact_mut(8).enumerate() {
-            word.copy_from_slice(&(0x0102_0304_0506_0700u64 + i as u64).to_le_bytes());
+        for (i, word) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *word = (0x0102_0304_0506_0700u64 + i as u64).to_le_bytes();
         }
         let params = SolMlDsaVerifyParams::from_le_bytes(&bytes);
         assert_eq!(params.signature_addr, 0x0102_0304_0506_0700);

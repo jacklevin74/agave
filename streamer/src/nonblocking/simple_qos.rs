@@ -272,6 +272,20 @@ impl QosController<SimpleQosConnectionContext> for SimpleQos {
         }
     }
 
+    /// Without an identity the connection is refused (staked peers only).
+    fn build_unattested_connection_context(
+        &self,
+        connection: &Connection,
+    ) -> SimpleQosConnectionContext {
+        SimpleQosConnectionContext {
+            peer_type: ConnectionPeerType::Unstaked,
+            remote_pubkey: None,
+            remote_address: connection.remote_address(),
+            last_update: Arc::new(AtomicU64::new(timing::timestamp())),
+            stream_counter: None,
+        }
+    }
+
     fn has_sufficient_stake(&self, context: &SimpleQosConnectionContext) -> bool {
         has_sufficient_stake(context, &self.staked_nodes)
     }

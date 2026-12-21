@@ -180,6 +180,7 @@ use {
     thiserror::Error,
     tokio::{runtime::Runtime as TokioRuntime, sync::mpsc},
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::{peer_attestation::MlDsaPeerAttestation, repair_session::MlDsaRepairSessions},
 };
 
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
@@ -420,6 +421,16 @@ pub struct ValidatorConfig {
     /// (`--mldsa-identity-next`). The broadcast stage signs each slot with
     /// whichever of the two keys is anchored for it.
     pub mldsa_identity_next: Option<Arc<crate::mldsa_identity_service::MlDsaIdentityKeypair>>,
+    /// X1 (Review 15 M4): X1 v4.1-only feature ids whose feature account
+    /// does not stop this validator from starting
+    /// (`--x1-allow-unimplemented-v41-feature`).
+    pub x1_allowed_unimplemented_v41_features: HashSet<Pubkey>,
+    /// X1 (gap 3 of `docs/x1-pq`): BLS voting keypairs loaded from files
+    /// (`--authorized-voter-bls-keypair`), independent of the authorized
+    /// voters' Ed25519 keys. Votor signs with the one whose public key is
+    /// the vote account's on-chain BLS key, before it derives one from an
+    /// authorized voter (upstream).
+    pub authorized_voter_bls_keypairs: agave_votor::voting_utils::SharedBlsKeypairs,
 }
 
 impl ValidatorConfig {
@@ -504,6 +515,8 @@ impl ValidatorConfig {
             snapshot_packager_niceness_adj: 0,
             mldsa_identity: None,
             mldsa_identity_next: None,
+            x1_allowed_unimplemented_v41_features: HashSet::new(),
+            authorized_voter_bls_keypairs: Arc::default(),
         }
     }
 
@@ -654,16 +667,18 @@ impl ValidatorTpuConfig {
     /// A convenient function to build a ValidatorTpuConfig for testing with good
     /// default.
     pub fn new_for_tests() -> Self {
-        // X1: TPU and TPU-forward streams sized for 8,192-byte v1
-        // transactions, as the validator binary configures them
+        // X1: TPU and TPU-forward streams accept 8,192-byte v1 transactions
+        // with upstream's 4,096-byte per-stream receive window, as the
+        // validator binary configures them
         // (`validator/src/commands/run/args/tpu_config.rs`); sigverify and
         // the bank enforce the active limit.
-        let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+        let max_stream_data_bytes = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+        let stream_receive_window_size = agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE as u32;
         let tpu_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: max_transaction_size,
-                max_stream_data_bytes: max_transaction_size,
+                stream_receive_window_size,
+                max_stream_data_bytes,
                 ..Default::default()
             },
             qos_config: SwQosConfig::default(),
@@ -672,8 +687,8 @@ impl ValidatorTpuConfig {
         let tpu_fwd_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: max_transaction_size,
-                max_stream_data_bytes: max_transaction_size,
+                stream_receive_window_size,
+                max_stream_data_bytes,
                 ..Default::default()
             },
             qos_config: SwQosConfig {
@@ -901,6 +916,10 @@ impl Validator {
             info!("entrypoint: {cluster_entrypoint:?}");
         }
 
+        // X1 gap 1 (review 3 S1): PQ finality halted before this restart.
+        solana_runtime::x1_pq_finality::check_halt_marker(ledger_path)
+            .map_err(|err| anyhow!(err))?;
+
         if !ledger_path.is_dir() {
             return Err(anyhow!(
                 "ledger directory does not exist or is not accessible: {ledger_path:?}"
@@ -1023,6 +1042,38 @@ impl Validator {
             check_poh_speed(&bank_forks.read().unwrap().root_bank(), None)?;
         }
 
+        // X1 (external audit R2-M1): a chain that uses a gate of X1 v4.1
+        // this version does not implement would diverge; refuse to start.
+        // Review 15 M4: anyone can create a pending account at these
+        // (Ed25519 keypair) ids, so the operator can allow an id after
+        // checking it (`--x1-allow-unimplemented-v41-feature`).
+        let unimplemented: Vec<_> = bank_forks
+            .read()
+            .unwrap()
+            .root_bank()
+            .x1_unimplemented_v41_features()
+            .into_iter()
+            .filter(|(name, id, activation_slot)| {
+                let allowed = config.x1_allowed_unimplemented_v41_features.contains(id);
+                if allowed {
+                    warn!(
+                        "X1 v4.1 gate {name} ({id}, activation slot {activation_slot:?}) has a \
+                         feature account this version does not implement; allowed by \
+                         --x1-allow-unimplemented-v41-feature"
+                    );
+                }
+                !allowed
+            })
+            .collect();
+        if !unimplemented.is_empty() {
+            return Err(ValidatorError::Other(format!(
+                "this chain has feature accounts for X1 v4.1 gates this version does not \
+                 implement (name, id, activation slot): {unimplemented:?}; refusing to start \
+                 (after checking, --x1-allow-unimplemented-v41-feature ID allows one)"
+            ))
+            .into());
+        }
+
         let (root_slot, hard_forks) = {
             let root_bank = bank_forks.read().unwrap().root_bank();
             (root_bank.slot(), root_bank.hard_forks())
@@ -1106,6 +1157,22 @@ impl Validator {
             .get(SnapshotPackagerService::NAME)
             .cloned();
         let enable_gossip_push = true;
+        // X1 gap 1: the node's PQ finality, enforced while
+        // `enable_mldsa_finality_checkpoints` is active and Votor roots. A
+        // halt is recorded in the ledger directory (review 3 S1); the start
+        // check above refuses while that marker exists. SIMD-0772: the
+        // epoch-gap progress is kept there too, for this cluster restart
+        // (genesis hash, shred version); saved progress resumes enforcement
+        // with `finalized` at the saved slot.
+        let x1_pq_finality = Arc::new(
+            solana_runtime::x1_pq_finality::PqFinalityStatus::with_ledger(
+                ledger_path,
+                genesis_config.hash().to_bytes(),
+                shred_version,
+            ),
+        );
+        // Review 15 M6: the consensus binding looks up certified blocks.
+        x1_pq_finality.set_bank_forks(&bank_forks);
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
             starting_snapshot_hashes,
@@ -1115,6 +1182,7 @@ impl Validator {
             snapshot_controller.clone(),
             enable_gossip_push,
             config.snapshot_packager_niceness_adj,
+            Some(x1_pq_finality.clone()),
         );
         let snapshot_request_handler = SnapshotRequestHandler {
             snapshot_controller: snapshot_controller.clone(),
@@ -1248,6 +1316,13 @@ impl Validator {
             bank_forks_guard.working_bank().slot(),
             bank_forks_guard.root(),
         );
+        // SIMD-0772: restored PQ finality: `finalized` stays at the saved
+        // slot from the start (its bank is gone: RPC refuses it).
+        if let Some(saved) = x1_pq_finality.finalized_unavailable() {
+            let finalized = saved.min(bank_forks_guard.root());
+            block_commitment_cache.set_highest_super_majority_root(finalized);
+            block_commitment_cache.set_x1_finalized_unavailable(Some(finalized));
+        }
         drop(bank_forks_guard);
         let block_commitment_cache = Arc::new(RwLock::new(block_commitment_cache));
 
@@ -1263,6 +1338,24 @@ impl Validator {
         let mut tpu_transactions_forwards_client_sockets =
             Some(node.sockets.tpu_transaction_forwarding_clients);
 
+        // X1 SIGAUDIT GD7: the legacy QUIC client (`ConnectionCache`) has no
+        // ML-DSA attestation, identity pin or hybrid-only rule. The validator
+        // never enables it (`--vote-use-quic` is a no-op, Alpenglow votes go
+        // through the Votor transport); a library caller that does gets UDP
+        // under `require_mldsa_tpu_identity`.
+        let legacy_quic_retired = bank_forks
+            .read()
+            .unwrap()
+            .root_bank()
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_tpu_identity::id());
+        if vote_use_quic && legacy_quic_retired {
+            warn!(
+                "vote_use_quic ignored: the legacy QUIC vote client is retired under \
+                 require_mldsa_tpu_identity"
+            );
+        }
+        let vote_use_quic = vote_use_quic && !legacy_quic_retired;
         let vote_connection_cache = if vote_use_quic {
             let vote_connection_cache = ConnectionCache::new_with_client_options(
                 "connection_cache_vote_quic",
@@ -1288,6 +1381,11 @@ impl Validator {
         };
 
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
+        // X1 gap 8: the ML-DSA peer attestation state of the TPU, TPU-forward
+        // and TPU-vote servers, the forwarding and RPC send-transaction
+        // clients and the Votor transport, kept by the identity service
+        // (`None` while `enable_mldsa_peer_attestation` is off).
+        let mldsa_peer_attestation = Arc::new(MlDsaPeerAttestation::default());
 
         // test-validator crate may start the validator in a tokio runtime
         // context which forces us to use the same runtime because a nested
@@ -1339,6 +1437,7 @@ impl Validator {
                     node.sockets.rpc_sts_client,
                     runtime_handle.clone(),
                     cancel.clone(),
+                    Some(mldsa_peer_attestation.clone()),
                 )
             };
             let rpc_svc_config = JsonRpcServiceConfig {
@@ -1581,6 +1680,13 @@ impl Validator {
             (None, None, None, None, None, None)
         };
 
+        // X1 MF-1: with `--mldsa-identity`, a duplicate ContactInfo of this
+        // identity is dropped and remembered, not fatal, until the ML-DSA
+        // identity service's first pass states the gate and anchor state
+        // (`set_mldsa_attests_own_contact_info`).
+        if config.mldsa_identity.is_some() {
+            cluster_info.hold_duplicate_instances_until_mldsa_state_known();
+        }
         let gossip_service = GossipService::new(
             &cluster_info,
             Some(epoch_specs),
@@ -1603,6 +1709,13 @@ impl Validator {
                 vote_account: *vote_account,
             }
         }));
+        // X1: one binding cache, filled by the identity service and read by
+        // replay (`enforce_mldsa_identity_binding`, correction A).
+        let mldsa_identity_cache = Arc::new(RwLock::new(MlDsaIdentityCache::new()));
+        // X1 gap 9: the ML-DSA repair sessions of the repair requesters and
+        // the repair server, kept by the identity service (`None` while
+        // `enable_mldsa_repair_sessions` is off).
+        let mldsa_repair_sessions = Arc::new(MlDsaRepairSessions::default());
         let mldsa_identity_service = MlDsaIdentityService::new(
             cluster_info.clone(),
             bank_forks.clone(),
@@ -1612,21 +1725,30 @@ impl Validator {
                 .chain(config.mldsa_identity_next.iter())
                 .cloned()
                 .collect(),
-            Arc::new(RwLock::new(MlDsaIdentityCache::new())),
+            mldsa_identity_cache.clone(),
+            mldsa_peer_attestation.clone(),
+            mldsa_repair_sessions.clone(),
+            // SIGAUDIT GD5: the anchored bindings survive a restart.
+            Some(ledger_path.join(crate::mldsa_identity_service::MLDSA_IDENTITY_BINDINGS_FILE)),
             exit.clone(),
         );
         let serve_repair = {
             let bank_forks_r = bank_forks.read().unwrap();
             let leader_state = poh_recorder.read().unwrap().shared_leader_state();
-            config.repair_handler_type.create_serve_repair(
-                blockstore.clone(),
-                cluster_info.clone(),
-                bank_forks_r.sharable_banks(),
-                config.repair_whitelist.clone(),
-                leader_state,
-                leader_schedule_cache.clone(),
-                bank_forks_r.migration_status(),
-            )
+            config
+                .repair_handler_type
+                .create_serve_repair(
+                    blockstore.clone(),
+                    cluster_info.clone(),
+                    bank_forks_r.sharable_banks(),
+                    config.repair_whitelist.clone(),
+                    leader_state,
+                    leader_schedule_cache.clone(),
+                    bank_forks_r.migration_status(),
+                )
+                // X1 gap 9: anchored requesters keep their stake only with
+                // their ML-DSA session tokens.
+                .with_mldsa_repair_sessions(Some(mldsa_repair_sessions.clone()))
         };
 
         let waited_for_supermajority = wait_for_supermajority(
@@ -1801,6 +1923,11 @@ impl Validator {
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
                 replay_arena,
+                authorized_voter_bls_keypairs: config.authorized_voter_bls_keypairs.clone(),
+                mldsa_identity_cache: Some(mldsa_identity_cache),
+                mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
+                mldsa_repair_sessions: Some(mldsa_repair_sessions.clone()),
+                x1_pq_finality,
             },
             &max_slots,
             block_metadata_notifier,
@@ -1844,9 +1971,15 @@ impl Validator {
                 runtime_handle: runtime_handle.clone(),
                 cancel: cancel.clone(),
                 node_multihoming: node_multihoming.clone(),
+                mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
             }
         };
         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
+        if config.enable_scheduler_bindings
+            && let Some(warning) = scheduler_bindings_transaction_size_warning()
+        {
+            warn!("{warning}");
+        }
         let tpu = Tpu::new_with_client(
             &cluster_info,
             &poh_recorder,
@@ -1886,9 +2019,15 @@ impl Validator {
             &staked_nodes,
             config.staked_nodes_overrides.clone(),
             banking_channels,
-            tpu_quic_server_config,
-            tpu_fwd_quic_server_config,
-            vote_quic_server_config,
+            with_mldsa_peer_attestation(tpu_quic_server_config, &mldsa_peer_attestation),
+            with_mldsa_peer_attestation(tpu_fwd_quic_server_config, &mldsa_peer_attestation),
+            SimpleQosQuicStreamerConfig {
+                quic_streamer_config: QuicStreamerConfig {
+                    mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
+                    ..vote_quic_server_config.quic_streamer_config
+                },
+                ..vote_quic_server_config
+            },
             prioritization_fee_cache,
             tpu_sigverify_threads,
             config.block_production_method.clone(),
@@ -1942,6 +2081,7 @@ impl Validator {
             snapshot_controller,
             blockstore: blockstore.clone(),
             votor_event_sender,
+            mldsa_repair_sessions: Some(mldsa_repair_sessions.clone()),
         });
 
         Ok(Self {
@@ -3245,6 +3385,28 @@ fn wait_for_supermajority(
 }
 
 // Get the activated stake percentage (based on the provided bank) that is visible in gossip
+/// X1 SIGAUDIT NC4: how old the ML-DSA attestation of a ContactInfo may be
+/// for wait-for-supermajority to count its node: the attestation refresh
+/// interval (every anchored node re-signs at least that often, and at
+/// start-up, since its ContactInfo changes) plus five minutes.
+pub const X1_WFSM_MAX_ATTESTATION_AGE_MS: u64 =
+    crate::mldsa_identity_service::BINDING_REFRESH_INTERVAL.as_millis() as u64 + 300_000;
+
+/// X1 SIGAUDIT NC4: whether `node` (a fresh ContactInfo in gossip) is
+/// backed by a recorded ML-DSA attestation of exactly this content, signed
+/// at most [`X1_WFSM_MAX_ATTESTATION_AGE_MS`] before `now`.
+fn x1_wfsm_attested(cluster_info: &ClusterInfo, node: &ContactInfo, now: u64) -> bool {
+    use solana_gossip::{crds_data::CrdsData, mldsa_crds_attestation::attested_value_hash};
+    let Some((kind, hash)) = attested_value_hash(&CrdsData::ContactInfo(node.clone())) else {
+        return false;
+    };
+    cluster_info
+        .mldsa_crds_attestation(node.pubkey(), kind)
+        .is_some_and(|(wallclock, attested)| {
+            attested == hash && now.saturating_sub(wallclock) <= X1_WFSM_MAX_ATTESTATION_AGE_MS
+        })
+}
+
 fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: bool) -> u64 {
     let mut online_stake = 0;
     let mut offline_stake = 0;
@@ -3266,16 +3428,29 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
         .map(|node| (*node.pubkey(), node))
         .collect();
     let my_id = cluster_info.id();
+    // X1 SIGAUDIT NC4: under `require_mldsa_wfsm_attestation` only stake
+    // whose ContactInfo is ML-DSA-attested, recently, counts.
+    let attested_only = bank
+        .feature_set
+        .is_active(&agave_feature_set::require_mldsa_wfsm_attestation::id());
 
     let staked_nodes = bank
         .epoch_staked_nodes(bank.epoch())
         .expect("epoch stakes for the current epoch must exist");
 
+    // Review 16 S16: stake seen in gossip but not (recently) attested.
+    let mut unattested_stake = 0;
     for (node_pubkey, activated_stake) in staked_nodes.iter() {
         let activated_stake = *activated_stake;
         total_activated_stake += activated_stake;
 
-        if peers.contains_key(node_pubkey) {
+        let in_gossip = peers.get(node_pubkey);
+        let visible = in_gossip
+            .is_some_and(|node| !attested_only || x1_wfsm_attested(cluster_info, node, now));
+        if !visible && in_gossip.is_some() && *node_pubkey != my_id {
+            unattested_stake += activated_stake;
+        }
+        if visible {
             trace!("observed {node_pubkey} in gossip, (activated_stake={activated_stake})");
             online_stake += activated_stake;
         } else if *node_pubkey == my_id {
@@ -3289,6 +3464,16 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
     let online_stake_percentage = (online_stake as f64 / total_activated_stake as f64) * 100.;
     if log {
         info!("{online_stake_percentage:.3}% of active stake visible in gossip");
+        if attested_only {
+            // Review 16 S16: tell the operator why the wait does not end.
+            info!(
+                "require_mldsa_wfsm_attestation: {:.3}% of active stake is in gossip without a \
+                 recent ML-DSA attestation and does not count (restart without \
+                 --wait-for-supermajority to recover if too little stake is attested; see \
+                 docs/x1-pq/07-gossip-crds.md §8)",
+                (unattested_stake as f64 / total_activated_stake as f64) * 100.
+            );
+        }
 
         if !offline_nodes.is_empty() {
             info!(
@@ -3308,6 +3493,7 @@ fn get_stake_percent_in_gossip(bank: &Bank, cluster_info: &ClusterInfo, log: boo
             "wfsm_gossip",
             ("online_stake", online_stake, i64),
             ("offline_stake", offline_stake, i64),
+            ("x1_unattested_stake", unattested_stake, i64),
             ("total_activated_stake", total_activated_stake, i64),
         );
     }
@@ -3360,6 +3546,45 @@ fn init_mldsa_backend(init: impl FnOnce() -> &'static str) -> &'static str {
     backend
 }
 
+/// Largest transaction the external-scheduler bridge (`--enable-scheduler-bindings`)
+/// can pass on: the largest allocation of its shared-memory allocator
+/// (`rts_alloc::MAX_ALLOC_SIZE`).
+const SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE: usize = rts_alloc::MAX_ALLOC_SIZE;
+
+/// The startup warning for `--enable-scheduler-bindings`, if this binary can
+/// accept transactions the bridge cannot carry: v1 transactions of up to
+/// 8,192 bytes once `enable_tx_v1_8k` is active. The bridge drops each such
+/// packet (`tpu_to_pack` `dropped_oversize`), so they never land in blocks
+/// produced by this leader.
+fn scheduler_bindings_transaction_size_warning() -> Option<String> {
+    let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
+    (max_transaction_size > SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE).then(|| {
+        format!(
+            "WARNING: --enable-scheduler-bindings is set, but the external scheduler bridge can \
+             only carry transactions of up to {SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE} bytes \
+             while this validator accepts v1 transactions of up to {max_transaction_size} bytes \
+             once enable_tx_v1_8k is active. Larger transactions (for example ML-DSA-87 \
+             transfers) are dropped on this node's leader slots (tpu_to_pack dropped_oversize). \
+             Run without --enable-scheduler-bindings to include them."
+        )
+    })
+}
+
+/// X1 gap 8: a TPU server config whose anchored clients must attest their
+/// connections with their ML-DSA identity key.
+fn with_mldsa_peer_attestation(
+    config: SwQosQuicStreamerConfig,
+    mldsa_peer_attestation: &Arc<MlDsaPeerAttestation>,
+) -> SwQosQuicStreamerConfig {
+    SwQosQuicStreamerConfig {
+        quic_streamer_config: QuicStreamerConfig {
+            mldsa_peer_attestation: Some(mldsa_peer_attestation.clone()),
+            ..config.quic_streamer_config
+        },
+        ..config
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -3380,6 +3605,16 @@ mod tests {
         solana_vote_program::vote_state::{LandedVote, Lockout, VoteStateVersions},
         std::{assert_matches, fs::remove_dir_all, num::NonZeroU64, thread, time::Duration},
     };
+
+    #[test]
+    fn test_scheduler_bindings_transaction_size_warning() {
+        assert_eq!(SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE, 4096);
+        let warning = scheduler_bindings_transaction_size_warning()
+            .expect("this binary accepts 8 KB v1 transactions");
+        assert!(warning.contains("--enable-scheduler-bindings"), "{warning}");
+        assert!(warning.contains("4096"), "{warning}");
+        assert!(warning.contains("8192"), "{warning}");
+    }
 
     #[test]
     fn test_initialize_event_system() {
@@ -3820,6 +4055,67 @@ mod tests {
         }
     }
 
+    /// X1 SIGAUDIT NC4: under `require_mldsa_wfsm_attestation` a peer's
+    /// stake counts only with a recent ML-DSA attestation of its exact
+    /// ContactInfo; this node always counts itself; without the gate any
+    /// fresh ContactInfo counts.
+    #[test]
+    fn test_x1_wfsm_counts_only_attested_stake() {
+        use {
+            solana_gossip::{crds_data::CrdsData, mldsa_crds_attestation::attested_value_hash},
+            solana_runtime::genesis_utils::{
+                ValidatorVoteKeypairs, activate_feature, create_genesis_config_with_vote_accounts,
+            },
+            std::collections::HashSet,
+        };
+        let keypairs: Vec<_> = (0..2)
+            .map(|_| ValidatorVoteKeypairs::new(Keypair::new(), Keypair::new(), Keypair::new()))
+            .collect();
+        let me = keypairs[0].node_keypair.insecure_clone();
+        let peer = keypairs[1].node_keypair.pubkey();
+        let percent = |gate: bool, attest: Option<bool>| {
+            let mut genesis =
+                create_genesis_config_with_vote_accounts(1_000_000_000, &keypairs, vec![100, 100]);
+            if gate {
+                activate_feature(
+                    &mut genesis.genesis_config,
+                    agave_feature_set::require_mldsa_wfsm_attestation::id(),
+                );
+            }
+            let bank = Bank::new_for_tests(&genesis.genesis_config);
+            let cluster_info = ClusterInfo::new(
+                ContactInfo::new_localhost(&me.pubkey(), timestamp()),
+                Arc::new(me.insecure_clone()),
+                SocketAddrSpace::Unspecified,
+            );
+            let peer_info = ContactInfo::new_localhost(&peer, timestamp());
+            if let Some(matching) = attest {
+                cluster_info.set_mldsa_crds_attestation_active(true);
+                cluster_info.set_mldsa_attested_origins(HashSet::from([peer]));
+                let (kind, hash) =
+                    attested_value_hash(&CrdsData::ContactInfo(peer_info.clone())).unwrap();
+                let hash = if matching { hash } else { [7; 32] };
+                assert!(cluster_info.record_mldsa_crds_attestation(peer, kind, timestamp(), hash));
+            }
+            cluster_info.insert_info(peer_info.clone());
+            let percent = get_stake_percent_in_gossip(&bank, &cluster_info, false);
+            if attest == Some(true) {
+                // Too old an attestation does not count.
+                assert!(x1_wfsm_attested(&cluster_info, &peer_info, timestamp()));
+                assert!(!x1_wfsm_attested(
+                    &cluster_info,
+                    &peer_info,
+                    timestamp() + X1_WFSM_MAX_ATTESTATION_AGE_MS + 1_000
+                ));
+            }
+            percent
+        };
+        assert_eq!(percent(false, None), 100);
+        assert_eq!(percent(true, None), 50);
+        assert_eq!(percent(true, Some(false)), 50);
+        assert_eq!(percent(true, Some(true)), 100);
+    }
+
     #[test]
     fn test_wait_for_supermajority() {
         agave_logger::setup();
@@ -4018,7 +4314,8 @@ mod tests {
     }
 
     /// X1: test validators / local clusters accept 8,192-byte v1 transactions
-    /// on TPU and TPU-forward (sigverify enforces the active limit).
+    /// on TPU and TPU-forward (sigverify enforces the active limit), with
+    /// upstream's 4,096-byte per-stream receive window.
     #[test]
     fn test_tpu_config_for_tests_stream_sizes() {
         let config = ValidatorTpuConfig::new_for_tests();
@@ -4027,7 +4324,7 @@ mod tests {
             &config.tpu_fwd_quic_server_config.quic_streamer_config,
         ] {
             assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
-            assert_eq!(quic_streamer_config.stream_receive_window_size, 8192);
+            assert_eq!(quic_streamer_config.stream_receive_window_size, 4096);
         }
     }
 }

@@ -244,11 +244,11 @@ fn main() {
                                 "commitment": "confirmed",
                                 "maxSupportedTransactionVersion": 1}]),
                         );
-                        if let Ok(v) = r {
-                            if !v.is_null() {
-                                meta = v;
-                                break;
-                            }
+                        if let Ok(v) = r
+                            && !v.is_null()
+                        {
+                            meta = v;
+                            break;
                         }
                         sleep(Duration::from_millis(500));
                     }

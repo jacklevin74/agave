@@ -23,6 +23,8 @@ verify = ["dep:x1-mldsa-verify"]
 # Transaction builder / ML-DSA key handling for clients (wallets, CLIs, tests).
 builder = [
     "dep:ml-dsa",
+    "ml-dsa/zeroize",
+    "dep:zeroize",
     "dep:solana-hash",
     "dep:solana-instruction",
     "dep:solana-message",
@@ -44,6 +46,7 @@ solana-signer = { workspace = true, optional = true }
 solana-transaction = { workspace = true, optional = true, features = ["verify"] }
 x1-mldsa-program = { workspace = true }
 x1-mldsa-verify = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

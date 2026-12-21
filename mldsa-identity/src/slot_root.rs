@@ -140,8 +140,8 @@ impl SlotRootSignature {
         if bytes.len() <= SLOT_ROOT_PAYLOAD_SIZE {
             return Err(IdentityError::Malformed("truncated"));
         }
-        let kind =
-            SlotRootKind::from_version(bytes[0]).ok_or(IdentityError::UnsupportedVersion(bytes[0]))?;
+        let kind = SlotRootKind::from_version(bytes[0])
+            .ok_or(IdentityError::UnsupportedVersion(bytes[0]))?;
         let level_byte = bytes[SLOT_ROOT_PAYLOAD_SIZE];
         let level =
             identity_level(level_byte).ok_or(IdentityError::UnsupportedLevel(level_byte))?;
@@ -237,7 +237,8 @@ mod tests {
         );
         // Signed by another ML-DSA key than the bound one.
         let other = MlDsaIdentityKeypair::from_seed(Level::MlDsa87, &[2; 32]).unwrap();
-        let forged = SlotRootSignature::sign(&other, SlotRootKind::LastEntryFecSet, leader, 42, [7; 32]);
+        let forged =
+            SlotRootSignature::sign(&other, SlotRootKind::LastEntryFecSet, leader, 42, [7; 32]);
         assert_eq!(
             forged.verify(&leader, &cache),
             Err(IdentityError::InvalidSignature)
@@ -269,7 +270,8 @@ mod tests {
             assert_eq!(sig.encode()[0], kind.version());
             let back = SlotRootSignature::decode(&sig.encode()).unwrap();
             assert_eq!(back.kind, kind);
-            back.verify_with_key(Level::MlDsa44, key.public_key()).unwrap();
+            back.verify_with_key(Level::MlDsa44, key.public_key())
+                .unwrap();
             let mut swapped = back.clone();
             swapped.kind = match kind {
                 SlotRootKind::LastEntryFecSet => SlotRootKind::EntryBlockId,
@@ -280,8 +282,8 @@ mod tests {
                 Err(IdentityError::InvalidSignature)
             );
         }
-        let mut enc = SlotRootSignature::sign(&key, SlotRootKind::EntryBlockId, leader, 7, [5; 32])
-            .encode();
+        let mut enc =
+            SlotRootSignature::sign(&key, SlotRootKind::EntryBlockId, leader, 7, [5; 32]).encode();
         enc[0] = 3;
         assert_eq!(
             SlotRootSignature::decode(&enc),

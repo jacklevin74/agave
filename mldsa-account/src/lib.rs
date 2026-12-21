@@ -125,6 +125,12 @@ solana_pubkey::declare_id!("MLDSAAccountAuth111111111111111111111111111");
 pub const ADDRESS_DOMAIN: &[u8] = b"x1-mldsa-account-v2";
 /// FIPS 204 context string used for every native-account ML-DSA signature.
 pub const SIGNING_CONTEXT: &[u8] = b"x1-mldsa-account-v1";
+
+/// FIPS 204 context of the re-key program's signatures (proof of
+/// possession, record replacement; X1 gap 5). Distinct from
+/// [`SIGNING_CONTEXT`]: a re-key signature is never a transaction signature
+/// and a transaction signature never a re-key authorization.
+pub const REKEY_CONTEXT: &[u8] = b"x1-mldsa-rekey-v1";
 // The precompile and the syscall refuse this context.
 const _: () = assert!(
     SIGNING_CONTEXT.len() == x1_mldsa_program::RESERVED_CONTEXTS[0].len()
@@ -143,6 +149,33 @@ const fn const_eq(a: &[u8], b: &[u8]) -> bool {
     }
     true
 }
+
+/// Domain of the re-key program's proof of possession (the program's
+/// `REGISTER_DOMAIN`).
+pub const REKEY_REGISTER_DOMAIN: &[u8] = b"x1-mldsa-rekey-register-v1";
+/// Domain of the re-key program's replacement authorization (the program's
+/// `REPLACE_DOMAIN`).
+pub const REKEY_REPLACE_DOMAIN: &[u8] = b"x1-mldsa-rekey-replace-v1";
+
+/// MF3: whether `message` has the shape of a re-key program message:
+/// `REKEY_REGISTER_DOMAIN || genesis hash || address || parameter set ||
+/// public key of that set`, or `REKEY_REPLACE_DOMAIN || genesis hash ||
+/// address || parameter set || commitment (32) || sequence (u64)`.
+pub fn is_rekey_message(message: &[u8]) -> bool {
+    if let Some(rest) = message.strip_prefix(REKEY_REGISTER_DOMAIN) {
+        return match (rest.get(64), rest.get(65..)) {
+            (Some(&set), Some(public_key)) => x1_mldsa_program::MlDsaParameterSet::from_u8(set)
+                .is_some_and(|set| public_key.len() == set.public_key_size()),
+            _ => false,
+        };
+    }
+    if let Some(rest) = message.strip_prefix(REKEY_REPLACE_DOMAIN) {
+        return rest.len() == 32 + 32 + 1 + 32 + 8
+            && x1_mldsa_program::MlDsaParameterSet::from_u8(rest[64]).is_some();
+    }
+    false
+}
+
 /// Parameter-set byte for ML-DSA-44 (same naming as the ML-DSA precompile).
 pub const PARAMETER_SET_MLDSA_44: u8 = 44;
 /// Parameter-set byte for ML-DSA-87 (same naming as the ML-DSA precompile).
@@ -238,6 +271,12 @@ pub struct AccountFeatures {
     pub enable_mldsa_accounts: bool,
     /// `enable_mldsa_87`: ML-DSA-87 signers (scheme tag 3).
     pub enable_mldsa_87: bool,
+    /// X1 gap 5, `enable_mldsa_account_rekey` (with `enable_mldsa_accounts`):
+    /// an auth entry may also name an **Ed25519** signer (a re-keyed
+    /// address). Its Ed25519 slot and its ML-DSA signature are then both
+    /// verified; whether the key is the one the signer committed to is the
+    /// bank's check (`require_mldsa_rekey_signature`).
+    pub enable_rekey_auth: bool,
 }
 
 impl AccountFeatures {
@@ -245,10 +284,18 @@ impl AccountFeatures {
         Self {
             enable_mldsa_accounts,
             enable_mldsa_87,
+            enable_rekey_auth: false,
         }
     }
 
-    /// Both gates active.
+    /// With re-key auth entries for Ed25519 signers (`enable_rekey_auth`).
+    pub const fn with_rekey_auth(mut self, enable_rekey_auth: bool) -> Self {
+        self.enable_rekey_auth = enable_rekey_auth;
+        self
+    }
+
+    /// The native-account gates active (`enable_mldsa_accounts`,
+    /// `enable_mldsa_87`); re-key auth entries stay off.
     pub const fn all() -> Self {
         Self::new(true, true)
     }
@@ -435,11 +482,10 @@ pub fn scan_v1_instructions(message: &[u8]) -> Option<Vec<V1Instruction<'_>>> {
         return None;
     }
     let mut instructions = Vec::with_capacity(num_instructions);
-    let headers = message.get(headers_offset..)?.chunks_exact(4);
-    for header in headers.take(num_instructions) {
-        let &[program_id_index, num_accounts_u8, len_lo, len_hi] = header else {
-            return None;
-        };
+    let (headers, _) = message.get(headers_offset..)?.as_chunks::<4>();
+    for &[program_id_index, num_accounts_u8, len_lo, len_hi] in
+        headers.iter().take(num_instructions)
+    {
         let program_id_index = usize::from(program_id_index);
         let num_accounts = usize::from(num_accounts_u8);
         let data_len = usize::from(u16::from_le_bytes([len_lo, len_hi]));
@@ -520,6 +566,34 @@ pub fn parse_auth_data(data: &[u8]) -> Result<Vec<AuthEntry<'_>>, SignerVerifyEr
         return Err(SignerVerifyError::MalformedAuthData);
     }
     Ok(parsed)
+}
+
+/// Whether a serialized message is a v1 message with at least one auth
+/// instruction (no cryptography).
+pub fn has_auth_instruction(message: &[u8]) -> bool {
+    scan_v1_instructions(message)
+        .is_some_and(|instructions| instructions.iter().any(|ix| check_id(&ix.program_id)))
+}
+
+/// The verified-by-sigverify auth entries of a transaction: for every entry,
+/// (signer index, parameter set, public key). Parsing only, no
+/// cryptography: callers (the bank's re-key check) rely on signature
+/// verification having checked them, as for every other signature.
+pub fn auth_entry_keys(auth_data: &[u8]) -> Vec<(u8, u8, &[u8])> {
+    parse_auth_data(auth_data)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|e| {
+                    Some((
+                        e.signer_index,
+                        scheme_parameter_set(e.scheme)?,
+                        e.public_key,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Locate the single auth instruction in a serialized v1 message. The auth
@@ -621,7 +695,11 @@ pub fn check_transaction_signatures(
     if signatures.len() > account_keys.len() {
         return Err(SignerVerifyError::MissingSignerKey);
     }
-    if !has_mldsa_slots(signatures) {
+    // X1 gap 5: with re-key auth entries, an Ed25519-only transaction that
+    // carries an auth instruction has its entries verified too.
+    if !has_mldsa_slots(signatures)
+        && !(features.enable_rekey_auth && has_auth_instruction(message))
+    {
         return signatures
             .iter()
             .zip(account_keys)
@@ -650,6 +728,12 @@ pub fn check_transaction_signatures(
         match slot_scheme(slot) {
             Some(tag) if tag == entry.scheme => {}
             Some(_) => return Err(SignerVerifyError::UnsupportedScheme(entry.signer_index)),
+            // A re-key entry for an Ed25519 signer (gap 5).
+            None if features.enable_rekey_auth => {
+                if entry.scheme == SCHEME_MLDSA_87 && !features.enable_mldsa_87 {
+                    return Err(SignerVerifyError::MlDsa87Disabled);
+                }
+            }
             None => return Err(SignerVerifyError::AuthEntryMismatch(entry.signer_index)),
         }
         if entry_for_slot[i].replace(entry_index).is_some() {
@@ -678,18 +762,17 @@ pub fn check_transaction_signatures(
                     return Err(SignerVerifyError::AddressMismatch(index));
                 }
             }
-            _ => return Err(SignerVerifyError::AuthEntryMismatch(index)),
+            // A re-key entry (accepted in pass 1 only with
+            // `enable_rekey_auth`): the slot is an Ed25519 signature,
+            // verified below like every other one.
+            (None, Some(_)) => {}
+            (Some(_), None) => return Err(SignerVerifyError::AuthEntryMismatch(index)),
         }
     }
 
-    // Pass 2: Ed25519 slots (cheaper than ML-DSA).
-    for (i, ((signature, key), entry_index)) in signatures
-        .iter()
-        .zip(account_keys)
-        .zip(&entry_for_slot)
-        .enumerate()
-    {
-        if entry_index.is_none() && !signature.verify(key.as_ref(), message) {
+    // Pass 2: Ed25519 slots (cheaper than ML-DSA), re-keyed signers included.
+    for (i, (signature, key)) in signatures.iter().zip(account_keys).enumerate() {
+        if slot_scheme(signature).is_none() && !signature.verify(key.as_ref(), message) {
             return Err(SignerVerifyError::Ed25519Failure(i as u8));
         }
     }

@@ -19,6 +19,9 @@ rustdoc-args = ["--cfg=docsrs"]
 
 [features]
 agave-unstable-api = []
+# MF-2 attacker hooks for local test clusters only (`x1_mldsa_pq::test_hooks`,
+# docs/x1-pq/08-quic-tls.md). Off by default; never in a production build.
+x1-test-hooks = ["x1-mldsa-pq/x1-test-hooks"]
 
 [dependencies]
 agave-cpu-utils = { workspace = true }
@@ -55,6 +58,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 solana-account = { workspace = true }
 solana-accounts-db = { workspace = true }
+solana-bls-signatures = { workspace = true }
 solana-clap-utils = { workspace = true }
 solana-cli-config = { workspace = true }
 solana-cli-output = { workspace = true }
@@ -96,8 +100,12 @@ solana-unified-scheduler-pool = { workspace = true }
 solana-validator-exit = { workspace = true }
 solana-version = { workspace = true }
 solana-vote-program = { workspace = true }
+solana-time-utils = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-pq = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = { workspace = true }

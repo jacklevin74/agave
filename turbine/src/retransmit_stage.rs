@@ -17,6 +17,7 @@ use {
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::{
         leader_schedule_cache::LeaderScheduleCache,
+        mldsa_fec_roots,
         shred::{
             self, ShredFlags, ShredId, ShredType,
             filter::{RetransmitSender, ShredBatch},
@@ -350,7 +351,7 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
     // Resolve the leader and retransmit tree once for each distinct slot in this capped batch.
     let cache: SlotLeaderCache = shreds
         .iter()
-        .filter_map(|shred| shred::layout::get_slot(shred))
+        .filter_map(|shred| x1_get_slot(shred))
         .collect::<HashSet<Slot>>()
         .into_iter()
         .filter_map(|slot| {
@@ -365,7 +366,7 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
             else {
                 stats.unknown_shred_slot_leader += shreds
                     .iter()
-                    .filter(|shred| shred::layout::get_slot(shred) == Some(slot))
+                    .filter(|shred| x1_get_slot(shred) == Some(slot))
                     .count();
                 return None;
             };
@@ -417,9 +418,16 @@ fn retransmit_shred(
     socket: &RetransmitSocket<'_>,
     stats: &mut BatchStats,
 ) -> Option<RetransmitShredOutput> {
-    let key = shred::layout::get_shred_id(shred.as_ref())?;
+    // X1 gap 6 step 2, phase 4: a leader's FEC set signature packet goes
+    // down the turbine tree of its FEC set like a shred. Shred sigverify
+    // relays each verified signature once per tree, so it skips the shred
+    // deduper (whose key is the shred id, shared by the packets).
+    let (key, x1_signature) = match mldsa_fec_roots::signature_packet_tree(shred.as_ref()) {
+        Some(key) => (key, true),
+        None => (shred::layout::get_shred_id(shred.as_ref())?, false),
+    };
     if key.slot() < root_bank.slot()
-        || shred_deduper.dedup(key, shred.as_ref(), MAX_DUPLICATE_COUNT)
+        || (!x1_signature && shred_deduper.dedup(key, shred.as_ref(), MAX_DUPLICATE_COUNT))
     {
         stats.num_shreds_skipped += 1;
         return None;
@@ -464,12 +472,23 @@ fn retransmit_shred(
     stats.num_addrs_failed += num_addrs - num_nodes;
     stats.num_nodes += num_nodes;
     stats.retransmit_total += retransmit_time.as_us();
+    if x1_signature {
+        return None;
+    }
     Some(RetransmitShredOutput {
         shred: key,
         last_shred_in_slot,
         root_distance,
         num_nodes,
     })
+}
+
+/// The slot of a shred, or of an X1 FEC set signature packet.
+fn x1_get_slot(shred: &[u8]) -> Option<Slot> {
+    match mldsa_fec_roots::signature_packet_tree(shred) {
+        Some(key) => Some(key.slot()),
+        None => shred::layout::get_slot(shred),
+    }
 }
 
 fn get_retransmit_addrs(
@@ -873,6 +892,130 @@ mod tests {
             .map(Keypair::try_from)
             .unwrap()
             .unwrap()
+    }
+
+    /// X1 gap 6 step 2, phase 4: a FEC set signature packet goes down the
+    /// turbine tree of its FEC set (the data or the coding shred id at the
+    /// FEC set index, by the packet's tree), to the same children as the
+    /// shred, and bypasses the shred deduper: a relayed signature does not
+    /// take the deduper slot of the shreds it covers.
+    #[test]
+    fn test_x1_fec_signature_packets_follow_the_fec_set_tree() {
+        use {
+            crate::cluster_nodes::{make_test_cluster, new_cluster_nodes},
+            solana_cluster_type::ClusterType,
+            solana_genesis_config::create_genesis_config,
+            x1_mldsa_identity::{Level, MlDsaIdentityKeypair},
+            x1_mldsa_pq::fec_signature::{
+                FecSetSignature,
+                shred_path::{self, TREE_CODE, TREE_DATA},
+            },
+        };
+        const SLOT: Slot = 9;
+        const FEC_SET_INDEX: u32 = 64;
+        let mut rng = rand::rng();
+        let (nodes, stakes, cluster_info) = make_test_cluster(&mut rng, 200, None);
+        let leader = *nodes
+            .iter()
+            .map(|node| node.pubkey())
+            .find(|pubkey| **pubkey != cluster_info.id())
+            .unwrap();
+        let cluster_nodes = Arc::new(new_cluster_nodes::<RetransmitStage>(
+            &cluster_info,
+            ClusterType::Development,
+            &stakes,
+        ));
+        let cache: SlotLeaderCache = HashMap::from([(SLOT, (leader, cluster_nodes.clone()))]);
+        let root_bank = Bank::new_for_tests(&create_genesis_config(1_000).0);
+        let key = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[4; 32]).unwrap();
+        let signature = FecSetSignature::sign(&key, &[1; 32], SLOT, FEC_SET_INDEX, [2; 32], leader);
+        let socket = solana_net_utils::sockets::bind_to_localhost_unique().unwrap();
+        let deduper = ShredDeduper::<2>::new(&mut rng, /*num_bits:*/ 637_534_199);
+        let socket_addr_space = SocketAddrSpace::Unspecified;
+        // The FEC set's own first data and coding shreds.
+        let (data, code) = Shredder::new(SLOT, SLOT - 1, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &get_keypair(),
+                &create_ticks(2, 1, Hash::new_unique()),
+                true,
+                Hash::default(),
+                FEC_SET_INDEX,
+                FEC_SET_INDEX,
+                &mut ProcessShredsStats::default(),
+            );
+        for (tree, shred_type, shred) in [
+            (TREE_DATA, ShredType::Data, &data[0]),
+            (TREE_CODE, ShredType::Code, &code[0]),
+        ] {
+            assert_eq!(shred.id(), ShredId::new(SLOT, FEC_SET_INDEX, shred_type));
+            let shred_id = ShredId::new(SLOT, FEC_SET_INDEX, shred_type);
+            let expected = cluster_nodes
+                .get_retransmit_addrs(&leader, &shred_id, DATA_PLANE_FANOUT, &socket_addr_space)
+                .unwrap()
+                .1
+                .len();
+            for packet in shred_path::packets(&signature, tree) {
+                assert_eq!(x1_get_slot(&packet), Some(SLOT));
+                assert_eq!(
+                    mldsa_fec_roots::signature_packet_tree(&packet),
+                    Some(shred_id)
+                );
+                // Twice: not deduplicated (shred sigverify relays a
+                // signature once per tree).
+                for _ in 0..2 {
+                    let mut stats = BatchStats::default();
+                    assert!(
+                        retransmit_shred(
+                            shred::Payload::from(packet.clone()),
+                            &root_bank,
+                            &deduper,
+                            &cache,
+                            &socket_addr_space,
+                            &RetransmitSocket::Socket(&socket),
+                            &mut stats,
+                        )
+                        .is_none()
+                    );
+                    assert_eq!(stats.num_shreds_skipped, 0);
+                    assert_eq!(stats.num_nodes, expected);
+                    assert!(stats.slot_stats.is_empty());
+                }
+            }
+            // The deduper never saw the signature packets: the shred goes
+            // on.
+            assert!(!deduper.dedup(shred_id, shred.payload(), MAX_DUPLICATE_COUNT));
+        }
+        // Review 4 S1: the last FEC set's extra trees are those of the shred
+        // ids at the FEC set index + 1.
+        for (tree, shred_type) in [
+            (shred_path::TREE_DATA_NEXT, ShredType::Data),
+            (shred_path::TREE_CODE_NEXT, ShredType::Code),
+        ] {
+            let shred_id = ShredId::new(SLOT, FEC_SET_INDEX + 1, shred_type);
+            let expected = cluster_nodes
+                .get_retransmit_addrs(&leader, &shred_id, DATA_PLANE_FANOUT, &socket_addr_space)
+                .unwrap()
+                .1
+                .len();
+            for packet in shred_path::packets(&signature, tree) {
+                assert_eq!(
+                    mldsa_fec_roots::signature_packet_tree(&packet),
+                    Some(shred_id)
+                );
+                let mut stats = BatchStats::default();
+                retransmit_shred(
+                    shred::Payload::from(packet),
+                    &root_bank,
+                    &deduper,
+                    &cache,
+                    &socket_addr_space,
+                    &RetransmitSocket::Socket(&socket),
+                    &mut stats,
+                );
+                assert_eq!(stats.num_nodes, expected);
+            }
+        }
     }
 
     #[test]

@@ -119,20 +119,55 @@ pub type RepairEventSender = Sender<RepairEvent>;
 pub type RepairEventReceiver = Receiver<RepairEvent>;
 
 /// Event sent by votor to the block id repair service for informed repair
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RepairEvent {
     /// We require that this block be fetched. This can happen for the following reasons:
     /// - The block has received a NotarizeFallback certificate or stronger
     /// - An intrawindow block has reached the SafeToNotar threshold, however we need
     ///   to check that the parent has reached notarize-fallback requiring us to fetch this block
     FetchBlock { block: Block },
+    /// X1 (PR4 first-slot SafeToNotar): fetch a block whose `SafeToNotar`
+    /// is held because this node does not have it (the first slot of a
+    /// leader window, or another version of the slot), so that its committed
+    /// parent can be checked against the certified chain. Handled as
+    /// [`Self::FetchBlock`], except that it never releases ML-DSA FEC root
+    /// filtering for the slot (the block is not certified), and the parent
+    /// fetches it leads to are held-block fetches too.
+    FetchHeldBlock { block: Block },
 }
 
 impl RepairEvent {
     pub fn slot(&self) -> Slot {
+        self.block().slot
+    }
+
+    /// The block to fetch.
+    pub fn block(&self) -> Block {
         match self {
-            RepairEvent::FetchBlock { block } => block.slot,
+            RepairEvent::FetchBlock { block } | RepairEvent::FetchHeldBlock { block } => *block,
         }
+    }
+
+    /// Whether this fetch is for a certified (or intrawindow SafeToNotar)
+    /// block, which releases ML-DSA FEC root filtering for its slot.
+    pub fn releases_fec_filter(&self) -> bool {
+        matches!(self, RepairEvent::FetchBlock { .. })
+    }
+}
+
+// By block first (slot, then block id), so a bounded queue of events keeps
+// the lowest slots whatever their kind.
+impl Ord for RepairEvent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.block()
+            .cmp(&other.block())
+            .then_with(|| self.releases_fec_filter().cmp(&other.releases_fec_filter()))
+    }
+}
+
+impl PartialOrd for RepairEvent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 

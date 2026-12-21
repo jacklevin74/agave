@@ -642,6 +642,7 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
         snapshot_controller.clone(),
         false,
         0,
+        None,
     );
 
     let accounts_background_service =
@@ -832,6 +833,7 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         snapshot_controller.clone(),
         false,
         0,
+        None,
     );
 
     let mint_keypair = &snapshot_test_config.genesis_config_info.mint_keypair;

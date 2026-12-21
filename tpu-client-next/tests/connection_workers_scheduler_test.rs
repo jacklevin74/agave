@@ -67,6 +67,7 @@ fn test_config(stake_identity: Option<Keypair>) -> ConnectionWorkersSchedulerCon
             connect: 1,
         },
         override_initial_congestion_window: None,
+        mldsa_peer_attestation: None,
     }
 }
 
@@ -999,4 +1000,303 @@ async fn test_client_builder() {
     // Stop server
     cancel.cancel();
     server_handle.await.unwrap();
+}
+
+/// Receives the next packet from the test server, failing after
+/// `TEST_MAX_TIME`.
+async fn recv_one_packet(receiver: &CrossbeamReceiver<PacketBatch>) -> PacketBatch {
+    let now = Instant::now();
+    loop {
+        if let Ok(packets) = receiver.try_recv() {
+            assert_eq!(packets.len(), 1);
+            return packets;
+        }
+        assert!(
+            now.elapsed() < TEST_MAX_TIME,
+            "no packet received in {TEST_MAX_TIME:?}"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// A stream the server stops with `STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT`
+/// (6) is back-pressure: the client keeps the connection and resends the
+/// transaction after a back-off, instead of reconnecting and losing it.
+///
+/// The server allows one large transaction in flight per connection and the
+/// test holds the first one's packet, so the second is stopped until the
+/// first packet is dropped. The transaction is larger than the server's
+/// 4,096-byte stream window, so the stop arrives while the write is still in
+/// progress and fails it (a stop of a stream that fit in the window is not
+/// reported to the client by QUIC).
+async fn run_large_transaction_limit_resend(transaction_size: usize) {
+    let SpawnTestServerResult {
+        join_handle: server_handle,
+        receiver,
+        server_address,
+        stats: server_stats,
+        cancel,
+    } = setup_quic_server(
+        None,
+        QuicStreamerConfig {
+            stream_receive_window_size: 4096,
+            max_stream_data_bytes: 8192,
+            max_large_transactions_in_flight_per_connection: 1,
+            ..QuicStreamerConfig::default_for_tests()
+        },
+        SwQosConfig::default(),
+    );
+
+    let (transaction_sender, transaction_receiver) = channel(10);
+    let (scheduler_handle, _update_identity_sender, _scheduler_cancel) =
+        setup_connection_worker_scheduler(server_address, transaction_receiver, None).await;
+
+    let first: WireTransaction = vec![1u8; transaction_size].into();
+    let second: WireTransaction = vec![2u8; transaction_size].into();
+
+    transaction_sender.send(first.clone()).await.unwrap();
+    // Holding the packet keeps the connection's only large-transaction slot.
+    let held = recv_one_packet(&receiver).await;
+    assert_eq!(held.first().unwrap().data(..).unwrap(), first.as_ref());
+
+    transaction_sender.send(second.clone()).await.unwrap();
+    let now = Instant::now();
+    while server_stats.large_transaction_in_flight_limit_exceeded() == 0 {
+        assert!(
+            now.elapsed() < TEST_MAX_TIME,
+            "the server never stopped the second transaction"
+        );
+        sleep(Duration::from_millis(1)).await;
+    }
+    drop(held);
+
+    // The second transaction arrives after all, resent on the same connection.
+    let resent = recv_one_packet(&receiver).await;
+    assert_eq!(resent.first().unwrap().data(..).unwrap(), second.as_ref());
+    assert!(receiver.try_recv().is_err());
+
+    drop(transaction_sender);
+    let stats = join_scheduler(scheduler_handle).await;
+    assert!(stats.large_transaction_limit_stopped >= 1, "{stats:?}");
+    assert!(stats.successfully_sent >= 2, "{stats:?}");
+    // No connection error, no generic stopped-write error, nothing dropped.
+    assert_eq!(
+        SendTransactionStatsNonAtomic {
+            successfully_sent: 0,
+            large_transaction_limit_stopped: 0,
+            transport_congestion_events: 0,
+            ..stats
+        },
+        SendTransactionStatsNonAtomic::default()
+    );
+
+    cancel.cancel();
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_large_transaction_limit_stop_is_resent_5000() {
+    run_large_transaction_limit_resend(5_000).await;
+}
+
+#[tokio::test]
+async fn test_large_transaction_limit_stop_is_resent_8192() {
+    run_large_transaction_limit_resend(8_192).await;
+}
+
+/// X1 gap 8, phase 3 (`enable_mldsa_server_attestation`): an anchored
+/// client sends transactions to an anchored leader only after verifying the
+/// leader's ML-DSA attestation of the session. A leader that signs with
+/// another ML-DSA key (a quantum attacker holding the leader's Ed25519 key)
+/// receives no transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_x1_mldsa_server_attestation_checked_before_sending() {
+    use {
+        solana_tls_utils::get_remote_pubkey,
+        std::collections::HashSet,
+        x1_mldsa_identity::{Level, MlDsaIdentityKeypair, anchor, cache::AnchoredKey},
+        x1_mldsa_pq::{
+            committee::Committee,
+            peer_attestation::{
+                MlDsaPeerAttestation, PeerAttestationConfig, ServerAttestationConfig,
+            },
+        },
+    };
+    let client_keypair = Keypair::new();
+    let client = client_keypair.pubkey();
+    let run = |server_signs_with: u8| {
+        let client_keypair = client_keypair.insecure_clone();
+        async move {
+            let staked_nodes = StakedNodes::new(
+                Arc::new(HashMap::from([(client, 100_000)])),
+                HashMap::<Pubkey, u64>::default(),
+            );
+            let server_handle = Arc::new(MlDsaPeerAttestation::default());
+            let SpawnTestServerResult {
+                join_handle: server_join,
+                receiver,
+                server_address,
+                stats: _stats,
+                cancel,
+            } = setup_quic_server(
+                Some(staked_nodes),
+                QuicStreamerConfig {
+                    mldsa_peer_attestation: Some(server_handle.clone()),
+                    ..QuicStreamerConfig::default_for_tests()
+                },
+                SwQosConfig::default(),
+            );
+            let conn = make_client_endpoint(&server_address, None).await;
+            let server = get_remote_pubkey(&conn).unwrap();
+            conn.close(0u32.into(), b"done");
+            let key = |seed: u8| {
+                Arc::new(MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[seed; 32]).unwrap())
+            };
+            let mut committee = Committee::new(200_000);
+            for (identity, key) in [(server, key(1)), (client, key(2))] {
+                let vote = Pubkey::new_unique();
+                committee
+                    .insert_anchored(
+                        identity,
+                        100_000,
+                        &AnchoredKey {
+                            vote_account: vote,
+                            level: key.level().as_u8(),
+                            commitment: anchor::anchor_commitment(&key, &identity, &vote),
+                        },
+                        key.level(),
+                        Arc::new(key.public_key().to_vec()),
+                    )
+                    .unwrap();
+            }
+            let config = |identity, key| ServerAttestationConfig {
+                peer: PeerAttestationConfig {
+                    genesis_hash: [3; 32],
+                    identity,
+                    key: Some(key),
+                    committee: committee.clone(),
+                },
+                attested_clients: HashSet::from([client]),
+                enforce: true,
+            };
+            server_handle.set_server(Some(config(server, key(server_signs_with))));
+            let client_handle = Arc::new(MlDsaPeerAttestation::default());
+            client_handle.set_server(Some(config(client, key(2))));
+
+            let SpawnTransactionGenerator {
+                transaction_receiver,
+                transaction_sender_shutdown,
+                ..
+            } = spawn_transaction_sender(1, 20, Duration::from_millis(10));
+            let mut config = test_config(Some(client_keypair));
+            config.mldsa_peer_attestation = Some(client_handle.clone());
+            let (update_identity_sender, update_identity_receiver) = watch::channel(None);
+            let scheduler_cancel = CancellationToken::new();
+            let scheduler = ConnectionWorkersScheduler::new(
+                create_pinned_leader_updater(server_address),
+                transaction_receiver,
+                update_identity_receiver,
+                scheduler_cancel.clone(),
+            );
+            let scheduler = tokio::spawn(scheduler.run(config));
+            let received = count_received_packets_for(receiver, 1, Duration::from_secs(4)).await;
+            transaction_sender_shutdown.await;
+            scheduler_cancel.cancel();
+            let _ = scheduler.await;
+            drop(update_identity_sender);
+            cancel.cancel();
+            server_join.await.unwrap();
+            (received, server_handle, client_handle)
+        }
+    };
+
+    // The anchored key: verified, then the transactions go through.
+    let (received, server_handle, client_handle) = run(1).await;
+    assert!(
+        received > 0,
+        "no transaction delivered to an attested leader"
+    );
+    assert!(server_handle.num_server_sent.load(Ordering::Relaxed) >= 1);
+    assert!(client_handle.num_server_verified.load(Ordering::Relaxed) >= 1);
+    assert_eq!(client_handle.num_server_refused.load(Ordering::Relaxed), 0);
+
+    // Another ML-DSA key: refused, nothing sent.
+    let (received, _, client_handle) = run(9).await;
+    assert_eq!(received, 0, "a transaction reached an unattested leader");
+    assert!(client_handle.num_server_refused.load(Ordering::Relaxed) >= 1);
+    assert_eq!(client_handle.num_server_verified.load(Ordering::Relaxed), 0);
+}
+
+/// X1 SIGAUDIT GD7 (`require_mldsa_tpu_identity`): a client that pins the
+/// leader's TPU address to an anchored identity sends nothing to a server
+/// presenting another identity there (an attacker at the leader's address
+/// with its own, unanchored identity), and sends as usual when the pinned
+/// identity is the one presented.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_x1_tpu_identity_pin() {
+    use {
+        solana_tls_utils::get_remote_pubkey, x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation,
+    };
+    let run = |pin_to_server: bool| async move {
+        let SpawnTestServerResult {
+            join_handle: server_join,
+            receiver,
+            server_address,
+            stats: _stats,
+            cancel,
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig::default_for_tests(),
+            SwQosConfig::default(),
+        );
+        let conn = make_client_endpoint(&server_address, None).await;
+        let server = get_remote_pubkey(&conn).unwrap();
+        conn.close(0u32.into(), b"done");
+        let pinned = if pin_to_server {
+            server
+        } else {
+            Pubkey::new_unique()
+        };
+        let client_handle = Arc::new(MlDsaPeerAttestation::default());
+        client_handle.set_expected_identities(Some([(pinned, server_address)]));
+
+        let SpawnTransactionGenerator {
+            transaction_receiver,
+            transaction_sender_shutdown,
+            ..
+        } = spawn_transaction_sender(1, 20, Duration::from_millis(10));
+        let mut config = test_config(None);
+        config.mldsa_peer_attestation = Some(client_handle.clone());
+        let (update_identity_sender, update_identity_receiver) = watch::channel(None);
+        let scheduler_cancel = CancellationToken::new();
+        let scheduler = ConnectionWorkersScheduler::new(
+            create_pinned_leader_updater(server_address),
+            transaction_receiver,
+            update_identity_receiver,
+            scheduler_cancel.clone(),
+        );
+        let scheduler = tokio::spawn(scheduler.run(config));
+        let received = count_received_packets_for(receiver, 1, Duration::from_secs(4)).await;
+        transaction_sender_shutdown.await;
+        scheduler_cancel.cancel();
+        let _ = scheduler.await;
+        drop(update_identity_sender);
+        cancel.cancel();
+        server_join.await.unwrap();
+        (received, client_handle)
+    };
+
+    let (received, client_handle) = run(false).await;
+    assert_eq!(
+        received, 0,
+        "a transaction reached a server with another identity"
+    );
+    assert!(client_handle.num_identity_mismatch.load(Ordering::Relaxed) >= 1);
+
+    let (received, client_handle) = run(true).await;
+    assert!(received > 0, "nothing delivered to the pinned identity");
+    assert_eq!(
+        client_handle.num_identity_mismatch.load(Ordering::Relaxed),
+        0
+    );
 }

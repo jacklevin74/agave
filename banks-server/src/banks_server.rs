@@ -129,7 +129,25 @@ impl BanksServer {
     }
 
     fn bank(&self, commitment: CommitmentLevel) -> Arc<Bank> {
-        self.bank_forks.read().unwrap()[self.slot(commitment)].clone()
+        // X1 gap 1 (review 3 nit): with enforced PQ finality `finalized` can
+        // stand below the root, at a bank BankForks has pruned: use the bank
+        // the commitment cache keeps for it (indexing BankForks panicked),
+        // and the root bank only if there is none. Unlike RPC, this service
+        // does not hold the clean pin while reading.
+        let x1_finalized = {
+            let cache = self.block_commitment_cache.read().unwrap();
+            let slot = cache.slot_with_commitment(commitment);
+            cache.x1_finalized_bank(slot).ok_or(slot)
+        };
+        match x1_finalized {
+            Ok(bank) => bank,
+            Err(slot) => {
+                let bank_forks = self.bank_forks.read().unwrap();
+                bank_forks
+                    .get(slot)
+                    .unwrap_or_else(|| bank_forks.root_bank())
+            }
+        }
     }
 
     async fn poll_signature_status(

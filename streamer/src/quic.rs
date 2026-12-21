@@ -238,6 +238,14 @@ pub struct StreamerStats {
 }
 
 impl StreamerStats {
+    /// Streams stopped so far because their connection was at its
+    /// large-transaction in-flight limit.
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn large_transaction_in_flight_limit_exceeded(&self) -> usize {
+        self.large_transaction_in_flight_limit_exceeded
+            .load(Ordering::Relaxed)
+    }
+
     pub fn report(&self, name: &'static str) {
         datapoint_info!(
             name,
@@ -595,6 +603,12 @@ pub struct QuicStreamerConfig {
     /// Streams over the limit are stopped (`STOP_SENDING`) and dropped without
     /// closing the connection. Small transactions are never affected.
     pub max_large_transactions_in_flight_per_connection: usize,
+    /// X1 gap 8 (`enable_mldsa_peer_attestation`): the node's ML-DSA peer
+    /// attestation state. With it, a connection from an anchored identity
+    /// gets that identity's stake only after its client attestation is
+    /// verified (`x1_mldsa_pq::peer_attestation`); the state is `None`
+    /// (nothing expected) while the gate is off.
+    pub mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
 }
 
 /// Default for [`QuicStreamerConfig::max_large_transactions_in_flight_per_connection`]:
@@ -625,6 +639,7 @@ impl Default for QuicStreamerConfig {
             stake_revalidation_interval: DEFAULT_STAKE_REVALIDATION_INTERVAL,
             max_large_transactions_in_flight_per_connection:
                 DEFAULT_MAX_LARGE_TRANSACTIONS_IN_FLIGHT_PER_CONNECTION,
+            mldsa_peer_attestation: None,
         }
     }
 }
