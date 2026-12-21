@@ -117,6 +117,12 @@ impl CrdsFilter {
         self.mask
     }
 
+    /// X1 (cold-start deadlock, Review 22 nit 2): the mask, to tell a
+    /// round's filters apart outside tests.
+    pub(crate) fn x1_mask(&self) -> u64 {
+        self.mask
+    }
+
     pub fn get_mask_bits(&self) -> u32 {
         self.mask_bits
     }

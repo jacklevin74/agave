@@ -14,7 +14,7 @@ use {
     solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_measure::measure::Measure,
     solana_streamer::nonblocking::quic::STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT,
-    solana_tls_utils::socket_addr_to_quic_server_name,
+    solana_tls_utils::{get_remote_pubkey, socket_addr_to_quic_server_name},
     std::{
         net::SocketAddr,
         sync::{Arc, atomic::Ordering},
@@ -24,6 +24,10 @@ use {
         time::{Duration, sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
+    x1_mldsa_pq::peer_attestation::{
+        MlDsaPeerAttestation,
+        quic::{receive_server_attestation, send_client_attestation},
+    },
 };
 
 /// The maximum connection handshake timeout for QUIC connections.
@@ -167,6 +171,9 @@ pub(crate) struct ConnectionWorker {
     /// once their back-off has passed.
     resend_sender: mpsc::Sender<Resend>,
     resend_receiver: mpsc::Receiver<Resend>,
+    /// X1 gap 8: the node's ML-DSA peer attestation state; with an anchored
+    /// key, each new connection first carries this node's client attestation.
+    mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
 }
 
 impl Drop for ConnectionWorker {
@@ -213,9 +220,18 @@ impl ConnectionWorker {
             cancel: cancel.clone(),
             resend_sender,
             resend_receiver,
+            mldsa_peer_attestation: None,
         };
 
         (this, cancel)
+    }
+
+    /// X1 gap 8: attest new connections with the node's ML-DSA key.
+    pub(crate) fn set_mldsa_peer_attestation(
+        &mut self,
+        mldsa_peer_attestation: Option<Arc<MlDsaPeerAttestation>>,
+    ) {
+        self.mldsa_peer_attestation = mldsa_peer_attestation;
     }
 
     /// Starts the main loop of the [`ConnectionWorker`].
@@ -459,6 +475,91 @@ impl ConnectionWorker {
                 );
                 match res {
                     Ok(Ok(connection)) => {
+                        // X1 SIGAUDIT GD7 (`require_mldsa_tpu_identity`): at
+                        // an anchored validator's TPU address, only its
+                        // identity (whose ML-DSA server attestation is then
+                        // checked below) is accepted.
+                        if let Some(handle) = &self.mldsa_peer_attestation
+                            && !handle.identity_matches(
+                                &self.peer,
+                                get_remote_pubkey(&connection).as_ref(),
+                            )
+                        {
+                            // Review 16 nit 7: retries repeat this; warn at
+                            // most every ten seconds per process (the count
+                            // is `num_identity_mismatch`).
+                            static LAST_WARN_SECS: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let last = LAST_WARN_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                            if now_secs.saturating_sub(last) >= 10
+                                && LAST_WARN_SECS
+                                    .compare_exchange(
+                                        last,
+                                        now_secs,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                warn!(
+                                    "{} presented another identity than the anchored validator \
+                                     advertising this address: refused (further mismatches for 10 \
+                                     s not logged)",
+                                    self.peer
+                                );
+                            } else {
+                                debug!(
+                                    "{} presented another identity than the anchored validator \
+                                     advertising this address: refused",
+                                    self.peer
+                                );
+                            }
+                            connection.close(0u32.into(), b"x1_identity_mismatch");
+                            self.connection =
+                                ConnectionState::Retry(retries_attempt.saturating_add(1));
+                            return;
+                        }
+                        // X1 gap 8: this node's attestation goes on the first
+                        // stream, and an anchored leader's ML-DSA attestation
+                        // of this session is checked, both before any
+                        // transaction. They run together (review 3 nit): the
+                        // server's wait for ours started at the handshake and
+                        // must not also wait out ours for the server's.
+                        if let Some(handle) = &self.mldsa_peer_attestation
+                            && let Some(server) = get_remote_pubkey(&connection)
+                        {
+                            let (sent, outcome) = tokio::join!(
+                                send_client_attestation(handle, &connection, &server),
+                                receive_server_attestation(handle, &connection, &server),
+                            );
+                            if outcome.is_refused() {
+                                // MF-2 review N3: `key unknown` repeats with
+                                // every retry.
+                                if outcome.warn_worthy() {
+                                    warn!(
+                                        "ML-DSA server attestation of {} ({server}) refused: \
+                                         {outcome:?}",
+                                        self.peer
+                                    );
+                                } else {
+                                    debug!(
+                                        "ML-DSA server attestation of {} ({server}) refused: \
+                                         {outcome:?}",
+                                        self.peer
+                                    );
+                                }
+                                connection.close(0u32.into(), b"x1_server_attestation");
+                                self.connection =
+                                    ConnectionState::Retry(retries_attempt.saturating_add(1));
+                                return;
+                            }
+                            if !sent && handle.is_active() {
+                                debug!("ML-DSA peer attestation not sent to {}", self.peer);
+                            }
+                        }
                         self.last_congestion_events = 0;
                         self.connection = ConnectionState::Active(connection);
                     }

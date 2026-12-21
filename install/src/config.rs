@@ -19,6 +19,15 @@ pub struct Config {
     pub explicit_release: ExplicitRelease,
     pub releases_dir: PathBuf,
     active_release_dir: PathBuf,
+    /// X1 SIGAUDIT NC9: the release key id archives must be signed by
+    /// (`--mldsa-release-key`); `None`: not checked.
+    /// (Not written while `None`: config files without it are unchanged.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x1_release_key: Option<String>,
+    /// X1 (Review 16 S17): the base URL releases and their manifests are
+    /// downloaded from (`--mldsa-release-url`); `None`: the upstream hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x1_release_url: Option<String>,
 }
 
 impl Config {
@@ -28,6 +37,8 @@ impl Config {
             explicit_release,
             releases_dir: PathBuf::from(data_dir).join("releases"),
             active_release_dir: PathBuf::from(data_dir).join("active_release"),
+            x1_release_key: None,
+            x1_release_url: None,
         }
     }
 

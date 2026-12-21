@@ -362,8 +362,8 @@ impl MlDsaSignatureOffsets {
             self.context_size,
             self.context_instruction_index,
         ];
-        for (chunk, field) in out[2..].chunks_exact_mut(2).zip(fields) {
-            chunk.copy_from_slice(&field.to_le_bytes());
+        for (chunk, field) in out[2..].as_chunks_mut::<2>().0.iter_mut().zip(fields) {
+            *chunk = field.to_le_bytes();
         }
         out
     }

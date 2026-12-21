@@ -110,7 +110,12 @@ export declare function signV1Transaction(message: CompiledV1Message, signers: U
 export declare function buildVerifyTx(o: {
   payer: Uint8Array; keypair: MlDsaKeypair; message: Uint8Array; context?: Uint8Array; recentBlockhash: Address; config?: V1Config;
 }): SignedTx;
-/** Throws for a reserved context (`RESERVED_SIGNING_CONTEXTS`). */
+/** Whether `message` is, byte for byte, a legacy, v0 or v1 transaction message. */
+export declare function isTransactionMessage(message: Uint8Array): boolean;
+/**
+ * Throws for a reserved context (`RESERVED_SIGNING_CONTEXTS`), or a message
+ * that is a transaction message (`isTransactionMessage`).
+ */
 export declare function buildHybridTx(o: {
   payer: Uint8Array; keypair: MlDsaKeypair; ed25519Signer: Uint8Array; message: Uint8Array; context?: Uint8Array; recentBlockhash: Address; config?: V1Config;
 }): SignedTx;

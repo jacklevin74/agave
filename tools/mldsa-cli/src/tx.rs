@@ -158,9 +158,21 @@ pub fn build_verify_tx(
     build_v1(payer, &[ix], recent_blockhash, opts)
 }
 
+/// External audit (hybrid-send): whether `message` is, byte for byte, a
+/// serialized transaction message (legacy, v0 or v1). An Ed25519 signature
+/// over it would sign that transaction.
+pub fn is_transaction_message(message: &[u8]) -> bool {
+    wincode::deserialize::<VersionedMessage>(message)
+        .ok()
+        .and_then(|parsed| wincode::serialize(&parsed).ok())
+        .is_some_and(|bytes| bytes == message)
+}
+
 /// `hybrid-send`: ML-DSA precompile instruction (index 0) plus an Ed25519
 /// precompile instruction (index 1) over the *same* message bytes, which the
-/// Ed25519 instruction references from instruction 0.
+/// Ed25519 instruction references from instruction 0. External audit: a
+/// message that is a transaction message is refused (the `--ed25519` key
+/// would sign that transaction).
 pub fn build_hybrid_tx(
     payer: &Keypair,
     key: &crate::MlDsaKeypair,
@@ -170,6 +182,12 @@ pub fn build_hybrid_tx(
     recent_blockhash: Hash,
     opts: &TxOptions,
 ) -> Result<VersionedTransaction> {
+    if is_transaction_message(message) {
+        bail!(
+            "hybrid-send: the message is a transaction message; the Ed25519 key would sign that \
+             transaction"
+        );
+    }
     let (mldsa_ix, msg_offset) = mldsa_instruction(key, message, context)?;
     let ed_ix = ed25519_instruction_referencing(ed25519, message, 0, msg_offset)?;
     build_v1(payer, &[mldsa_ix, ed_ix], recent_blockhash, opts)
@@ -441,6 +459,41 @@ mod tests {
         // 3970 - 32 (message) + 8 (message) + 112 (ed25519 data)
         // + 32 (program id) + 4 (instruction header) = 4094.
         assert_eq!(size, 4094);
+
+        // External audit: a transaction message is refused (v1, and a
+        // legacy one); bytes with a trailing byte are not one.
+        let v1 = build_v1(
+            &payer,
+            std::slice::from_ref(&mldsa_ix),
+            Hash::new_from_array([42u8; 32]),
+            &TxOptions::default(),
+        )
+        .unwrap();
+        let v1_message = wincode::serialize(&v1.message).unwrap();
+        let legacy = wincode::serialize(&VersionedMessage::Legacy(solana_message::Message::new(
+            &[],
+            Some(&payer.pubkey()),
+        )))
+        .unwrap();
+        for message in [&v1_message, &legacy] {
+            assert!(is_transaction_message(message));
+            assert!(
+                build_hybrid_tx(
+                    &payer,
+                    &key(),
+                    &ed,
+                    message,
+                    b"",
+                    Hash::new_from_array([42u8; 32]),
+                    &TxOptions::default(),
+                )
+                .is_err()
+            );
+        }
+        let mut longer = legacy.clone();
+        longer.push(0);
+        assert!(!is_transaction_message(&longer));
+        assert!(!is_transaction_message(&msg));
     }
 
     #[test]

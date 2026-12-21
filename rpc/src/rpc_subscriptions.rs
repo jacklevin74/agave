@@ -35,6 +35,7 @@ use {
         bank::{Bank, TransactionLogInfo},
         bank_forks::BankForks,
         commitment::{BlockCommitmentCache, CommitmentSlots},
+        x1_pq_finality::FinalizedState,
     },
     solana_signature::Signature,
     solana_time_utils::timestamp,
@@ -146,11 +147,13 @@ impl std::fmt::Debug for NotificationEntry {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn check_commitment_and_notify<P, S, B, F, X, I>(
     params: &P,
     subscription: &SubscriptionInfo,
     bank_forks: &RwLock<BankForks>,
+    x1_finalized: Option<&FinalizedState>,
+    reads_accounts: bool,
     slot: Slot,
     bank_method: B,
     filter_results: F,
@@ -165,7 +168,17 @@ where
     I: IntoIterator<Item = S>,
 {
     let mut notified = false;
-    let bank = bank_forks.read().unwrap().get(slot);
+    // X1 gap 1: a finalized bank below the root is kept by the commitment
+    // cache. Account reads through it hold its state pin (and are skipped
+    // once that state may be gone); its slot, logs and statuses are exact.
+    let (bank, _x1_state_pin) = match x1_finalized.filter(|state| state.bank.slot() == slot) {
+        Some(state) if !reads_accounts => (Some(state.bank.clone()), None),
+        Some(state) => match &state.state_pin {
+            Some(pin) => (Some(state.bank.clone()), Some(pin.clone())),
+            None => (None, None),
+        },
+        None => (bank_forks.read().unwrap().get(slot), None),
+    };
     if let Some(bank) = bank {
         let results = bank_method(&bank, params);
         let mut w_last_notified_slot = subscription.last_notified_slot.write().unwrap();
@@ -398,6 +411,8 @@ fn max_complete_slot_for_block_subscription(
 
 struct BlockNotificationContext<'a> {
     bank_forks: &'a RwLock<BankForks>,
+    /// X1 gap 1: the finalized bank when it is below the root.
+    x1_finalized_bank: Option<&'a Arc<Bank>>,
     blockstore: &'a Blockstore,
     alpenglow_enabled: bool,
     max_complete_transaction_status_slot: &'a AtomicU64,
@@ -413,7 +428,12 @@ fn notify_block_subscription(
     slot: Slot,
     context: &BlockNotificationContext,
 ) -> usize {
-    let Some(bank) = context.bank_forks.read().unwrap().get(slot) else {
+    let Some(bank) = context.bank_forks.read().unwrap().get(slot).or_else(|| {
+        context
+            .x1_finalized_bank
+            .filter(|bank| bank.slot() == slot)
+            .cloned()
+    }) else {
         return 0;
     };
 
@@ -609,17 +629,26 @@ fn initial_last_notified_slot(
 ) -> Option<Slot> {
     match params {
         SubscriptionParams::Account(params) => {
-            let slot = if params.commitment.is_finalized() {
-                block_commitment_cache
-                    .read()
-                    .unwrap()
-                    .highest_super_majority_root()
+            let (slot, x1_finalized) = if params.commitment.is_finalized() {
+                let block_commitment_cache = block_commitment_cache.read().unwrap();
+                let slot = block_commitment_cache.highest_super_majority_root();
+                (slot, block_commitment_cache.x1_finalized_state(slot))
             } else if params.commitment.is_confirmed() {
-                optimistically_confirmed_bank.read().unwrap().bank.slot()
+                (
+                    optimistically_confirmed_bank.read().unwrap().bank.slot(),
+                    None,
+                )
             } else {
-                block_commitment_cache.read().unwrap().slot()
+                (block_commitment_cache.read().unwrap().slot(), None)
             };
 
+            // X1 gap 1: a finalized bank below the root is kept by the
+            // commitment cache; read through it under its state pin (none
+            // once that state may be gone).
+            if let Some(state) = x1_finalized {
+                let _pin = state.state_pin?;
+                return Some(state.bank.get_account_modified_slot(&params.pubkey)?.1);
+            }
             let bank = bank_forks.read().unwrap().get(slot)?;
             Some(bank.get_account_modified_slot(&params.pubkey)?.1)
         }
@@ -994,6 +1023,9 @@ impl RpcSubscriptions {
                                 &bank_forks,
                                 &blockstore,
                                 &commitment_slots,
+                                block_commitment_cache.read().unwrap().x1_finalized_state(
+                                    commitment_slots.highest_super_majority_root,
+                                ),
                                 &notifier,
                                 SOURCE,
                             );
@@ -1011,6 +1043,7 @@ impl RpcSubscriptions {
                                 &bank_forks,
                                 &blockstore,
                                 &commitment_slots,
+                                None,
                                 &notifier,
                                 SOURCE,
                             );
@@ -1022,8 +1055,14 @@ impl RpcSubscriptions {
                                 .unwrap()
                                 .migration_status()
                                 .is_alpenglow_enabled();
+                            let (highest_super_majority_root, x1_finalized_bank) = {
+                                let block_commitment_cache = block_commitment_cache.read().unwrap();
+                                let slot = block_commitment_cache.highest_super_majority_root();
+                                (slot, block_commitment_cache.x1_finalized_bank(slot))
+                            };
                             let block_notification_context = BlockNotificationContext {
                                 bank_forks: &bank_forks,
+                                x1_finalized_bank: x1_finalized_bank.as_ref(),
                                 blockstore: &blockstore,
                                 alpenglow_enabled,
                                 max_complete_transaction_status_slot:
@@ -1032,10 +1071,6 @@ impl RpcSubscriptions {
                                     &max_complete_and_rooted_transaction_status_slot,
                                 notifier: &notifier,
                             };
-                            let highest_super_majority_root = block_commitment_cache
-                                .read()
-                                .unwrap()
-                                .highest_super_majority_root();
                             retry_block_subscriptions(
                                 subscriptions.commitment_watchers(),
                                 CommitmentConfig::finalized(),
@@ -1106,6 +1141,7 @@ impl RpcSubscriptions {
         bank_forks: &RwLock<BankForks>,
         blockstore: &Blockstore,
         commitment_slots: &CommitmentSlots,
+        x1_finalized: Option<FinalizedState>,
         notifier: &RpcNotifier,
         source: &'static str,
     ) {
@@ -1133,6 +1169,7 @@ impl RpcSubscriptions {
             .is_alpenglow_enabled();
         let block_notification_context = BlockNotificationContext {
             bank_forks,
+            x1_finalized_bank: x1_finalized.as_ref().map(|state| &state.bank),
             blockstore,
             alpenglow_enabled,
             max_complete_transaction_status_slot: &max_complete_transaction_status_slot,
@@ -1162,6 +1199,8 @@ impl RpcSubscriptions {
                             params,
                             subscription,
                             bank_forks,
+                            x1_finalized.as_ref(),
+                            true,
                             slot,
                             |bank, params| bank.get_account_modified_slot(&params.pubkey),
                             filter_account_result,
@@ -1193,6 +1232,8 @@ impl RpcSubscriptions {
                             params,
                             subscription,
                             bank_forks,
+                            x1_finalized.as_ref(),
+                            false,
                             slot,
                             get_transaction_logs,
                             filter_logs_results,
@@ -1212,6 +1253,8 @@ impl RpcSubscriptions {
                             params,
                             subscription,
                             bank_forks,
+                            x1_finalized.as_ref(),
+                            true,
                             slot,
                             |bank, params| {
                                 bank.get_program_accounts_modified_since_parent(&params.pubkey)
@@ -1233,6 +1276,8 @@ impl RpcSubscriptions {
                             params,
                             subscription,
                             bank_forks,
+                            x1_finalized.as_ref(),
+                            false,
                             slot,
                             |bank, params| {
                                 bank.get_signature_status_processed_since_parent(&params.signature)

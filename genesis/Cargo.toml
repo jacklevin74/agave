@@ -69,6 +69,8 @@ solana-version = { workspace = true }
 solana-vote-program = { workspace = true }
 tempfile = { workspace = true }
 wincode = { workspace = true }
+x1-mldsa-identity = { workspace = true }
+x1-mldsa-program = { workspace = true }
 
 [dev-dependencies]
 bs58 = { workspace = true, features = ["std"] }

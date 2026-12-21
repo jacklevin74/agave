@@ -798,6 +798,36 @@ pub fn quarter_thread_count() -> usize {
     std::cmp::max(2, num_cpus::get() / 4)
 }
 
+/// X1 gap 1: keeps the account state as of a rooted slot readable through a
+/// bank at that slot while it lives ([`AccountsDb::try_pin_clean_root`]).
+/// Cleaning, and the cleaning done while flushing the accounts cache, stop
+/// at the oldest pinned slot, as for an ongoing scan.
+pub struct CleanRootPin {
+    accounts_db: Arc<AccountsDb>,
+    slot: Slot,
+}
+
+impl CleanRootPin {
+    /// The pinned slot.
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+}
+
+impl std::fmt::Debug for CleanRootPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanRootPin")
+            .field("slot", &self.slot)
+            .finish()
+    }
+}
+
+impl Drop for CleanRootPin {
+    fn drop(&mut self) {
+        self.accounts_db.scan_tracker.unpin_root(self.slot);
+    }
+}
+
 impl AccountsDb {
     // The default high and low watermark sizes for the accounts read cache.
     // If the cache size exceeds MAX_SIZE_HI, it'll evict entries until the size is <= MAX_SIZE_LO.
@@ -1140,17 +1170,17 @@ impl AccountsDb {
     }
 
     fn max_clean_root(&self, proposed_clean_root: Option<Slot>) -> Option<Slot> {
-        match (
-            self.scan_tracker.min_ongoing_scan_root(),
-            proposed_clean_root,
-        ) {
-            (None, None) => None,
-            (Some(min_scan_root), None) => Some(min_scan_root),
-            (None, Some(proposed_clean_root)) => Some(proposed_clean_root),
-            (Some(min_scan_root), Some(proposed_clean_root)) => {
-                Some(std::cmp::min(min_scan_root, proposed_clean_root))
-            }
-        }
+        self.scan_tracker.clamp_clean_root(proposed_clean_root)
+    }
+
+    /// X1 gap 1: pin the account state as of rooted `slot` (see
+    /// [`ScanTracker::try_pin_root`]); `None` if it may already have been
+    /// cleaned. The pin is released when the returned value drops.
+    pub fn try_pin_clean_root(self: &Arc<Self>, slot: Slot) -> Option<CleanRootPin> {
+        self.scan_tracker.try_pin_root(slot).then(|| CleanRootPin {
+            accounts_db: self.clone(),
+            slot,
+        })
     }
 
     /// get the oldest slot that is within one epoch of the highest known root.

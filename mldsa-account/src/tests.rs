@@ -1063,3 +1063,95 @@ fn sign_refuses_anything_but_a_signing_payload() {
         assert_eq!(again.signatures[0], tx.signatures[0]);
     }
 }
+
+/// X1 gap 5: an auth entry for an Ed25519 (re-keyed) signer.
+mod rekey_auth {
+    use super::*;
+
+    fn rekeyed_tx(payer: &Keypair, key: &MlDsaAccountKeypair) -> VersionedTransaction {
+        let transfer = Instruction::new_with_bytes(
+            solana_pubkey::Pubkey::default(),
+            &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            vec![
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new(Pubkey::new_unique(), false),
+            ],
+        );
+        build_v1_rekeyed_transaction(payer, key, &[transfer], &[], bh(), default_config()).unwrap()
+    }
+
+    fn rekey() -> AccountFeatures {
+        AccountFeatures::all().with_rekey_auth(true)
+    }
+
+    /// Re-sign the Ed25519 slot 0 over the (tampered) message.
+    fn resign_ed25519(tx: &mut VersionedTransaction, payer: &Keypair) {
+        tx.signatures[0] = payer.sign_message(&tx.message.serialize());
+    }
+
+    #[test]
+    fn accepted_only_with_rekey_auth_and_both_signatures() {
+        let payer = Keypair::new();
+        assert!(payer.pubkey().is_on_curve());
+        let key = MlDsaAccountKeypair::from_seed_44(&SEED);
+        let tx = rekeyed_tx(&payer, &key);
+        assert!(!has_mldsa_slots(&tx.signatures));
+        assert!(has_auth_instruction(&tx.message.serialize()));
+        // Without the gate an Ed25519-only transaction takes the Ed25519
+        // path and its auth instruction is not verified (the bank rejects
+        // such a transaction: `check_mldsa_account_transaction`), so a
+        // corrupted ML-DSA signature goes unnoticed here; with the gate it
+        // is verified.
+        assert_eq!(check_with(&tx, AccountFeatures::all()), Ok(()));
+        assert_eq!(check_with(&tx, rekey()), Ok(()));
+        // The entry's key, as the bank's re-key check sees it.
+        let auth = tx
+            .message
+            .instructions()
+            .iter()
+            .find(|ix| tx.message.static_account_keys()[ix.program_id_index as usize] == id())
+            .unwrap();
+        assert_eq!(
+            auth_entry_keys(&auth.data),
+            vec![(0, PARAMETER_SET_MLDSA_44, key.public_key())]
+        );
+
+        // A wrong ML-DSA signature (Ed25519 re-signed over it).
+        let mut bad = tx.clone();
+        auth_data_mut(&mut bad)[AUTH_HEADER_SIZE + AUTH_ENTRY_SIGNATURE_OFFSET + 7] ^= 1;
+        resign_ed25519(&mut bad, &payer);
+        assert_eq!(
+            check_with(&bad, rekey()),
+            Err(SignerVerifyError::MlDsaFailure(0))
+        );
+        // The Ed25519 signature is still required.
+        let mut bad = tx.clone();
+        bad.signatures[0] = Keypair::new().sign_message(&bad.message.serialize());
+        assert_eq!(
+            check_with(&bad, rekey()),
+            Err(SignerVerifyError::Ed25519Failure(0))
+        );
+        // A plain Ed25519 transaction is unchanged.
+        let plain = VersionedTransaction::try_new(
+            VersionedMessage::V1(
+                v1::Message::try_compile_with_config(&payer.pubkey(), &[], bh(), default_config())
+                    .unwrap(),
+            ),
+            &[&payer],
+        )
+        .unwrap();
+        assert_eq!(check_with(&plain, rekey()), Ok(()));
+    }
+
+    #[test]
+    fn mldsa_87_entry_needs_its_gate() {
+        let payer = Keypair::new();
+        let key = MlDsaAccountKeypair::from_seed_87(&SEED);
+        let tx = rekeyed_tx(&payer, &key);
+        assert_eq!(check_with(&tx, rekey()), Ok(()));
+        assert_eq!(
+            check_with(&tx, AccountFeatures::new(true, false).with_rekey_auth(true)),
+            Err(SignerVerifyError::MlDsa87Disabled)
+        );
+    }
+}

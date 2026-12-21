@@ -19,12 +19,17 @@ rustdoc-args = ["--cfg=docsrs"]
 agave-unstable-api = []
 
 [dependencies]
+# X1 gap 8: ML-KEM-768 for the hybrid key exchange (`x1_hybrid_kex`).
+aws-lc-sys = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 rustls-webpki = { workspace = true }
 solana-keypair = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-signer = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
 
 [lints]
 workspace = true

@@ -186,12 +186,26 @@ declare_process_instruction!(Entrypoint, 0, |invoke_context| {
         );
         return Err(InstructionError::InvalidInstructionData);
     }
-
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let instruction_data = instruction_context.get_instruction_data();
     let instruction = ProofInstruction::instruction_type(instruction_data)
         .ok_or(InstructionError::InvalidInstructionData)?;
+
+    // X1 SIGAUDIT NC8: curve25519 proofs are forgeable by a quantum attacker.
+    // Review 16 S3: closing a proof-context account verifies nothing, so it
+    // stays allowed (its rent would be locked for good otherwise).
+    if invoke_context
+        .get_feature_set()
+        .disable_classical_zk_elgamal_proof
+        && !matches!(instruction, ProofInstruction::CloseContextState)
+    {
+        ic_msg!(
+            invoke_context,
+            "zk-elgamal-proof program is disabled (disable_classical_zk_elgamal_proof)"
+        );
+        return Err(InstructionError::InvalidInstructionData);
+    }
 
     match instruction {
         ProofInstruction::CloseContextState => {
@@ -323,3 +337,106 @@ declare_process_instruction!(Entrypoint, 0, |invoke_context| {
         }
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        solana_program_runtime::{
+            invoke_context::mock_process_instruction_with_feature_set,
+            solana_sbpf::program::BuiltinFunctionDefinition,
+        },
+        solana_svm_feature_set::SVMFeatureSet,
+        solana_zk_elgamal_proof_interface::instruction::ProofInstruction,
+        solana_zk_sdk::{
+            encryption::elgamal::ElGamalKeypair,
+            zk_elgamal_proof_program::build_pubkey_validity_proof_data,
+        },
+    };
+
+    /// X1 SIGAUDIT NC8: a valid proof verifies without the gate and is
+    /// refused under `disable_classical_zk_elgamal_proof`.
+    #[test]
+    fn test_x1_disable_classical_zk_elgamal_proof() {
+        let keypair = ElGamalKeypair::new_rand();
+        let proof = build_pubkey_validity_proof_data(&keypair).unwrap();
+        let data = ProofInstruction::VerifyPubkeyValidity.encode_verify_proof(None, &proof);
+        for disabled in [false, true] {
+            let feature_set = SVMFeatureSet {
+                disable_classical_zk_elgamal_proof: disabled,
+                ..SVMFeatureSet::all_enabled()
+            };
+            mock_process_instruction_with_feature_set(
+                &solana_sdk_ids::zk_elgamal_proof_program::id(),
+                &data.data,
+                vec![],
+                vec![],
+                if disabled {
+                    Err(InstructionError::InvalidInstructionData)
+                } else {
+                    Ok(())
+                },
+                Entrypoint::register,
+                |_| {},
+                |_| {},
+                &feature_set,
+            );
+        }
+    }
+
+    /// Review 16 S3: under `disable_classical_zk_elgamal_proof` an existing
+    /// proof-context account can still be closed by its authority.
+    #[test]
+    fn test_x1_close_context_state_under_the_gate() {
+        use {
+            solana_account::{AccountSharedData, ReadableAccount},
+            solana_instruction::AccountMeta,
+            solana_pubkey::Pubkey,
+            solana_zk_elgamal_proof_interface::proof_data::ProofType,
+        };
+        let authority = Pubkey::new_from_array([1; 32]);
+        let context = Pubkey::new_from_array([2; 32]);
+        let destination = Pubkey::new_from_array([3; 32]);
+        let mut data = authority.to_bytes().to_vec();
+        data.push(ProofType::PubkeyValidity as u8);
+        data.extend([0; 32]);
+        let context_account = AccountSharedData::create_from_existing_shared_data(
+            1_000,
+            std::sync::Arc::new(data),
+            id(),
+            false,
+            0,
+        );
+        let feature_set = SVMFeatureSet {
+            disable_classical_zk_elgamal_proof: true,
+            ..SVMFeatureSet::all_enabled()
+        };
+        let accounts = mock_process_instruction_with_feature_set(
+            &solana_sdk_ids::zk_elgamal_proof_program::id(),
+            &[ProofInstruction::CloseContextState as u8],
+            vec![
+                (context, context_account),
+                (
+                    destination,
+                    AccountSharedData::new(5, 0, &system_program::id()),
+                ),
+                (
+                    authority,
+                    AccountSharedData::new(0, 0, &system_program::id()),
+                ),
+            ],
+            vec![
+                AccountMeta::new(context, false),
+                AccountMeta::new(destination, false),
+                AccountMeta::new_readonly(authority, true),
+            ],
+            Ok(()),
+            Entrypoint::register,
+            |_| {},
+            |_| {},
+            &feature_set,
+        );
+        assert_eq!(accounts[0].lamports(), 0);
+        assert_eq!(accounts[1].lamports(), 1_005);
+    }
+}

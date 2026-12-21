@@ -30,10 +30,17 @@ use {
 pub(crate) struct RootContext {
     pub(crate) bank_notification_sender: Option<BankNotificationSenderConfig>,
     pub(crate) bank_forks_controller: Arc<dyn BankForksController>,
+    /// X1 (gap 1): root advances for the ML-DSA checkpoint service, sent
+    /// while `enable_mldsa_finality_checkpoints` is active on the new root.
+    pub(crate) x1_pq_rooted_sender: Option<Sender<crate::pq_checkpoint::PqRooted>>,
+    /// External audit I7: a root advance the full channel did not take,
+    /// sent with the next one (merged) instead of dropped.
+    pub(crate) x1_pq_rooted_carry: std::sync::Mutex<Option<crate::pq_checkpoint::PqRooted>>,
 }
 
 /// Sets the root for the votor event handling loop. Handles rooting all things
 /// except the certificate pool
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_root(
     my_pubkey: &Pubkey,
     new_root: Block,
@@ -44,6 +51,7 @@ pub(crate) fn set_root(
     pending_blocks: &mut PendingBlocks,
     finalized_blocks: &mut BTreeSet<Block>,
     received_shred: &mut BTreeSet<Slot>,
+    x1_deferred_safe_to_notar: &mut BTreeSet<Block>,
 ) {
     let new_root_slot = new_root.slot;
     info!("{my_pubkey}: setting root {new_root:?}");
@@ -54,6 +62,11 @@ pub(crate) fn set_root(
         block_id: BlockId::default(),
     });
     *received_shred = received_shred.split_off(&new_root_slot);
+    // X1: held SafeToNotar blocks at or below the root are never voted on.
+    *x1_deferred_safe_to_notar = x1_deferred_safe_to_notar.split_off(&Block {
+        slot: new_root_slot.saturating_add(1),
+        block_id: BlockId::default(),
+    });
 
     rctx.bank_forks_controller.enqueue_set_root(new_root);
 

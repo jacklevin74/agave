@@ -151,6 +151,9 @@ pub struct GossipStats {
     pub(crate) prune_message_timeout: Counter,
     pub(crate) prune_received_cache: Counter,
     pub(crate) pull_from_entrypoint_count: Counter,
+    /// X1 cold start: gossip pings and pull rounds sent to held ContactInfos.
+    pub(crate) x1_held_pull_pings: Counter,
+    pub(crate) x1_held_pulls: Counter,
     pub(crate) pull_request_ping_pong_check_failed_count: Counter,
     pub(crate) pull_request_scan_budget_exhausted: Counter,
     pub(crate) purge: Counter,
@@ -481,6 +484,8 @@ pub(crate) fn submit_gossip_stats(
             stats.pull_from_entrypoint_count.clear(),
             i64
         ),
+        ("x1_held_pull_pings", stats.x1_held_pull_pings.clear(), i64),
+        ("x1_held_pulls", stats.x1_held_pulls.clear(), i64),
         ("prune_message_len", stats.prune_message_len.clear(), i64),
         ("epoch_slots_filled", stats.epoch_slots_filled.clear(), i64),
         (

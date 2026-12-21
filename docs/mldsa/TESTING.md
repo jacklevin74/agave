@@ -92,9 +92,11 @@ also runs with an ML-DSA-44 next key (`--mldsa-identity-next`) and rotates to it
   alone, it started on the first attempt and passed (`notes` logs `lc-run-1.log`, `lc-run.log`).
 * Not run as a cluster: stake moved to a second, unanchored vote account of the same leader. New stake activates
   over several epoch boundaries (stake warm-up) and the test cluster's epochs double in length each time, so the
-  scenario would add tens of minutes to a test that already restarts clusters; and the pin has no stake input at
-  all. It is covered by `x1_anchor_lookup::test_x1_anchor_pinned_to_the_first_anchored_vote_account`: the leader's
-  second vote account, with five times the stake and no anchor, stays ignored.
+  scenario would add tens of minutes to a test that already restarts clusters. Since artifact T1/T2 the pin is the
+  vote account the leader schedule keyed the slot by, so stake chooses it only through the schedule. It is covered by
+  `x1_anchor_lookup::test_x1_anchor_pinned_to_the_slots_vote_account`: the slots keyed by the anchored account keep
+  its key, the slots keyed by the second account (five times the stake) are unanchored until that account anchors,
+  then take only its own key.
 
 Harness fix found by this test: `ValidatorTpuConfig::new_for_tests` used the QUIC default of 1,232 bytes per
 stream, so every local-cluster transaction over 1,232 bytes (any ML-DSA transaction) was dropped silently; the
@@ -250,12 +252,15 @@ Pin, identity change and the independent review of the identity work (R7, [`IDEN
 * `solana-ledger` `shred::mldsa_slot_root::tests::signed_slot_root_walks_the_chain`: the recomputed root over one,
   three and multi-FEC-set batches, in any shred order; broken middle link, another block's trailing set, no FEC set
   0, and a trailing set after an entry set that does not end a data range: refused.
-* `solana-ledger` `x1_anchor_lookup`, 8 tests, rewritten for the pin (the leader has two vote accounts from genesis,
-  1,000 and 5,000 SOL): first anchored account pinned (the larger, unanchored one ignored; anchoring it later does
-  not move the pin), same-slot tie on address, rotation keeps the pin, signed identity change and close hand over
-  to the next anchored account, pointing back does not revive, no snapshot floor, the same pin after a restart from
-  a snapshot archive (genesis hash restored too); delay boundary, rotation in the leader's own slot and diverging
-  forks as before.
+* `solana-ledger` `x1_anchor_lookup`, 9 tests, rewritten for the pin to the slot's vote account (artifact T1/T2;
+  the leader has two vote accounts from genesis, 1,000 and 5,000 SOL): each slot takes the anchor of the vote account
+  it is keyed by only; an unstaked account created and anchored first by a thief of the node key does not speak for
+  the leader (the leader's signature passes, the thief's is refused); rotation keeps the pin; after a signed
+  identity change, pointing back or a close no other account takes over (gate off: unanchored; under
+  `require_mldsa_identity_anchor`: the retired record, also after a thief's later anchor); no snapshot floor, the
+  same pin after a restart from a snapshot archive (genesis hash restored too); delay boundary, rotation in the
+  leader's own slot and diverging forks as before. Core `mldsa_identity_service::tests::onchain_anchors_*`: the
+  identity-keyed rule takes the most staked account and never an unstaked one.
 * `solana-runtime` `test_mldsa_identity_anchor_set_rotate_and_rejections` (extended) and the new
   `test_mldsa_identity_change_gate_off_unchanged`: a set signed for another cluster refused; the anchored slot kept
   by a rotation; `UpdateValidatorIdentity` without the ML-DSA instruction, with the rotated-away key, for another

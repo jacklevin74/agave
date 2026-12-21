@@ -26,9 +26,17 @@ use {
     x1_mldsa_program::MlDsaParameterSet,
 };
 
-/// Signing contexts reserved for protocol use: the precompile, the syscall
-/// and this client refuse to sign or verify arbitrary messages with them.
-pub const RESERVED_SIGNING_CONTEXTS: &[&[u8]] = &[b"x1-mldsa-account-v1"];
+/// Signing contexts reserved for protocol use, which this client refuses to
+/// sign arbitrary messages with: the native account context (also refused by
+/// the precompile and the syscall) and the re-key context (external audit
+/// R2-M4: a signature over chosen bytes under it is a valid re-key
+/// `replace`, which moves the address's record to another key for good).
+pub const RESERVED_SIGNING_CONTEXTS: &[&[u8]] = &[
+    b"x1-mldsa-account-v1",
+    b"x1-mldsa-rekey-v1",
+    // SIGAUDIT NC9: release manifests (`mldsa-cli release sign` only).
+    b"x1-release-manifest-v1",
+];
 
 /// Whether `context` is a reserved protocol signing context: the native
 /// account context ([`RESERVED_SIGNING_CONTEXTS`]) or one of the validator
@@ -55,6 +63,14 @@ pub struct MlDsaKeypair {
     parameter_set: MlDsaParameterSet,
     seed: [u8; 32],
     inner: Inner,
+}
+
+impl Drop for MlDsaKeypair {
+    fn drop(&mut self) {
+        // External audit: the seed does not outlive the key (the signing
+        // key zeroizes itself: ml-dsa `zeroize` feature).
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
 }
 
 impl std::fmt::Debug for MlDsaKeypair {
@@ -217,7 +233,10 @@ fn fill_random(buf: &mut [u8]) -> Result<()> {
         .context("reading /dev/urandom")
 }
 
-/// Verify a pure ML-DSA signature (used by `mldsa-cli verify` and tests).
+/// Verify a pure ML-DSA signature (used by `mldsa-cli verify`, release
+/// manifests and tests). External audit: through `x1-mldsa-verify` (AWS-LC on
+/// x86_64), the verifier the validator and `agave-install` use, so the CLI
+/// accepts exactly what they accept.
 pub fn verify(
     parameter_set: MlDsaParameterSet,
     public_key: &[u8],
@@ -225,24 +244,9 @@ pub fn verify(
     context: &[u8],
     signature: &[u8],
 ) -> bool {
-    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsaParams, Signature, VerifyingKey};
-    fn inner<P: MlDsaParams>(pk: &[u8], m: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
-        let Ok(pk) = EncodedVerifyingKey::<P>::try_from(pk) else {
-            return false;
-        };
-        let Ok(sig) = EncodedSignature::<P>::try_from(sig) else {
-            return false;
-        };
-        let Some(sig) = Signature::<P>::decode(&sig) else {
-            return false;
-        };
-        VerifyingKey::<P>::decode(&pk).verify_with_context(m, ctx, &sig)
-    }
-    match parameter_set {
-        MlDsaParameterSet::MlDsa44 => inner::<MlDsa44>(public_key, message, context, signature),
-        MlDsaParameterSet::MlDsa65 => inner::<MlDsa65>(public_key, message, context, signature),
-        MlDsaParameterSet::MlDsa87 => inner::<MlDsa87>(public_key, message, context, signature),
-    }
+    x1_mldsa_verify::Level::from_u8(parameter_set as u8).is_some_and(|level| {
+        x1_mldsa_verify::verify(level, public_key, message, context, signature).is_ok()
+    })
 }
 
 /// Write a secret (key file) with mode 0600. Refuses to overwrite unless
@@ -308,11 +312,31 @@ mod tests {
         let err = a.sign(b"m", b"x1-mldsa-account-v1").unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");
         assert!(a.sign_any_context(b"m", b"x1-mldsa-account-v1").is_ok());
-        // So are the validator identity contexts.
+        // So are the re-key context and the validator identity contexts.
+        let err = a.sign(b"m", b"x1-mldsa-rekey-v1").unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
         for ctx in x1_mldsa_identity::IDENTITY_SIGNING_CONTEXTS {
             let err = a.sign(b"m", ctx).unwrap_err();
             assert!(err.to_string().contains("reserved"), "{err}");
         }
+    }
+
+    /// External audit R2-M4: the JS SDK reserves the same contexts.
+    #[test]
+    fn js_sdk_reserves_the_same_contexts() {
+        let js = include_str!("../../mldsa-js/src/index.js");
+        let start = js.find("export const RESERVED_SIGNING_CONTEXTS").unwrap();
+        let list = &js[start..start + js[start..].find("]);").unwrap()];
+        let contexts = RESERVED_SIGNING_CONTEXTS
+            .iter()
+            .chain(x1_mldsa_identity::IDENTITY_SIGNING_CONTEXTS);
+        let mut count = 0;
+        for ctx in contexts {
+            let ctx = std::str::from_utf8(ctx).unwrap();
+            assert!(list.contains(&format!("'{ctx}'")), "{ctx}");
+            count += 1;
+        }
+        assert_eq!(list.matches("'x1-").count(), count);
     }
 
     /// Known-answer value shared with the JS SDK test (`ts/test`): the first

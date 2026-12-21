@@ -29,6 +29,7 @@ pub fn create_client_for_tests(
         None,
         bind_socket,
         CancellationToken::new(),
+        None,
     )
     .expect("Should be able to create TPU client for tests.")
 }

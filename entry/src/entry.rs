@@ -243,9 +243,23 @@ struct TxVerificationData<D: AsRef<[u8]>> {
     /// by the caller (and also enforced by the bank when the transaction is
     /// validated and executed).
     has_mldsa_signers: bool,
+    /// X1 gap 5: the message carries an ML-DSA auth instruction. With
+    /// re-key auth entries on (`enable_rekey_auth`), such a transaction is
+    /// verified by the ML-DSA verifier even without marker slots, so the
+    /// auth entry of a re-keyed Ed25519 signer is checked at replay
+    /// (SIGAUDIT GD2: it used to take the plain Ed25519 path here).
+    has_auth_instruction: bool,
 }
 
 impl<D: AsRef<[u8]>> TxVerificationData<D> {
+    /// X1: whether this transaction goes to the ML-DSA verifier under
+    /// `mldsa_features`: it has marker slots, or re-key auth entries are on
+    /// and it carries an auth instruction (the rule of
+    /// `x1_mldsa_account::check_transaction_signatures`).
+    fn uses_mldsa_verifier(&self, mldsa_features: x1_mldsa_account::AccountFeatures) -> bool {
+        self.has_mldsa_signers || (mldsa_features.enable_rekey_auth && self.has_auth_instruction)
+    }
+
     /// X1: verify a transaction with native ML-DSA signers (and its Ed25519
     /// signers) on the CPU under the bank's account gates.
     fn verify_mldsa_signers(&self, mldsa_features: x1_mldsa_account::AccountFeatures) -> bool {
@@ -283,7 +297,7 @@ where
         let ed25519_valid = || {
             self.signatures
                 .par_iter()
-                .filter(|tx| !tx.has_mldsa_signers)
+                .filter(|tx| !tx.uses_mldsa_verifier(mldsa_features))
                 .flat_map_iter(|tx| {
                     let message = tx.transaction_view.message_data();
                     tx.signatures
@@ -297,7 +311,7 @@ where
         let mldsa_valid = || {
             self.signatures
                 .par_iter()
-                .filter(|tx| tx.has_mldsa_signers)
+                .filter(|tx| tx.uses_mldsa_verifier(mldsa_features))
                 .all(|tx| tx.verify_mldsa_signers(mldsa_features))
         };
 
@@ -347,7 +361,7 @@ where
         mldsa_features: x1_mldsa_account::AccountFeatures,
     ) -> bool {
         let tx_data = &self.signatures[index];
-        if tx_data.has_mldsa_signers {
+        if tx_data.uses_mldsa_verifier(mldsa_features) {
             return tx_data.verify_mldsa_signers(mldsa_features);
         }
         let message = tx_data.transaction_view.message_data();
@@ -523,6 +537,10 @@ where
             }
             let has_mldsa_signers =
                 x1_mldsa_account::has_mldsa_slots(transaction_view.signatures());
+            // A cheap scan of the v1 instructions; decided against the gates
+            // at verification time.
+            let has_auth_instruction = !has_mldsa_signers
+                && x1_mldsa_account::has_auth_instruction(transaction_view.message_data());
             let signatures = transaction_view.signatures().iter().copied().collect();
             let signer_pubkeys = static_account_keys[..num_signers].iter().copied().collect();
             let verified_transaction = verify(transaction_view.clone())?;
@@ -534,6 +552,7 @@ where
                 transaction_view,
                 signer_pubkeys,
                 has_mldsa_signers,
+                has_auth_instruction,
             });
 
             Ok(verified_transaction)
@@ -1095,6 +1114,88 @@ mod tests {
             !txs.unverified_signatures
                 .verify_signatures(0, AccountFeatures::all())
         );
+    }
+
+    /// SIGAUDIT GD2: replay verifies the auth entry of a re-keyed Ed25519
+    /// signer when re-key auth entries are on. A transaction with a valid
+    /// Ed25519 signature and a corrupted ML-DSA auth signature is rejected
+    /// by `verify` and `verify_signatures`; the valid one passes.
+    #[test]
+    fn test_replay_verifies_rekey_auth_entry() {
+        use {
+            solana_instruction::{AccountMeta, Instruction},
+            x1_mldsa_account::{
+                AUTH_ENTRY_SIGNATURE_OFFSET, AUTH_HEADER_SIZE, AccountFeatures,
+                builder::{MlDsaAccountKeypair, build_v1_rekeyed_transaction, default_config},
+            },
+        };
+        let thread_pool = ThreadPoolBuilder::new().build().unwrap();
+        let zero = Hash::default();
+        let payer = Keypair::new();
+        let key = MlDsaAccountKeypair::from_seed_44(&[5u8; 32]);
+        let transfer = Instruction::new_with_bytes(
+            Pubkey::default(),
+            &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            vec![
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new(Pubkey::new_unique(), false),
+            ],
+        );
+        let tx =
+            build_v1_rekeyed_transaction(&payer, &key, &[transfer], &[], zero, default_config())
+                .unwrap();
+        assert!(!x1_mldsa_account::has_mldsa_slots(&tx.signatures));
+
+        // Corrupt the ML-DSA signature of the auth entry and re-sign the
+        // Ed25519 slot over the changed message: only the ML-DSA check can
+        // catch it.
+        let mut bad = tx.clone();
+        let VersionedMessage::V1(message) = &mut bad.message else {
+            panic!("v1 message");
+        };
+        let auth = message
+            .instructions
+            .iter_mut()
+            .find(|ix| message.account_keys[ix.program_id_index as usize] == x1_mldsa_account::id())
+            .unwrap();
+        auth.data[AUTH_HEADER_SIZE + AUTH_ENTRY_SIGNATURE_OFFSET + 7] ^= 1;
+        bad.signatures[0] = payer.sign_message(&bad.message.serialize());
+
+        let validate =
+            move |unsanitized: UnsanitizedTransactionView<Bytes>| -> Result<ReplayTransaction> {
+                let sanitized = unsanitized
+                    .sanitize()
+                    .map_err(|_| TransactionError::SanitizeFailure)?;
+                let statically_loaded =
+                    RuntimeTransaction::<SanitizedTransactionView<Bytes>>::try_new(
+                        sanitized,
+                        MessageHash::Compute,
+                        None,
+                    )?;
+                ReplayTransaction::try_new(
+                    statically_loaded,
+                    None,
+                    &ReservedAccountKeys::empty_key_set(),
+                )
+            };
+        let entries = vec![
+            entry_view_from_entry(next_versioned_entry(&zero, 1, vec![tx])),
+            entry_view_from_entry(next_versioned_entry(&zero, 1, vec![bad])),
+        ];
+        let txs = validate_and_hash_transactions(entries, 2, &thread_pool, validate).unwrap();
+        let signatures = &txs.unverified_signatures;
+        let rekey = AccountFeatures::all().with_rekey_auth(true);
+        assert!(signatures.verify_signatures(0, rekey));
+        assert!(!signatures.verify_signatures(1, rekey));
+        assert_eq!(
+            signatures.verify(rekey),
+            Err(TransactionError::SignatureFailure)
+        );
+        // Without re-key auth entries the bank refuses any Ed25519-only
+        // transaction with an auth instruction
+        // (`check_mldsa_account_transaction`); sigverify keeps the Ed25519
+        // path there, as before.
+        assert!(signatures.verify_signatures(1, AccountFeatures::all()));
     }
 
     #[test]

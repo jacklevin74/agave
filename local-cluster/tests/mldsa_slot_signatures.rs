@@ -83,7 +83,8 @@ use {
     },
 };
 
-const RUST_LOG_FILTER: &str = "error,solana_local_cluster=info,mldsa_slot_signatures=info,\
+const RUST_LOG_FILTER: &str =
+    "error,solana_local_cluster=info,mldsa_slot_signatures=info,\
      solana_ledger::blockstore_processor=warn,solana_send_transaction_service=warn,\
      solana_core::replay_stage=warn,solana_turbine::broadcast_stage::standard_broadcast_run=info";
 
@@ -870,7 +871,8 @@ fn test_mldsa_slot_signatures_three_nodes_gate_off() {
 /// The same scenario on TowerBFT (`alpenglow` inactive in genesis).
 #[test]
 #[serial]
-#[ignore = "v4.5.0 no longer runs a TowerBFT cluster: agave#16242, #16429, #16460, #16453 (ALPENGLOW-PORT.md Q9)"]
+#[ignore = "v4.5.0 no longer runs a TowerBFT cluster: agave#16242, #16429, #16460, #16453 \
+            (ALPENGLOW-PORT.md Q9)"]
 fn test_mldsa_slot_signatures_three_nodes_tower() {
     run(true, false);
 }
@@ -879,7 +881,8 @@ fn test_mldsa_slot_signatures_three_nodes_tower() {
 /// the TowerBFT variant above).
 #[test]
 #[serial]
-#[ignore = "v4.5.0 no longer runs a TowerBFT cluster: agave#16242, #16429, #16460, #16453 (ALPENGLOW-PORT.md Q9)"]
+#[ignore = "v4.5.0 no longer runs a TowerBFT cluster: agave#16242, #16429, #16460, #16453 \
+            (ALPENGLOW-PORT.md Q9)"]
 fn test_mldsa_slot_signatures_three_nodes_tower_gate_off() {
     run(false, false);
 }
@@ -1438,8 +1441,8 @@ fn run_two_nodes() {
         count(&rooted0, 0) > 0 && count(&rooted0, 1) > 0 && f1b > f1a,
         format!(
             "cluster attempt {attempt}; finalized root {root} (node 0 RPC); rooted slots led by \
-             node 0: {}, node 1: {}; node 1's own RPC finalized {f1a} -> {f1b} in 4 s; stakes \
-             85% / 15%",
+             node 0: {}, node 1: {}; node 1's own RPC finalized {f1a} -> {f1b} in 4 s; stakes 85% \
+             / 15%",
             count(&rooted0, 0),
             count(&rooted0, 1)
         ),
@@ -1515,12 +1518,12 @@ fn run_two_nodes() {
     let advanced = |before: Option<(u64, u64, u64, bool)>, after: Option<(u64, u64, u64, bool)>| matches!((before, after), (Some(b), Some(a)) if a.0 > b.0 && a.2 > b.2 && a.3);
     checks.check(
         "C2",
-        "both nodes' votes recorded on chain (Alpenglow vote rewards: last vote and credits advance, \
-         listed current)",
+        "both nodes' votes recorded on chain (Alpenglow vote rewards: last vote and credits \
+         advance, listed current)",
         advanced(votes_before.0, votes_after.0) && advanced(votes_before.1, votes_after.1),
         format!(
-            "getVoteAccounts (last_vote, root_slot, credits, current): node 0 {:?} -> {:?}; node 1 \
-             {:?} -> {:?}",
+            "getVoteAccounts (last_vote, root_slot, credits, current): node 0 {:?} -> {:?}; node \
+             1 {:?} -> {:?}",
             votes_before.0, votes_after.0, votes_before.1, votes_after.1
         ),
     );
@@ -1575,7 +1578,8 @@ fn run_two_nodes() {
         first += n;
     }
     info!(
-        "two-node: final root {root}; node 1 scheduled after its fault rotation: {node1_scheduled:?}"
+        "two-node: final root {root}; node 1 scheduled after its fault rotation: \
+         {node1_scheduled:?}"
     );
     checks.meta("final_root", &root.to_string());
 
@@ -1640,10 +1644,10 @@ fn run_two_nodes() {
          signature, 0 invalid / 0 rejected for the slot signature",
         r1_ok > 0 && r1_bad.is_empty() && r1_rejected.is_empty(),
         format!(
-            "node 0 slots rooted after its anchor ({a0}) up to node 1's finalized {f1_end}: {}; on \
-             node 1's blockstore rooted + signature verified against the entry block id: {r1_ok}; \
-             not: {r1_bad:?}; node 0 blocks dead on node 1 without a valid signature record: \
-             {r1_rejected:?}",
+            "node 0 slots rooted after its anchor ({a0}) up to node 1's finalized {f1_end}: {}; \
+             on node 1's blockstore rooted + signature verified against the entry block id: \
+             {r1_ok}; not: {r1_bad:?}; node 0 blocks dead on node 1 without a valid signature \
+             record: {r1_rejected:?}",
             node0_checked.len()
         ),
     );
@@ -1746,9 +1750,10 @@ fn run_two_nodes() {
             && new_ok > 0
             && wrong.is_empty(),
         format!(
-            "rotated in slot {r0} (record sequence {}, anchored slot kept {}); node 0 rooted slots \
-             on node 1: {old_ok} signed with K1 {} (parent < {r0}), {new_ok} with K2 {} (parent >= \
-             {r0}), first K2 slot {:?} (slot, parent); wrong key / invalid / not rooted: {wrong:?}",
+            "rotated in slot {r0} (record sequence {}, anchored slot kept {}); node 0 rooted \
+             slots on node 1: {old_ok} signed with K1 {} (parent < {r0}), {new_ok} with K2 {} \
+             (parent >= {r0}), first K2 slot {:?} (slot, parent); wrong key / invalid / not \
+             rooted: {wrong:?}",
             rec0.sequence,
             rec0.anchored_slot,
             short_key(key0.public_key()),
@@ -1787,10 +1792,10 @@ fn run_two_nodes() {
             && node1_rooted_after.is_empty(),
         format!(
             "node 1's anchor rotated to a key it does not run with in slot {r1}; node 1 scheduled \
-             after it: {} slots; full on node 0 with parent >= {r1}: {enforced:?}; dead on node 0: \
-             {} (not dead: {not_dead:?}); node 1 slots rooted after {r1}: {node1_rooted_after:?}; \
-             those blocks as node 1 stored them carry a signature record: {with_record:?} (the \
-             leader omits it: missing signature)",
+             after it: {} slots; full on node 0 with parent >= {r1}: {enforced:?}; dead on node \
+             0: {} (not dead: {not_dead:?}); node 1 slots rooted after {r1}: \
+             {node1_rooted_after:?}; those blocks as node 1 stored them carry a signature record: \
+             {with_record:?} (the leader omits it: missing signature)",
             node1_scheduled.len(),
             enforced.len() - not_dead.len()
         ),
@@ -1874,8 +1879,8 @@ fn three_node_rows(checks: &mut Checks, r: &ThreeNodeRun) {
          advance, listed current)",
         (0..3).all(|n| advanced(r.votes_before[n], r.votes_after[n])),
         format!(
-            "getVoteAccounts (last_vote, root_slot, credits, current), after the anchors -> at the \
-             end: node 0 {:?} -> {:?}; node 1 {:?} -> {:?}; node 2 {:?} -> {:?}",
+            "getVoteAccounts (last_vote, root_slot, credits, current), after the anchors -> at \
+             the end: node 0 {:?} -> {:?}; node 1 {:?} -> {:?}; node 2 {:?} -> {:?}",
             r.votes_before[0],
             r.votes_after[0],
             r.votes_before[1],

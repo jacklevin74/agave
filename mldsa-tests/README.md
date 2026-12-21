@@ -92,7 +92,7 @@ Settings (all optional, see `lib/common.sh`):
 | `X1_MLDSA_REL_TARGET_DIR` | `target` | release target dir (validator, drivers) |
 | `X1_MLDSA_BUILD_LOCK` | – | if set, every cargo call runs under `flock` on this file |
 | `X1_MLDSA_E2E_LOCK` | – | if set, the whole e2e holds `flock` on this file (one validator per host) |
-| `X1_MLDSA_LEDGER_ROOT` | `$TMPDIR/x1-mldsa-tests-ledgers` | fresh ledger per run (holds validator keypairs: never publish) |
+| `X1_MLDSA_LEDGER_ROOT` | a new `mktemp -d $TMPDIR/x1-mldsa-tests-ledgers.XXXXXX` per run | fresh ledger per run (holds validator keypairs: never publish) |
 | `X1_MLDSA_KEYS_DIR` | `$X1_MLDSA_LEDGER_ROOT/keys` | e2e key files (0600), deleted when the e2e ends |
 | `X1_MLDSA_OUT` | `mldsa-tests/out` | results (git-ignored; safe to publish: no ledgers, no keys) |
 | `X1_MLDSA_RPC_PORT` / `_FAUCET_PORT` / `_GOSSIP_PORT` / `_DYNAMIC_PORTS` | 61899 / 61910 / 61902 / 61920-61990 | validator ports |

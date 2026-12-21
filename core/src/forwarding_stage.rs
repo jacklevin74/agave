@@ -61,6 +61,9 @@ pub struct ForwardingClientConfig<'a> {
     pub runtime_handle: RuntimeHandle,
     pub cancel: CancellationToken,
     pub node_multihoming: Arc<NodeMultihoming>,
+    /// X1 gap 8: the node's ML-DSA peer attestation state; forwarded
+    /// connections carry the node's client attestation.
+    pub mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
 }
 
 /// Maximum forwarding rate in bytes per second.
@@ -167,6 +170,7 @@ pub(crate) fn spawn_forwarding_stage(
         runtime_handle,
         cancel,
         node_multihoming,
+        mldsa_peer_attestation,
     } = tpu_forwarding_client_config;
 
     // Create TPU clients for each socket provided.
@@ -181,6 +185,7 @@ pub(crate) fn spawn_forwarding_stage(
                 Some(stake_identity),
                 socket,
                 cancel.clone(),
+                mldsa_peer_attestation.clone(),
             )
         })
         .collect();
@@ -531,12 +536,14 @@ impl TpuClientNextClient {
         stake_identity: Option<&Keypair>,
         bind_socket: UdpSocket,
         cancel: CancellationToken,
+        mldsa_peer_attestation: Option<Arc<x1_mldsa_pq::peer_attestation::MlDsaPeerAttestation>>,
     ) -> Self {
         // For now use large channel, the more suitable size to be found later.
         let (sender, receiver) = mpsc::channel(SCHEDULER_CHANNEL_CAPACITY);
         let leader_updater = forward_address_getter;
 
-        let config = Self::create_config(bind_socket, stake_identity);
+        let mut config = Self::create_config(bind_socket, stake_identity);
+        config.mldsa_peer_attestation = mldsa_peer_attestation;
         let (update_certificate_sender, update_certificate_receiver) = watch::channel(None);
         let scheduler: ConnectionWorkersScheduler = ConnectionWorkersScheduler::new(
             Box::new(leader_updater),
@@ -576,6 +583,7 @@ impl TpuClientNextClient {
                 connect: 4,
             },
             override_initial_congestion_window: None,
+            mldsa_peer_attestation: None,
         }
     }
 }

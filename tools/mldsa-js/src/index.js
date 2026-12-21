@@ -528,8 +528,88 @@ export function buildVerifyTx({ payer, keypair, message, context, recentBlockhas
   return checkSize(signV1Transaction(msg, [payer]));
 }
 
-/** `hybrid-send` transaction: ML-DSA ix (0) + Ed25519 ix (1) over the same message. */
+/**
+ * S18: whether `message` is, byte for byte, a serialized transaction message
+ * (legacy, v0 or v1), as the Rust CLI's `is_transaction_message` checks. An
+ * Ed25519 signature over it would sign that transaction. Length prefixes
+ * (compact-u16) are read permissively: any byte string the Rust check calls
+ * a transaction message is one here too.
+ */
+export function isTransactionMessage(message) {
+  const b = message;
+  let o = 0;
+  const need = (n) => {
+    if (n < 0 || o + n > b.length) throw new Error('short');
+    const at = o;
+    o += n;
+    return at;
+  };
+  const shortVecLen = () => {
+    let len = 0;
+    for (let i = 0; i < 3; i++) {
+      const byte = b[need(1)];
+      len |= (byte & 0x7f) << (7 * i);
+      if ((byte & 0x80) === 0) return len;
+    }
+    throw new Error('bad compact-u16');
+  };
+  const legacyBody = () => {
+    need(3); // header
+    need(32 * shortVecLen()); // account keys
+    need(32); // recent blockhash
+    for (let i = shortVecLen(); i > 0; i--) {
+      need(1); // program id index
+      need(shortVecLen()); // account indexes
+      need(shortVecLen()); // data
+    }
+  };
+  try {
+    if (b.length === 0) return false;
+    if ((b[0] & 0x80) === 0) {
+      legacyBody();
+    } else if (b[0] === 0x80) {
+      need(1);
+      legacyBody();
+      for (let i = shortVecLen(); i > 0; i--) {
+        need(32); // lookup table
+        need(shortVecLen()); // writable indexes
+        need(shortVecLen()); // readonly indexes
+      }
+    } else if (b[0] === V1_PREFIX) {
+      need(1);
+      need(3); // header
+      const mask = new DataView(b.buffer, b.byteOffset + need(4), 4).getUint32(0, true);
+      if (mask & ~0b11111 || (mask & 0b11) === 0b01 || (mask & 0b11) === 0b10) return false;
+      need(32); // lifetime specifier
+      const n = need(2);
+      const [numIx, numKeys] = [b[n], b[n + 1]];
+      need(32 * numKeys);
+      if (mask & 0b11) need(8);
+      for (const bit of [0b100, 0b1000, 0b10000]) if (mask & bit) need(4);
+      let bodies = 0;
+      for (let i = 0; i < numIx; i++) {
+        const at = need(4);
+        bodies += b[at + 1] + (b[at + 2] | (b[at + 3] << 8));
+      }
+      need(bodies);
+    } else {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return o === b.length;
+}
+
+/**
+ * `hybrid-send` transaction: ML-DSA ix (0) + Ed25519 ix (1) over the same
+ * message. S18: a message that is a transaction message is refused (the
+ * Ed25519 signer would sign that transaction).
+ */
 export function buildHybridTx({ payer, keypair, ed25519Signer, message, context, recentBlockhash, config = DEFAULT_V1_CONFIG }) {
+  if (isTransactionMessage(message)) {
+    throw new Error('hybrid-send: the message is a transaction message; the Ed25519 key would sign that transaction');
+  }
   const payerPub = ed25519.getPublicKey(payer.slice(0, 32));
   const mldsaIx = signedMldsaInstruction(keypair, message, context);
   const edIx = ed25519InstructionReferencing(ed25519Signer, message, 0, mldsaIx.messageOffset);
@@ -640,12 +720,30 @@ export async function readSolanaKeypair(path) {
 export const NATIVE_AUTH_PROGRAM_ID = 'MLDSAAccountAuth111111111111111111111111111';
 export const NATIVE_SIGNING_CONTEXT = utf8('x1-mldsa-account-v1');
 /**
- * Signing contexts reserved for protocol payloads. `x1-mldsa-account-v1` is
- * the native-account transaction context: `MlDsaKeypair.sign`,
- * `signedMldsaInstruction`, `buildVerifyTx` and `buildHybridTx` refuse it, so
- * an application-level signature can never double as a transaction signature.
+ * Signing contexts reserved for protocol payloads: `MlDsaKeypair.sign`,
+ * `signedMldsaInstruction`, `buildVerifyTx` and `buildHybridTx` refuse them,
+ * so an application-level signature can never double as a protocol one.
+ * `x1-mldsa-account-v1` is the native-account transaction context;
+ * `x1-mldsa-rekey-v1` the re-key context (a signature over chosen bytes under
+ * it is a valid re-key `replace`, which moves the address's record to another
+ * key for good); the others are the validator identity contexts.
  */
-export const RESERVED_SIGNING_CONTEXTS = Object.freeze(['x1-mldsa-account-v1']);
+export const RESERVED_SIGNING_CONTEXTS = Object.freeze([
+  'x1-mldsa-account-v1',
+  'x1-mldsa-rekey-v1',
+  'x1-mldsa-identity-binding-v1',
+  'x1-mldsa-identity-rotation-v1',
+  'x1-mldsa-slot-root-v1',
+  'x1-mldsa-identity-anchor-v1',
+  'x1-mldsa-pq-finality-v1',
+  'x1-mldsa-pq-crds-attestation-v1',
+  'x1-mldsa-pq-peer-attestation-v1',
+  'x1-mldsa-pq-repair-session-v1',
+  'x1-mldsa-fec-root-v1',
+  'x1-mldsa-repair-ping-v1',
+  'x1-mldsa-repair-pong-v1',
+  'x1-release-manifest-v1',
+]);
 export const NATIVE_DEFAULT_CONFIG = Object.freeze({ computeUnitLimit: 1_000, loadedAccountsDataSizeLimit: 64 * 1024 });
 /** Native scheme tags: 1 = ML-DSA-44, 3 = ML-DSA-87 (2 is reserved for ML-DSA-65 and rejected). */
 export const NATIVE_SCHEME_MLDSA_44 = 1;

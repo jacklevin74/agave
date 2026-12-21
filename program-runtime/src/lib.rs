@@ -18,6 +18,7 @@ pub mod serialization;
 pub mod stable_log;
 pub mod sysvar_cache;
 pub mod vm;
+pub mod x1_stake_authority;
 
 // re-exports for macros
 pub mod __private {

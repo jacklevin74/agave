@@ -2,10 +2,10 @@ mod snapshot_gossip_manager;
 use {
     agave_fs::io_setup::IoSetupState,
     agave_snapshots::{
-        SnapshotKind, paths as snapshot_paths, snapshot_config::SnapshotConfig,
-        snapshot_hash::StartingSnapshotHashes,
+        SnapshotKind, paths as snapshot_paths, snapshot_archive_info::SnapshotArchiveInfoGetter,
+        snapshot_config::SnapshotConfig, snapshot_hash::StartingSnapshotHashes,
     },
-    snapshot_gossip_manager::SnapshotGossipManager,
+    snapshot_gossip_manager::{RetainedArchives, SnapshotGossipManager},
     solana_accounts_db::account_storage_entry::AccountStorageEntry,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
@@ -17,6 +17,7 @@ use {
         snapshot_controller::SnapshotController,
         snapshot_package::{BankSnapshotPackage, SnapshotPackage},
         snapshot_utils,
+        x1_pq_finality::PqFinalityStatus,
     },
     std::{
         sync::{
@@ -47,6 +48,7 @@ impl SnapshotPackagerService {
         snapshot_controller: Arc<SnapshotController>,
         enable_gossip_push: bool,
         niceness_adj: i8,
+        x1_pq_finality: Option<Arc<PqFinalityStatus>>,
     ) -> Self {
         let t_snapshot_packager = Builder::new()
             .name("solSnapshotPkgr".to_string())
@@ -57,8 +59,34 @@ impl SnapshotPackagerService {
                 info!("{} has started", Self::NAME);
                 let snapshot_config = snapshot_controller.snapshot_config();
                 renice_this_thread(niceness_adj).unwrap();
-                let mut snapshot_gossip_manager = enable_gossip_push
-                    .then(|| SnapshotGossipManager::new(cluster_info, starting_snapshot_hashes));
+                // X1 gap 1: SnapshotHashes are held at the PQ-finalized slot
+                // while it is enforced, among the archives still on disk.
+                let x1_hold = x1_pq_finality.map(|pq_finality| {
+                    let full_dir = snapshot_config.full_snapshot_archives_dir.clone();
+                    let incremental_dir = snapshot_config.incremental_snapshot_archives_dir.clone();
+                    let retained = move || RetainedArchives {
+                        full: snapshot_paths::full_snapshot_archives_iter(&full_dir)
+                            .map(|archive| archive.slot())
+                            .collect(),
+                        incremental: snapshot_paths::incremental_snapshot_archives_iter(
+                            &incremental_dir,
+                        )
+                        .map(|archive| (archive.base_slot(), archive.slot()))
+                        .collect(),
+                    };
+                    (
+                        pq_finality,
+                        Box::new(retained) as snapshot_gossip_manager::RetainedArchivesFn,
+                    )
+                });
+                let mut snapshot_gossip_manager = enable_gossip_push.then(|| {
+                    SnapshotGossipManager::new_with_pq_finality(
+                        cluster_info,
+                        starting_snapshot_hashes,
+                        x1_hold,
+                    )
+                });
+                let mut x1_last_refresh = Instant::now();
 
                 let mut teardown_state = None;
                 loop {
@@ -72,6 +100,12 @@ impl SnapshotPackagerService {
                         break;
                     }
 
+                    if x1_last_refresh.elapsed() >= Duration::from_secs(1) {
+                        x1_last_refresh = Instant::now();
+                        if let Some(snapshot_gossip_manager) = snapshot_gossip_manager.as_mut() {
+                            snapshot_gossip_manager.x1_refresh();
+                        }
+                    }
                     let Some(snapshot_package) =
                         Self::get_next_snapshot_package(&pending_snapshot_packages)
                     else {

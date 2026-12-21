@@ -720,6 +720,7 @@ impl PartialEq for Bank {
             epoch_rewards_calculation_cache: _,
             block_component_processor: _,
             transaction_execution_gate: _,
+            x1_rekey_records: _,
             // Ignore new fields explicitly if they do not impact PartialEq.
             // Adding ".." will remove compile-time checks that if a new field
             // is added to the struct, this PartialEq is accordingly updated.
@@ -1051,6 +1052,10 @@ pub struct Bank {
     /// Coordinates transaction execution with retirement of an unfrozen Bank. Padding keeps the
     /// frequently mutated lock state from sharing a cache line with unrelated Bank fields.
     transaction_execution_gate: CachePadded<TransactionExecutionGate>,
+
+    /// X1 gap 5: which signers have a re-key record, for this bank's
+    /// lifetime under the sunset (`check_transactions::X1RekeyRecordCache`).
+    x1_rekey_records: check_transactions::X1RekeyRecordCache,
 }
 
 #[derive(Default)]
@@ -1312,6 +1317,7 @@ impl Bank {
             is_alpenglow: AtomicBool::new(false),
             alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+            x1_rekey_records: check_transactions::X1RekeyRecordCache::default(),
         };
 
         bank.transaction_processor =
@@ -1581,6 +1587,7 @@ impl Bank {
             is_alpenglow: AtomicBool::new(parent.is_alpenglow()),
             alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+            x1_rekey_records: check_transactions::X1RekeyRecordCache::default(),
         };
 
         let (_, ancestors_time_us) = measure_us!({
@@ -1671,7 +1678,8 @@ impl Bank {
     }
 
     fn prepare_program_cache_for_upcoming_feature_set(&self) -> FeatureSet {
-        let (upcoming_feature_set, _newly_activated) = self.compute_active_feature_set(true);
+        let (upcoming_feature_set, _newly_activated) =
+            self.compute_active_feature_set_with(true, false);
 
         if !self.in_ebpp_recompilation_window() {
             // Not in the window, nothing to do.
@@ -1742,7 +1750,8 @@ impl Bank {
             return false;
         }
 
-        let (upcoming_feature_set, _newly_activated) = self.compute_active_feature_set(true);
+        let (upcoming_feature_set, _newly_activated) =
+            self.compute_active_feature_set_with(true, false);
         let upcoming_env = self.create_program_runtime_environment(&upcoming_feature_set);
         let current_env = self
             .transaction_processor
@@ -1886,12 +1895,17 @@ impl Bank {
 
         // Apply stake rewards and commission using the VAT-filtered distribution
         // vote-account snapshot.
-        let filtered_distribution_vote_accounts = unfiltered_distribution_vote_accounts
-            .clone_and_filter_for_vat(
-                MAX_ALPENGLOW_VOTE_ACCOUNTS,
-                self.minimum_vote_account_balance_for_vat(),
-                self.feature_set.snapshot().block_revenue_sharing,
-            );
+        let filtered_distribution_vote_accounts = self.x1_filter_for_vat(
+            |admit| {
+                unfiltered_distribution_vote_accounts.clone_and_filter_for_vat_where(
+                    MAX_ALPENGLOW_VOTE_ACCOUNTS,
+                    self.minimum_vote_account_balance_for_vat(),
+                    self.feature_set.snapshot().block_revenue_sharing,
+                    admit,
+                )
+            },
+            VoteAccounts::is_empty,
+        );
         if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
             reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         }
@@ -2344,6 +2358,7 @@ impl Bank {
             is_alpenglow: AtomicBool::new(false),
             alpenglow_genesis_reached: false,
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
+            x1_rekey_records: check_transactions::X1RekeyRecordCache::default(),
         };
 
         if bank.get_alpenglow_genesis_certificate().is_some() {
@@ -2764,6 +2779,12 @@ impl Bank {
 
     pub fn get_slot_history(&self) -> Option<SlotHistory> {
         self.get_account(&sysvar::slot_history::id())?.state().ok()
+    }
+
+    /// The SlotHashes sysvar (the bank hashes of the last
+    /// `MAX_ENTRIES` ancestors).
+    pub fn get_slot_hashes(&self) -> Option<SlotHashes> {
+        self.get_account(&sysvar::slot_hashes::id())?.state().ok()
     }
 
     fn update_epoch_stakes(
@@ -3697,21 +3718,22 @@ impl Bank {
     /// - If `get_alpenglow_genesis_certificate` is called after the marker is processed, we return the certificate
     pub fn get_alpenglow_genesis_certificate(&self) -> Option<GenesisCert> {
         let acct = self.get_account(&GENESIS_CERTIFICATE_ACCOUNT)?;
-        (!acct.data().is_empty()).then(|| {
-            // The address is known in advance, so the account could already exist if it was prefunded.
-            // However this account cannot be written to except by us in `set_alpenglow_genesis_certificate`,
-            // so this deserialize is safe if the account is non-empty
-            let cert: WireBlockCertMessage = acct
-                .state()
-                .expect("Programmer error deserializing genesis certificate");
-            GenesisCert {
-                block: cert.block,
-                signature: CertSignature {
-                    signature: cert.signature.signature,
-                    bitmap: cert.signature.bitmap,
-                },
-            }
-        })
+        // The address is known in advance, so the account could already exist if it was prefunded.
+        // Only `set_alpenglow_genesis_certificate` (or X1 v4.1's equivalent, on a chain that
+        // migrated before upgrading) writes data to it.
+        if acct.data().is_empty() {
+            return None;
+        }
+        let cert = decode_genesis_certificate(acct.data());
+        if cert.is_none() {
+            error!(
+                "slot {}: unable to decode the Alpenglow genesis certificate account {} ({} bytes)",
+                self.slot(),
+                *GENESIS_CERTIFICATE_ACCOUNT,
+                acct.data().len(),
+            );
+        }
+        cert
     }
 
     pub fn is_alpenglow(&self) -> bool {
@@ -4137,6 +4159,16 @@ impl Bank {
                     return Err(solana_transaction_error::TransactionError::SanitizeFailure);
                 }
             }
+
+            // External audit M3: an Ed25519-only transaction with an auth
+            // instruction was sigverified without its auth entries when
+            // re-key auth was off; if re-key auth activated since, replay
+            // verifies those entries, so it must not enter a block.
+            if self.x1_rekey_auth_activated_after(sanitized_epoch)
+                && x1_unverified_rekey_auth(transaction)
+            {
+                return Err(TransactionError::SignatureFailure);
+            }
         }
 
         if self.slot() > alt_invalidation_slot {
@@ -4152,6 +4184,23 @@ impl Bank {
         }
 
         Ok(())
+    }
+
+    /// External audit M3: re-key auth entries (`enable_rekey_auth` of
+    /// [`Self::mldsa_account_features`]) are verified in this bank but were
+    /// not in `epoch`.
+    fn x1_rekey_auth_activated_after(&self, epoch: Epoch) -> bool {
+        self.mldsa_account_features().enable_rekey_auth
+            && [
+                agave_feature_set::enable_mldsa_accounts::id(),
+                agave_feature_set::enable_mldsa_account_rekey::id(),
+            ]
+            .iter()
+            .any(|id| {
+                self.feature_set
+                    .activated_slot(id)
+                    .is_some_and(|slot| self.epoch_schedule.get_epoch(slot) > epoch)
+            })
     }
 
     /// Run transactions against a frozen bank without committing the results
@@ -5836,13 +5885,22 @@ impl Bank {
     }
 
     /// X1: the native ML-DSA account gates of this bank
-    /// (`enable_mldsa_accounts`, `enable_mldsa_87`), as passed to
-    /// `x1_mldsa_account` signature verification.
+    /// (`enable_mldsa_accounts`, `enable_mldsa_87`; re-key auth entries for
+    /// Ed25519 signers with `enable_mldsa_account_rekey`, gap 5), as passed
+    /// to `x1_mldsa_account` signature verification.
     pub fn mldsa_account_features(&self) -> x1_mldsa_account::AccountFeatures {
+        let enable_mldsa_accounts = self
+            .feature_set
+            .is_active(&agave_feature_set::enable_mldsa_accounts::id());
         x1_mldsa_account::AccountFeatures::new(
-            self.feature_set
-                .is_active(&agave_feature_set::enable_mldsa_accounts::id()),
+            enable_mldsa_accounts,
             self.feature_set.snapshot().enable_mldsa_87,
+        )
+        .with_rekey_auth(
+            enable_mldsa_accounts
+                && self
+                    .feature_set
+                    .is_active(&agave_feature_set::enable_mldsa_account_rekey::id()),
         )
     }
 
@@ -6677,10 +6735,47 @@ impl Bank {
     /// Compute the active feature set based on the current bank state,
     /// and return it together with the set of newly activated features.
     fn compute_active_feature_set(&self, include_pending: bool) -> (FeatureSet, AHashSet<Pubkey>) {
+        self.compute_active_feature_set_with(include_pending, include_pending)
+    }
+
+    /// [`Self::compute_active_feature_set`]; `x1_boundary`: this is the
+    /// epoch boundary's activation (the X1 anchor-stake guard of
+    /// `require_mldsa_identity_anchor` is evaluated only then; a forecast,
+    /// e.g. for the program cache, leaves that gate pending without the
+    /// stake scan; Review 15 S3).
+    fn compute_active_feature_set_with(
+        &self,
+        include_pending: bool,
+        x1_boundary: bool,
+    ) -> (FeatureSet, AHashSet<Pubkey>) {
         let mut active = self.feature_set.active().clone();
         let mut inactive = AHashSet::new();
         let mut pending = AHashSet::new();
         let slot = self.slot();
+        // X1 SIGAUDIT NC1: pending activations at ids outside
+        // `X1_GOVERNANCE_FEATURES` need the ML-DSA governance approval once
+        // this gate is active (artifact T12). Review 15 S2:
+        // also at the boundary where the governance gate itself activates,
+        // so no unapproved gate activates alongside it.
+        let governance_id = agave_feature_set::require_mldsa_feature_governance::id();
+        let governance = self.feature_set.is_active(&governance_id)
+            || (include_pending
+                && self
+                    .get_account(&governance_id)
+                    .and_then(|account| feature::state::from_account(&account))
+                    .is_some_and(|feature| {
+                        feature
+                            .activated_at
+                            .is_none_or(|activation_slot| slot >= activation_slot)
+                    }));
+        // Review 15 M3: the anchor-stake guard covers the gate under its
+        // original id and its reissued (governance-derived) id.
+        let is_require_anchor = |feature_id: &Pubkey| {
+            *feature_id == agave_feature_set::require_mldsa_identity_anchor::id()
+                || *feature_id
+                    == agave_feature_set::x1_reissued::require_mldsa_identity_anchor::id()
+        };
+        let mut anchored_stake_suffices = None;
 
         for feature_id in self.feature_set.inactive() {
             let mut activated = None;
@@ -6688,6 +6783,48 @@ impl Bank {
                 && let Some(feature) = feature::state::from_account(&account)
             {
                 match feature.activated_at {
+                    None if include_pending
+                        && governance
+                        && *feature_id != governance_id
+                        && !crate::x1_feature_governance::approved(feature_id, |address| {
+                            self.get_account(address)
+                                .map(|account| (account.lamports(), *account.owner()))
+                        }) =>
+                    {
+                        // Stays pending until the governance key approves it.
+                    }
+                    None if include_pending
+                        && is_require_anchor(feature_id)
+                        && !(x1_boundary
+                            && *anchored_stake_suffices
+                                .get_or_insert_with(|| self.x1_anchored_stake_suffices())) =>
+                    {
+                        // External audit R2-M2: stays pending until enough
+                        // stake is anchored (decided at the boundary only).
+                        if x1_boundary {
+                            warn!(
+                                "require_mldsa_identity_anchor stays pending: less than \
+                                 {X1_REQUIRE_ANCHOR_MIN_PERCENT}% of the stake of this epoch and \
+                                 of the stakes cache has an active ML-DSA identity anchor"
+                            );
+                        }
+                    }
+                    None if include_pending
+                        && !agave_feature_set::x1_runtime_prerequisites(feature_id)
+                            .iter()
+                            .all(|prerequisite| self.feature_set.is_active(prerequisite)) =>
+                    {
+                        // External audit L3: an X1 gate stays pending until
+                        // its prerequisites were active before this boundary
+                        // (never with them in one epoch, never without them).
+                        if x1_boundary {
+                            warn!(
+                                "X1 gate {feature_id} stays pending: a prerequisite is not active \
+                                 yet ({:?})",
+                                agave_feature_set::x1_runtime_prerequisites(feature_id)
+                            );
+                        }
+                    }
                     None if include_pending => {
                         // Feature activation is pending
                         pending.insert(*feature_id);
@@ -6706,8 +6843,111 @@ impl Bank {
                 inactive.insert(*feature_id);
             }
         }
+        // X1 SIGAUDIT NC1: an X1 gate is active once its reissued
+        // (governance-derived) id is.
+        for (original, reissued) in agave_feature_set::X1_REISSUED_FEATURES {
+            if let Some(activation_slot) = active.get(reissued).copied()
+                && !active.contains_key(original)
+            {
+                active.insert(*original, activation_slot);
+                inactive.remove(original);
+                if pending.contains(reissued) {
+                    pending.insert(*original);
+                }
+            }
+        }
 
         (FeatureSet::new(active, inactive), pending)
+    }
+
+    /// External audit R2-M2: whether at least
+    /// [`X1_REQUIRE_ANCHOR_MIN_PERCENT`] of the stake of this epoch (its
+    /// epoch stakes) and of the stakes cache (what the next epochs' stakes
+    /// are taken from; Review 15 S3: at the boundary's feature activation
+    /// the next epoch's stakes do not exist yet) sits on vote accounts whose
+    /// current data holds an active ML-DSA identity anchor for their current
+    /// node identity. State-derived, so every node decides the same.
+    pub(crate) fn x1_anchored_stake_suffices(&self) -> bool {
+        let Some(epoch_stakes) = self.epoch_stakes(self.epoch()) else {
+            return false;
+        };
+        let stakes_cache = self.stakes_cache.stakes();
+        [
+            epoch_stakes.stakes().vote_accounts(),
+            stakes_cache.vote_accounts(),
+        ]
+        .into_iter()
+        .all(|vote_accounts| {
+            let (mut total, mut anchored) = (0u128, 0u128);
+            for (vote_pubkey, stake) in vote_accounts.delegated_stakes() {
+                total = total.saturating_add(u128::from(stake));
+                let is_anchored = self
+                    .get_account(vote_pubkey)
+                    .and_then(|account| VoteAccount::try_from(account).ok())
+                    .is_some_and(|account| {
+                        x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                            account.account().data(),
+                            account.node_pubkey(),
+                        )
+                        .is_some()
+                    });
+                if is_anchored {
+                    anchored = anchored.saturating_add(u128::from(stake));
+                }
+            }
+            x1_anchor_share_suffices(anchored, total)
+        })
+    }
+
+    /// External audit M5: the share (basis points) of `epoch`'s stake whose
+    /// vote account held an active ML-DSA identity anchor for its node
+    /// identity when the epoch's stakes were taken (the epoch boundary). Reads
+    /// the epoch stakes only (no account loads); `None` without them.
+    pub fn x1_epoch_anchored_stake_bps(&self, epoch: Epoch) -> Option<u64> {
+        let vote_accounts = self.epoch_stakes(epoch)?.stakes().vote_accounts();
+        let (mut total, mut anchored) = (0u128, 0u128);
+        for (vote_pubkey, stake) in vote_accounts.delegated_stakes() {
+            total = total.saturating_add(u128::from(stake));
+            if vote_accounts.get(vote_pubkey).is_some_and(|account| {
+                x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                    account.account().data(),
+                    account.node_pubkey(),
+                )
+                .is_some()
+            }) {
+                anchored = anchored.saturating_add(u128::from(stake));
+            }
+        }
+        (total > 0).then(|| (anchored.saturating_mul(10_000) / total) as u64)
+    }
+
+    /// X1 (external audit R2-M1): gates of X1 v4.1 this version does not
+    /// implement (`agave_feature_set::X1_V41_ONLY_FEATURES`) that have a
+    /// feature account here: name, id and activation slot (`None`: pending).
+    pub fn x1_unimplemented_v41_features(&self) -> Vec<(&'static str, Pubkey, Option<Slot>)> {
+        // Review 15 M4: with `require_mldsa_feature_governance` active, a
+        // pending account without the governance approval never activates
+        // (anyone can create one at these Ed25519 keypair ids): skipped.
+        let governance = self
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_feature_governance::id());
+        agave_feature_set::X1_V41_ONLY_FEATURES
+            .iter()
+            .filter_map(|(name, id)| {
+                let account = self.get_account(id)?;
+                let feature = feature::state::from_account(&account)?;
+                if feature.activated_at.is_none()
+                    && governance
+                    && !crate::x1_feature_governance::approved(id, |address| {
+                        self.get_account(address)
+                            .map(|account| (account.lamports(), *account.owner()))
+                    })
+                {
+                    return None;
+                }
+                Some((*name, *id, feature.activated_at))
+            })
+            .collect()
     }
 
     /// If `feature_id` is pending to be activated at the next epoch boundary, return
@@ -6961,11 +7201,56 @@ impl Bank {
     /// Returns the `Stakes` as filtered by SIMD-0357
     /// See `VoteAccounts::clone_and_filter_for_vat` for the full criteria
     pub fn get_top_epoch_stakes(&self) -> Stakes<StakeAccount<Delegation>> {
-        self.stakes_cache.stakes().clone_and_filter_for_vat(
-            MAX_ALPENGLOW_VOTE_ACCOUNTS,
-            self.minimum_vote_account_balance_for_vat(),
-            self.feature_set.snapshot().block_revenue_sharing,
+        let stakes = self.stakes_cache.stakes();
+        self.x1_filter_for_vat(
+            |admit| {
+                stakes.clone_and_filter_for_vat_where(
+                    MAX_ALPENGLOW_VOTE_ACCOUNTS,
+                    self.minimum_vote_account_balance_for_vat(),
+                    self.feature_set.snapshot().block_revenue_sharing,
+                    admit,
+                )
+            },
+            |stakes| stakes.vote_accounts().is_empty(),
         )
+    }
+
+    /// X1 SIGAUDIT GD4 (`require_mldsa_identity_anchor`): the SIMD-0357 VAT
+    /// filter also drops every vote account without an active ML-DSA
+    /// identity anchor for its node identity, so an unanchored account gets
+    /// no vote weight (BLS rank map, total stake, leader schedule, VAT and
+    /// vote rewards all come from the filtered set). If no staked account is
+    /// anchored at all (the gate activated before the validators anchored:
+    /// the README precondition was not met), the filter is not applied, so
+    /// the cluster keeps a committee instead of panicking on zero stake.
+    /// With the gate off nothing changes.
+    fn x1_filter_for_vat<T>(
+        &self,
+        filter: impl Fn(&dyn Fn(&VoteAccount) -> bool) -> T,
+        is_empty: impl Fn(&T) -> bool,
+    ) -> T {
+        if !self
+            .feature_set
+            .is_active(&agave_feature_set::require_mldsa_identity_anchor::id())
+        {
+            return filter(&|_| true);
+        }
+        let anchored = filter(&|account: &VoteAccount| {
+            x1_mldsa_program::identity_anchor::AnchorRecord::for_identity(
+                account.account().data(),
+                account.node_pubkey(),
+            )
+            .is_some()
+        });
+        if is_empty(&anchored) {
+            warn!(
+                "require_mldsa_identity_anchor: no staked vote account is anchored; vote weight \
+                 is not filtered by anchors"
+            );
+            filter(&|_| true)
+        } else {
+            anchored
+        }
     }
 
     /// Calculates and sets block id for `bank`.
@@ -7543,6 +7828,33 @@ pub(crate) fn rewards_calculation_thread_pool() -> &'static ThreadPool {
     })
 }
 
+/// `u32` wincode tag of `CertificateType::Genesis` in X1 v4.1, whose genesis certificate
+/// account holds `Certificate { cert_type: CertificateType::Genesis(slot, block_id), signature,
+/// bitmap }`. Apart from this leading tag, that is the same byte layout as `WireBlockCertMessage`.
+const X1_V41_GENESIS_CERT_TYPE_TAG: [u8; 4] = 5u32.to_le_bytes();
+
+/// Decode the data of the Alpenglow genesis certificate account.
+///
+/// Two layouts are accepted, and each must consume the data exactly:
+/// - this version's `WireBlockCertMessage`, written by `Bank::set_alpenglow_genesis_certificate`;
+/// - X1 v4.1's wincode `Certificate` (see `X1_V41_GENESIS_CERT_TYPE_TAG`). A chain that migrated
+///   to Alpenglow on v4.1 carries this layout into the snapshots that upgraded nodes start from.
+///
+/// Returns `None` for data that matches neither layout.
+pub(crate) fn decode_genesis_certificate(data: &[u8]) -> Option<GenesisCert> {
+    let cert: WireBlockCertMessage = wincode::deserialize_exact(data).ok().or_else(|| {
+        data.strip_prefix(&X1_V41_GENESIS_CERT_TYPE_TAG)
+            .and_then(|rest| wincode::deserialize_exact(rest).ok())
+    })?;
+    Some(GenesisCert {
+        block: cert.block,
+        signature: CertSignature {
+            signature: cert.signature.signature,
+            bitmap: cert.signature.bitmap,
+        },
+    })
+}
+
 /// Compute how much an account has changed size.  This function is useful when the data size delta
 /// needs to be computed and passed to an `update_accounts_data_size_delta` function.
 fn calculate_data_size_delta(old_data_size: usize, new_data_size: usize) -> i64 {
@@ -7627,4 +7939,31 @@ pub mod test_utils {
         bank.store_account(pubkey, &account);
         Ok(account.lamports())
     }
+}
+
+/// External audit M3: a v1 transaction without ML-DSA signer slots that
+/// carries an auth instruction, whose entries sigverify checks only with
+/// re-key auth on.
+pub(crate) fn x1_unverified_rekey_auth(transaction: &impl TransactionWithMeta) -> bool {
+    transaction.version() == solana_transaction::versioned::TransactionVersion::Number(1)
+        && !transaction
+            .signatures()
+            .iter()
+            .any(|signature| x1_mldsa_account::slot_scheme(signature).is_some())
+        && transaction
+            .program_instructions_iter()
+            .any(|(program_id, _)| x1_mldsa_account::check_id(program_id))
+}
+
+/// External audit R2-M2: `require_mldsa_identity_anchor` activates only once
+/// this share (percent) of the stake of the activation epoch and the next is
+/// anchored ([`Bank::x1_anchored_stake_suffices`]).
+pub const X1_REQUIRE_ANCHOR_MIN_PERCENT: u64 = 95;
+
+/// External audit R2-M2: whether `anchored` of `total` stake reaches
+/// [`X1_REQUIRE_ANCHOR_MIN_PERCENT`].
+pub(crate) fn x1_anchor_share_suffices(anchored: u128, total: u128) -> bool {
+    total > 0
+        && anchored.saturating_mul(100)
+            >= total.saturating_mul(u128::from(X1_REQUIRE_ANCHOR_MIN_PERCENT))
 }

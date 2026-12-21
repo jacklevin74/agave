@@ -62,7 +62,12 @@ fn bench<P: MlDsaParams>(
 fn bench_mldsa(c: &mut Criterion) {
     bench::<MlDsa44>(c, "bench_mldsa44_len_032", MlDsaParameterSet::MlDsa44, 32);
     bench::<MlDsa44>(c, "bench_mldsa44_len_256", MlDsaParameterSet::MlDsa44, 256);
-    bench::<MlDsa44>(c, "bench_mldsa44_len_32k", MlDsaParameterSet::MlDsa44, 32 * 1024);
+    bench::<MlDsa44>(
+        c,
+        "bench_mldsa44_len_32k",
+        MlDsaParameterSet::MlDsa44,
+        32 * 1024,
+    );
     bench::<MlDsa65>(c, "bench_mldsa65_len_032", MlDsaParameterSet::MlDsa65, 32);
     bench::<MlDsa87>(c, "bench_mldsa87_len_032", MlDsaParameterSet::MlDsa87, 32);
 }

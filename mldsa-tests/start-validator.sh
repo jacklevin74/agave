@@ -17,10 +17,12 @@
 # Env (all optional):
 #   X1_LOCAL_LEDGER        ledger dir (default: <repo>/../ledger-local)
 #   X1_LOCAL_TMUX          tmux session name (default: agave-validator)
-#   X1_LOCAL_RPC_PORT      RPC port (default 8899; websocket = RPC port + 1)
+#   X1_LOCAL_RPC_PORT      RPC port (default 18899; websocket = RPC port + 1). Not the
+#                          standard 8899/8000, so a validator of a real cluster on the
+#                          same host is never hit (external audit)
 #   X1_LOCAL_FAUCET_PORT   faucet port (default 9900)
-#   X1_LOCAL_GOSSIP_PORT   gossip port (default 8000)
-#   X1_LOCAL_DYNAMIC_PORTS dynamic port range (default 8002-8100)
+#   X1_LOCAL_GOSSIP_PORT   gossip port (default 18000)
+#   X1_LOCAL_DYNAMIC_PORTS dynamic port range (default 18002-18100)
 #   X1_LOCAL_LIMIT_LEDGER  --limit-ledger-size, data shreds kept (default 100000)
 #   X1_LOCAL_VALIDATOR_BIN validator binary (default target/release/solana-test-validator)
 set -euo pipefail
@@ -28,10 +30,10 @@ set -euo pipefail
 
 : "${X1_LOCAL_LEDGER:=$(cd "$REPO/.." && pwd)/ledger-local}"
 : "${X1_LOCAL_TMUX:=agave-validator}"
-: "${X1_LOCAL_RPC_PORT:=8899}"
+: "${X1_LOCAL_RPC_PORT:=18899}"
 : "${X1_LOCAL_FAUCET_PORT:=9900}"
-: "${X1_LOCAL_GOSSIP_PORT:=8000}"
-: "${X1_LOCAL_DYNAMIC_PORTS:=8002-8100}"
+: "${X1_LOCAL_GOSSIP_PORT:=18000}"
+: "${X1_LOCAL_DYNAMIC_PORTS:=18002-18100}"
 : "${X1_LOCAL_LIMIT_LEDGER:=100000}"
 : "${X1_LOCAL_VALIDATOR_BIN:=$VALIDATOR_BIN}"
 

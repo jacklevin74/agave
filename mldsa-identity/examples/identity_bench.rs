@@ -7,8 +7,8 @@ use {
     solana_pubkey::Pubkey,
     std::time::Instant,
     x1_mldsa_identity::{
-        Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, SlotRootKind, SlotRootSignature,
-        chunks,
+        Level, MlDsaIdentityBinding, MlDsaIdentityCache, MlDsaIdentityKeypair, SlotRootKind,
+        SlotRootSignature, chunks,
     },
 };
 
@@ -37,7 +37,13 @@ fn main() {
         let mut slot = 0u64;
         let sign_ns = per_op(n, || {
             slot = slot.wrapping_add(1);
-            std::hint::black_box(SlotRootSignature::sign(&key, SlotRootKind::EntryBlockId, leader, slot, [9; 32]));
+            std::hint::black_box(SlotRootSignature::sign(
+                &key,
+                SlotRootKind::EntryBlockId,
+                leader,
+                slot,
+                [9; 32],
+            ));
         });
         let sig = SlotRootSignature::sign(&key, SlotRootKind::EntryBlockId, leader, 1, [9; 32]);
         let verify_ns = per_op(n, || {

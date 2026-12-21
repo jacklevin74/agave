@@ -215,6 +215,25 @@ impl VoteAccounts {
         minimum_vote_account_balance: u64,
         block_revenue_sharing: bool,
     ) -> VoteAccounts {
+        self.clone_and_filter_for_vat_where(
+            max_vote_accounts,
+            minimum_vote_account_balance,
+            block_revenue_sharing,
+            |_| true,
+        )
+    }
+
+    /// [`Self::clone_and_filter_for_vat`] that also drops, in step 1, every
+    /// vote account for which `admit` is false (X1 SIGAUDIT GD4: with
+    /// `require_mldsa_identity_anchor` an unanchored account gets no vote
+    /// weight). `admit` must depend only on the account.
+    pub fn clone_and_filter_for_vat_where(
+        &self,
+        max_vote_accounts: usize,
+        minimum_vote_account_balance: u64,
+        block_revenue_sharing: bool,
+        admit: impl Fn(&VoteAccount) -> bool,
+    ) -> VoteAccounts {
         assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
         let capacity = max_vote_accounts.min(self.vote_accounts.len());
         let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
@@ -233,7 +252,7 @@ impl VoteAccounts {
             };
             let has_balance = available_balance >= minimum_vote_account_balance;
 
-            if !has_bls || !has_stake || !has_balance {
+            if !has_bls || !has_stake || !has_balance || !admit(vote_account) {
                 continue;
             }
             entries_to_sort.push((pubkey, vote_account, *stake));

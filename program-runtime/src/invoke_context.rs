@@ -635,6 +635,18 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
         let instruction_context = self.transaction_context.get_current_instruction_context()?;
         let process_executable_chain_time = Measure::start("process_executable_chain_time");
 
+        // X1 (`require_mldsa_stake_authority`, gap 2): every invocation of
+        // the stake program, top-level or CPI (`x1_stake_authority`).
+        let x1_stake_authorities = if self.get_feature_set().require_mldsa_stake_authority
+            && *instruction_context.get_program_key()? == solana_sdk_ids::stake::id()
+        {
+            Some(crate::x1_stake_authority::check_before(
+                &instruction_context,
+            )?)
+        } else {
+            None
+        };
+
         let builtin_id = {
             let owner_id = instruction_context.get_program_owner()?;
             if native_loader::check_id(&owner_id) {
@@ -722,6 +734,12 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
 
         if builtin_id == program_id && result.is_ok() && *compute_units_consumed == 0 {
             return Err(InstructionError::BuiltinProgramsMustConsumeComputeUnits);
+        }
+        if let (Ok(()), Some(before)) = (&result, &x1_stake_authorities) {
+            crate::x1_stake_authority::check_after(
+                &self.transaction_context.get_current_instruction_context()?,
+                before,
+            )?;
         }
 
         timings

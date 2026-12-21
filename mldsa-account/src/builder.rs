@@ -37,6 +37,14 @@ pub struct MlDsaAccountKeypair {
     public_key: Vec<u8>,
 }
 
+impl Drop for MlDsaAccountKeypair {
+    fn drop(&mut self) {
+        // External audit: the seed does not outlive the key (the signing
+        // key zeroizes itself: ml-dsa `zeroize` feature).
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+
 /// Default parameter set of the tooling: ML-DSA-87. ML-DSA-44 is an explicit
 /// option.
 ///
@@ -143,6 +151,32 @@ impl MlDsaAccountKeypair {
             )),
             Err(e) => Err(BuildError::Sign(format!("not a v1 signing payload: {e}"))),
         }
+    }
+
+    /// Signs a re-key program message (`x1_mldsa_rekey_program`: proof of
+    /// possession or record replacement) with [`crate::REKEY_CONTEXT`],
+    /// which no transaction signature uses. MF3: anything else (see
+    /// [`crate::is_rekey_message`]) is refused, so the re-key context signs
+    /// re-key messages only.
+    pub fn sign_rekey_message(&self, message: &[u8]) -> Result<Vec<u8>, BuildError> {
+        if !crate::is_rekey_message(message) {
+            return Err(BuildError::Sign("not a re-key program message".into()));
+        }
+        const MSG: &str = "context is shorter than 256 bytes";
+        Ok(match &self.signing_key {
+            Inner::P44(key) => key
+                .expanded_key()
+                .sign_deterministic(message, crate::REKEY_CONTEXT)
+                .expect(MSG)
+                .encode()
+                .to_vec(),
+            Inner::P87(key) => key
+                .expanded_key()
+                .sign_deterministic(message, crate::REKEY_CONTEXT)
+                .expect(MSG)
+                .encode()
+                .to_vec(),
+        })
     }
 
     /// Signs any bytes with the reserved context. Crate-internal: negative
@@ -298,6 +332,72 @@ pub(crate) fn build_v1_transaction_for_address(
             .try_sign_message(&message_bytes)
             .map_err(|e| BuildError::Sign(e.to_string()))?;
     }
+    Ok(VersionedTransaction {
+        signatures,
+        message,
+    })
+}
+
+/// X1 gap 5: build and sign a v1 transaction whose fee payer is the
+/// **Ed25519** signer `payer`, with an auth entry (signer index 0) by
+/// `rekey_key`, the ML-DSA key `payer`'s re-key record commits to. The
+/// ML-DSA signature covers the message with the entry's signature zeroed
+/// (as for native accounts); then `payer` and `other_signers` sign the final
+/// message with Ed25519. Verifies only where re-key auth entries are
+/// accepted (`AccountFeatures::enable_rekey_auth`).
+pub fn build_v1_rekeyed_transaction(
+    payer: &dyn Signer,
+    rekey_key: &MlDsaAccountKeypair,
+    instructions: &[Instruction],
+    other_signers: &[&dyn Signer],
+    recent_blockhash: Hash,
+    config: v1::TransactionConfig,
+) -> Result<VersionedTransaction, BuildError> {
+    let payer_address = payer.pubkey();
+    let mut all = instructions.to_vec();
+    all.push(new_unsigned_auth_instruction_for_scheme(
+        0,
+        rekey_key.scheme(),
+        rekey_key.public_key(),
+    ));
+    let mut message =
+        v1::Message::try_compile_with_config(&payer_address, &all, recent_blockhash, config)
+            .map_err(|e| BuildError::Compile(e.to_string()))?;
+    if message.account_keys.first() != Some(&payer_address) {
+        return Err(BuildError::NotASigner);
+    }
+    let auth_index = message
+        .instructions
+        .iter()
+        .position(|ix| {
+            message.account_keys.get(usize::from(ix.program_id_index)) == Some(&crate::id())
+        })
+        .ok_or_else(|| BuildError::Compile("auth instruction missing".into()))?;
+    let unsigned = VersionedMessage::V1(message.clone()).serialize();
+    let payload = signing_payload(&unsigned).map_err(|e| BuildError::Sign(e.to_string()))?;
+    let mldsa_signature = rekey_key.sign(&payload)?;
+    let start = AUTH_HEADER_SIZE
+        .saturating_add(2)
+        .saturating_add(rekey_key.public_key().len());
+    message.instructions[auth_index].data[start..start.saturating_add(mldsa_signature.len())]
+        .copy_from_slice(&mldsa_signature);
+
+    let message = VersionedMessage::V1(message);
+    let message_bytes = message.serialize();
+    let num_signers = usize::from(message.header().num_required_signatures);
+    let signatures = message
+        .static_account_keys()
+        .iter()
+        .take(num_signers)
+        .map(|key| {
+            std::iter::once(payer)
+                .chain(other_signers.iter().copied())
+                .find(|s| s.pubkey() == *key)
+                .ok_or_else(|| BuildError::Sign(format!("missing Ed25519 signer {key}")))?
+                .try_sign_message(&message_bytes)
+                .map_err(|e| BuildError::Sign(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(VersionedTransaction {
         signatures,
         message,

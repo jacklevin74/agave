@@ -120,6 +120,7 @@ trees = { workspace = true }
 wincode = { workspace = true, features = ["bytes", "smallvec"] }
 x1-mldsa-account = { workspace = true }
 x1-mldsa-identity = { workspace = true }
+x1-mldsa-pq = { workspace = true }
 x1-mldsa-program = { workspace = true }
 
 [dependencies.rocksdb]
