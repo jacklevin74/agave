@@ -75,12 +75,17 @@ the next finalized block is its checkpoint. Once a node sees that block finalize
 
 1. It signs `Checkpoint { interval_index: k, slot, block_id, bank_hash }` with its **anchored ML-DSA identity key**,
    using context `x1-mldsa-pq-finality-v1`. The message is
-   `2 || genesis_hash || shred_version || I || k || slot || block_id || bank_hash` (123 B; `CheckpointDomain`). It
-   sends the `CheckpointVote` (2,534 B at ML-DSA-44) to all staked peers in 3 fragments.
+   `3 || genesis_hash || shred_version || I || voter || k || slot || block_id || bank_hash` (155 B;
+   `CheckpointDomain`, then the voter's node identity). It sends the `CheckpointVote` (2,534 B at ML-DSA-44) to all
+   staked peers in 3 fragments.
    * **The domain (external audit M4, `CHECKPOINT_VERSION` 2).** The genesis hash binds a vote to one cluster, the
      shred version to one restart of it (it changes with every hard fork, so votes and certificates signed before a
      rollback restart do not verify after it), and `I` to one interval length (the consensus binding, §6 item 10,
      uses a shorter one). Votes and certificates of version 1 never verify under version 2.
+   * **The voter (`CHECKPOINT_VERSION` 3).** The message names the node identity that votes
+     (`CheckpointVote::voter`). Two identities may anchor the same ML-DSA key; without the voter in the message, one
+     signature would count for both. No wire bytes are added (a vote and a certificate already carry the voter).
+     The version is the first signed byte: signatures of versions 1 and 2 never verify under 3.
    * Which block is "first finalized at or after `k·I`" is each voter's check against its own finalized chain. Honest
      validators agree on it because they agree on finality.
 2. Every node aggregates the votes (`CheckpointAggregator`, keyed by interval).
@@ -134,8 +139,9 @@ Shortening `I` trades bandwidth for exposure. At `I = 150` (1 minute) the cost i
 lives on the validator, and its public key is distributed by the gossip binding. A separate "PQ voter key" would need a
 new anchor record. That is possible later, since the message format does not depend on which key signs.
 
-**Aggregation later.** Every voter signs the *same* 123 bytes. A future STARK or lattice aggregate can replace the
-signature list in `CheckpointCertificate` without changing votes or keys.
+**Aggregation later.** The 155 signed bytes differ between voters only in the voter's node identity. A future STARK
+(with the voters as public input) can replace the signature list in `CheckpointCertificate` without changing votes or
+keys; an aggregate that needs one common message cannot.
 
 ## 5. Prototype in this branch
 
@@ -528,7 +534,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 
 13. **SIMD-0772 safety rules.** The rules of SIMD-0772 (PQ consensus safety) and the owner decisions of 2026-12-16, all under
     `enable_mldsa_finality_checkpoints`; with the gate off nothing here runs, no file is written, and no bank,
-    account, genesis or signed message changes.
+    account or genesis changes.
     * **Frozen per-epoch records** (`x1_mldsa_pq::checkpoint_committee::EpochRecord`, built by
       `pq_checkpoint::epoch_record` from `bank.epoch_stakes(epoch)` only). For each staked vote account the epoch's
       stakes hold: its node identity, its own stake, and the level and commitment of the anchor its data holds for
@@ -544,16 +550,20 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       its identity's accounts: a second vote account set to the same identity and anchored with another key no
       longer lends its stake to the identity's own key (KNOWN-LIMITS, the identity-keyed rule).
     * **Two-epoch threshold.** The committee of a checkpoint in epoch E (`CheckpointCommittee::from_records`) is
-      taken from the records of E and E+1. A key weighs, in each epoch, the stake of the accounts it opens in **both**
-      records with the same identity, level and commitment. A certificate counts only if
+      taken from the records of E and E+1. Signatures are checked against the keys anchored in **E** only. A key of E
+      weighs, in each epoch, the stake of the accounts it opens in E that E+1 admits too, under the same node
+      identity. The key anchored in E+1 may differ: a rotation between the epochs keeps the account in both tallies
+      (SIMD-0772: the same node, not the same key). With several vote accounts per identity each counts with the key
+      it anchors in E, rotated or not. A certificate counts only if
       `5 · s_E ≥ 3 · t_E` **and** `5 · s_E+1 ≥ 3 · t_E+1` (u128), t being all the admitted stake of that epoch. A valid
-      signature by a key outside the intersection (it opens E only, or E+1 only) is checked and weighs zero; it does
-      not fail the certificate. A signature by a key this node does not know weighs zero and is not checked. Votes
-      still need a known key (unknown signer or level: refused). Received certificates, the ones the aggregator builds
-      and the boot certificate (item 12) all go through the same `CheckpointCertificate::verify`, which also requires
-      strictly increasing voters (no duplicate). A verified certificate is kept and served without the signatures
-      it did not check (`CheckpointCertificate::checked_only`, review r1 S8), so a bootstrapping node that pins such a
-      signer is never handed an unchecked signature.
+      signature whose accounts all left the set, or name another identity, in E+1 is checked and weighs zero; it does
+      not fail the certificate. A signature that verifies only under E+1's key is invalid, and fails it. A signature
+      by a key this node does not know weighs zero and is not checked. Votes still need a known key (unknown signer or
+      level: refused). Received certificates, the ones the aggregator builds and the boot certificate (item 12) all go
+      through the same `CheckpointCertificate::verify`, which also requires strictly increasing voters (no duplicate).
+      A verified certificate is kept and served without the signatures it did not check
+      (`CheckpointCertificate::checked_only`, review r1 S8), so a bootstrapping node that pins such a signer is never
+      handed an unchecked signature.
     * **Waiting for E+1.** The stakes of E+1 exist from the first block of E, so a node that has rooted into E holds
       both records. A checkpoint object whose E+1 record this node does not have yet (it is behind) gets the
       distinct outcome `FinalityError::AwaitingEpoch`: not certified, not recorded for fork choice, not counted
@@ -654,7 +664,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       moves the rooting cap's base (`PqFinalityStatus::record_consensus_final`; `root_limit` counts from the highest of
       the PQ-finalized slot, this slot and the binding's start root). A consensus-level certificate that conflicts with
       the rooted chain or another certificate of the interval halts, as any certificate does. So if less than 60 %
-      carries over from E to E+1 with the same key, rooting goes on and only `finalized` waits.
+      of the stake carries over from E to E+1, rooting goes on and only `finalized` waits.
     * **Durable last PQ vote (SIMD-0772 rule 3, GAPS 3b).** Each node keeps its last checkpoint vote per identity
       (slot, block id, bank hash) in `<ledger>/x1-pq-last-vote.json`, keyed by genesis hash and shred version, not by
       interval (it holds across the 900 to 64 switch). The record is written, synced and renamed **before** the vote
@@ -784,9 +794,14 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   covers a retained one.
 * SIMD-0772 (item 13):
   * `x1-mldsa-pq` `finality::tests::two_epoch_threshold`: 60 % and 59 % in E and in E+1, each side; stake churn
-    between E and E+1; a key changed between the epochs; a valid signer outside the intersection weighs zero and
-    does not fail the certificate; a forged signature fails it; the aggregator certifies at 60 % in both only;
-    `aggregator_extra_intervals`; `checkpoint_committee::tests` (weights, threshold in both epochs);
+    between E and E+1; a key changed between the epochs still counts, by E's key only; a valid signer outside the
+    intersection weighs zero and does not fail the certificate; a forged signature fails it; the aggregator certifies
+    at 60 % in both only; `aggregator_extra_intervals`; `simd0772_fixtures` (qavvi's seven verifier cases on
+    SIMD-0772, over this message format); `signature_is_bound_to_the_voter` (one key anchored by two identities: a
+    signature for one is refused for the other); `checkpoint_committee::tests` (weights, partial rotation of one
+    identity, threshold in both epochs);
+  * `agave-votor` `pq_checkpoint::tests::simd0772_late_proof_across_rotation` (proofs for epochs 10, 12, then 11, the
+    key rotated at 12: PQ-finalized at 1050, held, then 1204) and `rotation_does_not_hold_back_pq_finality`;
   * `agave-votor` `pq_checkpoint::tests::awaiting_epoch_record_then_accepted` (certificate and votes wait, not a peer
     failure, then accepted; bounded buffer), `epoch_gap_filled_by_a_late_proof` (epoch 2 certified while epoch 1 is
     unproven: no move; catch-up asks for epoch 1; the late proof makes 1 then 2 PQ-final),
@@ -841,7 +856,7 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
 * SIMD-0772 follow-ups (item 13): the epoch records and the key side store are kept in memory only, so after a
   restart a node can verify only epochs its banks still hold stakes for (the current one, the previous ones up to
   three back, and the next); the per-epoch certificates are kept on disk but not served over RPC; the wire format
-  is unchanged (no v2 envelope, per-block votes or on-chain key accounts).
+  has not moved to SIMD-0772's (no v2 envelope, per-block votes or on-chain key accounts).
 * There is no separate "PQ-finalized" RPC commitment level: `finalized` itself is capped while the gate is active.
 * `CheckpointEquivocation` is logged as evidence, not submitted to a slashing program.
 * **Evidence across a restart.** After a cluster restart that rolls back past a checkpoint, honest validators sign a
@@ -856,8 +871,9 @@ of the stake has upgraded, and upgraded nodes may switch checkpoints off (below 
 Upgrade every node before `enable_mldsa_finality_checkpoints` is activated; on a cluster where it is already active,
 upgrade as quickly as possible and expect `finalized` to stall during the mixed period. The SIMD-0772 rules (item 13)
 are not gated either: they change which certificates count (two epochs, per vote account) and when `finalized`
-moves (the epoch-gap rule), not the signed messages, so old and new nodes can disagree on PQ finality; the same rule
-applies.
+moves (the epoch-gap rule), so old and new nodes can disagree on PQ finality; the same rule applies. So it does for
+`CHECKPOINT_VERSION` 3 (the voter in the signed message): nodes of versions 2 and 3 refuse each other's votes and
+certificates, and certificates saved by a version 2 node are not used after the upgrade.
 
 **Activation.** Gates 2, 4 and A come first, so that ≥ 80 % of stake has protected anchors and gossip bindings (item
 11). Then `enable_mldsa_finality_checkpoints`, and only once PQ finality has run without stalls,

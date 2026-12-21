@@ -231,13 +231,17 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 
 ## PQ finality checkpoints (SIMD-0772)
 
-The SIMD-0772 rules (doc 01 §6 item 13: frozen per-epoch records, a 60 % threshold in two epochs with the same key,
-tallied per vote account, the epoch-gap rule, and the durable last PQ vote) and the owner decisions of 2026-12-16
-([`DECISIONS.md`](DECISIONS.md)) are built under `enable_mldsa_finality_checkpoints`. What is left, and what they
-cost:
+The SIMD-0772 rules (doc 01 §6 item 13: frozen per-epoch records, a 60 % threshold in two epochs tallied per vote
+account, the epoch-gap rule, and the durable last PQ vote) and the owner decisions of 2026-12-16
+([`DECISIONS.md`](DECISIONS.md)) are built under `enable_mldsa_finality_checkpoints`. A vote account counts in both
+tallies when the records of the block's epoch E and of E+1 both admit it under the same node identity; its signature
+is checked against the key anchored in E, and the key anchored in E+1 may differ (a rotation does not cost its
+stake). An account that leaves, or names another node identity in E+1, counts in neither. What is left, and what
+they cost:
 
 * **Upgrade every node before activation.** The rules are not gated separately: they change which certificates
-  count and when `finalized` moves, not the signed messages. Nodes of this version and older ones can disagree on PQ
+  count, when `finalized` moves, and the signed message (`CHECKPOINT_VERSION` 3 names the voter's node identity).
+  Nodes of this version and older ones refuse each other's votes and certificates, and can disagree on PQ
   finality. Every validator runs this version before `enable_mldsa_finality_checkpoints` is activated. No new
   genesis is needed.
 * **A never-proven epoch stalls `finalized` for good** (owner decision 2, by design). Nothing moves past it on its
@@ -275,7 +279,7 @@ cost:
   restart above the margin keeps the saved PQ-final cap; a halt is never turned into a fallback.
 * **Rooting never stops for the two-epoch or epoch-gap rule** (owner decision 4). Under
   `enable_mldsa_checkpoint_consensus` the rooting cap counts from checkpoints certified by 60 % of their own epoch's
-  record (consensus level); if less than 60 % carries over from E to E+1 with the same key, rooting goes on and
+  record (consensus level); if less than 60 % of the stake carries over from E to E+1, rooting goes on and
   only `finalized` waits. The cap still stops rooting when certification itself stalls (fewer than 60 % of an
   epoch's stake voting; doc 01 §6 item 10, recovery from a cap stall), and the binding is off in BLS-only epochs.
   A finalization gap longer than the cap (no directly finalized block within `8 · interval` slots of the root: a
@@ -288,7 +292,9 @@ cost:
 * **Key rotation.** A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
   key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
   that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those
-  epochs (liveness only).
+  epochs (liveness only). A rotation between E and E+1 does not lower the two-epoch tally of a checkpoint in E, so
+  the retired key still speaks for the account's stake in both epochs there: keep it as protected as the new one
+  until those epochs are PQ-final (SIMD-0772 assumes neither key is compromised).
 * **Memory-only records and key store.** The epoch records and the key side store are not saved: after a restart a
   node can verify only epochs whose stakes its banks still hold (up to three epochs back and the next). Saving them
   like the bindings file is a follow-up.

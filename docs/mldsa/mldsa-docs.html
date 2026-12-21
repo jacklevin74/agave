@@ -8870,13 +8870,17 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
   optional qemu aarch64 differential run is an extra check, not a validation of aarch64.</li>
 </ul>
 <h2 id="known-limits-pq-finality-checkpoints-simd-0772">PQ finality checkpoints (SIMD-0772)</h2>
-<p>The SIMD-0772 rules (doc 01 §6 item 13: frozen per-epoch records, a 60 % threshold in two epochs with the same key,
-tallied per vote account, the epoch-gap rule, and the durable last PQ vote) and the owner decisions of 2026-12-16
-(<a href="#decisions"><code>DECISIONS.md</code></a>) are built under <code>enable_mldsa_finality_checkpoints</code>. What is left, and what they
-cost:</p>
+<p>The SIMD-0772 rules (doc 01 §6 item 13: frozen per-epoch records, a 60 % threshold in two epochs tallied per vote
+account, the epoch-gap rule, and the durable last PQ vote) and the owner decisions of 2026-12-16
+(<a href="#decisions"><code>DECISIONS.md</code></a>) are built under <code>enable_mldsa_finality_checkpoints</code>. A vote account counts in both
+tallies when the records of the block's epoch E and of E+1 both admit it under the same node identity; its signature
+is checked against the key anchored in E, and the key anchored in E+1 may differ (a rotation does not cost its
+stake). An account that leaves, or names another node identity in E+1, counts in neither. What is left, and what
+they cost:</p>
 <ul>
 <li><strong>Upgrade every node before activation.</strong> The rules are not gated separately: they change which certificates
-  count and when <code>finalized</code> moves, not the signed messages. Nodes of this version and older ones can disagree on PQ
+  count, when <code>finalized</code> moves, and the signed message (<code>CHECKPOINT_VERSION</code> 3 names the voter's node identity).
+  Nodes of this version and older ones refuse each other's votes and certificates, and can disagree on PQ
   finality. Every validator runs this version before <code>enable_mldsa_finality_checkpoints</code> is activated. No new
   genesis is needed.</li>
 <li><strong>A never-proven epoch stalls <code>finalized</code> for good</strong> (owner decision 2, by design). Nothing moves past it on its
@@ -8914,7 +8918,7 @@ cost:</p>
   restart above the margin keeps the saved PQ-final cap; a halt is never turned into a fallback.</li>
 <li><strong>Rooting never stops for the two-epoch or epoch-gap rule</strong> (owner decision 4). Under
   <code>enable_mldsa_checkpoint_consensus</code> the rooting cap counts from checkpoints certified by 60 % of their own epoch's
-  record (consensus level); if less than 60 % carries over from E to E+1 with the same key, rooting goes on and
+  record (consensus level); if less than 60 % of the stake carries over from E to E+1, rooting goes on and
   only <code>finalized</code> waits. The cap still stops rooting when certification itself stalls (fewer than 60 % of an
   epoch's stake voting; doc 01 §6 item 10, recovery from a cap stall), and the binding is off in BLS-only epochs.
   A finalization gap longer than the cap (no directly finalized block within <code>8 · interval</code> slots of the root: a
@@ -8927,7 +8931,9 @@ cost:</p>
 <li><strong>Key rotation.</strong> A key counts for the epochs whose records commit to it. After a rotation, operators keep the old
   key loaded for two epochs (a node can hold two keys; it signs each checkpoint with the key of its epoch). A node
   that joins during a rotation cannot learn the old key from gossip; it does not count that validator for those
-  epochs (liveness only).</li>
+  epochs (liveness only). A rotation between E and E+1 does not lower the two-epoch tally of a checkpoint in E, so
+  the retired key still speaks for the account's stake in both epochs there: keep it as protected as the new one
+  until those epochs are PQ-final (SIMD-0772 assumes neither key is compromised).</li>
 <li><strong>Memory-only records and key store.</strong> The epoch records and the key side store are not saved: after a restart a
   node can verify only epochs whose stakes its banks still hold (up to three epochs back and the next). Saving them
   like the bindings file is a follow-up.</li>

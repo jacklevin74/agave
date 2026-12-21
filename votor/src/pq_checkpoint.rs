@@ -27,7 +27,9 @@
 //!    [`CheckpointCommittee`] of the checkpoint's epoch `E`: built only from
 //!    the frozen records of `E` and `E + 1` ([`epoch_record`], from each
 //!    epoch's stakes, never from the live anchors), tallied per vote
-//!    account, the same key required in both. While `E + 1`'s record is not
+//!    account: signatures are checked against `E`'s keys, and an account
+//!    counts if both epochs admit it under the same node identity, whether
+//!    or not its key rotated in between. While `E + 1`'s record is not
 //!    available here the object waits ([`FinalityError::AwaitingEpoch`]: not
 //!    the peer's failure; a small buffer retries it). A peer whose objects
 //!    keep failing is ignored until the next rooted checkpoint. Owner
@@ -41,7 +43,7 @@
 //!    before the vote is sent.
 //! 5. **PQ finality.** A checkpoint is PQ-final once a certificate (at least
 //!    60 % of all the admitted stake of its epoch **and** of the next, by
-//!    the signers present with the same key in both) certifies it, it is
+//!    the signers' vote accounts admitted in both) certifies it, it is
 //!    the checkpoint of this node's own rooted chain, **and** (epoch-gap
 //!    rule) every epoch since the trusted start has a proof
 //!    ([`PqFinalityStatus::on_own_certified`]: otherwise it waits for the
@@ -2799,6 +2801,23 @@ mod tests {
         )
     }
 
+    /// The two-epoch committee of `current` and `next`, 100 of stake each,
+    /// with every key of both known.
+    fn committee_of(current: &[Validator], next: &[Validator]) -> Arc<CheckpointCommittee> {
+        Arc::new(CheckpointCommittee::from_records(
+            &record_of(0, current, &[100; 16]),
+            &record_of(1, next, &[100; 16]),
+            |identity| {
+                current
+                    .iter()
+                    .chain(next)
+                    .filter(|v| v.identity == *identity)
+                    .map(|v| (v.key.level(), Arc::new(v.key.public_key().to_vec())))
+                    .collect()
+            },
+        ))
+    }
+
     fn checkpoint(k: u64, slot: Slot, block: u8) -> Checkpoint {
         Checkpoint {
             interval_index: k,
@@ -4381,45 +4400,20 @@ mod tests {
     }
 
     /// SIMD-0772 owner decision 4: under the consensus binding, rooting
-    /// continues when less than 60 % carries over from E to E + 1 with the
-    /// same key: the checkpoint is certified at the consensus level (60 % of
-    /// E's own record) and the rooting cap counts from it, while PQ
-    /// finality (two epochs) stays back.
+    /// continues when less than 60 % carries over from E to E + 1: the
+    /// checkpoint is certified at the consensus level (60 % of E's own
+    /// record) and the rooting cap counts from it, while PQ finality (two
+    /// epochs) stays back.
     #[test]
     fn rooting_continues_when_carry_over_is_short() {
         let mut net = Network::new(4);
-        // Validators 2 and 3 rotate their keys at E + 1: carry-over 50 %.
-        let rotated: Vec<_> = (2..4)
-            .map(|i| Validator {
-                identity: net.validators[i].identity,
-                vote: net.validators[i].vote,
-                key: Arc::new(
-                    MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[i as u8 + 50; 32]).unwrap(),
-                ),
-            })
+        // Validators 2 and 3 leave at E + 1 and two others join: carry-over
+        // 50 %.
+        let next: Vec<Validator> = [1, 2, 53, 54]
+            .into_iter()
+            .map(|seed| Validator::new(seed, Level::MlDsa44))
             .collect();
-        let next: Vec<Validator> = net.validators[..2]
-            .iter()
-            .map(|v| Validator {
-                identity: v.identity,
-                vote: v.vote,
-                key: v.key.clone(),
-            })
-            .chain(rotated)
-            .collect();
-        let validators = &net.validators;
-        net.committee = Arc::new(CheckpointCommittee::from_records(
-            &record_of(0, validators, &[100; 4]),
-            &record_of(1, &next, &[100; 4]),
-            |identity| {
-                validators
-                    .iter()
-                    .chain(&next)
-                    .filter(|v| v.identity == *identity)
-                    .map(|v| (v.key.level(), Arc::new(v.key.public_key().to_vec())))
-                    .collect()
-            },
-        ));
+        net.committee = committee_of(&net.validators, &next);
         for state in &net.states {
             assert!(state.status().start_consensus(0, INTERVAL));
             state.status().set_consensus_member(true);
@@ -4450,6 +4444,170 @@ mod tests {
         }
         assert_eq!(cap(&net), 33 + MAX_ROOT_INTERVALS_PAST_PQ_FINAL * INTERVAL);
         assert_eq!(net.states[0].status().pq_finalized_slot(), None);
+    }
+
+    /// SIMD-0772: a key rotation between E and E + 1 does not take a
+    /// validator out of the two-epoch tally: with every key rotated, the
+    /// votes signed with E's keys still make the checkpoint PQ-final.
+    #[test]
+    fn rotation_does_not_hold_back_pq_finality() {
+        let mut net = Network::new(4);
+        let next: Vec<Validator> = net
+            .validators
+            .iter()
+            .zip(50..)
+            .map(|(v, seed)| Validator {
+                identity: v.identity,
+                vote: v.vote,
+                key: Validator::new(seed, Level::MlDsa44).key,
+            })
+            .collect();
+        net.committee = committee_of(&net.validators, &next);
+        // Loaded with E + 1's key only: no vote for a checkpoint of E.
+        let c = checkpoint(1, 5, 3);
+        let committee = net.committee.clone();
+        let mut state = PqCheckpointState::new(GENESIS);
+        let rooted = PqRooted {
+            root: 6,
+            checkpoints: vec![c],
+            banks: vec![],
+            root_bank: None,
+        };
+        let sent = state.on_rooted(
+            &rooted,
+            &next[0].identity,
+            std::slice::from_ref(&next[0].key),
+            |_| Ok(committee.clone()),
+        );
+        assert!(!signs(&sent));
+        // With E's keys: 3 of 4 (75 % in both epochs).
+        for i in 0..3 {
+            let objects = net.root(i, 6, c);
+            assert!(signs(&objects));
+            net.deliver(i, objects);
+        }
+        for i in 0..3 {
+            assert_eq!(net.pq_finalized(i), Some(5), "validator {i}");
+        }
+    }
+
+    /// The seventh SIMD-0772 verifier case of qavvi
+    /// (late-proof-across-rotation; the other six are in `x1-mldsa-pq`
+    /// `finality::tests::simd0772_fixtures`), with the epoch-gap rule. Epoch
+    /// N covers slots 100N to 100N + 99, epoch 10 is the first; only B votes,
+    /// with B0 in epochs 10 and 11 and B1 from 12. Proofs arrive for epochs
+    /// 10, 12, then 11: PQ-finalized at 1050, held at 1050, then 1204, the
+    /// late vote being checked against epoch 11's key although the live key
+    /// is B1 by then.
+    #[test]
+    fn simd0772_late_proof_across_rotation() {
+        let a = Validator::new(1, Level::MlDsa44);
+        let b0 = Validator::new(2, Level::MlDsa44);
+        let c = Validator::new(3, Level::MlDsa44);
+        let b1 = Validator {
+            key: Validator::new(4, Level::MlDsa44).key,
+            ..Validator::new(2, Level::MlDsa44)
+        };
+        let (b0_key, b1_key) = (b0.key.clone(), b1.key.clone());
+        let b_identity = b0.identity;
+        let before = [b0, a];
+        let after = [b1, c];
+        let records = [
+            record_of(10, &before, &[60, 40]),
+            record_of(11, &before, &[65, 35]),
+            record_of(12, &after, &[63, 37]),
+            record_of(13, &after, &[62, 38]),
+        ];
+        // The verifier saw B0, then (the live cache has dropped it) only B1.
+        let mut cache = MlDsaIdentityCache::new();
+        let mut keys = CheckpointKeys::default();
+        let mut committees = HashMap::new();
+        for (current, live) in [(0, &before[0]), (2, &after[0]), (1, &after[0])] {
+            cache.set_onchain_anchors(HashMap::from([(b_identity, vec![live.anchor()])]));
+            let _ = cache.insert(
+                &b_identity,
+                &MlDsaIdentityBinding::new(b_identity, &live.key, 1 + current as u64),
+            );
+            assert_eq!(
+                cache.get(&b_identity).unwrap().public_key.as_slice(),
+                live.key.public_key()
+            );
+            let committee = build_checkpoint_committee(
+                &records[current],
+                &records[current + 1],
+                Some(&cache),
+                &mut keys,
+                &Pubkey::new_unique(),
+                &[],
+            );
+            keys.retain(&records.iter().collect::<Vec<_>>());
+            committees.insert(10 + current as u64, Arc::new(committee));
+        }
+        assert_eq!(
+            committees[&11].signer_keys(&b_identity)[0].weights,
+            [65, 63]
+        );
+
+        let schedule = EpochSchedule::custom(100, 100, false);
+        let mut genesis = create_genesis_config(1_000_000_000);
+        genesis.genesis_config.epoch_schedule = schedule.clone();
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let start = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 1_000));
+        assert_eq!(start.epoch(), 10);
+        let mut node = PqCheckpointState::with_status(
+            GENESIS,
+            Arc::new(PqFinalityStatus::with_epoch_rule(
+                GENESIS.genesis_hash,
+                GENESIS.shred_version,
+            )),
+        )
+        .with_epoch_schedule(schedule.clone());
+        assert!(node.status().start_enforcing(&start));
+        let committee_for = |slot| Ok(committees[&schedule.get_epoch(slot)].clone());
+        // The verifier roots the chain itself (it does not vote).
+        let root = |node: &mut PqCheckpointState, checkpoint: Checkpoint| {
+            let sent = node.on_rooted(
+                &PqRooted {
+                    root: checkpoint.slot + 1,
+                    checkpoints: vec![checkpoint],
+                    banks: vec![],
+                    root_bank: None,
+                },
+                &Pubkey::new_from_array([99; 32]),
+                &[],
+                committee_for,
+            );
+            assert!(!signs(&sent));
+        };
+        let deliver =
+            |node: &mut PqCheckpointState, checkpoint: Checkpoint, key: &MlDsaIdentityKeypair| {
+                let vote = CheckpointVote::sign(key, &GENESIS, checkpoint, b_identity);
+                node.on_object(b_identity, &PqObject::Vote(vote).encode(), committee_for)
+            };
+        let at = |slot: Slot, block| checkpoint(slot / INTERVAL, slot, block);
+        let (c10, c11, c12) = (at(1_050, 1), at(1_199, 2), at(1_204, 3));
+        let finalized = |node: &PqCheckpointState| node.status().pq_finalized_slot();
+
+        root(&mut node, c10);
+        assert!(deliver(&mut node, c10, &b0_key).is_ok());
+        assert_eq!(finalized(&node), Some(1_050));
+        // Epoch 11's vote does not arrive; epoch 12's proof is retained.
+        root(&mut node, c11);
+        root(&mut node, c12);
+        assert!(deliver(&mut node, c12, &b1_key).is_ok());
+        assert_eq!(finalized(&node), Some(1_050));
+        assert_eq!(node.status().oldest_gap(INTERVAL).unwrap().0, 11);
+        // Signed with B1, epoch 11's vote proves nothing.
+        assert_eq!(
+            deliver(&mut node, c11, &b1_key),
+            Err(FinalityError::InvalidSignature(b_identity))
+        );
+        assert_eq!(finalized(&node), Some(1_050));
+        // The late vote, with B0: epochs 11 and 12 are released.
+        assert!(deliver(&mut node, c11, &b0_key).is_ok());
+        assert_eq!(finalized(&node), Some(1_204));
+        assert_eq!(node.status().oldest_gap(INTERVAL), None);
+        assert!(!node.status().is_halted());
     }
 
     /// SIMD-0772: an object whose epoch's next record is not available here

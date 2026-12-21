@@ -11,14 +11,19 @@
 //!   once an epoch snapshot holds it (a change made in epoch `E` is in the
 //!   record of `E + 2`).
 //! * [`CheckpointCommittee`]: the committee for a block in epoch `E`, built
-//!   from the records of `E` and `E + 1`. A signer's key carries two weights:
-//!   the stake, in `E` and in `E + 1`, of the vote accounts whose anchor the
-//!   key opens **in both records** (same node identity, same level, same
-//!   commitment: the commitment binds key, identity and vote account). A key
-//!   that opens an account of `E` but not the same account in `E + 1` is
-//!   still known (its signatures are checked) but weighs zero. Stake is
-//!   tallied per vote account: an account whose own anchor does not open to
-//!   the signing key adds nothing, whatever identity it names.
+//!   from the records of `E` and `E + 1`. Signatures are checked against the
+//!   keys anchored in `E`'s record only. A key of `E` carries two weights:
+//!   the stake, in `E` and in `E + 1`, of the vote accounts whose anchor it
+//!   opens **in `E`** (same node identity and level; the commitment binds
+//!   key, identity and vote account) and which `E + 1` admits too, **under
+//!   the same node identity**. The key anchored in `E + 1` may differ: a
+//!   rotation between the epochs keeps the account's stake in both tallies
+//!   (SIMD-0772: the same node, not the same key). An account that leaves,
+//!   or names another node identity in `E + 1`, adds nothing; a key left
+//!   with no such account is still known (its signatures are checked) but
+//!   weighs zero. A key anchored in `E + 1` only is no signer key. Stake is
+//!   tallied per vote account: an account whose own anchor in `E` does not
+//!   open to the signing key adds nothing, whatever identity it names.
 //! * [`CheckpointCommittee::reaches`]: `5 * s0 >= 3 * t0` **and**
 //!   `5 * s1 >= 3 * t1` (`u128`), `t` all the admitted stake of the epoch.
 //!
@@ -158,7 +163,8 @@ pub struct SignerKey {
     pub level: Level,
     pub public_key: Arc<Vec<u8>>,
     /// Stake in `E` and in `E + 1` of the vote accounts this key opens in
-    /// both records (zero for a key outside the intersection).
+    /// `E`'s record and `E + 1` admits under the same node identity, with
+    /// whatever key (zero if there is none).
     pub weights: [u64; 2],
     /// Owner decision 4: stake in `E` of the vote accounts this key opens
     /// in `E`'s record, whatever `E + 1` says. Only the consensus binding's
@@ -191,8 +197,10 @@ impl CheckpointCommittee {
     /// The committee of `current` (epoch `E`) and `next` (`E + 1`). `keys`
     /// lists the candidate (level, public key) of a node identity; each
     /// candidate that opens at least one of the identity's accounts in
-    /// `current` becomes a signer key, weighted by the accounts it opens in
-    /// both records.
+    /// `current` becomes a signer key, weighted by the accounts it opens
+    /// there that `next` holds under the same node identity (their key in
+    /// `next` may differ). A candidate that opens an account in `next` only
+    /// is not a signer key.
     pub fn from_records(
         current: &EpochRecord,
         next: &EpochRecord,
@@ -217,13 +225,14 @@ impl CheckpointCommittee {
                     }
                     opens = true;
                     own = own.saturating_add(account.stake);
-                    // Same key in E + 1: the same commitment for the same
-                    // vote account and identity.
-                    if let Some(next_account) = next.accounts.get(*vote).filter(|next_account| {
-                        next_account.node_identity == identity
-                            && next_account.level == account.level
-                            && next_account.commitment == account.commitment
-                    }) {
+                    // SIMD-0772: admitted in E + 1 too, by the same node.
+                    // Its key there may differ (a rotation); the signature
+                    // is checked against E's key.
+                    if let Some(next_account) = next
+                        .accounts
+                        .get(*vote)
+                        .filter(|next_account| next_account.node_identity == identity)
+                    {
                         weights[0] = weights[0].saturating_add(account.stake);
                         weights[1] = weights[1].saturating_add(next_account.stake);
                     }
@@ -375,8 +384,9 @@ pub(crate) mod tests {
         )
     }
 
-    /// The tally is per vote account and needs the same key in both
-    /// records; the denominator is all the admitted stake of each epoch.
+    /// The tally is per vote account, needs the account in both records under
+    /// the same identity (not the same key), and checks against `E`'s key;
+    /// the denominator is all the admitted stake of each epoch.
     #[test]
     fn two_epoch_weights() {
         let a = signer(1, Level::MlDsa44);
@@ -417,9 +427,9 @@ pub(crate) mod tests {
         // Each of a's accounts counts with its own key only.
         assert_eq!(weights(&a.identity, &a.key), Some([300, 250]));
         assert_eq!(weights(&a.identity, &a2.key), Some([100, 100]));
-        // b's key changed: known (checked) but weighs zero; the new key opens
-        // nothing in E.
-        assert_eq!(weights(&b.identity, &b.key), Some([0, 0]));
+        // b's key changed: its E key carries the account's stake of both
+        // epochs; the new key opens nothing in E.
+        assert_eq!(weights(&b.identity, &b.key), Some([200, 200]));
         assert_eq!(weights(&b.identity, &rotated), None);
         assert_eq!(committee.signer_keys(&b.identity).len(), 1);
         // A key that opens nothing is not a signer key.
@@ -437,6 +447,74 @@ pub(crate) mod tests {
                 .weights,
             [0, 0]
         );
+        // So is one that leaves the set: known (checked), weighs zero, and
+        // still counts at the consensus level of E.
+        let mut left = next.clone();
+        left.accounts.remove(&b.vote);
+        let committee = CheckpointCommittee::from_records(&current, &left, all_keys);
+        let [key] = committee.signer_keys(&b.identity) else {
+            panic!("one key of b");
+        };
+        assert_eq!((key.weights, key.current), ([0, 0], 200));
+    }
+
+    /// Several vote accounts of one identity, some of them rotated: each
+    /// counts once per epoch, with the key it anchors in `E`, whatever key it
+    /// anchors in `E + 1`; swapped keys and a changed level are rotations.
+    #[test]
+    fn partial_rotation_of_one_identity() {
+        let key = |seed, level| MlDsaIdentityKeypair::from_seed(level, &[seed; 32]).unwrap();
+        let (k1, k2) = (key(1, Level::MlDsa44), key(2, Level::MlDsa44));
+        let k3 = key(3, Level::MlDsa87);
+        let identity = Pubkey::new_unique();
+        let accounts: Vec<_> = (0..5)
+            .map(|_| Signer {
+                identity,
+                vote: Pubkey::new_unique(),
+                key: key(1, Level::MlDsa44),
+            })
+            .collect();
+        let record = |epoch, held: &[(usize, &MlDsaIdentityKeypair, u64)]| {
+            let mut record = EpochRecord::new(epoch, 1_000);
+            for (i, key, stake) in held {
+                record.insert(accounts[*i].vote, account(&accounts[*i], key, *stake));
+            }
+            record
+        };
+        // 0 keeps k1; 1 rotates k1 -> k2; 2 rotates k2 -> k1; 3 (k2) leaves;
+        // 4 joins with k1; and 2's stake moves.
+        let current = record(
+            7,
+            &[(0, &k1, 1), (1, &k1, 10), (2, &k2, 100), (3, &k2, 200)],
+        );
+        let next = record(
+            8,
+            &[(0, &k1, 1), (1, &k2, 10), (2, &k1, 150), (4, &k1, 300)],
+        );
+        // A candidate listed twice is one key.
+        let all_keys = |_: &Pubkey| {
+            [&k1, &k2, &k3, &k1]
+                .map(|k| (k.level(), Arc::new(k.public_key().to_vec())))
+                .to_vec()
+        };
+        let weights = |committee: &CheckpointCommittee, key: &MlDsaIdentityKeypair| {
+            let held: Vec<_> = committee
+                .signer_keys(&identity)
+                .iter()
+                .filter(|k| k.public_key.as_slice() == key.public_key())
+                .collect();
+            assert!(held.len() <= 1);
+            held.first().map(|k| (k.weights, k.current))
+        };
+        let committee = CheckpointCommittee::from_records(&current, &next, all_keys);
+        assert_eq!(weights(&committee, &k1), Some(([11, 11], 11)));
+        assert_eq!(weights(&committee, &k2), Some(([100, 150], 300)));
+        assert_eq!(weights(&committee, &k3), None);
+        // A rotation to another level.
+        let next = record(8, &[(0, &k3, 1), (1, &k3, 10)]);
+        let committee = CheckpointCommittee::from_records(&current, &next, all_keys);
+        assert_eq!(weights(&committee, &k1), Some(([11, 11], 11)));
+        assert_eq!(weights(&committee, &k3), None);
     }
 
     /// 60 % exactly passes, one unit less fails, in either epoch.
