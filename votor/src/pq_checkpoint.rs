@@ -10,7 +10,7 @@
 //!    event handler sends them to the [`PqCheckpointService`], which signs
 //!    each with this node's anchored ML-DSA identity key
 //!    ([`CheckpointVote`]).
-//! 2. **Transport.** A vote (2,527 bytes at ML-DSA-44, 4,734 at ML-DSA-87
+//! 2. **Transport.** A vote (2,535 bytes at ML-DSA-44, 4,742 at ML-DSA-87
 //!    with its kind byte) does not fit one Votor datagram, so it travels as
 //!    3 or 5 [`fragment`]s of at most [`VOTOR_FRAGMENT_MTU`] bytes, broadcast
 //!    to every Votor peer on the same QUIC connections as BLS votes. The BLS
@@ -113,7 +113,7 @@ use {
     tokio::sync::mpsc,
     x1_mldsa_identity::{Level, MlDsaIdentityCache, MlDsaIdentityKeypair},
     x1_mldsa_pq::{
-        checkpoint_committee::{CheckpointCommittee, EpochRecord, MAX_KEYS_PER_SIGNER},
+        checkpoint_committee::{CheckpointCommittee, EpochRecord, MAX_KEYS_PER_SIGNER, SignerKey},
         committee::Committee,
         finality::{
             AggregatorEvent, Checkpoint, CheckpointAggregator, CheckpointCertificate,
@@ -1095,13 +1095,22 @@ impl PqCheckpointState {
             Err(_) => return Vec::new(),
         };
         // SIMD-0772: the key anchored for this identity in the record of
-        // the checkpoint's epoch (a rotation counts two epochs later).
+        // the checkpoint's epoch (a rotation counts two epochs later). An
+        // identity whose vote accounts anchor different keys has one vote
+        // per checkpoint, so it signs with the held key that weighs most.
         let members = committee.signer_keys(identity);
-        let Some(key) = members.iter().find_map(|member| {
-            keys.iter().find(|key| {
-                key.level() == member.level && key.public_key() == member.public_key.as_slice()
+        let Some((_, key)) = members
+            .iter()
+            .filter_map(|member| {
+                keys.iter()
+                    .find(|key| {
+                        key.level() == member.level
+                            && key.public_key() == member.public_key.as_slice()
+                    })
+                    .map(|key| (member, key))
             })
-        }) else {
+            .max_by_key(|(member, _)| signing_preference(member))
+        else {
             // Review r2 N3: a member without its key here yet (just after a
             // set-identity): kept for the next root advance (within the
             // aggregator window).
@@ -1797,6 +1806,14 @@ impl PqCheckpointState {
             datapoint_error!("x1-pq-finality-halted", ("reason", why, String));
         }
     }
+}
+
+/// How much a vote signed with `key` counts, for the choice among the keys of
+/// one identity: its stake over the two epochs (PQ finality), then its stake
+/// in the checkpoint's own epoch (owner decision 4, the consensus level).
+fn signing_preference(key: &SignerKey) -> (u128, u64) {
+    let [current, next] = key.weights.map(u128::from);
+    (current.saturating_add(next), key.current)
 }
 
 /// SIMD-0772 rule 3: the last-vote record's form of `checkpoint`.
@@ -4488,6 +4505,81 @@ mod tests {
         }
         for i in 0..3 {
             assert_eq!(net.pq_finalized(i), Some(5), "validator {i}");
+        }
+    }
+
+    /// An identity whose vote accounts anchor different keys (a staggered
+    /// rotation) votes once per checkpoint, with the held key that weighs
+    /// most: the two-epoch stake first, then the stake of the epoch itself;
+    /// whatever the order of the keys.
+    #[test]
+    fn votes_with_the_held_key_that_weighs_most() {
+        let identity = Pubkey::new_unique();
+        let accounts: Vec<_> = (1..=3)
+            .map(|seed| Validator {
+                identity,
+                ..Validator::new(seed, Level::MlDsa44)
+            })
+            .collect();
+        let c = checkpoint(1, 5, 3);
+        // The index of the key the vote is signed with; `known` is the order
+        // the committee learned the keys in, `held` the node's own order.
+        let signed_with = |current: &[u64], next: &[u64], known: &[usize], held: &[usize]| {
+            let committee = Arc::new(CheckpointCommittee::from_records(
+                &record_of(0, &accounts, current),
+                &record_of(1, &accounts, next),
+                |_| {
+                    known
+                        .iter()
+                        .map(|i| &accounts[*i].key)
+                        .map(|key| (key.level(), Arc::new(key.public_key().to_vec())))
+                        .collect()
+                },
+            ));
+            let keys: Vec<_> = held.iter().map(|i| accounts[*i].key.clone()).collect();
+            let sent = PqCheckpointState::new(GENESIS).on_rooted(
+                &PqRooted {
+                    root: 6,
+                    checkpoints: vec![c],
+                    banks: vec![],
+                    root_bank: None,
+                },
+                &identity,
+                &keys,
+                |_| Ok(committee.clone()),
+            );
+            let votes: Vec<_> = sent
+                .iter()
+                .filter_map(|object| match object {
+                    PqObject::Vote(vote) => Some(vote),
+                    _ => None,
+                })
+                .collect();
+            let [vote] = votes.as_slice() else {
+                panic!("one vote per checkpoint: {votes:?}");
+            };
+            let key = vote.verify_key(&GENESIS, &committee).unwrap();
+            accounts
+                .iter()
+                .position(|v| v.key.public_key() == key.public_key.as_slice())
+                .unwrap()
+        };
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 0, 2]] {
+            for held in [[0, 1, 2], [2, 1, 0]] {
+                // 0 leaves at E + 1: its key weighs [0, 0], however much it
+                // has in E; of the others, 1 weighs most.
+                assert_eq!(signed_with(&[900, 60, 40], &[0, 60, 40], &order, &held), 1);
+                // Over both epochs, not in E alone.
+                assert_eq!(signed_with(&[900, 40, 60], &[0, 80, 20], &order, &held), 1);
+                // None carries over: the most stake in E.
+                assert_eq!(signed_with(&[10, 20, 70], &[0, 0, 0], &order, &held), 2);
+            }
+            // Among the keys this node holds only.
+            assert_eq!(
+                signed_with(&[900, 60, 40], &[0, 60, 40], &order, &[0, 2]),
+                2
+            );
+            assert_eq!(signed_with(&[900, 60, 40], &[0, 60, 40], &order, &[0]), 0);
         }
     }
 

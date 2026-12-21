@@ -227,8 +227,8 @@ impl CheckpointVote {
         }
     }
 
-    /// `version || checkpoint || voter || level || signature`: 2,526 bytes
-    /// at ML-DSA-44, 4,733 at ML-DSA-87.
+    /// `version || checkpoint || voter || level || signature`: 2,534 bytes
+    /// at ML-DSA-44, 4,741 at ML-DSA-87.
     pub const fn encoded_len(level: Level) -> usize {
         (1 + CHECKPOINT_SIZE + 32 + 1).saturating_add(level.signature_size())
     }
@@ -655,8 +655,9 @@ pub struct CheckpointAggregator {
     equivocated: HashSet<(u64, Pubkey)>,
 }
 
-/// The stake a checkpoint's votes signed: `[E, E + 1]` (two-epoch
-/// intersection) and `E`'s own record (owner decision 4).
+/// The stake a checkpoint's votes signed: `[E, E + 1]` (of the vote accounts
+/// both epochs admit under the same node identity) and of `E`'s own record
+/// (owner decision 4).
 type SignedStake = ([u64; 2], u64);
 
 /// What [`CheckpointAggregator::add_vote`] did with a vote.
@@ -987,6 +988,68 @@ mod tests {
         }
     }
 
+    /// The signed bytes, field by field: a change of the layout must come
+    /// with a new [`CHECKPOINT_VERSION`].
+    #[test]
+    fn message_layout() {
+        let domain = CheckpointDomain {
+            genesis_hash: [0xa1; 32],
+            shred_version: 0x0b02,
+            interval: 0x0c0d_0e0f_1011_1213,
+        };
+        let voter = Pubkey::new_from_array([0xd4; 32]);
+        let checkpoint = Checkpoint {
+            interval_index: 0x2122_2324_2526_2728,
+            slot: 0x3132_3334_3536_3738,
+            block_id: [0xe5; 32],
+            bank_hash: [0xf6; 32],
+        };
+        let message = checkpoint.message(&domain, &voter);
+        assert_eq!((message.len(), MESSAGE_SIZE), (155, 155));
+        assert_eq!(message[0], 3);
+        assert_eq!(message[1..33], [0xa1; 32]);
+        assert_eq!(message[33..35], [0x02, 0x0b]);
+        assert_eq!(
+            message[35..43],
+            [0x13, 0x12, 0x11, 0x10, 0x0f, 0x0e, 0x0d, 0x0c]
+        );
+        assert_eq!(message[43..75], [0xd4; 32]);
+        assert_eq!(
+            message[75..83],
+            [0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21]
+        );
+        assert_eq!(
+            message[83..91],
+            [0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31]
+        );
+        assert_eq!(message[91..123], [0xe5; 32]);
+        assert_eq!(message[123..155], [0xf6; 32]);
+    }
+
+    /// Votes and certificates of version 2 (whose message does not name the
+    /// voter) are refused at decode.
+    #[test]
+    fn version_2_objects_are_refused_at_decode() {
+        let (_, keys) = make_committee(Level::MlDsa44, &[10]);
+        let (voter, key) = &keys[0];
+        let vote = CheckpointVote::sign(key, &GENESIS, checkpoint(900, 1), *voter);
+        let certificate = CheckpointCertificate::from_votes([vote.clone()]).unwrap();
+        let (mut vote, mut certificate) = (vote.encode(), certificate.encode());
+        assert_eq!((vote[0], certificate[0]), (3, 3));
+        assert!(CheckpointVote::decode(&vote).is_ok());
+        assert!(CheckpointCertificate::decode(&certificate).is_ok());
+        vote[0] = 2;
+        certificate[0] = 2;
+        assert_eq!(
+            CheckpointVote::decode(&vote),
+            Err(FinalityError::Malformed("vote header"))
+        );
+        assert_eq!(
+            CheckpointCertificate::decode(&certificate),
+            Err(FinalityError::Malformed("certificate header"))
+        );
+    }
+
     #[test]
     fn vote_travels_in_fragments() {
         let (committee, keys) = make_committee(Level::MlDsa87, &[10]);
@@ -1276,15 +1339,15 @@ mod tests {
     /// SIMD-0772: the signers admitted in both records must hold 60 % of all
     /// the admitted stake of the block's epoch **and** of the next. Exactly
     /// 60 passes and 59 fails, in each epoch; an account that leaves is out
-    /// of the tally, one that rotates its key is not; a valid signature
-    /// outside the intersection weighs zero and does not fail the
+    /// of the tally, one that rotates its key is not; a valid signature of a
+    /// signer not admitted in both weighs zero and does not fail the
     /// certificate.
     #[test]
     fn two_epoch_threshold() {
         use {
             crate::checkpoint_committee::{
                 CheckpointCommittee, EpochRecord,
-                tests::{account, signer},
+                tests::{Signer, account, signer},
             },
             std::sync::Arc,
         };
@@ -1344,7 +1407,7 @@ mod tests {
         );
 
         // Stake churn: 1 leaves the set at E + 1 (4 joins). E alone would
-        // pass with 0 and 1; the intersection holds 0 only.
+        // pass with 0 and 1; only 0 is admitted in both.
         let churned = record(6, &[(0, 30), (2, 20), (3, 10), (4, 40)], 100);
         assert_eq!(
             cert(&[0, 1]).verify(&GENESIS, &committee(&e, &e)),
@@ -1384,9 +1447,9 @@ mod tests {
             Err(FinalityError::InvalidSignature(v[1].identity))
         );
 
-        // 1 left the set, so it is outside the intersection. Its signature
-        // is valid: checked, weighs zero, and does not fail a certificate
-        // the others carry.
+        // 1 left the set, so it is not admitted in both epochs. Its
+        // signature is valid: checked, weighs zero, and does not fail a
+        // certificate the others carry.
         let churned_committee = committee(&e, &churned);
         assert_eq!(
             cert(&[0, 1, 2, 3]).verify(&GENESIS, &churned_committee),
@@ -1404,7 +1467,7 @@ mod tests {
             forged.verify(&GENESIS, &churned_committee),
             Err(FinalityError::InvalidSignature(v[1].identity))
         );
-        // A vote outside the intersection is counted with zero weight.
+        // A vote of a signer not admitted in both has zero weight.
         let vote = CheckpointVote::sign(&v[1].key, &GENESIS, cp, v[1].identity);
         assert_eq!(vote.verify(&GENESIS, &churned_committee), Ok([0, 0]));
         let mut agg = CheckpointAggregator::new(DEFAULT_CHECKPOINT_INTERVAL, 4);
@@ -1435,6 +1498,44 @@ mod tests {
             panic!("expected a certificate");
         };
         assert_eq!(built.verify(&GENESIS, &churned_committee), Ok([60, 60]));
+
+        // 1's account is staked in E + 1 but no longer admitted for 1: it
+        // names another node identity there (anchored for it with the same
+        // key), or it has no anchor. Either way it weighs zero in both
+        // epochs, E + 1 still counts it in the total, and 1's signature does
+        // not fail a certificate the others carry.
+        let mut renamed = next.clone();
+        let other = Signer {
+            identity: Pubkey::new_unique(),
+            vote: v[1].vote,
+            key: MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[1; 32]).unwrap(),
+        };
+        assert_eq!(other.key.public_key(), v[1].key.public_key());
+        renamed.insert(other.vote, account(&other, &other.key, 30));
+        let mut unanchored = record(6, &[(0, 30), (2, 20), (3, 10)], 100);
+        unanchored.insert_vote_account(v[1].vote, v[1].identity, 30, &[]);
+        assert_eq!(unanchored.accounts.len(), 3);
+        for next in [&renamed, &unanchored] {
+            let committee = committee(&e, next);
+            assert_eq!(
+                cert(&[0, 1]).verify(&GENESIS, &committee),
+                Err(FinalityError::InsufficientStake {
+                    signed: [30, 30],
+                    total: [100, 100]
+                })
+            );
+            assert_eq!(cert(&[0, 1]).verify_consensus(&GENESIS, &committee), Ok(60));
+            assert_eq!(
+                cert(&[0, 1, 2, 3]).verify(&GENESIS, &committee),
+                Ok([60, 60])
+            );
+        }
+        // Nor does the identity it names in E + 1 vote with it in E.
+        let by_other = CheckpointVote::sign(&other.key, &GENESIS, cp, other.identity);
+        assert_eq!(
+            by_other.verify(&GENESIS, &committee(&e, &renamed)),
+            Err(FinalityError::UnknownSigner(other.identity))
+        );
 
         // Owner decision 4: the consensus level counts E's own record only.
         assert_eq!(

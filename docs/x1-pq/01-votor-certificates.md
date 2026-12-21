@@ -553,8 +553,10 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
       taken from the records of E and E+1. Signatures are checked against the keys anchored in **E** only. A key of E
       weighs, in each epoch, the stake of the accounts it opens in E that E+1 admits too, under the same node
       identity. The key anchored in E+1 may differ: a rotation between the epochs keeps the account in both tallies
-      (SIMD-0772: the same node, not the same key). With several vote accounts per identity each counts with the key
-      it anchors in E, rotated or not. A certificate counts only if
+      (SIMD-0772: the same node, not the same key). An identity has one vote per checkpoint, signed with one key: if
+      its vote accounts anchor different keys in E (a staggered rotation), only the accounts anchored to the key that
+      signed count for that checkpoint. The node signs with the key it holds that weighs most (two-epoch stake first,
+      then its stake in E), so anchor the vote accounts of one identity to the same key. A certificate counts only if
       `5 · s_E ≥ 3 · t_E` **and** `5 · s_E+1 ≥ 3 · t_E+1` (u128), t being all the admitted stake of that epoch. A valid
       signature whose accounts all left the set, or name another identity, in E+1 is checked and weighs zero; it does
       not fail the certificate. A signature that verifies only under E+1's key is invalid, and fails it. A signature
@@ -794,14 +796,18 @@ The service is `agave_votor::pq_checkpoint`, wired in `core/src/tvu.rs`.
   covers a retained one.
 * SIMD-0772 (item 13):
   * `x1-mldsa-pq` `finality::tests::two_epoch_threshold`: 60 % and 59 % in E and in E+1, each side; stake churn
-    between E and E+1; a key changed between the epochs still counts, by E's key only; a valid signer outside the
-    intersection weighs zero and does not fail the certificate; a forged signature fails it; the aggregator certifies
-    at 60 % in both only; `aggregator_extra_intervals`; `simd0772_fixtures` (qavvi's seven verifier cases on
-    SIMD-0772, over this message format); `signature_is_bound_to_the_voter` (one key anchored by two identities: a
+    between E and E+1; a key changed between the epochs still counts, by E's key only; a valid signer not admitted in
+    both epochs (it left, its account names another identity, or has no anchor in E+1) weighs zero and does not fail
+    the certificate; a forged signature fails it; the aggregator certifies at 60 % in both only; `message_layout`
+    (every offset of the signed bytes); `version_2_objects_are_refused_at_decode`;
+    `aggregator_extra_intervals`; `simd0772_fixtures` (qavvi's seven verifier cases on SIMD-0772, over this message
+    format); `signature_is_bound_to_the_voter` (one key anchored by two identities: a
     signature for one is refused for the other); `checkpoint_committee::tests` (weights, partial rotation of one
     identity, threshold in both epochs);
   * `agave-votor` `pq_checkpoint::tests::simd0772_late_proof_across_rotation` (proofs for epochs 10, 12, then 11, the
-    key rotated at 12: PQ-finalized at 1050, held, then 1204) and `rotation_does_not_hold_back_pq_finality`;
+    key rotated at 12: PQ-finalized at 1050, held, then 1204), `rotation_does_not_hold_back_pq_finality` and
+    `votes_with_the_held_key_that_weighs_most`;
+  * `solana-runtime` `x1_pq_finality::tests::certificates_of_another_version_on_disk_are_ignored`;
   * `agave-votor` `pq_checkpoint::tests::awaiting_epoch_record_then_accepted` (certificate and votes wait, not a peer
     failure, then accepted; bounded buffer), `epoch_gap_filled_by_a_late_proof` (epoch 2 certified while epoch 1 is
     unproven: no move; catch-up asks for epoch 1; the late proof makes 1 then 2 PQ-final),

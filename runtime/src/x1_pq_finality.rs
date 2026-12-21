@@ -587,10 +587,25 @@ fn write_durable(path: &Path, contents: &[u8], dir_sync_required: bool) -> std::
     Ok(())
 }
 
+/// The version byte of the checkpoint certificates this node uses
+/// (`x1_mldsa_pq::finality::CHECKPOINT_VERSION`; that crate is a test-only
+/// dependency here, and the tests check that the two are equal).
+const CERTIFICATE_VERSION: u8 = 3;
+
+/// Whether `encoded` is a checkpoint certificate of [`CERTIFICATE_VERSION`].
+/// One that a node of another version left on disk does not verify any more.
+fn is_current_certificate(encoded: &[u8]) -> bool {
+    encoded.first() == Some(&CERTIFICATE_VERSION)
+}
+
 /// The checkpoint slot of an encoded checkpoint certificate
 /// (`x1_mldsa_pq::finality::CheckpointCertificate::encode`: a version byte,
-/// then the checkpoint: interval index, slot, ... little endian).
+/// then the checkpoint: interval index, slot, ... little endian); `None` for
+/// one of another version.
 fn certificate_slot(encoded: &[u8]) -> Option<Slot> {
+    if !is_current_certificate(encoded) {
+        return None;
+    }
     encoded
         .get(9..17)
         .and_then(|slot| slot.try_into().ok())
@@ -811,7 +826,7 @@ impl PqFinalityStatus {
 
     /// SIMD-0772: the certificate kept for proven `epoch` (the newest
     /// certified checkpoint of the own chain in it), from memory or the
-    /// ledger directory.
+    /// ledger directory (there, only one of this node's certificate version).
     pub fn epoch_certificate(&self, epoch: Epoch) -> Option<Vec<u8>> {
         if let Some((_, encoded)) = self.epoch_certificates.lock().unwrap().get(&epoch) {
             return Some(encoded.clone());
@@ -822,7 +837,8 @@ impl PqFinalityStatus {
     /// PR4 e2e S3: the epochs whose certificate is kept, in memory or in
     /// the ledger directory (ascending). The Votor checkpoint state reads
     /// them once per identity to keep its own vote of each, so that a
-    /// catch-up answer never decodes a certificate.
+    /// catch-up answer never decodes a certificate. Files are listed by name:
+    /// [`Self::epoch_certificate`] returns `None` for one of another version.
     pub fn epoch_certificate_epochs(&self) -> Vec<Epoch> {
         let mut epochs: std::collections::BTreeSet<Epoch> = self
             .epoch_certificates
@@ -848,7 +864,10 @@ impl PqFinalityStatus {
         epochs.into_iter().collect()
     }
 
-    /// The certificate of `epoch` in [`EPOCH_CERTIFICATES_DIR`], if any.
+    /// The certificate of `epoch` in [`EPOCH_CERTIFICATES_DIR`], if any. A
+    /// file of another certificate version (from before an upgrade) counts as
+    /// none: it is not served or written as the latest, and does not keep a
+    /// new certificate out.
     fn epoch_certificate_file(&self, epoch: Epoch) -> Option<Vec<u8>> {
         if !self.progress_saved {
             return None;
@@ -859,6 +878,7 @@ impl PqFinalityStatus {
                 .join(format!("{epoch}.bin")),
         )
         .ok()
+        .filter(|encoded| is_current_certificate(encoded))
     }
 
     fn keep_epoch_certificate(&self, epoch: Epoch, slot: Slot, encoded: &[u8]) {
@@ -3191,10 +3211,10 @@ mod tests {
                 certificate,
             )
         };
-        assert_eq!(certify(&in_1, b"one"), vec![checkpoint_of(&in_1)]);
+        assert_eq!(certify(&in_1, b"\x03one"), vec![checkpoint_of(&in_1)]);
         assert_eq!(status.cap_finalized(u64::MAX), in_1.slot());
         // Epoch 3 is certified while epoch 2 has no proof: nothing moves.
-        assert!(certify(&in_3, b"three").is_empty());
+        assert!(certify(&in_3, b"\x03three").is_empty());
         assert_eq!(status.cap_finalized(u64::MAX), in_1.slot());
         assert_eq!(status.pq_finalized_slot(), Some(in_1.slot()));
         assert_eq!(status.oldest_gap(I), Some((2, Some(checkpoint_of(&in_2)))));
@@ -3203,9 +3223,12 @@ mod tests {
             vec![checkpoint_of(&in_2).interval_index]
         );
         let latest = ledger.path().join(LATEST_CERTIFICATE_FILE);
-        assert_eq!(std::fs::read(&latest).unwrap(), b"one");
+        assert_eq!(std::fs::read(&latest).unwrap(), b"\x03one");
         // One certificate per proven epoch is kept.
-        assert_eq!(status.epoch_certificate(3).as_deref(), Some(&b"three"[..]));
+        assert_eq!(
+            status.epoch_certificate(3).as_deref(),
+            Some(&b"\x03three"[..])
+        );
 
         // Restart now (the gap still open): the saved progress comes back,
         // `finalized` stays at the saved slot without its bank.
@@ -3219,7 +3242,7 @@ mod tests {
         assert_eq!(restarted.epoch_progress(), status.epoch_progress());
         assert_eq!(
             restarted.epoch_certificate(3).as_deref(),
-            Some(&b"three"[..])
+            Some(&b"\x03three"[..])
         );
         // A new root does not move it (already enforced).
         assert!(!restarted.start_enforcing(&in_3));
@@ -3231,19 +3254,19 @@ mod tests {
 
         // The late proof for epoch 2: 2 and then 3 are PQ-final.
         assert_eq!(
-            certify(&in_2, b"two"),
+            certify(&in_2, b"\x03two"),
             vec![checkpoint_of(&in_2), checkpoint_of(&in_3)]
         );
         assert_eq!(status.cap_finalized(u64::MAX), in_3.slot());
         assert_eq!(status.pq_finalized_slot(), Some(in_3.slot()));
-        assert_eq!(std::fs::read(&latest).unwrap(), b"three");
+        assert_eq!(std::fs::read(&latest).unwrap(), b"\x03three");
         assert_eq!(status.oldest_gap(I), None);
         // The restarted node, given the same proof, follows too (epoch 3's
         // proof was saved): its saved slot is left for the bank. Epoch 3's
         // bank was in the other process, so `finalized` moves to epoch 2's
         // and the PQ-finalized slot to epoch 3's checkpoint.
         assert_eq!(
-            restarted.on_own_certified(checkpoint_of(&in_2), 2, Some(in_2.clone()), b"two"),
+            restarted.on_own_certified(checkpoint_of(&in_2), 2, Some(in_2.clone()), b"\x03two"),
             vec![checkpoint_of(&in_2), checkpoint_of(&in_3)]
         );
         assert_eq!(restarted.finalized_unavailable(), None);
@@ -3252,8 +3275,12 @@ mod tests {
         // Review r1 S2: the restart did not delete older epochs'
         // certificates; N6: an older checkpoint's certificate does not
         // replace the one on disk.
-        assert_eq!(restarted.epoch_certificate(1).as_deref(), Some(&b"one"[..]));
+        assert_eq!(
+            restarted.epoch_certificate(1).as_deref(),
+            Some(&b"\x03one"[..])
+        );
         let mut older = vec![0u8; 17];
+        older[0] = CERTIFICATE_VERSION;
         older[9..17].copy_from_slice(&(in_3.slot() - 1).to_le_bytes());
         let mut newer =
             std::fs::read(ledger.path().join(EPOCH_CERTIFICATES_DIR).join("3.bin")).unwrap();
@@ -3282,6 +3309,93 @@ mod tests {
         assert!(!ledger.path().join(EPOCH_PROGRESS_FILE).exists());
         assert!(!ledger.path().join(EPOCH_CERTIFICATES_DIR).exists());
         assert!(status.epoch_progress().is_none());
+    }
+
+    /// A certificate of another version (from before an upgrade) left in the
+    /// ledger directory is not used: not returned, not written as the latest
+    /// when a gap is released, and no obstacle to a new certificate, even of
+    /// an older checkpoint.
+    #[test]
+    fn certificates_of_another_version_on_disk_are_ignored() {
+        use x1_mldsa_pq::finality::{CHECKPOINT_VERSION, Checkpoint, CheckpointCertificate};
+        assert_eq!(CERTIFICATE_VERSION, CHECKPOINT_VERSION);
+        let encoded = |slot| {
+            CheckpointCertificate {
+                checkpoint: Checkpoint {
+                    interval_index: slot / I,
+                    slot,
+                    block_id: [1; 32],
+                    bank_hash: [2; 32],
+                },
+                signatures: vec![],
+            }
+            .encode()
+        };
+        let version_2 = |slot| {
+            let mut encoded = encoded(slot);
+            encoded[0] = 2;
+            encoded
+        };
+        assert_eq!(certificate_slot(&encoded(77)), Some(77));
+        assert_eq!(certificate_slot(&version_2(77)), None);
+        assert_eq!(certificate_slot(&[]), None);
+
+        let genesis = create_genesis_config(1_000_000_000);
+        let bank0 = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let schedule = bank0.epoch_schedule().clone();
+        let genesis_hash = bank0.genesis_hash().to_bytes();
+        let first = |epoch| schedule.get_first_slot_in_epoch(epoch);
+        let start = Arc::new(Bank::new_from_parent(
+            bank0,
+            SlotLeader::default(),
+            first(1) + 1,
+        ));
+        let slot_in = |epoch| first(epoch) + 8;
+        let checkpoint_in = |epoch| progress_checkpoint(slot_in(epoch) / I, slot_in(epoch));
+        let certify = |status: &PqFinalityStatus, epoch| {
+            status.on_own_certified(checkpoint_in(epoch), epoch, None, &encoded(slot_in(epoch)))
+        };
+
+        // Epoch 1 proven, 3 waiting behind the gap of 2; then an upgrade:
+        // the files are the old version's.
+        let ledger = tempfile::tempdir().unwrap();
+        let file = |epoch: Epoch| {
+            ledger
+                .path()
+                .join(EPOCH_CERTIFICATES_DIR)
+                .join(format!("{epoch}.bin"))
+        };
+        let latest = ledger.path().join(LATEST_CERTIFICATE_FILE);
+        let before = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert!(before.start_enforcing(&start));
+        for epoch in 1..=3 {
+            before.on_own_rooted(checkpoint_in(epoch), epoch);
+        }
+        assert_eq!(certify(&before, 1), vec![checkpoint_in(1)]);
+        assert!(certify(&before, 3).is_empty());
+        assert_eq!(before.epoch_certificate(3), Some(encoded(slot_in(3))));
+        drop(before);
+        for epoch in [1, 3] {
+            std::fs::write(file(epoch), version_2(slot_in(epoch))).unwrap();
+        }
+
+        let status = PqFinalityStatus::with_ledger(ledger.path(), genesis_hash, 3);
+        assert_eq!(status.epoch_certificate(1), None);
+        assert_eq!(status.epoch_certificate(3), None);
+        // The gap is filled: 2 and 3 are PQ-final, and the certificate served
+        // is epoch 2's, not the old one of epoch 3.
+        assert_eq!(
+            certify(&status, 2),
+            vec![checkpoint_in(2), checkpoint_in(3)]
+        );
+        assert_eq!(status.pq_finalized_slot(), Some(slot_in(3)));
+        assert_eq!(std::fs::read(&latest).unwrap(), encoded(slot_in(2)));
+        // A new certificate replaces the old file, although that one names a
+        // later checkpoint.
+        let new = encoded(slot_in(3) - 1);
+        status.keep_epoch_certificate(3, slot_in(3) - 1, &new);
+        assert_eq!(status.epoch_certificate(3).as_ref(), Some(&new));
+        assert_eq!(std::fs::read(file(3)).unwrap(), new);
     }
 
     /// Review 3 S1: the first halt writes the ledger's halt marker, and the

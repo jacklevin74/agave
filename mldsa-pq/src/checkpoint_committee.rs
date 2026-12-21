@@ -23,7 +23,11 @@
 //!   with no such account is still known (its signatures are checked) but
 //!   weighs zero. A key anchored in `E + 1` only is no signer key. Stake is
 //!   tallied per vote account: an account whose own anchor in `E` does not
-//!   open to the signing key adds nothing, whatever identity it names.
+//!   open to the signing key adds nothing, whatever identity it names. An
+//!   identity has one vote per checkpoint, signed with one key: if its vote
+//!   accounts anchor different keys in `E`, only those anchored to the key
+//!   that signed count for that checkpoint (a validator signs with the key it
+//!   holds that weighs most).
 //! * [`CheckpointCommittee::reaches`]: `5 * s0 >= 3 * t0` **and**
 //!   `5 * s1 >= 3 * t1` (`u128`), `t` all the admitted stake of the epoch.
 //!
