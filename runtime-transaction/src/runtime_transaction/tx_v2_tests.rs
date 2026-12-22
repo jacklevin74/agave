@@ -13,16 +13,20 @@ use {
         transaction_view::SanitizedTransactionView,
     },
     solana_hash::Hash,
+    solana_instruction::Instruction,
     solana_keypair::Keypair,
     solana_message::{
-        MessageHeader, SanitizedMessage, VersionedMessage,
+        MessageHeader, SanitizedMessage, SimpleAddressLoader, VersionedMessage,
         compiled_instruction::CompiledInstruction, v1,
     },
     solana_pubkey::Pubkey,
+    solana_signer::Signer,
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_transaction::{
-        sanitized::MessageHash,
-        versioned::{TransactionVersion, VersionedTransaction},
+        sanitized::{MessageHash, SanitizedTransaction},
+        versioned::{
+            TransactionVersion, VersionedTransaction, sanitized::SanitizedVersionedTransaction,
+        },
     },
     solana_transaction_error::{TransactionError, TransactionResult},
     test_case::test_case,
@@ -190,4 +194,106 @@ fn test_limits() {
 
     assert!(load(&v2_bytes(&[Kind::Ed25519], 95, 0)).is_ok());
     assert!(load(&v2_bytes(&[Kind::Ed25519], 96, 0)).is_err());
+}
+
+/// The SDK (`VersionedTransaction`) path and the view path derive the same
+/// metadata.
+fn assert_same_metadata(bytes: &[u8]) {
+    let view_tx = load(bytes).unwrap();
+    let versioned: VersionedTransaction = wincode::deserialize(bytes).unwrap();
+    let sdk_tx = RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
+        versioned,
+        MessageHash::Compute,
+        None,
+    )
+    .unwrap();
+
+    macro_rules! assert_equal {
+        ($other:expr, $($method:ident),*) => {
+            $(assert_eq!(view_tx.$method(), $other.$method(), stringify!($method));)*
+        };
+    }
+    macro_rules! assert_all_equal {
+        ($other:expr) => {
+            assert_equal!(
+                $other,
+                message_hash,
+                is_simple_vote_transaction,
+                instruction_data_len,
+                num_mldsa_instruction_signatures,
+                num_mldsa_account_signatures,
+                num_mldsa_87_instruction_signatures,
+                num_mldsa_87_account_signatures,
+                mldsa_signers_are_typed,
+                typed_mldsa_signer_mask,
+                mldsa_signing_payload_hash
+            );
+            assert_eq!(
+                format!("{:?}", view_tx.signature_details()),
+                format!("{:?}", $other.signature_details())
+            );
+            let feature_set = FeatureSet::all_enabled();
+            assert_eq!(
+                view_tx.transaction_configuration(&feature_set).unwrap(),
+                $other.transaction_configuration(&feature_set).unwrap()
+            );
+        };
+    }
+    assert_all_equal!(sdk_tx);
+    // And through to the resolved `SanitizedTransaction`.
+    let sanitized_tx = RuntimeTransaction::<SanitizedTransaction>::try_from(
+        sdk_tx,
+        SimpleAddressLoader::Disabled,
+        &ReservedAccountKeys::empty_key_set(),
+    )
+    .unwrap();
+    assert_all_equal!(sanitized_tx);
+    assert_eq!(sanitized_tx.serialized_size(), bytes.len());
+}
+
+#[test_case(&[Kind::Ed25519]; "ed25519")]
+#[test_case(&[Kind::MlDsa44, Kind::MlDsa44]; "two_mldsa_44")]
+#[test_case(&[Kind::MlDsa87]; "one_mldsa_87")]
+#[test_case(&[Kind::Ed25519, Kind::MlDsa44]; "hybrid")]
+fn test_sdk_and_view_metadata_match_v2(kinds: &[Kind]) {
+    assert_same_metadata(&v2_bytes(kinds, 1, 8));
+}
+
+#[test_case(0; "legacy")]
+#[test_case(1; "v0")]
+#[test_case(2; "v1")]
+fn test_sdk_and_view_metadata_match_older_versions(version: u8) {
+    let payer = Keypair::new();
+    // An ML-DSA auth instruction, so that the instruction-derived counts are
+    // not all zero.
+    let instructions = [
+        Instruction::new_with_bytes(x1_mldsa_program::id(), &[1, 0], vec![]),
+        Instruction::new_with_bytes(x1_mldsa_program::id(), &[4, 0], vec![]),
+    ];
+    let message = match version {
+        0 => VersionedMessage::Legacy(solana_message::Message::new(
+            &instructions,
+            Some(&payer.pubkey()),
+        )),
+        1 => VersionedMessage::V0(
+            solana_message::v0::Message::try_compile(
+                &payer.pubkey(),
+                &instructions,
+                &[],
+                Hash::new_unique(),
+            )
+            .unwrap(),
+        ),
+        _ => VersionedMessage::V1(
+            v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &instructions,
+                Hash::new_unique(),
+                v1::TransactionConfig::empty(),
+            )
+            .unwrap(),
+        ),
+    };
+    let tx = VersionedTransaction::try_new(message, &[&payer]).unwrap();
+    assert_same_metadata(&wincode::serialize(&tx).unwrap());
 }

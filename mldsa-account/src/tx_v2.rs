@@ -250,6 +250,45 @@ pub fn verify_typed_signature(
     .map_err(|_| TxV2Error::VerificationFailed)
 }
 
+/// The fields of one typed signature, as [`verify_typed_signature`] takes them.
+#[cfg(feature = "verify")]
+#[derive(Clone, Copy, Debug)]
+pub struct TypedSignatureFields<'a> {
+    pub scheme: u8,
+    pub bump: Option<u8>,
+    /// `None` for Ed25519.
+    pub public_key: Option<&'a [u8]>,
+    pub signature: &'a [u8],
+}
+
+/// Verify the typed signatures of a v2 transaction against its required
+/// signers, in order. Fails unless there is exactly one signature per signer
+/// and at least one signer.
+#[cfg(feature = "verify")]
+pub fn verify_typed_signers<'a>(
+    signatures: impl IntoIterator<Item = TypedSignatureFields<'a>>,
+    message_bytes: &[u8],
+    signers: &[Pubkey],
+    enable_mldsa_87: bool,
+) -> bool {
+    let mut remaining = signers.iter();
+    let all_valid = signatures.into_iter().all(|fields| {
+        remaining.next().is_some_and(|signer| {
+            verify_typed_signature(
+                fields.scheme,
+                fields.bump,
+                fields.public_key,
+                fields.signature,
+                message_bytes,
+                signer,
+                enable_mldsa_87,
+            )
+            .is_ok()
+        })
+    });
+    all_valid && !signers.is_empty() && remaining.next().is_none()
+}
+
 /// Client-side ML-DSA keys and v2 transaction building (tests and tooling).
 #[cfg(feature = "builder")]
 pub mod builder {

@@ -118,7 +118,11 @@ where
     // signatures sit outside the message, so `message_hash` is already the
     // same for every re-signing and no signing payload key is needed.
     let is_v2 = matches!(transaction.version(), TransactionVersion::V2);
-    let typed_signers = count_typed_mldsa_signatures(transaction);
+    let typed_signers = count_typed_mldsa_signatures(
+        transaction
+            .typed_signatures_iter()
+            .map(|signature| signature.scheme()),
+    );
     let (num_mldsa_account_signatures, num_mldsa_87_account_signatures) = if is_v2 {
         (typed_signers.total, typed_signers.mldsa_87)
     } else {
@@ -153,19 +157,18 @@ where
 
 /// The ML-DSA typed signatures of a transaction; all zero unless it is v2.
 #[derive(Default)]
-struct TypedMlDsaSigners {
-    total: u64,
-    mldsa_87: u64,
+pub(super) struct TypedMlDsaSigners {
+    pub(super) total: u64,
+    pub(super) mldsa_87: u64,
     /// Bit `i` for required signer `i`.
-    mask: u16,
+    pub(super) mask: u16,
 }
 
-fn count_typed_mldsa_signatures<D: AsRef<[u8]>>(
-    transaction: &SanitizedTransactionView<D>,
-) -> TypedMlDsaSigners {
+/// `schemes` are those of the typed signatures, in signer order. Shared by the
+/// view and SDK transaction paths.
+pub(super) fn count_typed_mldsa_signatures(schemes: impl Iterator<Item = u8>) -> TypedMlDsaSigners {
     let mut signers = TypedMlDsaSigners::default();
-    for (index, signature) in (0u32..).zip(transaction.typed_signatures_iter()) {
-        let scheme = signature.scheme();
+    for (index, scheme) in (0u32..).zip(schemes) {
         if scheme != SCHEME_ML_DSA_44 && scheme != SCHEME_ML_DSA_87 {
             continue;
         }

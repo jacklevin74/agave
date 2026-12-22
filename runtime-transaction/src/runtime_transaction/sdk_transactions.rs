@@ -1,5 +1,5 @@
 use {
-    super::RuntimeTransaction,
+    super::{RuntimeTransaction, transaction_view::count_typed_mldsa_signatures},
     crate::{
         instruction_meta::InstructionMeta,
         transaction_meta::{
@@ -29,6 +29,19 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
     ) -> Result<Self> {
         let serialized_size = wincode::serialized_size(&transaction)
             .map_err(|_| solana_transaction_error::TransactionError::SanitizeFailure)?;
+        // Read before sanitization consumes the transaction; it rejects a v2
+        // transaction without well-formed typed signatures.
+        let is_v2 = matches!(
+            transaction.message,
+            solana_message::VersionedMessage::V2(..)
+        );
+        let typed_signers = count_typed_mldsa_signatures(
+            transaction
+                .typed_signature_refs()
+                .unwrap_or_default()
+                .iter()
+                .map(|signature| signature.scheme as u8),
+        );
         let sanitized_versioned_tx = SanitizedVersionedTransaction::try_from(transaction)?;
         crate::transaction_limits::validate_transaction_limits(
             &sanitized_versioned_tx,
@@ -75,6 +88,17 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
                 sanitized_versioned_tx.get_message(),
             )?;
 
+        // As in the view path: the ML-DSA signers of v2 are its typed
+        // signatures, not auth instruction entries.
+        let (num_mldsa_account_signatures, num_mldsa_87_account_signatures) = if is_v2 {
+            (typed_signers.total, typed_signers.mldsa_87)
+        } else {
+            (
+                precompile_signature_details.num_mldsa_account_signatures,
+                precompile_signature_details.num_mldsa_87_account_signatures,
+            )
+        };
+
         Ok(Self {
             implicit_read_locks: Vec::new(),
             transaction: sanitized_versioned_tx,
@@ -86,16 +110,12 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
                 instruction_data_len,
                 num_mldsa_instruction_signatures: precompile_signature_details
                     .num_mldsa_instruction_signatures,
-                num_mldsa_account_signatures: precompile_signature_details
-                    .num_mldsa_account_signatures,
+                num_mldsa_account_signatures,
                 num_mldsa_87_instruction_signatures: precompile_signature_details
                     .num_mldsa_87_instruction_signatures,
-                num_mldsa_87_account_signatures: precompile_signature_details
-                    .num_mldsa_87_account_signatures,
-                // A `VersionedTransaction` cannot carry v2 typed signatures
-                // (sanitization rejects v2 above).
-                mldsa_signers_are_typed: false,
-                typed_mldsa_signer_mask: 0,
+                num_mldsa_87_account_signatures,
+                mldsa_signers_are_typed: is_v2,
+                typed_mldsa_signer_mask: typed_signers.mask,
                 // Set once the signatures are available (`try_from` below).
                 mldsa_signing_payload_hash: None,
             },
@@ -161,7 +181,8 @@ impl RuntimeTransaction<SanitizedTransaction> {
 
         let mut meta = statically_loaded_runtime_tx.meta;
         let signatures = sanitized_transaction.signatures();
-        if x1_mldsa_account::has_mldsa_slots(signatures) {
+        // v2 identifiers are digests, not v1 marker slots.
+        if !meta.mldsa_signers_are_typed && x1_mldsa_account::has_mldsa_slots(signatures) {
             let message = sanitized_transaction
                 .to_versioned_transaction()
                 .message

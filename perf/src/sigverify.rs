@@ -176,24 +176,26 @@ fn verify_typed_signatures<D: AsRef<[u8]>>(
     view: &SanitizedTransactionView<D>,
     enable_mldsa_87: bool,
 ) -> bool {
-    let message = view.message_data();
-    // Sanitization guarantees one typed signature per required signer and at
-    // least as many account keys.
-    view.typed_signatures_iter()
-        .zip(view.static_account_keys())
-        .all(|(signature, signer)| {
+    let Some(signers) = view
+        .static_account_keys()
+        .get(..usize::from(view.num_required_signatures()))
+    else {
+        return false;
+    };
+    x1_mldsa_account::tx_v2::verify_typed_signers(
+        view.typed_signatures_iter().map(|signature| {
             let public_key = signature.public_key();
-            x1_mldsa_account::tx_v2::verify_typed_signature(
-                signature.scheme(),
-                signature.bump(),
-                (!public_key.is_empty()).then_some(public_key),
-                signature.signature_bytes(),
-                message,
-                signer,
-                enable_mldsa_87,
-            )
-            .is_ok()
-        })
+            x1_mldsa_account::tx_v2::TypedSignatureFields {
+                scheme: signature.scheme(),
+                bump: signature.bump(),
+                public_key: (!public_key.is_empty()).then_some(public_key),
+                signature: signature.signature_bytes(),
+            }
+        }),
+        view.message_data(),
+        signers,
+        enable_mldsa_87,
+    )
 }
 
 pub fn count_packets_in_batches(batches: &[PacketBatch]) -> usize {

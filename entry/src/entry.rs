@@ -192,6 +192,11 @@ fn is_v2<D: AsRef<[u8]>>(view: &UnsanitizedTransactionView<D>) -> bool {
 fn transaction_signature_leaves(tx: &VersionedTransaction) -> impl Iterator<Item = SignatureLeaf> {
     // `signatures` holds 64-byte identifiers for v2.
     let typed = tx.typed_signature_refs().ok();
+    if typed.is_none()
+        && tx.version() == solana_transaction::versioned::TransactionVersion::Number(2)
+    {
+        warn!("hashing a v2 transaction without its typed signatures");
+    }
     let fixed = if typed.is_some() {
         &[]
     } else {
@@ -339,25 +344,19 @@ impl<D: AsRef<[u8]>> TxVerificationData<D> {
 
     /// SIMD-0759: verify every typed signature of a v2 transaction.
     fn verify_typed_signers(&self, enable_mldsa_87: bool) -> bool {
-        let message = self.transaction_view.message_data();
-        let mut signers = self.signer_pubkeys.iter();
-        let all_valid = typed_signatures(&self.transaction_view).all(|signature| {
-            let public_key = signature.public_key;
-            signers.next().is_some_and(|signer| {
-                x1_mldsa_account::tx_v2::verify_typed_signature(
-                    signature.scheme as u8,
-                    signature.bump,
-                    (!public_key.is_empty()).then_some(public_key),
-                    signature.signature,
-                    message,
-                    signer,
-                    enable_mldsa_87,
-                )
-                .is_ok()
-            })
-        });
-        // Every signer must have had a signature.
-        all_valid && signers.next().is_none()
+        x1_mldsa_account::tx_v2::verify_typed_signers(
+            typed_signatures(&self.transaction_view).map(|signature| {
+                x1_mldsa_account::tx_v2::TypedSignatureFields {
+                    scheme: signature.scheme as u8,
+                    bump: signature.bump,
+                    public_key: (!signature.public_key.is_empty()).then_some(signature.public_key),
+                    signature: signature.signature,
+                }
+            }),
+            self.transaction_view.message_data(),
+            &self.signer_pubkeys,
+            enable_mldsa_87,
+        )
     }
 
     /// X1: verify a transaction with native ML-DSA signers (and its Ed25519
@@ -1879,6 +1878,128 @@ mod tests {
         assert_eq!(data, EntryVerificationData::from(&decoded[0]));
         assert_eq!(data.signatures.len(), 4);
         assert!(data.verify(&start));
+    }
+
+    /// The leader's PoH hash over an entry of every transaction version is the
+    /// one replay checks from the entry view.
+    #[test]
+    fn test_mixed_version_entry_merkle_hash() {
+        let zero = Hash::default();
+        let payer = Keypair::new();
+        let legacy = VersionedTransaction::from(system_transaction::transfer(
+            &payer,
+            &Pubkey::new_unique(),
+            1,
+            zero,
+        ));
+        let v0 = VersionedTransaction::try_new(
+            VersionedMessage::V0(
+                solana_message::v0::Message::try_compile(&payer.pubkey(), &[], &[], zero).unwrap(),
+            ),
+            &[&payer],
+        )
+        .unwrap();
+        let key = x1_mldsa_account::builder::MlDsaAccountKeypair::from_seed_44(&[3; 32]);
+        let v1 = x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 7, zero).unwrap();
+        let typed_key = TypedMlDsaKeypair::from_seed_44(&[4; 32]);
+        let v2 = v2_versioned(&[
+            TypedSigner::Ed25519(&payer),
+            TypedSigner::ml_dsa(&typed_key).unwrap(),
+        ]);
+        let transactions = vec![legacy, v0, v1, v2];
+
+        let hash = next_hash(&zero, 1, &transactions);
+        let entry = Entry {
+            num_hashes: 1,
+            hash,
+            transactions,
+        };
+        assert!(entry.verify(&zero));
+        let view = entry_view_from_entry(entry.clone());
+        let data = EntryVerificationData::from(&view);
+        assert_eq!(data, EntryVerificationData::from(&entry));
+        assert_eq!(data.signatures.len(), 5);
+        assert!(data.verify(&zero));
+    }
+
+    /// The three parsers of the v2 typed signatures (transaction view, wincode
+    /// `VersionedTransaction` and `VersionedTransactionV2`) accept and reject
+    /// the same bytes.
+    #[test]
+    fn test_v2_typed_signature_parsers_agree() {
+        use solana_transaction::versioned::v2::VersionedTransactionV2;
+
+        fn parse_all(bytes: &[u8], context: &str) -> bool {
+            let view = UnsanitizedTransactionView::try_new_unsanitized(bytes);
+            let versioned = wincode::deserialize_exact::<VersionedTransaction>(bytes);
+            let typed = VersionedTransactionV2::deserialize(bytes);
+            let accepted = view.is_ok();
+            assert_eq!(versioned.is_ok(), accepted, "{context}");
+            assert_eq!(typed.is_ok(), accepted, "{context}");
+            let (Ok(view), Ok(versioned), Ok(typed)) = (view, versioned, typed) else {
+                return false;
+            };
+            assert_eq!(view.signatures(), versioned.signatures, "{context}");
+            let typed = VersionedTransaction::from(typed);
+            assert_eq!(typed, versioned, "{context}");
+            true
+        }
+
+        let payer = Keypair::new();
+        let key44 = TypedMlDsaKeypair::from_seed_44(&[1; 32]);
+        let key87 = TypedMlDsaKeypair::from_xi_87(&[2; 32]);
+        let ed25519 = TypedSigner::Ed25519(&payer);
+        let ml_dsa_44 = TypedSigner::ml_dsa(&key44).unwrap();
+        let ml_dsa_87 = TypedSigner::ml_dsa(&key87).unwrap();
+
+        for signers in [
+            &[ed25519][..],
+            &[ml_dsa_44],
+            &[ed25519, ml_dsa_44],
+            &[ml_dsa_87, ed25519],
+        ] {
+            let tx = v2_tx(signers);
+            let bytes = tx.serialize();
+            let tail_start = tx.message_bytes.len();
+            assert!(parse_all(&bytes, "valid"));
+
+            // Offset of each typed signature.
+            let mut offsets = vec![];
+            let mut offset = tail_start;
+            let mut rest = &bytes[tail_start..];
+            while !rest.is_empty() {
+                offsets.push(offset);
+                let before = rest.len();
+                TypedSignatureRef::parse(&mut rest).unwrap();
+                offset += before - rest.len();
+            }
+            assert_eq!(offsets.len(), signers.len());
+
+            let truncations = (tail_start..bytes.len())
+                .step_by(97)
+                .chain(offsets.iter().flat_map(|&o| [o, o + 1, o + 2]))
+                .chain([bytes.len() - 1]);
+            for len in truncations {
+                assert!(!parse_all(&bytes[..len], &format!("truncated to {len}")));
+            }
+
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(!parse_all(&trailing, "trailing byte"));
+
+            for &offset in &offsets {
+                for scheme in [0x00, 0x01, 0x02, 0x03, 0x04, 0x80, 0xff] {
+                    let mut changed = bytes.clone();
+                    changed[offset] = scheme;
+                    let accepted = parse_all(&changed, &format!("scheme {scheme} at {offset}"));
+                    // Another known scheme moves the later signatures, which
+                    // may still happen to parse; the parsers only must agree.
+                    if ![0x00, 0x01, 0x03].contains(&scheme) {
+                        assert!(!accepted);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

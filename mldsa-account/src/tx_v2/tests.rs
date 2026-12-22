@@ -403,3 +403,109 @@ fn hedged_resigning_keeps_message_hash() {
     assert_eq!(tx.signatures[0], resigned.signatures[0]);
     assert_ne!(tx.signatures[1].signature, resigned.signatures[1].signature);
 }
+
+/// The constants and identifier derivation duplicated in the patched
+/// `solana-transaction` and `solana-message` crates agree with these.
+#[test]
+fn constants_match_patched_sdk_crates() {
+    use solana_transaction::typed_signature as sdk;
+
+    assert_eq!(V2_PREFIX, solana_message::v2::V2_PREFIX);
+    assert_eq!(SCHEME_ED25519, sdk::SCHEME_ED25519);
+    assert_eq!(SCHEME_ML_DSA_44, sdk::SCHEME_ML_DSA_44);
+    assert_eq!(SCHEME_ML_DSA_87, sdk::SCHEME_ML_DSA_87);
+    assert_eq!(ED25519_SIGNATURE_LEN, sdk::ED25519_SIGNATURE_LEN);
+    assert_eq!(ML_DSA_44_PUBLIC_KEY_LEN, sdk::ML_DSA_44_PUBLIC_KEY_LEN);
+    assert_eq!(ML_DSA_44_SIGNATURE_LEN, sdk::ML_DSA_44_SIGNATURE_LEN);
+    assert_eq!(ML_DSA_87_PUBLIC_KEY_LEN, sdk::ML_DSA_87_PUBLIC_KEY_LEN);
+    assert_eq!(ML_DSA_87_SIGNATURE_LEN, sdk::ML_DSA_87_SIGNATURE_LEN);
+
+    for scheme in 0..=u8::MAX {
+        let ours = scheme_layout(scheme);
+        let theirs = sdk::SignatureScheme::try_from(scheme).ok();
+        assert_eq!(ours.is_some(), theirs.is_some(), "{scheme}");
+        let (Some(ours), Some(theirs)) = (ours, theirs) else {
+            continue;
+        };
+        assert_eq!(ours.bump_len, theirs.bump_len());
+        assert_eq!(ours.public_key_len, theirs.public_key_len());
+        assert_eq!(ours.signature_len, theirs.signature_len());
+        assert_eq!(ours.total_len, theirs.encoded_len());
+
+        let signature: Vec<u8> = (0..ours.signature_len).map(|i| i as u8).collect();
+        let public_key = vec![0; ours.public_key_len];
+        let typed = sdk::TypedSignatureRef {
+            scheme: theirs,
+            bump: None,
+            public_key: &public_key,
+            signature: &signature,
+        };
+        assert_eq!(
+            representative_signature(scheme, &signature).unwrap(),
+            typed.id()
+        );
+    }
+}
+
+#[test]
+fn verify_typed_signers_needs_one_signature_per_signer() {
+    let payer = Keypair::new();
+    let key = key44(1);
+    let signers = [
+        TypedSigner::Ed25519(&payer),
+        TypedSigner::ml_dsa(&key).unwrap(),
+    ];
+    let tx = build(&signers);
+    let addresses: Vec<_> = signers.iter().map(|s| s.address().unwrap()).collect();
+    let verifies = |signatures: &[&TypedSignature], addresses: &[Pubkey]| {
+        verify_typed_signers(
+            signatures.iter().map(|signature| TypedSignatureFields {
+                scheme: signature.scheme,
+                bump: signature.bump,
+                public_key: signature.public_key.as_deref(),
+                signature: &signature.signature,
+            }),
+            &tx.message_bytes,
+            addresses,
+            false,
+        )
+    };
+    let [first, second] = [&tx.signatures[0], &tx.signatures[1]];
+
+    assert!(verifies(&[first, second], &addresses));
+    assert!(!verifies(&[first], &addresses));
+    assert!(!verifies(&[], &addresses));
+    assert!(!verifies(&[first, second, second], &addresses));
+    assert!(!verifies(&[first, second], &addresses[..1]));
+    assert!(!verifies(&[], &[]));
+}
+
+/// An ML-DSA signer's address is off the curve: no Ed25519 signature, however
+/// produced, authorizes it.
+#[test]
+fn ed25519_signature_cannot_authorize_ml_dsa_address() {
+    let key = key44(1);
+    let (address, _) = key.find_address().unwrap();
+    assert!(!address.is_on_curve());
+
+    let attacker = Keypair::new();
+    let message = message(&[address]);
+    let message_bytes = solana_message::v2::serialize(&message);
+    let signature = attacker.sign_message(&message_bytes);
+    // The public key itself as the "signature" key is no help either: the
+    // scheme takes no public key, only the account address.
+    for (bump, public_key) in [(None, None), (Some(0), Some(key.public_key()))] {
+        assert!(
+            verify_typed_signature(
+                SCHEME_ED25519,
+                bump,
+                public_key,
+                signature.as_ref(),
+                &message_bytes,
+                &address,
+                true,
+            )
+            .is_err()
+        );
+    }
+}
