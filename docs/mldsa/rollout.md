@@ -49,6 +49,16 @@ The v1 fee rules apply to every v1 message while `enable_x1_tx_v1_fees` is activ
 
 Legacy and v0 pricing is unchanged by `enable_tx_v1`, `enable_x1_tx_v1_fees` and `enable_mldsa_precompile`. Only `enable_mldsa_fee_model` changes it. ML-DSA precompile instructions never run in legacy / v0 messages (rejected while the precompile is active), so the precompile needs no builtin-cost entry for them.
 
+## Upgrading to the 12,288-byte cap and v2 scheme 0x80
+
+* **Cap.** The cap behind `enable_tx_v1_8k` changed from 8,192 to 12,288 bytes under the same gate and key. Where the
+  gate is already active, the new binary changes what replay accepts (v1 and v2 transactions of 8,193 to 12,288
+  bytes). Upgrade every validator before any such transaction is sent; an older node rejects a block that holds one.
+* **v2 ML-DSA-87 scheme.** The scheme byte is now `0x80` (it was `0x03`, which v2 now rejects). The byte is part of
+  the typed signer address derivation, so an address derived under `0x03` differs from the one derived under `0x80`.
+  There is no migration code: anything funded at an old address cannot be signed for with a v2 transaction. Custom v1
+  addresses are not affected. Upgrade every validator together if `enable_tx_v2` is already active.
+
 ## Activation order
 
 - **`enable_x1_tx_v1_fees` and `enable_tx_v1`: either order, enforced in code.** v1 transactions are accepted only while both are active (`FeatureSnapshot::accepts_tx_v1`: bank verification, `check_transactions`, sigverify, RPC). Without this a v1 transaction could execute while priced from compute-budget instructions (a `SetComputeUnitLimit(0)` instruction would buy a 1,400,000-CU transaction for 1,500 lamports). Activating `enable_tx_v1` alone therefore enables nothing but the byte budget (e2e run `tx-v1-only`).

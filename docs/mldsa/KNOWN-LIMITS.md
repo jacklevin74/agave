@@ -190,7 +190,7 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   lockout above. **Owner decision (R9b): stays accepted, no message version 4.**
 * **Multisig or program withdrawers** reach the anchor, identity change and close through CPI (the precompile
   instruction is found at the top level; not tested), but at ML-DSA-87 the ML-DSA part is about 7.3 KB of the 12 KB
-  transaction, leaving about 4.5 KB for the multisig program; ML-DSA-44 leaves about 3.8 KB.
+  transaction, leaving about 4.5 KB for the multisig program; ML-DSA-44 leaves about 8 KB.
 * **Test clusters that activated `enable_mldsa_identity_anchor` on an older build must be reset**: record version 2
   and message versions 2 and 3 replaced earlier layouts under the same gate id.
 * **The vote-state size guard is not behind the gate.** `set_vote_account_state` refuses a state that would reach the

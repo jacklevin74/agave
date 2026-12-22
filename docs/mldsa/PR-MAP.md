@@ -7,6 +7,9 @@ page maps each old PR to where its work lives now and records the coverage check
 existed. #62-#67 and #70 are still open drafts with their branches untouched; closing them is left to the
 repository owner (not done by the authors of #71). Merging #71 is not being pursued for now.
 
+Sizes below are those of the port. The `enable_tx_v1_8k` cap has since been raised from 8,192 to 12,288 bytes (see
+[TXV2-DESIGN.md](TXV2-DESIGN.md)).
+
 ## Map
 
 | PR | title (short) | head | where its work lives in #71 | status of the work |

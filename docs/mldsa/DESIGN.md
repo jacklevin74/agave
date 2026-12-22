@@ -138,8 +138,8 @@ All signatures must verify. The first failure aborts. Because pass 1 completes b
 | Set | Byte | NIST category | Public key | Signature | pk + sig | canonical ix data (32-byte msg) | fits |
 |---|---:|---:|---:|---:|---:|---:|---|
 | ML-DSA-44 | `44` | 2 | 1312 | 2420 | 3732 | 3,788 | 4 KB v1 (3,970-byte tx) |
-| ML-DSA-65 | `65` | 3 | 1952 | 3309 | 5261 | 5,317 | 8 KB v1 |
-| ML-DSA-87 | `87` | 5 | 2592 | 4627 | 7219 | 7,275 | 8 KB v1 (7,457-byte tx) |
+| ML-DSA-65 | `65` | 3 | 1952 | 3309 | 5261 | 5,317 | v1 with `enable_tx_v1_8k` (up to 12,288 B) |
+| ML-DSA-87 | `87` | 5 | 2592 | 4627 | 7219 | 7,275 | v1 with `enable_tx_v1_8k` (7,457-byte tx) |
 
 The sizes are constants in `x1-mldsa-program`; `test_sizes_match_crate` checks them against `ml-dsa`.
 
@@ -170,7 +170,7 @@ Each declared signature costs `MLDSA_VERIFY_COMPUTE_UNITS` = 14,400 CU, or `MLDS
 charged as 1, and one declaring more than 8 as 8 (the precompile rejects both). The fee charges it at 10 lamports per CU when the precompile is active and the fee model or the v1
 fee rules (`enable_x1_tx_v1_fees`) apply; block cost charges it whenever the precompile is active (`cost_model.rs`). The precompile
 itself consumes 0 compute units. An ML-DSA-44 verify of a 32-byte message costs 144,000 lamports; ML-DSA-87
-costs 417,530 including the 8 KB size surcharge. Details: `TECH-DESIGN-GUIDE.md` §7.
+costs 417,530 including the size surcharge above 4,096 bytes. Details: `TECH-DESIGN-GUIDE.md` §7.
 
 ## 9. Errors
 

@@ -46,9 +46,10 @@ genesis leaves it off.
    its node identity** under the gate (`IncorrectAuthority`, Review 15 M2): the change would retire the record and
    leave an unanchored account with an Ed25519 withdrawer. Move the withdrawer to an ML-DSA account first (while
    anchored, that needs the anchored key under `enable_mldsa_anchor_authority`).
-5. **New vote accounts.** Creating and anchoring a vote account in **one** transaction does not fit: with the ML-DSA
+5. **New vote accounts.** A vote account is created and anchored in **two** transactions. With the ML-DSA
    withdrawer `OP_SET` needs, `InitializeAccount` plus `OP_SET` carry two ML-DSA-44 signatures (the anchor key's
-   precompile instruction and the withdrawer's auth entry, about 3.7 KB each) and exceed the 8,192-byte v1 limit.
+   precompile instruction and the withdrawer's auth entry, about 3.7 KB each): over 8,192
+   bytes, and within the current 12,288-byte cap, but a single combined transaction is not processed by any test.
    A new account is created and initialized in one transaction and anchored in the next; in between rules 3 and 4
    make it inert (no weight, no authority change), so nothing depends on the two being atomic.
 
@@ -190,11 +191,11 @@ anchors itself:
 * `ledger`: `shred::mldsa_slot_root::tests::require_anchor_rejects_unanchored_leaders`.
 * `runtime`: `test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer`, gate on and off:
   * an Ed25519 withdrawer is refused (`IncorrectAuthority`) with the gate, accepted without it;
-  * an ML-DSA account withdrawer (fee payer, v1 8 KB transaction with the ML-DSA-44 anchor signature) anchors;
+  * an ML-DSA account withdrawer (fee payer, v1 transaction over 4,096 bytes with the ML-DSA-44 anchor signature) anchors;
   * `FeatureSet::all_enabled` leaves the gate off;
   * SIGAUDIT GD4: under the gate the unanchored account's Ed25519 withdrawer cannot `Authorize`; a new vote account
     with an ML-DSA withdrawer is created and initialized, then anchored (`InitializeAccount` plus `OP_SET` in one
-    v1 transaction is checked to exceed 8,192 bytes).
+    v1 transaction is checked to be over 8,192 bytes and within 12,288).
 * `runtime`: `test_require_mldsa_identity_anchor_vote_weight` (SIGAUDIT GD4), gate on and off: three staked
   validators, two anchored in genesis; under the gate the top epoch stakes hold only the two (fails without the
   filter); with none anchored nothing is dropped.

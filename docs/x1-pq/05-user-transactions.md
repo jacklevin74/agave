@@ -24,11 +24,11 @@ Gates:
 | transaction | bytes | limit |
 |---|---|---|
 | legacy / v0, one Ed25519 signer | ≥ 64 B signature + message | 1,232 B (packet) |
-| v1, one ML-DSA-44 signer | auth entry 3,734 B + message | 4,096 B (v1), 8,192 B with `enable_tx_v1_8k` |
-| v1, one ML-DSA-87 signer | auth entry 7,221 B + message | 8,192 B (`enable_tx_v1_8k`) |
+| v1, one ML-DSA-44 signer | auth entry 3,734 B + message | 4,096 B (v1), 12,288 B with `enable_tx_v1_8k` |
+| v1, one ML-DSA-87 signer | auth entry 7,221 B + message | 12,288 B (`enable_tx_v1_8k`) |
 
 * Limits: one ML-DSA signer per transaction (`MAX_AUTH_ENTRIES = 1`), v1 only, no address lookup tables.
-* TPU QUIC streams already carry 8 KB transactions. Gossip and the UDP packet path do not, and do not need to.
+* TPU QUIC streams already carry 12,288-byte transactions. Gossip and the UDP packet path do not, and do not need to.
 
 ## 3. Threat model and goals
 
@@ -81,8 +81,8 @@ the address.
 * The auth instruction format already carries (signer index, scheme, public key, signature). The signer index may now
   point at an **on-curve** signer, in addition to native addresses.
 * Size: a re-keyed Ed25519 signer pays 64 B (Ed25519) + 3,734 B (ML-DSA-44 entry). With one ML-DSA signer per
-  transaction, multi-sig flows with several re-keyed signers need `MAX_AUTH_ENTRIES > 1`, which needs 8 KB
-  transactions.
+  transaction, multi-sig flows with several re-keyed signers need `MAX_AUTH_ENTRIES > 1`, which needs
+  `enable_tx_v1_8k` (transactions over 4,096 bytes).
 
 ## 5. Migration plan
 

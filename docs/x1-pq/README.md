@@ -184,8 +184,9 @@ Details and limits (Review 16):
   (`OP_SET` and rotation: identity and withdrawer; `UpdateValidatorIdentity`: withdrawer and new identity; vote
   account creation; a `--payer` other than the authority) cannot be signed: **anchors and node identities are frozen
   once that gate is active.** Rotate keys and change identities before activating it.
-* **Size** (S6). An ML-DSA-87 anchor key and a native ML-DSA withdrawer do not fit in one 8 KB transaction (two
-  ML-DSA-87 or one ML-DSA-87 plus one ML-DSA-44 signature with their keys). `vote authorize --kind withdrawer` refuses
+* **Size** (S6). Two ML-DSA-87 signatures with their keys (an -87 anchor key and a native -87 withdrawer) do not fit
+  in one 12,288-byte transaction. One ML-DSA-87 plus one ML-DSA-44 was over the earlier 8,192-byte cap and may fit
+  now (not measured). `vote authorize --kind withdrawer` still refuses
   to make an off-curve address the withdrawer of an account anchored with ML-DSA-87 (`--force` overrides): rotate the
   anchor to an ML-DSA-44 key first.
 * `run_vote` asks for `--key` on any anchored account, also while `enable_mldsa_anchor_authority` is inactive (nit

@@ -50,6 +50,8 @@ that simulates clean.
 
 ## 3. What it checks
 
+The size rows follow the current 12,288-byte cap; the report has not been rerun since the cap changed from 8,192.
+
 | group | how |
 |---|---|
 | feature gates | every X1 gate, `enable_tx_v1` and `alpenglow`: feature account active (`getMultipleAccounts`) |
@@ -57,7 +59,7 @@ that simulates clean.
 | native ML-DSA accounts | `mldsa_e2e_full --mode on` (93 steps): -44 and -87 accounts created, ML-DSA-signed v1 transfers confirmed with exact balance reconciliation, 12 sequential transfers per level, cross-level transfers, hybrid fee payer + Ed25519 co-signer, negatives (wrong signer / level, tampered message / signature, unsigned, insufficient funds, rent floor, replay, re-sign) |
 | precompile | `mldsa-localnet-tool`: good -44 / -87 signatures verify; bad signature, wrong message, reserved context, 0 signatures, hybrid with a bad ML-DSA signature fail (and are charged) |
 | syscall | verify-example (SBPF v0 and v3): register a key, `sol_mldsa_verify` good signature, hybrid; tampered signature and wrong message fail (`Custom(5)`) |
-| 8 KB v1 | a v1 tx of exactly 8,192 bytes lands (both levels); 8,193 bytes refused by RPC (`decoded data too large`) |
+| 12 KB v1 | a v1 tx of exactly 12,288 bytes lands (both levels); 12,289 bytes refused by RPC (`base64 encoded data too large`) |
 | fees | every landed tx: fee == `getFeeForMessage` == simulate fee, and equal to the X1 v1 formula where the composition is known (10 lamports per CU: 14,400 / 38,400 CU per ML-DSA signature or the v1 CU limit, builtins, + 10 lamports per byte over 4,096, minimum 1,500); compute-budget instruction ignored in v1; Ed25519 legacy transfer at the 1,500 minimum |
 | RPC | base64 v1 / base64 legacy / base58 payloads over the encoded caps refused by `sendTransaction` and `simulateTransaction` with the size error; v1 transactions read back byte-identical (`getTransaction` base64 + json) |
 | versions | legacy and v0 transactions with a precompile instruction refused (`UnsupportedVersion`), never land |
