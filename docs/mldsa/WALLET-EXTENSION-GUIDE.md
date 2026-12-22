@@ -22,7 +22,7 @@ All code snippets use the real exports of `x1-mldsa-sdk` (`tools/mldsa-js/src/in
 | Transaction format | legacy / v0 (1,232 B) | **v1 only** (4,096 B, or 8,192 B with `enable_tx_v1_8k`) |
 | Where the signature sits | signature slot | a 64-byte **marker** in the slot; the real signature sits in an auth instruction |
 | Simple transfer size | about 200 B | 7,487 B (-87) / 4,000 B (-44) |
-| Simple transfer fee | 1 signature × 5,000 lamports base | 419,330 (-87) / 145,500 (-44) |
+| Simple transfer fee | 1 signature × 5,000 lamports base | 460,290 (-87) / 185,420 (-44) |
 | Quantum-safe | no | yes (NIST FIPS 204) |
 
 The main idea to carry into the UI: **a native ML-DSA address is an ordinary 32-byte address**. Anyone can send XNT to it with a normal transfer, and the sender never needs the ML-DSA public key. The full key is only revealed when the owner spends from the address.
@@ -248,13 +248,13 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 
 | transaction | bytes | fee (lamports) | formula |
 |---|---:|---:|---|
-| native ML-DSA-44 transfer | 4,000 | 145,500 | (150 + 14,400) × 10 |
-| native ML-DSA-87 transfer | 7,487 | 419,330 | (150 + 38,400) × 10 + (7,487 − 8 − 4,096) × 10 |
-| native -44 + Ed25519 co-signer | 4,096 | 145,500 | fits 4 KB exactly |
-| native -87 + Ed25519 co-signer | 7,583 | 420,290 | 8 KB only |
+| native ML-DSA-44 transfer | 4,000 | 185,420 | (150 + 14,400) × 10 + (4,000 − 8) × 10 |
+| native ML-DSA-87 transfer | 7,487 | 460,290 | (150 + 38,400) × 10 + (7,487 − 8) × 10 |
+| native -44 + Ed25519 co-signer | 4,096 | 186,380 | fits 4 KB exactly; (150 + 14,400) × 10 + (4,096 − 8) × 10 |
+| native -87 + Ed25519 co-signer | 7,583 | 461,250 | 8 KB only; (150 + 38,400) × 10 + (7,583 − 8) × 10 |
 
 - The verify price is **14,400 CU per ML-DSA-44 signature** and **38,400 CU per ML-DSA-87 signature** (14,400 × 8/3). The fee is 10 lamports per CU. The price constants live in `x1-mldsa-program` (`MLDSA_VERIFY_COMPUTE_UNITS`, `MLDSA_87_VERIFY_COMPUTE_UNITS`).
-- **v1 size surcharge** (`enable_tx_v1_8k`): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the `TransactionConfig` values.
+- **v1 byte fee** (v1 fee rules; also `enable_tx_v1_8k`): 10 lamports × billable size, every byte (no free prefix below 4,096). The billable size is the wire size minus the `TransactionConfig` values.
 - Compute-unit budget: the auth instruction is a builtin priced at 14,400 / 38,400 CU for **fees**, but a native transfer **consumed 150 CU** in the e2e run. Keep the SDK default `computeUnitLimit: 1_000` for plain transfers, and raise it when the transaction calls programs.
 - **Always show the fee from `getFeeForMessage`** (or from `simulateTransaction` with `sigVerify: false`, which accepts an unsigned ML-DSA transaction with an all-zero slot). Both equal the charged fee.
 
@@ -263,7 +263,7 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 | gate | public key | what the wallet needs it for |
 |---|---|---|
 | `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | any v1 transaction (≤ 4,096 B) |
-| `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted |
+| `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, 10 lamports per billable v1 byte, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA signers and the auth program |
 | `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 up to 8,192 B (every -87 transaction) |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 anywhere (native tag 3, precompile, syscall) |
@@ -479,7 +479,7 @@ Proposed error codes: 4001 UserRejected, 4100 Unauthorized, 4200 UnsupportedPara
 - All feature-gate keys are **dev-team keys** and must be replaced before any public cluster, so **do not hard-code them as final**; keep them configurable per cluster.
 - **Release rule:** all gates stay inactive until every validator runs this release. Expect "gates off" for a while.
 - One ML-DSA signer per transaction; no hardware-wallet support yet.
-- Bytes up to 4,096 are not surcharged, so the 16 MiB block byte budget (v1 wire bytes only) is cheap to fill (follow-up from #63; no wallet impact).
+- Every billable v1 byte is charged 10 lamports, so the 16 MiB block byte budget (v1 wire bytes only) costs ~0.167-0.170 XNT to fill (up to ~0.174 XNT for 4,096-byte non-vote transactions; still below the 0.6 XNT compute budget; no wallet impact).
 - ML-DSA-65 is not available for native accounts.
 
 ## 16. References in PR #71

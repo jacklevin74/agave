@@ -55,7 +55,7 @@ introspection of a `MLDSASigVerify1111…` instruction in the same transaction) 
 | `solana-syscalls` (`syscalls/`) | `sol_mldsa_verify` (`syscalls/src/lib.rs:983`), registered under `enable_mldsa_verify_syscall` |
 | `x1-mldsa-account` (`mldsa-account/`) | native accounts: address derivation, signature-slot layout, auth-data parser, signing payload, signature checks used by every path, `AuthSignatureCount` pricing, builder (feature `builder`; `MlDsaAccountKeypair::from_seed_87` / `from_seed_44`, level always explicit, `DEFAULT_PARAMETER_SET` = 87; `resign_hedged` test helper under `dev-context-only-utils`), examples `mldsa_account_smoke`, `mldsa_e2e_full` |
 | `agave-feature-set`, `solana-svm-feature-set` | the eight gates, `max_transaction_size(is_v1, enable_tx_v1_8k)` |
-| `solana-fee` (`fee/`) | v1 fee rules, ML-DSA per-signature pricing, v1 size surcharge |
+| `solana-fee` (`fee/`) | v1 fee rules, ML-DSA per-signature pricing, v1 per-byte fee |
 | `solana-cost-model` (`cost-model/`) | block cost per ML-DSA signature, `MAX_BLOCK_TX_BYTES` |
 | `solana-runtime-transaction` | signature counters (`num_mldsa_*_signatures`, `num_mldsa_87_*`; at most 8 per precompile instruction) |
 | `solana-perf`, `solana-core` (sigverify stage), `solana-entry`, `solana-ledger` | TPU and replay signature verification, v1 size per gate |
@@ -77,12 +77,12 @@ take on the current behaviour.
 | gate | public key | enables | requires |
 |---|---|---|---|
 | `enable_tx_v1` (the X1 v4.1 id, not the upstream one) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, accepted only together with `enable_x1_tx_v1_fees` (`FeatureSnapshot::accepts_tx_v1`); `MAX_BLOCK_TX_BYTES` 16 MiB on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (v1 needs both) |
-| `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the v1 fee rules (§7) for every v1 message | – |
+| `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the v1 fee rules (§7) for every v1 message, including 10 lamports per billable v1 byte | – |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | ML-DSA per-signature price and the 1,500-lamport minimum also for legacy / v0 messages; the v1 fee rules | – |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | `MLDSASigVerify1111…` (levels 44, 65) in v1 transactions only (legacy / v0 with an instruction to it → `UnsupportedVersion`, no fee); ML-DSA block cost; per-signature fee (at most 8 counted per instruction); the v1 fee rules; reserved context refused | `enable_tx_v1` (to fit) |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` (levels 44, 65); reserved context refused (`ReservedContext`, 6) | – |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA-44 signers, `MLDSAAccountAuth111…`, their fee and block cost; signing-payload status-cache key | `enable_tx_v1` |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, 10 lamports/byte above 4,096 (the block byte budget also applies) | `enable_tx_v1` |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, 10 lamports per billable v1 byte (all bytes, no free prefix; the block byte budget also applies) | `enable_tx_v1` |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 in the precompile, the syscall and native accounts (tag 3), priced at 38,400 CU per signature | `enable_tx_v1_8k` for every ML-DSA-87 transaction that carries a signature (4,627 bytes): native, precompile, syscall verify |
 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | ML-DSA validator identity bindings in gossip (`MlDsaIdentityBindingChunk`, [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md)); gossip only, no bank-hash effect | – |
 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | vote-program instruction: ML-DSA identity key commitment in the last 128 bytes of the vote account, set / rotated with the Ed25519 signatures of the node identity and the vote account's withdrawer and an ML-DSA precompile signature ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) §5) | `enable_mldsa_precompile`, `enable_tx_v1_8k` |
@@ -249,7 +249,7 @@ too.
 ## 7. Fees and costs
 
 Constants live in **`x1-mldsa-program`** (`mldsa-program/src/lib.rs:152,168`) and are re-exported by
-`solana-fee` (`fee/src/lib.rs:237`), `solana-cost-model` (`block_cost_limits.rs:27-34`), `x1-mldsa-account`
+`solana-fee` (`fee/src/lib.rs:276`), `solana-cost-model` (`block_cost_limits.rs:27-34`), `x1-mldsa-account`
 (`MLDSA_SIGNER_VERIFY_COMPUTE_UNITS`) and the syscall (`syscall.rs:97-102`).
 
 | quantity | value | where |
@@ -259,13 +259,16 @@ Constants live in **`x1-mldsa-program`** (`mldsa-program/src/lib.rs:152,168`) an
 | ML-DSA-44/65 verify | 14,400 CU (`MLDSA_VERIFY_COMPUTE_UNITS`, = 30 × 480) | precompile per declared signature (0 declared counts as 1, more than 8 as 8), native signer, block cost, syscall base |
 | ML-DSA-87 verify (`enable_mldsa_87`) | 38,400 CU = 14,400 × 8/3 (`MLDSA_87_VERIFY_COMPUTE_UNITS`); +24,000 extra | precompile record, native signer, block cost, syscall |
 | syscall variable cost | ⌊(message + context) / 2⌋ CU | `syscall.rs:115` |
-| v1 size surcharge (`enable_tx_v1_8k`) | 10 lamports × (billable size − 4,096); max 40,960 | `fee/src/lib.rs:166,205` |
-| billable size | wire size minus `TransactionConfig` values (≤ 20 B) | `v1_billable_transaction_size`, `fee/src/lib.rs:179` |
+| v1 byte fee (v1 fee rules; also `enable_tx_v1_8k`) | 10 lamports × billable size, every byte; max 81,920 at 8,192 B | `fee/src/lib.rs:197,240` |
+| billable size | wire size minus `TransactionConfig` values (≤ 20 B) | `v1_billable_transaction_size`, `fee/src/lib.rs:208` |
 | block byte budget (`enable_tx_v1`, also with `enable_tx_v1_8k`) | `MAX_BLOCK_TX_BYTES` = 16 MiB of v1 wire bytes (legacy / v0 count 0) | `block_cost_limits.rs:81`, `cost_tracker.rs` |
 
 **v1 fee rules** (`FeeFeatures::v1_fee_rules = enable_x1_tx_v1_fees || enable_mldsa_fee_model ||
 enable_mldsa_precompile`; `enable_tx_v1` does not select them): the configured CU limit prices non-builtin
-instructions (unset = 0); compute-budget instructions in v1 are ignored; the 1,500-lamport floor applies.
+instructions (unset = 0); compute-budget instructions in v1 are ignored; the 1,500-lamport floor applies; every
+billable v1 byte costs 10 lamports (no free prefix below 4,096 bytes; legacy / v0 pay no byte fee; the byte fee
+is also charged once `enable_tx_v1_8k` is active). The byte fee covers every v1 byte including the first 4,096,
+so a padded 4,096-byte minimum-CU v1 transaction pays 1,500 + 40,960 = 42,460 lamports.
 v1 transactions are accepted only while `enable_x1_tx_v1_fees` and `enable_tx_v1` are both active
 (`FeatureSnapshot::accepts_tx_v1`), so these rules always price them (§16). ML-DSA precompile signatures are priced
 when the precompile is active; the precompile runs only in v1 messages, so legacy / v0 never pay for it (and
@@ -276,18 +279,20 @@ Block cost counts ML-DSA signatures only while the matching gate is active, so v
 compute exactly the block cost of a validator without ML-DSA support. The block byte budget counts only v1
 transactions, which cannot exist before `enable_tx_v1`, so replay of blocks that were valid before is unaffected.
 
-Worked fees (localnet, all gates on; equal to `getFeeForMessage` and the simulation fee):
+Worked fees (all gates on; fee figures computed under the every-byte fee rule from the recorded sizes, not
+re-measured on localnet — pending the next localnet `feature-report.sh` re-run — and equal to
+`getFeeForMessage` and the simulation fee):
 
 | transaction | bytes | fee | formula |
 |---|---:|---:|---|
-| native ML-DSA-87 transfer | 7,487 | 419,330 | (150 + 38,400) × 10 + (7,487 − 8 − 4,096) × 10 |
-| native ML-DSA-44 transfer | 4,000 | 145,500 | (150 + 14,400) × 10 |
-| precompile ML-DSA-87, 32-byte message | 7,457 | 417,530 | 38,400 × 10 + 3,353 × 10 |
-| precompile ML-DSA-44, 32-byte message | 3,970 | 144,000 | 14,400 × 10 |
-| syscall verify -87 (CU limit 100,000) | 4,875 | 1,007,710 | 100,000 × 10 + 771 × 10 (uses ~38,974 CU) |
-| syscall verify -44 (CU limit 40,000) | 2,668 | 400,000 | 40,000 × 10 (uses ~14,970 CU) |
-| create + Register -87 (CU limit 100,000) | 2,963 | 1,001,500 | (100,000 + 150) × 10 (probe ~39,244 CU) |
-| create + Register -44 (CU limit 20,000) | 1,683 | 201,500 | (20,000 + 150) × 10 |
+| native ML-DSA-87 transfer | 7,487 | 460,290 | (150 + 38,400) × 10 + (7,487 − 8) × 10 |
+| native ML-DSA-44 transfer | 4,000 | 185,420 | (150 + 14,400) × 10 + (4,000 − 8) × 10 |
+| precompile ML-DSA-87, 32-byte message | 7,457 | 458,490 | 38,400 × 10 + (7,457 − 8) × 10 |
+| precompile ML-DSA-44, 32-byte message | 3,970 | 183,620 | 14,400 × 10 + (3,970 − 8) × 10 |
+| syscall verify -87 (CU limit 100,000) | 4,875 | 1,048,670 | 100,000 × 10 + (4,875 − 8) × 10 (uses ~38,974 CU) |
+| syscall verify -44 (CU limit 40,000) | 2,668 | 426,600 | 40,000 × 10 + (2,668 − 8) × 10 (uses ~14,970 CU) |
+| create + Register -87 (CU limit 100,000) | 2,963 | 1,031,050 | (100,000 + 150) × 10 + (2,963 − 8) × 10 (probe ~39,244 CU) |
+| create + Register -44 (CU limit 20,000) | 1,683 | 218,250 | (20,000 + 150) × 10 + (1,683 − 8) × 10 |
 
 ## 8. Verification paths
 
@@ -321,7 +326,7 @@ logged.
   `skipPreflight` or `sigVerify: false`. Simulation with `sigVerify: false` accepts an unsigned ML-DSA
   transaction (all-zero slot) so wallets can preview fees before signing.
 * **`getFeeForMessage`** (`rpc.rs:4319` → `Bank::get_fee_for_message`) prices v1 from the message header (priority
-  fee, CU limit) under the same rules as execution, including the ML-DSA and size terms.
+  fee, CU limit) under the same rules as execution, including the ML-DSA and per-byte terms.
 
 ## 10. QUIC / TPU
 
@@ -373,7 +378,7 @@ const from = keypair.nativeAddress();              // off-curve v2 address; fund
 const rpc = new Rpc('http://127.0.0.1:8899');
 const tx = buildNativeTransferTx({ keypair, to, lamports: 1000n, recentBlockhash: await rpc.latestBlockhash() });
 if (needsTxV1_8k(tx.size)) console.log(`${tx.size} B: needs enable_tx_v1_8k`);   // ML-DSA-87: 7,487 B
-console.log(await rpc.feeForMessage(tx));          // getFeeForMessage, e.g. 419330n
+console.log(await rpc.feeForMessage(tx));          // getFeeForMessage, e.g. 460290n
 await rpc.sendWire(tx.wire);                       // to retry, resend tx.wire; never re-sign
 console.log(await rpc.confirm(tx.signature));
 ```
@@ -456,33 +461,35 @@ What to look for (values from the full e2e matrix of §13 at code head `80f2ecdf
 The landed transactions were fetched with `getTransaction` in `json`, `jsonParsed` and `base64` encodings and
 decoded by `mldsa-tests/py/analyze.py`; `mldsa-tests/py/onchain_guide.py` groups them by type.
 "landed ok / total" counts successful vs all landed transactions of that type (failed ones are the expected
-rejections of the test matrix). Size, fee and CU are from the first successful example. Keys other than
-well-known program ids are shortened; long values are truncated.
+rejections of the test matrix). Size and CU are from the first successful example; the fee column (and the
+`fee` fields in the excerpts below) is computed arithmetically under the every-byte fee rule from the
+recorded size and CU, not re-measured on localnet — pending the next localnet `feature-report.sh` re-run.
+Keys other than well-known program ids are shortened; long values are truncated.
 
 | transaction type | level | landed ok / total | size (B) | fee (lamports) | CU |
 |---|---|---|---|---|---|
-| ML-DSA precompile verify | – | 0 / 5 | 184 | 144,000 | 0 |
-| ML-DSA precompile verify | 44 | 7 / 12 | 3,970 | 144,000 | 0 |
-| ML-DSA precompile verify | 87 | 3 / 8 | 7,457 | 417,530 | 0 |
-| native ML-DSA account transaction | 44 | 18 / 18 | 4,000 | 145,500 | 150 |
-| native ML-DSA account transaction | 87 | 17 / 17 | 7,487 | 419,330 | 150 |
-| native ML-DSA account transaction + Ed25519 co-signer (hybrid) | 44 | 1 / 1 | 4,096 | 145,500 | 150 |
-| native ML-DSA account transaction + Ed25519 co-signer (hybrid) | 87 | 1 / 1 | 7,583 | 420,290 | 150 |
-| syscall program Consume | – | 0 / 1 | 191 | 1,500 | 0 |
-| syscall program Consume + Ed25519 + ML-DSA precompiles | 44 | 0 / 1 | 4,195 | 244,910 | 0 |
-| syscall program Consume + Ed25519 + ML-DSA precompiles | 87 | 1 / 1 | 7,682 | 519,780 | 531 |
-| syscall program Register | 44 | 8 / 8 | 1,683 | 201,500 | 759 |
-| syscall program Register | 87 | 5 / 9 | 2,963 | 1,001,500 | 39,244 |
-| syscall program Verify (sol_mldsa_verify) | 44 | 8 / 11 | 2,668 | 400,000 | 14,970 |
-| syscall program Verify (sol_mldsa_verify) | 87 | 4 / 7 | 4,875 | 1,007,710 | 38,974 |
-| syscall program Verify (sol_mldsa_verify) + Ed25519 precompile (hybrid) | 44 | 1 / 1 | 2,861 | 400,000 | 15,501 |
-| syscall program Verify (sol_mldsa_verify) + Ed25519 precompile (hybrid) | 87 | 1 / 1 | 5,068 | 1,009,640 | 39,505 |
+| ML-DSA precompile verify | – | 0 / 5 | 184 | 145,760 | 0 |
+| ML-DSA precompile verify | 44 | 7 / 12 | 3,970 | 183,620 | 0 |
+| ML-DSA precompile verify | 87 | 3 / 8 | 7,457 | 458,490 | 0 |
+| native ML-DSA account transaction | 44 | 18 / 18 | 4,000 | 185,420 | 150 |
+| native ML-DSA account transaction | 87 | 17 / 17 | 7,487 | 460,290 | 150 |
+| native ML-DSA account transaction + Ed25519 co-signer (hybrid) | 44 | 1 / 1 | 4,096 | 186,380 | 150 |
+| native ML-DSA account transaction + Ed25519 co-signer (hybrid) | 87 | 1 / 1 | 7,583 | 461,250 | 150 |
+| syscall program Consume | – | 0 / 1 | 191 | 3,330 | 0 |
+| syscall program Consume + Ed25519 + ML-DSA precompiles | 44 | 0 / 1 | 4,195 | 285,870 | 0 |
+| syscall program Consume + Ed25519 + ML-DSA precompiles | 87 | 1 / 1 | 7,682 | 560,740 | 531 |
+| syscall program Register | 44 | 8 / 8 | 1,683 | 218,250 | 759 |
+| syscall program Register | 87 | 5 / 9 | 2,963 | 1,031,050 | 39,244 |
+| syscall program Verify (sol_mldsa_verify) | 44 | 8 / 11 | 2,668 | 426,600 | 14,970 |
+| syscall program Verify (sol_mldsa_verify) | 87 | 4 / 7 | 4,875 | 1,048,670 | 38,974 |
+| syscall program Verify (sol_mldsa_verify) + Ed25519 precompile (hybrid) | 44 | 1 / 1 | 2,861 | 428,530 | 15,501 |
+| syscall program Verify (sol_mldsa_verify) + Ed25519 precompile (hybrid) | 87 | 1 / 1 | 5,068 | 1,050,600 | 39,505 |
 
 Selected excerpts (the full set is in the test results, `analysis/onchain-identification.md`):
 
 #### ML-DSA precompile verify, ML-DSA-44
 
-Run `on`, `on-v0-44:precompile`, slot 479, v1, 3,970 bytes, fee 144,000, CU 0, status ok.
+Run `on`, `on-v0-44:precompile`, slot 479, v1, 3,970 bytes, fee 183,620, CU 0, status ok.
 
 * ix 0: **MLDSASigVerify11111111111111111111111111111** — mldsa-precompile (num_signatures=1, padding=0, data_len=3788)
   * record: parameter_set=44, sig 2420 B @ 1336 (ix 65535), pk 1312 B @ 24 (ix 65535), msg 32 B @ 3756 (ix 65535), ctx 0 B
@@ -522,7 +529,7 @@ Run `on`, `on-v0-44:precompile`, slot 479, v1, 3,970 bytes, fee 144,000, CU 0, s
  },
  "meta": {
   "err": null,
-  "fee": 144000,
+  "fee": 183620,
   "computeUnitsConsumed": 0,
   "costUnits": 16375,
   "logMessages": []
@@ -532,7 +539,7 @@ Run `on`, `on-v0-44:precompile`, slot 479, v1, 3,970 bytes, fee 144,000, CU 0, s
 
 #### ML-DSA precompile verify, ML-DSA-87
 
-Run `on`, `on-v0-87:precompile`, slot 705, v1, 7,457 bytes, fee 417,530, CU 0, status ok.
+Run `on`, `on-v0-87:precompile`, slot 705, v1, 7,457 bytes, fee 458,490, CU 0, status ok.
 
 * ix 0: **MLDSASigVerify11111111111111111111111111111** — mldsa-precompile (num_signatures=1, padding=0, data_len=7275)
   * record: parameter_set=87, sig 4627 B @ 2616 (ix 65535), pk 2592 B @ 24 (ix 65535), msg 32 B @ 7243 (ix 65535), ctx 0 B
@@ -572,7 +579,7 @@ Run `on`, `on-v0-87:precompile`, slot 705, v1, 7,457 bytes, fee 417,530, CU 0, s
  },
  "meta": {
   "err": null,
-  "fee": 417530,
+  "fee": 458490,
   "computeUnitsConsumed": 0,
   "costUnits": 41246,
   "logMessages": []
@@ -582,7 +589,7 @@ Run `on`, `on-v0-87:precompile`, slot 705, v1, 7,457 bytes, fee 417,530, CU 0, s
 
 #### native ML-DSA account transaction, ML-DSA-44
 
-Run `on`, `44-T2`, slot 27, v1, 4,000 bytes, fee 145,500, CU 150, status ok.
+Run `on`, `44-T2`, slot 27, v1, 4,000 bytes, fee 185,420, CU 150, status ok.
 
 * ix 0: **11111111111111111111111111111111** — system (data_len=12, sys_ix=2)
 * ix 1: **MLDSAAccountAuth111111111111111111111111111** — mldsa-account-auth (num_entries=1, version=1, data_len=3736)
@@ -634,7 +641,7 @@ Run `on`, `44-T2`, slot 27, v1, 4,000 bytes, fee 145,500, CU 150, status ok.
  },
  "meta": {
   "err": null,
-  "fee": 145500,
+  "fee": 185420,
   "computeUnitsConsumed": 150,
   "costUnits": 16815,
   "logMessages": [
@@ -647,7 +654,7 @@ Run `on`, `44-T2`, slot 27, v1, 4,000 bytes, fee 145,500, CU 150, status ok.
 
 #### native ML-DSA account transaction, ML-DSA-87
 
-Run `on`, `87-T2`, slot 238, v1, 7,487 bytes, fee 419,330, CU 150, status ok.
+Run `on`, `87-T2`, slot 238, v1, 7,487 bytes, fee 460,290, CU 150, status ok.
 
 * ix 0: **11111111111111111111111111111111** — system (data_len=12, sys_ix=2)
 * ix 1: **MLDSAAccountAuth111111111111111111111111111** — mldsa-account-auth (num_entries=1, version=1, data_len=7223)
@@ -699,7 +706,7 @@ Run `on`, `87-T2`, slot 238, v1, 7,487 bytes, fee 419,330, CU 150, status ok.
  },
  "meta": {
   "err": null,
-  "fee": 419330,
+  "fee": 460290,
   "computeUnitsConsumed": 150,
   "costUnits": 41686,
   "logMessages": [
@@ -712,7 +719,7 @@ Run `on`, `87-T2`, slot 238, v1, 7,487 bytes, fee 419,330, CU 150, status ok.
 
 #### native ML-DSA account transaction + Ed25519 co-signer (hybrid), ML-DSA-87
 
-Run `on`, `87-T6`, slot 242, v1, 7,583 bytes, fee 420,290, CU 150, status ok.
+Run `on`, `87-T6`, slot 242, v1, 7,583 bytes, fee 461,250, CU 150, status ok.
 
 * ix 0: **11111111111111111111111111111111** — system (data_len=12, sys_ix=2)
 * ix 1: **MLDSAAccountAuth111111111111111111111111111** — mldsa-account-auth (num_entries=1, version=1, data_len=7223)
@@ -766,7 +773,7 @@ Run `on`, `87-T6`, slot 242, v1, 7,583 bytes, fee 420,290, CU 150, status ok.
  },
  "meta": {
   "err": null,
-  "fee": 420290,
+  "fee": 461250,
   "computeUnitsConsumed": 150,
   "costUnits": 42706,
   "logMessages": [
@@ -779,7 +786,7 @@ Run `on`, `87-T6`, slot 242, v1, 7,583 bytes, fee 420,290, CU 150, status ok.
 
 #### syscall program Verify (sol_mldsa_verify), ML-DSA-44
 
-Run `on`, `on-v0-44:syscall-only`, slot 699, v1, 2,668 bytes, fee 400,000, CU 14,970, status ok.
+Run `on`, `on-v0-44:syscall-only`, slot 699, v1, 2,668 bytes, fee 426,600, CU 14,970, status ok.
 
 * ix 0: **54YscWN3QhMd3TtGjU6wsFjfV37rPzf6v9GucRJ63ahU** — verify-example Verify (sol_mldsa_verify) (tag=1, data_len=2453, sig_plus_msg=2452)
 
@@ -821,7 +828,7 @@ Run `on`, `on-v0-44:syscall-only`, slot 699, v1, 2,668 bytes, fee 400,000, CU 14
  },
  "meta": {
   "err": null,
-  "fee": 400000,
+  "fee": 426600,
   "computeUnitsConsumed": 14970,
   "costUnits": 16611,
   "logMessages": [
@@ -836,7 +843,7 @@ Run `on`, `on-v0-44:syscall-only`, slot 699, v1, 2,668 bytes, fee 400,000, CU 14
 
 #### syscall program Verify (sol_mldsa_verify), ML-DSA-87
 
-Run `on`, `on-v0-87:syscall-only`, slot 710, v1, 4,875 bytes, fee 1,007,710, CU 38,974, status ok.
+Run `on`, `on-v0-87:syscall-only`, slot 710, v1, 4,875 bytes, fee 1,048,670, CU 38,974, status ok.
 
 * ix 0: **54YscWN3QhMd3TtGjU6wsFjfV37rPzf6v9GucRJ63ahU** — verify-example Verify (sol_mldsa_verify) (tag=1, data_len=4660, sig_plus_msg=4659)
 
@@ -878,7 +885,7 @@ Run `on`, `on-v0-87:syscall-only`, slot 710, v1, 4,875 bytes, fee 1,007,710, CU 
  },
  "meta": {
   "err": null,
-  "fee": 1007710,
+  "fee": 1048670,
   "computeUnitsConsumed": 38974,
   "costUnits": 41167,
   "logMessages": [
@@ -950,14 +957,21 @@ safe while all ML-DSA gates are inactive.
   from account data could stay under 4,096 bytes.
 * The ML-DSA precompile runs only in v1 transactions; legacy / v0 transactions that reference it are rejected
   once it is active.
-* **Block byte budget is cheap to fill (follow-up, inherited from #63).** Only bytes above 4,096 are surcharged.
-  Once `enable_tx_v1` is active, 4,096 minimum-fee v1 transactions of 4,096 bytes (1,500 lamports each,
-  6,144,000 lamports ≈ 0.006 XNT in base fees) fill the 16 MiB `MAX_BLOCK_TX_BYTES` budget, while filling the
-  block compute limit at 10 lamports/CU costs 0.6 XNT (60M CU; 1 XNT at 100M CU). Normal fee payers still
-  outrank such transactions in the scheduler, so an attacker has to add priority fees, but bytes remain the
-  cheapest block resource, and a byte-full block is reported as `WouldExceedMaxBlockCostLimit`. Fee semantics are
-  unchanged in this release; a follow-up should either price every v1 byte (a small per-byte term below 4,096)
-  or include bytes in the scheduler's priority, and add a byte-full metric.
+* **Block byte budget is priced per v1 byte (was cheap to fill below 4,096 bytes).** Every billable v1 byte is
+  charged 10 lamports under the v1 fee rules (or `enable_tx_v1_8k`), with no free prefix below 4,096 bytes.
+  The true minimum to fill the 16 MiB `MAX_BLOCK_TX_BYTES` budget is ~0.167-0.170 XNT (~27× the old ~0.00614
+  XNT when only bytes above 4,096 were charged): 2,043 padded 8,192-byte exempt v1 votes (fee model off,
+  pre-genesis; the exemption waives the compute-unit fee, not the byte fee) at 81,920 lamports each cost
+  167,362,560 lamports ≈ 0.1674 XNT, and 2,043 padded 8,192-byte minimum-CU v1 transactions at
+  1,500 + 81,920 = 83,420 lamports each cost 170,427,060 lamports ≈ 0.1704 XNT (both with the cost tracker's
+  +20 B config allowance). With 4,096-byte non-vote transactions it costs up to ~0.174 XNT: 4,096 of them at
+  1,500 + 4,096 × 10 = 42,460 lamports each cost 173,916,160 lamports (4,076 fit with the allowance,
+  173,066,960 lamports ≈ 0.1731 XNT). Filling the block compute limit at 10 lamports/CU costs 0.6 XNT (60M CU;
+  1 XNT at 100M CU), so bytes remain cheaper than CU. Because the byte fee is part of `base_fee`, scheduler
+  priority (`core/src/transaction_priority.rs`) is not a separate defense: it ranks by `(priority_fee + 50% *
+  base_fee) / cost_units`, so a padded v1 transaction earns ~5 lamports per byte against ~0.25 cost units per
+  byte. Excluding byte fees from prioritization or folding bytes into cost units remains a follow-up, as does a
+  byte-full metric; a byte-full block is reported as `WouldExceedMaxBlockCostLimit`.
 * Not every gate combination has a localnet run: the matrix covers the setups in §13 (including every gate off
   and `enable_tx_v1` alone). Single-gate-off runs for `enable_mldsa_precompile`, `enable_mldsa_verify_syscall` and `enable_x1_tx_v1_fees`,
   and a mixed-binary run (base v4.1 binary next to this one, gates off), are covered only by unit and bank tests

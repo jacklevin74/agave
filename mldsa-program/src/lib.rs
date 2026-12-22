@@ -118,9 +118,11 @@
 //! [`MLDSA_87_VERIFY_COMPUTE_UNITS`], 38,400 CU = 384,000 lamports, once
 //! `enable_mldsa_87` is active too; see [`verify_compute_units`]), the configured
 //! `TransactionConfig.compute_unit_limit` prices its non-builtin
-//! instructions, compute-budget instructions inside it are ignored, and the
-//! minimum base fee (1,500 lamports) applies. `enable_mldsa_fee_model` applies
-//! the per-signature price and the minimum fee to legacy / v0 messages too.
+//! instructions, compute-budget instructions inside it are ignored, the
+//! minimum base fee (1,500 lamports) applies, and every billable v1 byte costs
+//! 10 lamports (no free prefix below 4,096 bytes). `enable_mldsa_fee_model`
+//! applies the per-signature price and the minimum fee to legacy / v0 messages
+//! too (legacy / v0 pay no byte fee).
 //! Before the precompile is active, [`id()`] is an ordinary (missing)
 //! non-builtin program.
 //!

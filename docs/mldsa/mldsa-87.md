@@ -203,16 +203,16 @@ A native ML-DSA-87 transfer is 7,487 bytes. With all gates on, the fee is:
 | part | lamports |
 |---|---|
 | (150 system + 38,400) CU × 10 | 385,500 |
-| v1 size surcharge: (7,487 − 8 config bytes − 4,096) × 10 | 33,830 |
-| **total** (= `getFeeForMessage` = simulation fee) | **419,330** |
+| v1 byte fee: (7,487 − 8 config bytes) × 10 | 74,790 |
+| **total** (= `getFeeForMessage` = simulation fee) | **460,290** |
 
-The surcharge counts the billable size above 4,096 bytes. The `solana-fee`
-test `test_native_transfer_fee_per_level` and the bank test
+The byte fee counts every billable v1 byte: there is no free prefix below 4,096 bytes (under the v1 fee rules
+or `enable_tx_v1_8k`). The `solana-fee` test `test_native_transfer_fee_per_level` and the bank test
 `test_mldsa_87_native_account_transfer` check the total against
 `get_fee_for_message`, the simulation fee and the balance change.
 
-The ML-DSA-44 native transfer is unchanged: (150 + 14,400) × 10 = 145,500
-lamports, with no surcharge (4,000 bytes).
+The ML-DSA-44 native transfer also pays the per-byte fee: (150 + 14,400) × 10
++ (4,000 − 8) × 10 = 185,420 lamports.
 
 ## Sizes (4,096 / 8,192)
 

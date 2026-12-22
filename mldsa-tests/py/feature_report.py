@@ -35,7 +35,8 @@ CONFIG_BYTES = 8  # the tool's v1 TransactionConfig: CU limit + loaded-data limi
 
 
 def surcharge(size):
-    return LAMPORTS_PER_CU * max(0, size - CONFIG_BYTES - 4096)
+    # Every billable v1 byte costs 10 lamports (no free prefix below 4,096).
+    return LAMPORTS_PER_CU * max(0, size - CONFIG_BYTES)
 
 
 def load_jsonl(path):
@@ -211,19 +212,20 @@ def tool(rep, d):
     def formula(r):
         lvl, sc, size = r["level"], r["scenario"], r["size"]
         if sc in ("precompile", "precompile-bad-sig", "precompile-wrong-message", "reserved-context", "size-8192"):
-            return max(MIN_FEE, LAMPORTS_PER_CU * PRICE[lvl] + surcharge(size))
+            return max(MIN_FEE, LAMPORTS_PER_CU * PRICE[lvl]) + surcharge(size)
         if sc == "zero-sig":  # 0 declared signatures are charged as 1
-            return max(MIN_FEE, LAMPORTS_PER_CU * PRICE[lvl] + surcharge(size))
+            return max(MIN_FEE, LAMPORTS_PER_CU * PRICE[lvl]) + surcharge(size)
         if sc == "v1-cbix":  # SetComputeUnitLimit(0) ignored; the compute-budget builtin's 150 CU
-            return max(MIN_FEE, LAMPORTS_PER_CU * (PRICE[lvl] + 150) + surcharge(size))
+            return max(MIN_FEE, LAMPORTS_PER_CU * (PRICE[lvl] + 150)) + surcharge(size)
         if sc in ("syscall-only", "syscall-only-bad-sig", "syscall-wrong-message"):
             cu = 100_000 if lvl == 87 else 40_000  # the configured v1 CU limit
-            return max(MIN_FEE, LAMPORTS_PER_CU * cu + surcharge(size))
+            return max(MIN_FEE, LAMPORTS_PER_CU * cu) + surcharge(size)
         if sc == "register":  # configured limit + system program builtin (150 CU)
             cu = 100_000 if lvl == 87 else 20_000
-            return max(MIN_FEE, LAMPORTS_PER_CU * (cu + 150) + surcharge(size))
+            return max(MIN_FEE, LAMPORTS_PER_CU * (cu + 150)) + surcharge(size)
         if sc == "zero-cu":
-            return MIN_FEE
+            # v1 tx: 0 CU is priced at the 1,500 floor, plus the per-byte fee.
+            return MIN_FEE + surcharge(size)
         return None
 
     landed_rows = [r for r in rows if r.get("fee") is not None]
@@ -245,7 +247,7 @@ def tool(rep, d):
                   f"{len(landed_rows)} landed txs, fee == getFeeForMessage == simulate for all"
                   + (" EXCEPT " + "; ".join(mism) if mism else "")
                   + f"; {nform} checked against 10 lamports x (ML-DSA price 14,400 / 38,400 CU per signature or the v1 CU limit, + builtins) "
-                    "+ 10 lamports per byte over 4,096 (min 1,500)" + (": MISMATCH " + "; ".join(fmis) if fmis else ": all match")
+                    "+ 10 lamports per billable v1 byte (min 1,500)" + (": MISMATCH " + "; ".join(fmis) if fmis else ": all match")
                   + "; e.g. " + ", ".join(f"{k} {v}" for k, v in sorted(ex.items())))
     else:
         rep.judge("fees", "precompile / syscall / 8 KB tx fee = getFeeForMessage = simulate fee = X1 v1 formula", False,
@@ -255,12 +257,12 @@ def tool(rep, d):
     zc = by.get(("v0-44", "zero-cu"))
     if cb and pc and zc:
         ok = (cb.get("ok") is True and cb.get("fee") == LAMPORTS_PER_CU * (PRICE[44] + 150) + surcharge(cb["size"])
-              and zc.get("ok") is False and zc.get("fee") == MIN_FEE)
-        rep.judge("fees", "v1 fee rules: compute-budget instruction in a v1 message ignored; zero CU limit pays the 1,500 minimum",
+              and zc.get("ok") is False and zc.get("fee") == MIN_FEE + surcharge(zc["size"]))
+        rep.judge("fees", "v1 fee rules: compute-budget instruction in a v1 message ignored; zero CU limit pays the 1,500 minimum plus the per-byte fee",
                   ok, f'precompile + SetComputeUnitLimit(0): fee {cb.get("fee")} (precompile alone {pc.get("fee")}, +150 CU builtin; '
-                      f'the 0 limit is not applied: tx ok={cb.get("ok")}); BPF ix with v1 CU limit 0: failed {json.dumps(zc.get("err"))}, fee {zc.get("fee")}')
+                      f'the 0 limit is not applied: tx ok={cb.get("ok")}); BPF ix with v1 CU limit 0: failed {json.dumps(zc.get("err"))}, fee {zc.get("fee")} (expected {MIN_FEE} + {surcharge(zc["size"])})')
     else:
-        rep.judge("fees", "v1 fee rules: compute-budget instruction ignored; zero CU limit pays the minimum", False,
+        rep.judge("fees", "v1 fee rules: compute-budget instruction ignored; zero CU limit pays the minimum plus the per-byte fee", False,
                   "tool rows v1-cbix / precompile / zero-cu missing", missing=True)
     # rpc: v1 round trip
     lr = [r for r in rows if r.get("ok") is not None]
@@ -286,7 +288,7 @@ def accounts_fees(rep, rows):
     bad = [r["id"] for r in tr if not r["details"]["fee_checks"]]
     badf = [r["id"] for r in ml if r["details"]["expected_fee"] != r["details"]["fee"]]
     eg = {r["id"]: (r["details"]["fee"], r["details"]["size"]) for r in ml if r["id"] in ("44-T3", "87-T3")}
-    rep.judge("fees", "native ML-DSA transfer fee = getFeeForMessage = simulate fee = (150 + 14,400 | 38,400) x 10 + 10/byte over 4,096",
+    rep.judge("fees", "native ML-DSA transfer fee = getFeeForMessage = simulate fee = (150 + 14,400 | 38,400) x 10 + 10/billable v1 byte",
               not bad and not badf,
               f"{len(tr)} transfers fee-checked, {len(ml)} with an ML-DSA sender against the formula"
               + (", FAILED " + ", ".join(bad + badf) if bad or badf else ", all match")

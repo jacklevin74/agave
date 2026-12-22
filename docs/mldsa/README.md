@@ -78,13 +78,13 @@ cluster.
 
 | step | gate | public key | enables | requires |
 |---|---|---|---|---|
-| 1 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | X1 v1 fee rules: configured CU limit prices the transaction, compute-budget instructions in v1 ignored, 1,500-lamport minimum | `enable_tx_v1` (alone it accepts nothing) |
+| 1 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | X1 v1 fee rules: configured CU limit prices the transaction, compute-budget instructions in v1 ignored, 1,500-lamport minimum, 10 lamports per billable v1 byte | `enable_tx_v1` (alone it accepts nothing) |
 | 1 | `enable_tx_v1` (the X1 v4.1 id `4uvXM3…`, kept on v4.5 in place of the upstream id; meaning extended) | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | v1 transactions ≤ 4,096 B, accepted only while `enable_x1_tx_v1_fees` is active too (enforced in code); 16 MiB per-block budget on v1 wire bytes | `enable_x1_tx_v1_fees` |
 | 1 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | per-signature ML-DSA price and the 1,500-lamport minimum for every message (legacy / v0 too); the v1 fee rules | – |
 | 2 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the precompile (v1 only, legacy / v0 rejected), its block cost and v1 price, ≤ 8 signatures counted per instruction, reserved context refused | v1 accepted |
 | 2-3 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify`; reserved context refused | – (in practice v1) |
 | 4 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA signers, auth program, their fee and block cost, signing-payload dedup (status cache + in-batch) | v1 accepted |
-| 4 | `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, 10 lamports per byte above 4,096 | v1 accepted |
+| 4 | `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, 10 lamports per billable v1 byte (all bytes, no free prefix) | v1 accepted |
 | 5 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 in the precompile, the syscall and native accounts, at 38,400 CU | `enable_tx_v1_8k` for any transaction carrying a -87 signature |
 | 6 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | ML-DSA validator identity bindings in gossip (gossip only, no bank-hash effect) | – (independent) |
 | 7 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | ML-DSA identity key commitment in the vote account, set / rotated with the node identity's, the withdrawer's and the ML-DSA key's signatures (vote-program instruction); identity change / close of an anchored vote account need the anchored key | precompile, v1, `enable_tx_v1_8k` |
@@ -110,15 +110,17 @@ All values checked against the code (constants in `mldsa-program/src/lib.rs`, `f
 | syscall cost | 14,400 (or 38,400 for -87) + ⌊(message + context) / 2⌋ CU | `mldsa_verify_syscall_cost` |
 | context length | ≤ 255 bytes; `x1-mldsa-account-v1` reserved | `MAX_CONTEXT_LEN`, `RESERVED_CONTEXTS` |
 | v1 size cap | 4,096 bytes; 8,192 with `enable_tx_v1_8k` (legacy / v0 stay 1,232) | `V1_DEFAULT_MAX_TRANSACTION_SIZE`, `enable_tx_v1_8k::MAX_TRANSACTION_SIZE` |
-| v1 size surcharge (`enable_tx_v1_8k`) | 10 lamports × (billable size − 4,096), at most 40,960; billable = wire size minus the `TransactionConfig` values (≤ 20 B) | `V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`, `v1_billable_transaction_size` |
+| v1 byte fee (v1 fee rules; also `enable_tx_v1_8k`) | 10 lamports × billable size, every byte (at most 81,920 at 8,192 B); billable = wire size minus the `TransactionConfig` values (≤ 20 B) | `V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`, `v1_billable_transaction_size` |
 | block byte budget (from `enable_tx_v1`) | 16 MiB of v1 wire bytes per block (legacy / v0 count 0) | `MAX_BLOCK_TX_BYTES` |
 
-v1 fee (`calculate_fee_details_with_compute_unit_limit`): `max(1,500, CU × 10) + size surcharge + priority
-fee`, where CU = the builtin instructions' cost (e.g. 150 for a system transfer) + 14,400 / 38,400 per ML-DSA
-signature (precompile and native signer, additive) + the configured `TransactionConfig` CU limit if the message
-has a non-builtin instruction (unset = 0). A vote transaction pays only the size surcharge. Worked examples (all measured on localnet and equal to
-`getFeeForMessage`): native -44 transfer 4,000 B → 145,500; native -87 transfer 7,487 B → 419,330; precompile
--44 3,970 B → 144,000; precompile -87 7,457 B → 417,530 (guide §7). Legacy / v0 pricing changes only with
+v1 fee (`calculate_fee_details_with_compute_unit_limit`): `max(1,500, CU × 10) + 10 × billable v1 bytes +
+priority fee`, where CU = the builtin instructions' cost (e.g. 150 for a system transfer) + 14,400 / 38,400 per
+ML-DSA signature (precompile and native signer, additive) + the configured `TransactionConfig` CU limit if the
+message has a non-builtin instruction (unset = 0). A vote transaction pays only the v1 byte fee (0 for legacy /
+v0, and every honest vote is legacy). Worked examples (fee figures computed under the every-byte fee rule
+from the recorded sizes, pending the next localnet `feature-report.sh` re-run; equal to `getFeeForMessage`):
+native -44 transfer 4,000 B → 185,420; native -87 transfer 7,487 B → 460,290; precompile
+-44 3,970 B → 183,620; precompile -87 7,457 B → 458,490 (guide §7). Legacy / v0 pricing changes only with
 `enable_mldsa_fee_model`. ML-DSA precompile instructions never execute in legacy / v0 messages, so no
 `builtins-default-costs` entry is needed (rejection instead).
 
@@ -177,8 +179,9 @@ at `80f2ecdf2e`, unchanged since. Clippy with the repository flags is clean; `ca
 
 Summary (full list: [`KNOWN-LIMITS.md`](KNOWN-LIMITS.md)): no mixed-binary cluster test; dev gate keys must be
 rotated before any public cluster; `enable_tx_v1` must be re-checked inactive on every cluster before deploy;
-one ML-DSA signer per transaction; validators x86_64 only; the 16 MiB byte budget is cheaper to fill than the
-CU budget (follow-up); validator identity keys: slot signatures are enforced on TowerBFT blocks only (Alpenglow block
+one ML-DSA signer per transaction; validators x86_64 only; the 16 MiB byte budget now costs ~0.167-0.170 XNT
+to fill (~27× the old ~0.00614 XNT; up to ~0.174 XNT for 4,096-byte non-vote transactions; 0.6 XNT for the CU
+budget; every billable v1 byte is charged 10 lamports); validator identity keys: slot signatures are enforced on TowerBFT blocks only (Alpenglow block
 path phased), leaders without an anchor are not required to sign, gossip values and votes stay Ed25519 (votes: wait
 for a post-quantum Alpenglow certificate), a lost anchored key and an anchor set first by someone else lock the
 vote account (kept by decision), the identity-change gap ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md)).

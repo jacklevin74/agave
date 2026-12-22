@@ -10,7 +10,7 @@ The single gate table (checked against `feature-set/src/lib.rs`: ids, `FEATURE_N
 |---|---|---|---|---|
 | `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` (the X1 v4.1 id; the upstream id `txv1aq4pp281…` is not used) | v1 (SIMD-0385) transactions, up to 4,096 bytes, **accepted only while `enable_x1_tx_v1_fees` is active as well** (X1); the per-block budget `MAX_BLOCK_TX_BYTES` (16 MiB) on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (enforced in code: v1 is accepted only while both are active) | 1 |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the **v1 fee rules** (below) for every v1 message; v1 transactions are rejected (`UnsupportedVersion`) unless it is active together with `enable_tx_v1` | `enable_tx_v1` (on its own it accepts nothing) | 1 |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 transactions up to 8,192 bytes, 10 lamports per byte above 4,096 | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the size applies to v1 only) | 4 |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 transactions up to 8,192 bytes, 10 lamports per billable v1 byte (every byte; no free prefix below 4,096; the v1 fee rules charge the same per byte without this gate) | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the fee applies to v1 only) | 4 |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the ML-DSA precompile (`MLDSASigVerify1111…`) verifies signatures, in v1 transactions only (a legacy / v0 transaction with an instruction to it is rejected, `UnsupportedVersion`, no fee); block cost and the v1 fee charge 14,400 CU per ML-DSA signature (at most 8 counted per instruction); the reserved context `x1-mldsa-account-v1` is refused | v1 accepted (`enable_tx_v1` + `enable_x1_tx_v1_fees`): the precompile runs in v1 only | 2 |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | the per-signature price and the 1,500-lamport minimum fee for every message, the v1 fee rules, and the vote fee exemption for legacy messages only | – | 1 |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | the `sol_mldsa_verify` syscall (public key read from account data); refuses the reserved context (`ReservedContext`, 6) | – in code; in practice v1, since a signature carried in the transaction (2,420 / 4,627 B) does not fit a 1,232-byte legacy one | 2 or 3 (with the precompile or later) |
@@ -45,9 +45,13 @@ The v1 fee rules apply to every v1 message while `enable_x1_tx_v1_fees` is activ
 - The configured `TransactionConfig.compute_unit_limit` prices the non-builtin instructions. An unset limit is 0.
 - Compute-budget instructions inside the v1 message are ignored for the fee, just as they are ignored for execution limits.
 - The fee is at least `MINIMUM_BASE_FEE` (1,500 lamports).
+- Every billable v1 byte (wire size minus the `TransactionConfig` values) costs 10 lamports, with no free prefix
+  below 4,096 bytes; the same byte fee is charged once `enable_tx_v1_8k` is active. Legacy / v0 pay no byte fee.
 - Once `enable_mldsa_precompile` is active, each ML-DSA precompile signature costs 14,400 CU (144,000 lamports; ML-DSA-87 38,400 CU with `enable_mldsa_87`). A 0-signature instruction is charged as 1, an instruction declaring more than 8 as 8 (the precompile rejects both).
 
 Legacy and v0 pricing is unchanged by `enable_tx_v1`, `enable_x1_tx_v1_fees` and `enable_mldsa_precompile`. Only `enable_mldsa_fee_model` changes it. ML-DSA precompile instructions never run in legacy / v0 messages (rejected while the precompile is active), so the precompile needs no builtin-cost entry for them.
+
+**Pricing every billable v1 byte (2026-12-21) is a consensus-rule change under the existing gate IDs** (`enable_x1_tx_v1_fees`, `enable_tx_v1_8k`), with no new gate: it changes the fee, and so the bank hash, of every v1 transaction while the v1 fee rules or `enable_tx_v1_8k` are active. Every node must run this release before those gates activate, and any dev or test cluster already running with these gates active needs a new genesis (or every node upgraded together and the cluster reset), because an older node charges a different fee for the same v1 transaction.
 
 ## Activation order
 
@@ -130,7 +134,7 @@ The time between deploying this binary and the certificate is still the exposure
 
 What an identity pays for voting under this rule:
 
-- **TowerBFT, the pending epoch, and the migration (including vote-only mode):** nothing, as before. An exempt vote pays no compute-unit, signature or priority fee (only the `enable_tx_v1_8k` size surcharge, 0 for every honest vote), so an identity cannot run dry by voting and the migration does not depend on identity balances.
+- **TowerBFT, the pending epoch, and the migration (including vote-only mode):** nothing, as before. An exempt vote pays no compute-unit, signature or priority fee (only the v1 per-byte fee, 0 for every honest legacy vote; a padded v1 vote still pays 10 lamports per billable byte), so an identity cannot run dry by voting and the migration does not depend on identity balances.
 - **After the genesis certificate:** nothing in practice. Alpenglow votes are BLS consensus messages, not transactions. A vote-program transaction sent after that point (e.g. by a node that has not switched yet) pays the normal fee, or fails `InsufficientFundsForFee` and is dropped; neither matters to consensus.
 
 The one requirement that remains is the TowerBFT one: the identity (the vote fee payer) must exist as a system account (more than 0 lamports), or its votes fail `InvalidAccountForFee` even when they are free. Every identity that has been voting meets it.

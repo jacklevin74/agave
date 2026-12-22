@@ -336,13 +336,23 @@ they cost:
 
 ## Economic follow-ups
 
-* **The block byte budget is cheaper to fill than the compute budget** (inherited from #63). Only bytes above
-  4,096 are surcharged. 4,096 minimum-fee v1 transactions of 4,096 bytes (1,500 lamports each, 6,144,000
-  lamports ≈ 0.006 XNT) fill the 16 MiB budget, while filling 60M CU at 10 lamports per CU costs 0.6 XNT.
-  Fee payers still outrank such transactions in the scheduler, so an attacker must add priority fees. A byte-full
-  block is reported as `WouldExceedMaxBlockCostLimit`. Follow-up: price every v1 byte (a small term below
-  4,096) or include bytes in scheduler priority, and add a byte-full metric. The 16 MiB value itself is a
-  policy value that may need tuning after measuring turbine / repair bandwidth on a multi-node cluster.
+* **The block byte budget is cheaper to fill than the compute budget (mitigated: ~27× dearer, still ~3.5×
+  cheaper than 60M CU)** (follow-up from #63; pricing every v1 byte closed the free-prefix gap). Every
+  billable v1 byte is charged 10 lamports under the v1 fee rules (or `enable_tx_v1_8k`), with no free prefix
+  below 4,096 bytes. The true minimum to fill the 16 MiB budget is ~0.167-0.170 XNT (~27× the old ~0.00614
+  XNT, when only bytes above 4,096 were charged): 2,043 padded 8,192-byte exempt v1 votes (fee model off,
+  pre-genesis; the exemption waives the compute-unit fee, not the byte fee) at 81,920 lamports each cost
+  167,362,560 lamports ≈ 0.1674 XNT, and 2,043 padded 8,192-byte minimum-CU v1 transactions at
+  1,500 + 81,920 = 83,420 lamports each cost 170,427,060 lamports ≈ 0.1704 XNT (both with the cost tracker's
+  +20 B config allowance). With 4,096-byte non-vote transactions it costs up to ~0.174 XNT: 4,096 of them at
+  1,500 + 4,096 × 10 = 42,460 lamports each cost 173,916,160 lamports (4,076 fit with the allowance,
+  173,066,960 lamports ≈ 0.1731 XNT). Filling 60M CU at 10 lamports per CU costs 0.6 XNT. Because the byte
+  fee is part of `base_fee`, scheduler priority (`core/src/transaction_priority.rs`) is not a separate
+  defense: it ranks by `(priority_fee + 50% * base_fee) / cost_units`, so a padded v1 transaction earns
+  ~5 lamports per byte against ~0.25 cost units per byte. Excluding byte fees from priority or folding bytes
+  into cost units remains a follow-up, as does a byte-full metric; a byte-full block is reported as
+  `WouldExceedMaxBlockCostLimit`. The 16 MiB value itself is a policy value that may need tuning after
+  measuring turbine / repair bandwidth on a multi-node cluster.
 * **Per-connection large-transaction memory.** The QUIC limit of 64 in-flight transactions over 1,232 bytes per
   connection × 8 KiB bounds memory at 512 KiB per connection; with thousands of staked connections, tune
   `--tpu-max-large-transactions-in-flight-per-connection` if needed (from #69).

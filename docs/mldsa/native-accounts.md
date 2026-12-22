@@ -157,7 +157,8 @@ different block costs than an older leader and could reject its blocks. The X1
 fee is compute-unit based; with the feature active the auth instruction is
 priced as a builtin at 14,400 CU per signer (otherwise it would be charged the
 200,000-CU non-builtin default). A native transfer costs
-(150 + 14,400) x 10 = 145,500 lamports.
+(150 + 14,400) x 10 + (4,000 - 8) x 10 = 185,420 lamports (ML-DSA-87: 460,290):
+the compute fee plus 10 lamports per billable v1 byte.
 
 Interaction with `enable_mldsa_fee_model` (ML-DSA precompile pricing): the two
 gates price different program ids and are additive. A transaction that has a

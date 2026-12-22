@@ -24,8 +24,8 @@ validator, opt-in and behind feature gates, in three forms that build on each ot
 | **Native ML-DSA accounts** | an address controlled by an ML-DSA key that signs and pays fees itself; no Ed25519 key anywhere in the transaction | 44, 87 |
 
 They rest on two transport changes: **v1 transactions** (SIMD-0385) accepted through RPC and QUIC at up to
-**4,096 bytes** with a per-block byte budget, and up to **8,192 bytes** behind `enable_tx_v1_8k` with a
-per-byte surcharge above 4,096. v1 messages are priced under the X1 **v1 fee rules**
+**4,096 bytes** with a per-block byte budget, and up to **8,192 bytes** behind `enable_tx_v1_8k`, with every
+billable v1 byte charged at 10 lamports (no free prefix below 4,096). v1 messages are priced under the X1 **v1 fee rules**
 (`enable_x1_tx_v1_fees`, §6). All signature verification in the validator goes through one crate,
 `x1-mldsa-verify`, backed by **AWS-LC** on every architecture (the pure-Rust RustCrypto `ml-dsa` crate is
 not on the consensus path; it signs in the SDKs and tests and is the differential test oracle).
@@ -139,9 +139,10 @@ Gate: `enable_mldsa_accounts`; ML-DSA-87 signers also `enable_mldsa_87` and, bec
   release makes RPC `sendTransaction` / `simulateTransaction` and the TPU QUIC servers accept them. From
   this gate on, a per-block budget `MAX_BLOCK_TX_BYTES` = 16 MiB applies to the wire size of the v1
   transactions in a block (legacy and v0 count 0, so no block that was valid before changes).
-* `enable_x1_tx_v1_fees`: prices v1 messages under the v1 fee rules (§6).
-* `enable_tx_v1_8k`: v1 up to **8,192 bytes** and a surcharge of **10 lamports per byte above 4,096**.
-  Legacy and v0 stay at 1,232 bytes.
+* `enable_x1_tx_v1_fees`: prices v1 messages under the v1 fee rules (§6), including 10 lamports per billable
+  v1 byte.
+* `enable_tx_v1_8k`: v1 up to **8,192 bytes** and the same fee of **10 lamports per billable v1 byte**
+  (every byte; the v1 fee rules charge it without this gate too). Legacy and v0 stay at 1,232 bytes.
 
 ## 5. Sizes
 
@@ -162,28 +163,30 @@ X1 fees are compute-unit based: **10 lamports per CU** (`BASE_FEE_MULTIPLIER`), 
 minimum (`MINIMUM_BASE_FEE`). While `enable_x1_tx_v1_fees` is active (or `enable_mldsa_fee_model` or
 `enable_mldsa_precompile`), v1 messages are priced under the **v1 fee rules**: the configured
 `compute_unit_limit` prices non-builtin instructions (unset = 0), compute-budget instructions inside a v1
-message are ignored, the fee is at least 1,500 lamports, and ML-DSA verifications are priced per signature
-(at most 8 counted per precompile instruction, the precompile maximum). `enable_tx_v1` itself selects no fee
-rules. Legacy and v0 pricing changes only with `enable_mldsa_fee_model`.
+message are ignored, the fee is at least 1,500 lamports, every billable v1 byte costs 10 lamports, and ML-DSA
+verifications are priced per signature (at most 8 counted per precompile instruction, the precompile maximum).
+`enable_tx_v1` itself selects no fee rules. Legacy and v0 pricing changes only with `enable_mldsa_fee_model`.
 
 | item | ML-DSA-44 (and 65) | ML-DSA-87 |
 |---|---:|---:|
 | verify price, fee and block cost (`MLDSA_VERIFY_COMPUTE_UNITS`, `MLDSA_87_VERIFY_COMPUTE_UNITS`) | **14,400 CU** | **38,400 CU** (= 14,400 × 8/3) |
 | `sol_mldsa_verify` CU charged at execution | 14,400 + ⌊(message + context bytes) / 2⌋ | the same + 24,000 = 38,400 + ⌊…/2⌋ |
-| v1 size surcharge (`enable_tx_v1_8k`) | 10 lamports × (billable bytes − 4,096), if positive | same |
+| v1 byte fee (v1 fee rules; also `enable_tx_v1_8k`) | 10 lamports × billable bytes, every byte | same |
 
 **Why 38,400 CU.** ML-DSA-44 keeps its existing price, which is already well above its measured cost
 (~26 µs, about 0.6× an Ed25519 verify). ML-DSA-87 is that price times 8/3 ≈ 2.67, rounded up from the highest measured ratio (2.65), so
 it is over-priced by the same margin, never under-priced.
 
-Fees measured on localnet (all gates on; the landed fee equals `getFeeForMessage` and the simulation fee):
+Fees under the every-byte fee rule (all gates on; computed from the recorded sizes and CU, not re-measured on
+localnet — pending the next localnet `feature-report.sh` re-run; the landed fee equals `getFeeForMessage` and
+the simulation fee):
 
 | transaction | ML-DSA-44 | ML-DSA-87 | how |
 |---|---:|---:|---|
-| native transfer | **145,500** (4,000 B) | **419,330** (7,487 B) | (150 + 14,400 / 38,400) × 10, + 33,830 surcharge for -87 |
-| precompile verify (one record, 32-byte message) | **144,000** (3,970 B) | **417,530** (7,457 B) | 14,400 / 38,400 × 10, + 33,530 surcharge for -87 |
-| syscall verify, registered key | **400,000** (2,668 B) | **1,007,710** (4,875 B) | the client's CU limit (40,000 / 100,000) × 10, + 7,710 surcharge for -87; actual use ~15,000 / ~39,000 CU |
-| create + register a key account (verify-example) | **201,500** | **1,001,500** | (20,000 / 100,000 CU limit + 150) × 10; level-87 Register probes the syscall |
+| native transfer | **185,420** (4,000 B) | **460,290** (7,487 B) | (150 + 14,400 / 38,400) × 10 + (size − 8) × 10 |
+| precompile verify (one record, 32-byte message) | **183,620** (3,970 B) | **458,490** (7,457 B) | 14,400 / 38,400 × 10 + (size − 8) × 10 |
+| syscall verify, registered key | **426,600** (2,668 B) | **1,048,670** (4,875 B) | the client's CU limit (40,000 / 100,000) × 10 + (size − 8) × 10; actual use ~15,000 / ~39,000 CU |
+| create + register a key account (verify-example) | **218,250** | **1,031,050** | (20,000 / 100,000 CU limit + 150) × 10 + 10 × billable bytes; level-87 Register probes the syscall |
 
 Syscall-based transactions pay for the compute-unit limit the client sets, so a wallet that sets a tight
 limit pays less: ~15,000 CU (-44) or ~39,000 CU (-87) suffices for one verification.
@@ -259,7 +262,7 @@ and may differ between nodes; it is pinned, logged and cross-checked against the
   (`UpdateValidatorIdentity`) or withdrawing its whole balance (which closes the account) also needs the anchored
   key's ML-DSA signature. An identity change retires the record for good.
 * **Size and fee.** An ML-DSA-87 set is a 7,804-byte transaction (it needs `enable_tx_v1_8k`), an ML-DSA-44 set
-  4,317 bytes; the fee at -87 is about 441,680 lamports, once per validator.
+  4,317 bytes; the fee at -87 is about 482,640 lamports, once per validator.
 
 ### 8.3 Slot signatures and the replay rule
 
@@ -379,7 +382,7 @@ or the `sol_mldsa_verify` syscall.
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the precompile (levels 44, 65; v1 only) and its block cost, and the v1 fee rules |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` (levels 44, 65) |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA-44 accounts, signing-payload status-cache key |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, per-byte surcharge |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, per-byte fee (every billable v1 byte) |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 in the precompile, the syscall and native accounts, at 38,400 CU |
 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | ML-DSA validator identity bindings in gossip (gossip only; [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md)) |
 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | ML-DSA identity key commitment in the vote account, set / rotated with the node identity's, the withdrawer's and the ML-DSA key's signatures |
@@ -420,10 +423,17 @@ are accepted only once both are active, so they are never priced from compute-bu
   on TowerBFT blocks only; the validator identity limits (identity-change gap, lockouts, 8 KB transactions,
   Alpenglow) are in §8.6 and [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md).
 * Hardware wallets need ML-DSA signing and v1 display flows; none exists yet.
-* Only bytes above 4,096 are surcharged, so the 16 MiB per-block byte budget (from `enable_tx_v1`) is the
-  cheapest block resource to fill: about 0.006 XNT of minimum fees (4,096 transactions of 4,096 bytes at
-  1,500 lamports) versus 0.6 XNT for the 60M-CU compute limit. Fee rules are unchanged here; pricing every v1 byte
-  (or counting bytes in scheduler priority) is a follow-up.
+* Every billable v1 byte costs 10 lamports (no free prefix below 4,096). Filling the 16 MiB per-block byte
+  budget (from `enable_tx_v1`) now costs a true minimum of ~0.167-0.170 XNT (~27× the old ~0.00614 XNT when
+  only bytes above 4,096 were charged): 2,043 padded 8,192-byte exempt v1 votes (fee model off, pre-genesis;
+  the exemption waives the compute-unit fee, not the byte fee) at 81,920 lamports each cost 167,362,560
+  lamports ≈ 0.1674 XNT, and 2,043 padded 8,192-byte minimum-CU v1 transactions at 1,500 + 81,920 = 83,420
+  lamports each cost 170,427,060 lamports ≈ 0.1704 XNT (both with the cost tracker's +20 B config allowance).
+  With 4,096-byte non-vote transactions it costs up to ~0.174 XNT: 4,096 of them at 1,500 + 4,096 × 10 =
+  42,460 lamports each cost 173,916,160 lamports (4,076 fit with the allowance, 173,066,960 lamports
+  ≈ 0.1731 XNT), versus 0.6 XNT for the 60M-CU compute limit. Because the byte fee is part of `base_fee`,
+  scheduler priority (`core/src/transaction_priority.rs`) is not a separate defense; excluding byte fees from
+  priority or folding bytes into cost units remains a follow-up.
 * Feature-gate keys are development keys; they are rotated at activation, before any public cluster.
 * Not yet run: a mixed cluster of v4.1 validators and validators running this release.
 

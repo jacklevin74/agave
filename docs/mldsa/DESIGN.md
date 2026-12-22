@@ -169,8 +169,9 @@ Each declared signature costs `MLDSA_VERIFY_COMPUTE_UNITS` = 14,400 CU, or `MLDS
 38,400 CU for a parameter-set-87 record once `enable_mldsa_87` is active; an instruction declaring 0 signatures is
 charged as 1, and one declaring more than 8 as 8 (the precompile rejects both). The fee charges it at 10 lamports per CU when the precompile is active and the fee model or the v1
 fee rules (`enable_x1_tx_v1_fees`) apply; block cost charges it whenever the precompile is active (`cost_model.rs`). The precompile
-itself consumes 0 compute units. An ML-DSA-44 verify of a 32-byte message costs 144,000 lamports; ML-DSA-87
-costs 417,530 including the 8 KB size surcharge. Details: `TECH-DESIGN-GUIDE.md` §7.
+itself consumes 0 compute units. An ML-DSA-44 precompile verify of a 32-byte message (3,970-byte v1 tx) costs
+183,620 lamports; ML-DSA-87 (7,457 bytes) costs 458,490, including 10 lamports per billable v1 byte (no free
+prefix below 4,096). Details: `TECH-DESIGN-GUIDE.md` §7.
 
 ## 9. Errors
 

@@ -1,7 +1,7 @@
 #![cfg(feature = "agave-unstable-api")]
 use {
     agave_feature_set::{
-        FeatureSet, V1_DEFAULT_MAX_TRANSACTION_SIZE, alpenglow, enable_mldsa_87,
+        FeatureSet, alpenglow, enable_mldsa_87,
         enable_mldsa_accounts, enable_mldsa_fee_model, enable_mldsa_precompile,
         enable_secp256r1_precompile, enable_tx_v1_8k, enable_x1_tx_v1_fees,
         enforce_minimum_transaction_fee, require_vote_submission_for_fee_exemption,
@@ -91,8 +91,9 @@ pub struct FeeFeatures {
     /// [`MLDSA_VERIFY_COMPUTE_UNITS`] (see `x1_mldsa_program::verify_compute_units`).
     pub enable_mldsa_87: bool,
     /// X1 `enable_tx_v1_8k`: when active, v1 transactions may be up to 8192
-    /// bytes and every v1 byte above 4096 is charged
-    /// [`V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`].
+    /// bytes and every billable v1 byte is charged
+    /// [`V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`] (as under the v1 fee
+    /// rules; there is no free prefix below 4096 bytes).
     pub enable_tx_v1_8k: bool,
     /// X1 `enable_x1_tx_v1_fees`: while active, v1 (SIMD-0385) messages are
     /// priced under the [v1 fee rules](FeeFeatures::v1_fee_rules). The fee
@@ -124,7 +125,10 @@ impl FeeFeatures {
     ///   do not set a v1 transaction's execution limits either);
     /// * the [`MINIMUM_BASE_FEE`] floor applies;
     /// * ML-DSA precompile instructions are priced per signature while
-    ///   `enable_mldsa_precompile` is active.
+    ///   `enable_mldsa_precompile` is active;
+    /// * every billable v1 byte ([`v1_billable_transaction_size`]) is charged
+    ///   [`V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`] as part of the base fee
+    ///   (see [`large_transaction_size_fee`]).
     ///
     /// They apply whenever `enable_x1_tx_v1_fees` is active. v1 transactions
     /// are rejected unless `enable_x1_tx_v1_fees` is active together with
@@ -134,8 +138,10 @@ impl FeeFeatures {
     /// compute-budget instructions (a v1 transaction could otherwise run with
     /// a 1,400,000-CU configured limit and pay for 0 CU). The ML-DSA gates
     /// (`enable_mldsa_fee_model`, `enable_mldsa_precompile`) also switch them
-    /// on, so ML-DSA v1 transactions are always priced by them. Legacy / v0
-    /// pricing is unaffected by this.
+    /// on, so ML-DSA v1 transactions are always priced by them. The per-byte
+    /// fee is also charged while `enable_tx_v1_8k` is active on its own (see
+    /// [`large_transaction_size_fee`]). Legacy / v0 pricing is unaffected by
+    /// this.
     pub fn v1_fee_rules(&self) -> bool {
         self.enable_x1_tx_v1_fees || self.enable_mldsa_fee_model || self.enable_mldsa_precompile
     }
@@ -177,17 +183,20 @@ impl From<&FeatureSet> for FeeFeatures {
     }
 }
 
-/// Lamports charged per v1 transaction byte above
-/// [`V1_DEFAULT_MAX_TRANSACTION_SIZE`] (4096) once `enable_tx_v1_8k` is active.
+/// Lamports charged per billable v1 transaction byte once the v1 fee rules
+/// ([`FeeFeatures::v1_fee_rules`]) or `enable_tx_v1_8k` are active.
 ///
+/// Every billable byte is charged; there is no free prefix below 4096 bytes.
 /// 10 lamports/byte is one compute unit per byte at [`BASE_FEE_MULTIPLIER`],
-/// so a maximal 8192-byte v1 transaction pays at most
-/// `(8192 - 4096) * 10 = 40,960` lamports on top of its compute-unit fee.
-/// Transactions that fit in 4096 bytes (all legacy / v0 transactions, and
-/// every v1 transaction that was valid before the gate) pay nothing extra.
+/// so a 4096-byte v1 transaction pays `4096 * 10 = 40,960` lamports and a
+/// maximal 8192-byte one pays `8192 * 10 = 81,920` lamports on top of its
+/// compute-unit fee. Legacy / v0 transactions pay no byte fee.
+///
+/// (The constant keeps its historical name for compatibility; the fee now
+/// covers every v1 byte.)
 pub const V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE: u64 = 10;
 
-/// Serialized size of a v1 transaction as used for the size surcharge.
+/// Serialized size of a v1 transaction as used for the per-byte fee.
 ///
 /// This is the exact wire size of the transaction
 /// (`1 + message.size() + 64 * num_signatures`, see
@@ -221,18 +230,26 @@ pub fn v1_billable_transaction_size(message: &impl SVMStaticMessage) -> u64 {
         .saturating_add(SIGNATURE.saturating_mul(message.num_transaction_signatures()))
 }
 
-/// Size surcharge (lamports) for a transaction: zero unless `enable_tx_v1_8k`
-/// is active and the transaction is a v1 transaction whose billable size
-/// ([`v1_billable_transaction_size`]) exceeds 4096 bytes.
+/// Per-byte fee (lamports) for a v1 transaction: zero for legacy / v0
+/// transactions and while neither the v1 fee rules
+/// ([`FeeFeatures::v1_fee_rules`]) nor `enable_tx_v1_8k` is active. Every
+/// billable byte ([`v1_billable_transaction_size`]) is charged
+/// [`V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`]; there is no free prefix, so
+/// padding a minimum-fee v1 transaction to the 4096-byte v1 cap cannot fill
+/// the per-block byte budget cheaply.
 pub fn large_transaction_size_fee(
     message: &impl SVMStaticMessage,
     fee_features: FeeFeatures,
 ) -> u64 {
-    if !fee_features.enable_tx_v1_8k || message.version() != TransactionVersion::Number(1) {
+    // `|| fee_features.enable_tx_v1_8k` is defensive: for accepted
+    // transactions `FeatureSnapshot::accepts_tx_v1` already requires
+    // `enable_x1_tx_v1_fees`, which selects the v1 fee rules.
+    if message.version() != TransactionVersion::Number(1)
+        || !(fee_features.v1_fee_rules() || fee_features.enable_tx_v1_8k)
+    {
         return 0;
     }
     v1_billable_transaction_size(message)
-        .saturating_sub(V1_DEFAULT_MAX_TRANSACTION_SIZE as u64)
         .saturating_mul(V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE)
 }
 
@@ -394,9 +411,10 @@ fn is_vote_transaction(
 /// This is the only decision `calculate_fee_details` uses to waive a vote
 /// transaction's compute-unit and prioritization fee, so every fee path (bank
 /// fee collection, banking-stage checks, RPC fee estimates) agrees on it.
-/// (An exempt v1 vote over 4096 bytes still pays the `enable_tx_v1_8k` size
-/// surcharge; its exemption status, and therefore vote admission, is
-/// unchanged.) It is exposed so the banking stage can tell whether a
+/// (An exempt v1 vote still pays the v1 per-byte fee
+/// ([`large_transaction_size_fee`]); its exemption status, and therefore vote
+/// admission, is unchanged. Honest votes are legacy messages, which pay no
+/// byte fee.) It is exposed so the banking stage can tell whether a
 /// transaction is riding the vote fee exemption versus paying a normal fee.
 ///
 /// The exemption ends once `alpenglow` is active and the Alpenglow genesis
@@ -567,10 +585,10 @@ pub fn calculate_fee_with_compute_unit_limit(
 ///
 /// Returns `FeeDetails` containing the base fee and prioritization fee.
 /// Vote transactions pay no compute-unit or prioritization fee; they only pay
-/// the `enable_tx_v1_8k` size surcharge, which is 0 for every transaction of
-/// 4096 bytes or less (so for every honest vote). Once `alpenglow` is active
-/// and its genesis certificate was reached, vote transactions are not exempt
-/// (see [`is_vote_fee_exempt`]).
+/// the v1 per-byte fee ([`large_transaction_size_fee`]), which is 0 for
+/// legacy / v0 messages (every honest vote is legacy) and while the v1 fee
+/// gates are off. Once `alpenglow` is active and its genesis certificate was
+/// reached, vote transactions are not exempt (see [`is_vote_fee_exempt`]).
 pub fn calculate_fee_details(
     message: &impl SVMStaticMessage,
     lamports_per_signature: u64,
@@ -606,17 +624,17 @@ pub fn calculate_fee_details_with_compute_unit_limit(
         return FeeDetails::default();
     }
 
-    // enable_tx_v1_8k: v1 bytes above 4096 are part of the base fee (burned /
-    // distributed exactly like the compute-unit part). Computed before the vote
-    // exemption on purpose: the exemption waives the compute-unit fee, not the
-    // size surcharge, so a v1 "vote" padded past 4096 bytes (the vote
-    // instruction decoder tolerates trailing bytes) still pays for its bytes.
-    // Honest votes are far below 4096 bytes and keep paying 0, and with the
-    // gate off the surcharge is 0, so this is a no-op until activation.
+    // v1 per-byte fee (v1 fee rules or enable_tx_v1_8k): every billable v1
+    // byte is part of the base fee (burned / distributed exactly like the
+    // compute-unit part). Computed before the vote exemption on purpose: the
+    // exemption waives the compute-unit fee, not the byte fee, so a padded v1
+    // "vote" (the vote instruction decoder tolerates trailing bytes) still
+    // pays for its bytes. Legacy / v0 messages, including every honest vote,
+    // pay 0, and with the v1 fee gates off the fee is 0.
     let size_fee = large_transaction_size_fee(message, fee_features);
 
     if is_vote_fee_exempt(message, fee_features) {
-        debug!("Vote transaction detected, fee = size surcharge {size_fee}");
+        debug!("Vote transaction detected, fee = v1 byte fee {size_fee}");
         return FeeDetails::new(size_fee, 0);
     }
 
@@ -633,12 +651,12 @@ pub fn calculate_fee_details_with_compute_unit_limit(
         // the 200,000-CU per-instruction default.)
         base_fee = base_fee.max(MINIMUM_BASE_FEE);
     }
-    // The size surcharge stacks on top of the (floored) compute-unit fee.
+    // The v1 byte fee stacks on top of the (floored) compute-unit fee.
     base_fee = base_fee.saturating_add(size_fee);
     let fee_details = FeeDetails::new(base_fee, prioritization_fee);
 
     debug!(
-        "Fee: {} (base: {}, priority: {}, CU: {}, size surcharge: {})",
+        "Fee: {} (base: {}, priority: {}, CU: {}, v1 byte fee: {})",
         fee_details.total_fee(),
         base_fee,
         prioritization_fee,
@@ -1358,20 +1376,24 @@ mod tests {
     fn test_mldsa_fee_gate_on_charges_per_signature() {
         let payer = Pubkey::new_unique();
         let features = mldsa_fee_features(true);
-        // One ML-DSA signature: 14,400 CU x 10 = 144,000 lamports, whatever the
-        // v1 limit (the precompile is a builtin; the limit only replaces the
-        // non-builtin assumption).
+        // One ML-DSA signature: 14,400 CU x 10 = 144,000 lamports plus the v1
+        // per-byte fee, whatever the v1 limit (the precompile is a builtin;
+        // the limit only replaces the non-builtin assumption).
         for limit in [None, Some(0), Some(10_000)] {
             let message = v1_message(&payer, &[mldsa_ix(1)], limit);
+            let expected = 144_000 + v1_byte_fee(&message);
             assert_eq!(
                 calculate_fee_with_compute_unit_limit(&message, 5000, 0, limit, features),
-                144_000
+                expected
             );
         }
         // Several signatures, several instructions.
         let message = v1_message(&payer, &[mldsa_ix(2), mldsa_ix(1)], None);
-        assert_eq!(calculate_fee(&message, 5000, 0, features), 3 * 144_000);
-        // Legacy / v0: the per-signature cost applies too.
+        assert_eq!(
+            calculate_fee(&message, 5000, 0, features),
+            3 * 144_000 + v1_byte_fee(&message)
+        );
+        // Legacy / v0: the per-signature cost applies too, with no byte fee.
         let legacy = new_sanitized_message(Message::new(&[mldsa_ix(2)], Some(&payer)));
         assert_eq!(calculate_fee(&legacy, 5000, 0, features), 2 * 144_000);
         // An instruction with no data, or declaring zero signatures, is
@@ -1385,18 +1407,30 @@ mod tests {
             )],
             None,
         );
-        assert_eq!(calculate_fee(&empty, 5000, 0, features), 144_000);
+        assert_eq!(
+            calculate_fee(&empty, 5000, 0, features),
+            144_000 + v1_byte_fee(&empty)
+        );
         let zero = v1_message(&payer, &[mldsa_ix(0)], None);
-        assert_eq!(calculate_fee(&zero, 5000, 0, features), 144_000);
+        assert_eq!(
+            calculate_fee(&zero, 5000, 0, features),
+            144_000 + v1_byte_fee(&zero)
+        );
         // More than the precompile maximum (8) declared: counted as 8, like
         // the cost model (the precompile rejects the instruction).
         for declared in [9, 255] {
             let over = v1_message(&payer, &[mldsa_ix(declared)], None);
-            assert_eq!(calculate_fee(&over, 5000, 0, features), 8 * 144_000);
+            assert_eq!(
+                calculate_fee(&over, 5000, 0, features),
+                8 * 144_000 + v1_byte_fee(&over)
+            );
         }
         // Priority fee is added on top.
         let message = v1_message(&payer, &[mldsa_ix(1)], None);
-        assert_eq!(calculate_fee(&message, 5000, 777, features), 144_777);
+        assert_eq!(
+            calculate_fee(&message, 5000, 777, features),
+            144_777 + v1_byte_fee(&message)
+        );
         assert_eq!(MLDSA_VERIFY_COMPUTE_UNITS, 14_400);
     }
 
@@ -1405,18 +1439,18 @@ mod tests {
         let payer = Pubkey::new_unique();
         let features = mldsa_fee_features(true);
         let ixs = [mldsa_ix(1), consumer_ix(&payer)];
-        // ML-DSA (14,400) + consumer at the v1 limit.
+        // ML-DSA (14,400) + consumer at the v1 limit, plus the v1 byte fee.
         let message = v1_message(&payer, &ixs, Some(10_000));
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(10_000), features),
-            (14_400 + 10_000) * BASE_FEE_MULTIPLIER
+            (14_400 + 10_000) * BASE_FEE_MULTIPLIER + v1_byte_fee(&message)
         );
         // Unset v1 limit: the runtime gives the transaction 0 CU, so its
         // non-builtin instructions are priced at 0 (they cannot execute).
         let message = v1_message(&payer, &ixs, None);
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(0), features),
-            144_000
+            144_000 + v1_byte_fee(&message)
         );
         // Without a configured v1 limit, a compute-budget instruction in a v1
         // message does not override the 200,000-CU default.
@@ -1430,26 +1464,28 @@ mod tests {
         );
         assert_eq!(
             calculate_fee(&message, 5000, 0, features),
-            (150 + 200_000) * BASE_FEE_MULTIPLIER
+            (150 + 200_000) * BASE_FEE_MULTIPLIER + v1_byte_fee(&message)
         );
         // The limit is clamped to MAX_COMPUTE_UNIT_LIMIT.
         let message = v1_message(&payer, &ixs, Some(u32::MAX));
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(u32::MAX), features),
             (14_400 + u64::from(MAX_COMPUTE_UNIT_LIMIT)) * BASE_FEE_MULTIPLIER
+                + v1_byte_fee(&message)
         );
         // Without a limit from the caller, the non-builtin default applies.
         let message = v1_message(&payer, &ixs, Some(10_000));
         assert_eq!(
             calculate_fee(&message, 5000, 0, features),
-            (14_400 + 200_000) * BASE_FEE_MULTIPLIER
+            (14_400 + 200_000) * BASE_FEE_MULTIPLIER + v1_byte_fee(&message)
         );
-        // A v1 transaction with only builtins ignores the limit.
+        // A v1 transaction with only builtins ignores the limit (but still
+        // pays the v1 byte fee).
         let transfer = system_instruction::transfer(&payer, &Pubkey::new_unique(), 1);
         let message = v1_message(&payer, &[transfer], Some(1_000_000));
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(1_000_000), features),
-            1_500
+            1_500 + v1_byte_fee(&message)
         );
         // Legacy messages never use the caller's limit: only an explicit
         // SetComputeUnitLimit instruction overrides the BPF default.
@@ -1482,7 +1518,7 @@ mod tests {
                     Some(limit.unwrap_or(0)),
                     features
                 ),
-                MINIMUM_BASE_FEE
+                MINIMUM_BASE_FEE + v1_byte_fee(&message)
             );
         }
         // An ML-DSA precompile instruction declaring zero signatures, or with
@@ -1496,14 +1532,14 @@ mod tests {
             let message = v1_message(&payer, &[ix], None);
             assert_eq!(
                 calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(0), features),
-                144_000
+                144_000 + v1_byte_fee(&message)
             );
         }
         // A transaction with no instructions.
         let message = v1_message(&payer, &[], None);
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(0), features),
-            MINIMUM_BASE_FEE
+            MINIMUM_BASE_FEE + v1_byte_fee(&message)
         );
         // ... and never cheaper than the cheapest Ed25519-only transaction (a
         // system transfer).
@@ -1543,11 +1579,12 @@ mod tests {
         };
         let legacy = new_sanitized_message(Message::new(&[mldsa_ix(1)], Some(&payer)));
         assert_eq!(calculate_fee(&legacy, 5000, 0, features), 2_000_000);
-        // In v1 it is priced from the configured limit like any non-builtin.
+        // In v1 it is priced from the configured limit like any non-builtin,
+        // plus the v1 byte fee (the fee model makes the v1 fee rules active).
         let message = v1_message(&payer, &[mldsa_ix(1)], Some(10_000));
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(10_000), features),
-            100_000
+            100_000 + v1_byte_fee(&message)
         );
     }
     /// v1 fee rules: a `SetComputeUnitLimit` instruction inside a v1 message
@@ -1578,19 +1615,28 @@ mod tests {
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(1_400_000), features)
         };
         let limit = u64::from(MAX_COMPUTE_UNIT_LIMIT);
-        // Nothing on: unchanged; the instruction sets the BPF cost to 0.
+        let byte_fee = v1_byte_fee(&message);
+        // Nothing on: unchanged; the instruction sets the BPF cost to 0 and
+        // no byte fee applies while the v1 fee rules are off.
         assert_eq!(fee(false, false, false), 150 * BASE_FEE_MULTIPLIER);
         // `enable_x1_tx_v1_fees` alone (precompile off: the ML-DSA id is a non-builtin):
         // the configured limit prices the non-builtins; the instruction is
-        // ignored.
-        assert_eq!(fee(true, false, false), (150 + limit) * BASE_FEE_MULTIPLIER);
-        assert_eq!(fee(false, true, false), (150 + limit) * BASE_FEE_MULTIPLIER);
+        // ignored; every v1 byte is charged.
+        assert_eq!(
+            fee(true, false, false),
+            (150 + limit) * BASE_FEE_MULTIPLIER + byte_fee
+        );
+        assert_eq!(
+            fee(false, true, false),
+            (150 + limit) * BASE_FEE_MULTIPLIER + byte_fee
+        );
         // Precompile on (with or without the fee model / tx_v1): 16 ML-DSA
-        // signatures + the configured limit for the consumer.
+        // signatures + the configured limit for the consumer, plus the v1
+        // byte fee.
         for (tx_v1, fee_model) in [(true, false), (false, false), (true, true), (false, true)] {
             assert_eq!(
                 fee(tx_v1, fee_model, true),
-                (150 + 16 * 14_400 + limit) * BASE_FEE_MULTIPLIER
+                (150 + 16 * 14_400 + limit) * BASE_FEE_MULTIPLIER + byte_fee
             );
         }
 
@@ -1663,17 +1709,17 @@ mod tests {
         };
         assert!(features.v1_fee_rules());
         // Unset / zero limit: 0 CU of non-builtin work, the floor applies even
-        // without enforce_minimum_transaction_fee.
+        // without enforce_minimum_transaction_fee; every v1 byte is charged.
         let message = v1_message(&payer, &[consumer_ix(&payer)], None);
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(0), features),
-            MINIMUM_BASE_FEE
+            MINIMUM_BASE_FEE + v1_byte_fee(&message)
         );
         // Configured limit prices the non-builtin work.
         let message = v1_message(&payer, &[consumer_ix(&payer)], Some(50_000));
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 0, Some(50_000), features),
-            500_000
+            500_000 + v1_byte_fee(&message)
         );
         // Legacy: unchanged (no floor without enforce_minimum_transaction_fee).
         let empty = new_sanitized_message(Message::new(&[], Some(&payer)));
@@ -1727,6 +1773,13 @@ mod tests {
         }
     }
 
+    /// Expected per-byte fee of a v1 message when the byte-fee gates are on.
+    fn v1_byte_fee(message: &impl SVMStaticMessage) -> u64 {
+        assert_eq!(message.version(), TransactionVersion::Number(1));
+        v1_billable_transaction_size(message)
+            .saturating_mul(V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE)
+    }
+
     #[allow(clippy::arithmetic_side_effects)]
     #[test_case(0)]
     #[test_case(100)]
@@ -1762,29 +1815,32 @@ mod tests {
             assert_eq!(actual, size);
             message
         };
-        // gate off: never a surcharge
+        // gates off: never a byte fee
         assert_eq!(
             large_transaction_size_fee(&at(8192), fee_features_8k(false)),
             0
         );
-        // gate on
-        assert_eq!(
-            large_transaction_size_fee(&at(4000), fee_features_8k(true)),
-            0
-        );
-        assert_eq!(
-            large_transaction_size_fee(&at(4096), fee_features_8k(true)),
-            0
-        );
-        assert_eq!(
-            large_transaction_size_fee(&at(4097), fee_features_8k(true)),
-            10
-        );
-        assert_eq!(
-            large_transaction_size_fee(&at(8192), fee_features_8k(true)),
-            40_960
-        );
-        // legacy: never a surcharge
+        // gate on: every billable byte is charged, with no free prefix below
+        // the old 4096-byte threshold
+        for size in [4000usize, 4096, 4097, 8192] {
+            assert_eq!(
+                large_transaction_size_fee(&at(size), fee_features_8k(true)),
+                size as u64 * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE
+            );
+        }
+        // `enable_x1_tx_v1_fees` alone (enable_tx_v1_8k off) also prices
+        // every billable v1 byte.
+        let x1_fees_only = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            ..fee_features(true, true, true)
+        };
+        for size in [4000usize, 4096, 4097, 8192] {
+            assert_eq!(
+                large_transaction_size_fee(&at(size), x1_fees_only),
+                size as u64 * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE
+            );
+        }
+        // legacy: never a byte fee
         let payer = Keypair::new();
         let legacy = new_sanitized_message(Message::new(
             &[system_instruction::transfer(
@@ -1798,17 +1854,18 @@ mod tests {
             large_transaction_size_fee(&legacy, fee_features_8k(true)),
             0
         );
+        assert_eq!(large_transaction_size_fee(&legacy, x1_fees_only), 0);
     }
 
     #[test]
-    fn test_calculate_fee_includes_size_surcharge() {
+    fn test_calculate_fee_includes_v1_byte_fee() {
         let (message, size) =
             v1_sized_message(7_000, solana_message::v1::TransactionConfig::default());
         assert!(size > 4096);
         let off = calculate_fee(&message, 5000, 0, fee_features_8k(false));
         let on = calculate_fee(&message, 5000, 0, fee_features_8k(true));
-        assert_eq!(on - off, (size as u64 - 4096) * 10);
-        // The surcharge is part of the base fee, not the prioritization fee.
+        assert_eq!(on - off, size as u64 * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE);
+        // The byte fee is part of the base fee, not the prioritization fee.
         let details = calculate_fee_details(&message, 5000, 7, fee_features_8k(true));
         assert_eq!(details.prioritization_fee(), 7);
         assert_eq!(details.transaction_fee(), on);
@@ -1923,10 +1980,11 @@ mod tests {
         assert_eq!(message.instructions().len(), 64);
         assert!(wire > 4096, "{wire}");
         assert_eq!(v1_billable_transaction_size(&message), wire - config_size);
-        // and the surcharge is priced off exactly that size
+        // and the byte fee is priced off exactly that size (every billable
+        // byte, no free prefix)
         assert_eq!(
             large_transaction_size_fee(&message, fee_features_8k(true)),
-            (wire - config_size - 4096) * 10
+            (wire - config_size) * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE
         );
     }
 
@@ -1985,54 +2043,258 @@ mod tests {
         (message, wire)
     }
 
-    // The vote fee exemption waives the compute-unit fee, not the
-    // enable_tx_v1_8k size surcharge.
+    // The vote fee exemption waives the compute-unit fee, not the v1 per-byte
+    // fee (every v1 byte is charged under the v1 fee rules / enable_tx_v1_8k).
     #[test]
-    fn test_padded_v1_vote_pays_size_surcharge() {
+    fn test_padded_v1_vote_pays_v1_byte_fee() {
         let (probe, probe_wire) = padded_v1_vote(0);
         assert!(probe_wire < 1232);
         let (vote_8k, wire) = padded_v1_vote(8192 - probe_wire as usize);
         assert_eq!(wire, 8192);
 
-        for features in [fee_features_8k(true), fee_features_8k(false)] {
+        for (features, byte_fee_on) in [
+            (fee_features_8k(true), true),
+            (fee_features_8k(false), false),
+        ] {
             // Both still qualify for the vote exemption (the decoder tolerates
             // trailing bytes), so exemption status / vote admission is unchanged.
             assert!(is_vote_fee_exempt(&probe, features));
             assert!(is_vote_fee_exempt(&vote_8k, features));
-            // An honest small vote pays 0 either way.
-            assert_eq!(calculate_fee(&probe, 5000, 0, features), 0);
+            let expected = if byte_fee_on {
+                v1_byte_fee(&probe)
+            } else {
+                0
+            };
+            assert_eq!(calculate_fee(&probe, 5000, 0, features), expected);
             assert_eq!(
                 calculate_fee_details(&probe, 5000, 0, features),
-                FeeDetails::default()
+                FeeDetails::new(expected, 0)
             );
         }
 
-        // Gate on: the padded vote pays exactly the size surcharge (8192 - 4096
-        // bytes x 10 lamports), as base fee, and no prioritization fee.
+        // Gate on: the padded vote pays 10 lamports per billable byte (8192
+        // bytes), as base fee, and no prioritization fee.
         let details = calculate_fee_details(&vote_8k, 5000, 99, fee_features_8k(true));
-        assert_eq!(details.transaction_fee(), 40_960);
+        assert_eq!(details.transaction_fee(), 81_920);
         assert_eq!(details.prioritization_fee(), 0);
         assert_eq!(
             calculate_fee(&vote_8k, 5000, 0, fee_features_8k(true)),
-            40_960
+            81_920
         );
 
-        // Gate off: unchanged from before (0). Such a transaction cannot pass the
-        // 4096-byte limit with the gate off anyway.
+        // Gates off: unchanged from before (0). Such a transaction cannot pass
+        // the 4096-byte limit with the 8k gate off anyway.
         assert_eq!(
             calculate_fee_details(&vote_8k, 5000, 99, fee_features_8k(false)),
             FeeDetails::default()
         );
 
-        // A vote padded just past 4096 bytes pays per byte above 4096.
+        // A vote of 4097 bytes pays for all 4097 bytes.
         let (vote_4097, wire) = padded_v1_vote(4097 - probe_wire as usize);
         assert_eq!(wire, 4097);
         assert_eq!(
             calculate_fee(&vote_4097, 5000, 0, fee_features_8k(true)),
-            10
+            40_970
+        );
+        // A small v1 vote pays its bytes under the v1 fee rules too.
+        let x1_fees_only = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            ..fee_features(true, true, true)
+        };
+        assert!(is_vote_fee_exempt(&probe, x1_fees_only));
+        assert_eq!(
+            calculate_fee(&probe, 5000, 0, x1_fees_only),
+            v1_byte_fee(&probe)
         );
         // Fee-less banks stay fee-less.
         assert_eq!(calculate_fee(&vote_8k, 0, 0, fee_features_8k(true)), 0);
+    }
+
+    /// A v1 message whose only instruction is a builtin system transfer,
+    /// padded so its wire (and billable, config-less) size is exactly
+    /// `target_wire_size`.
+    fn padded_v1_builtin_message(target_wire_size: usize) -> SanitizedMessage {
+        let payer = Keypair::new();
+        let mut ix = system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+        let (_, base_wire, config_size) = signed_v1(
+            std::slice::from_ref(&ix),
+            &[&payer],
+            solana_message::v1::TransactionConfig::default(),
+        );
+        assert_eq!(config_size, 0);
+        assert!(target_wire_size > base_wire as usize);
+        let extra = target_wire_size.saturating_sub(base_wire as usize);
+        ix.data.resize(ix.data.len().saturating_add(extra), 0);
+        let (message, wire, config_size) = signed_v1(
+            &[ix],
+            &[&payer],
+            solana_message::v1::TransactionConfig::default(),
+        );
+        assert_eq!(config_size, 0);
+        assert_eq!(wire as usize, target_wire_size);
+        assert_eq!(
+            v1_billable_transaction_size(&message),
+            target_wire_size as u64
+        );
+        message
+    }
+
+    // Every billable v1 byte is charged 10 lamports, including the first
+    // 4,096 bytes (previously free), whenever the v1 fee rules or
+    // `enable_tx_v1_8k` are active; legacy / v0 pay no byte fee and the byte
+    // fee is 0 while those gates are off.
+    #[test]
+    fn test_v1_tx_byte_fee_prices_every_byte() {
+        let x1_only = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            enable_tx_v1_8k: false,
+            ..fee_features(true, true, true)
+        };
+        let eight_k_only = FeeFeatures {
+            enable_x1_tx_v1_fees: false,
+            enable_tx_v1_8k: true,
+            ..fee_features(true, true, true)
+        };
+        let x1_and_8k = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            enable_tx_v1_8k: true,
+            ..fee_features(true, true, true)
+        };
+        let gates_off = FeeFeatures {
+            enable_x1_tx_v1_fees: false,
+            enable_tx_v1_8k: false,
+            ..fee_features(true, true, true)
+        };
+
+        let small = padded_v1_builtin_message(512);
+        let full = padded_v1_builtin_message(4_096);
+        // Both are at or below the old 4,096-byte free threshold.
+        for features in [x1_only, eight_k_only, x1_and_8k] {
+            assert_eq!(large_transaction_size_fee(&small, features), 5_120);
+            assert_eq!(large_transaction_size_fee(&full, features), 40_960);
+            // Builtin system transfer: 150 CU x 10 = 1,500 lamports, plus
+            // 10 lamports per billable byte.
+            assert_eq!(
+                calculate_fee(&small, 5000, 0, features),
+                MINIMUM_BASE_FEE + 5_120
+            );
+            assert_eq!(
+                calculate_fee(&full, 5000, 0, features),
+                MINIMUM_BASE_FEE + 4_096 * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE
+            );
+        }
+
+        // Gates off: no byte fee, only the compute-unit fee.
+        assert_eq!(large_transaction_size_fee(&full, gates_off), 0);
+        assert_eq!(
+            calculate_fee(&full, 5000, 0, gates_off),
+            MINIMUM_BASE_FEE
+        );
+
+        // Legacy and v0 transactions pay no byte fee even at ~800 bytes with
+        // every v1 byte gate on.
+        let payer = Keypair::new();
+        let mut ix = system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+        ix.data.resize(800, 0);
+        let legacy = new_sanitized_message(Message::new(
+            std::slice::from_ref(&ix),
+            Some(&payer.pubkey()),
+        ));
+        let v0 = v0_message(&payer.pubkey(), std::slice::from_ref(&ix));
+        assert!(matches!(legacy.version(), TransactionVersion::Legacy(_)));
+        assert_eq!(v0.version(), TransactionVersion::Number(0));
+        for message in [&legacy, &v0] {
+            for features in [x1_only, eight_k_only, x1_and_8k] {
+                assert_eq!(large_transaction_size_fee(message, features), 0);
+                assert_eq!(calculate_fee(message, 5000, 0, features), MINIMUM_BASE_FEE);
+            }
+        }
+    }
+
+    /// Filling `MAX_BLOCK_TX_BYTES` (16 MiB) now costs 0.167-0.174 XNT
+    /// depending on the padding, 27-28x the old ~0.00614 XNT (only the
+    /// 1,500-lamport minimum fee per transaction):
+    /// * 4,096-byte non-vote transactions: 42,460 lamports each, 4,076 fit
+    ///   with the tracker's +20 B config allowance (0.1731 XNT), or 4,096
+    ///   without it (0.1739 XNT);
+    /// * 8,192-byte non-vote transactions: 83,420 lamports each, 2,043 fit
+    ///   with the allowance (0.1704 XNT);
+    /// * 8,192-byte padded exempt v1 votes (fee model off, pre-genesis):
+    ///   81,920 lamports each (byte fee only), 2,043 fit (0.1674 XNT).
+    #[test]
+    fn test_v1_byte_fee_fill_cost_16_mib() {
+        // Mirrors `solana_cost_model::block_cost_limits::MAX_BLOCK_TX_BYTES`.
+        const MAX_BLOCK_TX_BYTES: u64 = 16 * 1024 * 1024;
+        // The cost tracker charges a v1 transaction's wire size plus the
+        // 20-byte maximal config section (its wire-size estimate).
+        const TRACKER_CONFIG_ALLOWANCE: u64 = 20;
+        let features = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            enable_tx_v1_8k: false,
+            ..fee_features(true, true, true)
+        };
+        let tx = padded_v1_builtin_message(4_096);
+        let fee_per_tx = calculate_fee(&tx, 5000, 0, features);
+        assert_eq!(
+            fee_per_tx,
+            MINIMUM_BASE_FEE + 4_096 * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE
+        );
+        assert_eq!(fee_per_tx, 42_460);
+        let txs_per_block = MAX_BLOCK_TX_BYTES / 4_096;
+        assert_eq!(txs_per_block, 4_096);
+        let fill_cost_lamports = txs_per_block * fee_per_tx;
+        let old_fill_cost_lamports = txs_per_block * MINIMUM_BASE_FEE;
+        assert_eq!(old_fill_cost_lamports, 6_144_000);
+        assert_eq!(fill_cost_lamports, 173_916_160);
+        // With the tracker's +20 B allowance only 4,076 4,096-byte txs fit.
+        let txs_4k_tracked = MAX_BLOCK_TX_BYTES / (4_096 + TRACKER_CONFIG_ALLOWANCE);
+        assert_eq!(txs_4k_tracked, 4_076);
+        assert_eq!(txs_4k_tracked * fee_per_tx, 173_066_960);
+
+        // Filling with 8,192-byte non-vote transactions: 2,043 fit with the
+        // tracker's +20 B allowance; each pays the minimum + the full byte fee.
+        let features_8k = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            enable_tx_v1_8k: true,
+            ..fee_features(true, true, true)
+        };
+        let tx_8k = padded_v1_builtin_message(8_192);
+        let fee_8k = calculate_fee(&tx_8k, 5000, 0, features_8k);
+        assert_eq!(fee_8k, MINIMUM_BASE_FEE + 81_920);
+        assert_eq!(fee_8k, 83_420);
+        let txs_8k_tracked = MAX_BLOCK_TX_BYTES / (8_192 + TRACKER_CONFIG_ALLOWANCE);
+        assert_eq!(txs_8k_tracked, 2_043);
+        assert_eq!(txs_8k_tracked * fee_8k, 170_427_060);
+
+        // Cheapest fill: padded v1 votes that stay fee-exempt (fee model off,
+        // pre-genesis). The exemption waives the compute-unit fee, not the v1
+        // per-byte fee, so each 8,192-byte vote pays 81,920 lamports.
+        let (probe_vote, probe_wire) = padded_v1_vote(0);
+        let (vote_8k, wire) = padded_v1_vote(8_192 - probe_wire as usize);
+        assert_eq!(wire, 8_192);
+        let vote_features = FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            enable_mldsa_fee_model: false,
+            alpenglow: false,
+            alpenglow_genesis_reached: false,
+            ..fee_features(true, true, true)
+        };
+        assert!(is_vote_fee_exempt(&probe_vote, vote_features));
+        assert!(is_vote_fee_exempt(&vote_8k, vote_features));
+        let vote_fee = calculate_fee(&vote_8k, 5000, 0, vote_features);
+        assert_eq!(vote_fee, 81_920);
+        let vote_fill_cost_lamports = txs_8k_tracked * vote_fee;
+        assert_eq!(vote_fill_cost_lamports, 167_362_560);
+        // All cases: > 0.16 XNT and > 27x the old ~0.00614 XNT DoS cost.
+        for cost in [
+            fill_cost_lamports,
+            txs_4k_tracked * fee_per_tx,
+            txs_8k_tracked * fee_8k,
+            vote_fill_cost_lamports,
+        ] {
+            assert!(cost > 160_000_000);
+            assert!(cost > 27 * old_fill_cost_lamports);
+        }
     }
 
     // ---- X1 `enable_x1_tx_v1_fees`: v1 fee follows `TransactionConfig` ----
@@ -2091,43 +2353,47 @@ mod tests {
     fn test_v1_fee_gate_on_honors_config_compute_unit_limit() {
         let payer = Keypair::new();
         let features = fee_features_v1(true);
-        let fee = |ixs: &[solana_instruction::Instruction], limit: Option<u32>| {
-            let message = v1_message_with_limit(&payer, ixs, limit);
-            calculate_fee_with_compute_unit_limit(&message, 5000, 0, limit, features)
-        };
+        // Under the v1 fee rules every v1 message also pays 10 lamports per
+        // billable byte; `expected_compute_fee` is the CU part.
+        let assert_fee =
+            |ixs: &[solana_instruction::Instruction], limit: Option<u32>, expected_compute_fee| {
+                let message = v1_message_with_limit(&payer, ixs, limit);
+                let expected = expected_compute_fee + v1_byte_fee(&message);
+                assert_eq!(
+                    calculate_fee_with_compute_unit_limit(&message, 5000, 0, limit, features),
+                    expected
+                );
+            };
         // The configured limit replaces the 200,000-CU default ...
-        assert_eq!(fee(&[non_builtin_ix()], Some(1_000_000)), 10_000_000);
-        assert_eq!(fee(&[non_builtin_ix()], Some(5_000)), 50_000);
-        assert_eq!(
-            fee(&[non_builtin_ix(), non_builtin_ix()], Some(300_000)),
-            3_000_000
+        assert_fee(&[non_builtin_ix()], Some(1_000_000), 10_000_000);
+        assert_fee(&[non_builtin_ix()], Some(5_000), 50_000);
+        assert_fee(
+            &[non_builtin_ix(), non_builtin_ix()],
+            Some(300_000),
+            3_000_000,
         );
         // ... clamped to MAX_COMPUTE_UNIT_LIMIT ...
-        assert_eq!(fee(&[non_builtin_ix()], Some(u32::MAX)), 14_000_000);
+        assert_fee(&[non_builtin_ix()], Some(u32::MAX), 14_000_000);
         // ... a zero limit still pays the minimum base fee ...
-        assert_eq!(fee(&[non_builtin_ix()], Some(0)), MINIMUM_BASE_FEE);
+        assert_fee(&[non_builtin_ix()], Some(0), MINIMUM_BASE_FEE);
         // ... and builtins keep their fixed cost on top.
-        assert_eq!(
-            fee(
-                &[
-                    system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1),
-                    non_builtin_ix()
-                ],
-                Some(10_000)
-            ),
-            101_500
+        assert_fee(
+            &[
+                system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1),
+                non_builtin_ix(),
+            ],
+            Some(10_000),
+            101_500,
         );
         // A SetComputeUnitLimit instruction is ignored: it does not set a v1
         // transaction's limit (only its own 150 CU builtin cost counts).
-        assert_eq!(
-            fee(
-                &[
-                    ComputeBudgetInstruction::set_compute_unit_limit(0),
-                    non_builtin_ix()
-                ],
-                Some(1_400_000)
-            ),
-            14_001_500
+        assert_fee(
+            &[
+                ComputeBudgetInstruction::set_compute_unit_limit(0),
+                non_builtin_ix(),
+            ],
+            Some(1_400_000),
+            14_001_500,
         );
         // Without the configured limit (callers of plain `calculate_fee`) the
         // instruction is still ignored and the default stands.
@@ -2139,12 +2405,15 @@ mod tests {
             ],
             Some(1_400_000),
         );
-        assert_eq!(calculate_fee(&message, 5000, 0, features), 2_001_500);
+        assert_eq!(
+            calculate_fee(&message, 5000, 0, features),
+            2_001_500 + v1_byte_fee(&message)
+        );
         // Priority fee is added on top; a fee-less bank stays fee-less.
         let message = v1_message_with_limit(&payer, &[non_builtin_ix()], Some(1_000));
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 5000, 777, Some(1_000), features),
-            10_777
+            10_777 + v1_byte_fee(&message)
         );
         assert_eq!(
             calculate_fee_with_compute_unit_limit(&message, 0, 777, Some(1_000), features),
@@ -2295,8 +2564,8 @@ mod tests {
     }
 
     /// A native ML-DSA-87 transfer (7,487 bytes) pays the ML-DSA-87 signer
-    /// price plus the `enable_tx_v1_8k` size surcharge; ML-DSA-44 is
-    /// unchanged and pays no surcharge.
+    /// price plus the v1 per-byte fee; ML-DSA-44 (4,000 bytes) pays its signer
+    /// price plus the per-byte fee for its bytes too.
     #[test]
     fn test_native_transfer_fee_per_level() {
         use x1_mldsa_account::builder::{MlDsaAccountKeypair, transfer};
@@ -2334,15 +2603,23 @@ mod tests {
         assert_eq!(size87, 7487);
         let m44 = sanitize(&tx44);
         let m87 = sanitize(&tx87);
-        assert_eq!(calculate_fee(&m44, 5000, 0, features), (150 + 14_400) * 10);
-        // billable size excludes the 8 config bytes (CU limit + loaded data)
-        let surcharge = (size87 - 8 - 4096) * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE;
-        assert_eq!(large_transaction_size_fee(&m87, features), surcharge);
+        // Billable size excludes the 8 config bytes (CU limit + loaded data)
+        // and every billable byte is charged.
+        let byte_fee44 = v1_byte_fee(&m44);
+        let byte_fee87 = v1_byte_fee(&m87);
+        assert_eq!(byte_fee44, (4_000 - 8) * 10);
+        assert_eq!(byte_fee87, (size87 as u64 - 8) * 10);
+        assert_eq!(large_transaction_size_fee(&m44, features), byte_fee44);
+        assert_eq!(large_transaction_size_fee(&m87, features), byte_fee87);
+        assert_eq!(
+            calculate_fee(&m44, 5000, 0, features),
+            (150 + 14_400) * 10 + byte_fee44
+        );
         assert_eq!(
             calculate_fee(&m87, 5000, 0, features),
-            (150 + 38_400) * 10 + surcharge
+            (150 + 38_400) * 10 + byte_fee87
         );
-        assert_eq!(surcharge, 33_830);
+        assert_eq!(byte_fee87, 74_790);
         // enable_mldsa_87 off: priced as before the gate (the transaction is
         // rejected at signature verification anyway)
         let off = FeeFeatures {
@@ -2351,7 +2628,7 @@ mod tests {
         };
         assert_eq!(
             calculate_fee(&m87, 5000, 0, off),
-            (150 + 14_400) * 10 + surcharge
+            (150 + 14_400) * 10 + byte_fee87
         );
     }
 
@@ -2410,7 +2687,8 @@ mod tests {
     /// a vote-shaped v0 or v1 transaction pays the normal fee before the
     /// Alpenglow genesis certificate too (the vote builtin's fee-model price
     /// plus its prioritization fee); a legacy vote (what validators send)
-    /// stays free. With the gate off every version is exempt, as before.
+    /// stays free. A v1 message also pays the v1 per-byte fee whenever it is
+    /// exempt or not. With the gate off every version is exempt, as before.
     #[test_case(true; "tower_sync")]
     #[test_case(false; "vote")]
     fn test_vote_fee_exemption_is_legacy_only_under_the_fee_model(tower_sync: bool) {
@@ -2425,12 +2703,18 @@ mod tests {
         };
         for alpenglow in [false, true] {
             for (version, message) in vote_messages(tower_sync) {
-                // Gate off: exempt, whatever the version.
+                let byte_fee = if version == "v1" {
+                    v1_byte_fee(&message)
+                } else {
+                    0
+                };
+                // Gate off: exempt, whatever the version (a v1 vote still pays
+                // its bytes).
                 let off = model(false, alpenglow);
                 assert!(is_vote_fee_exempt(&message, off), "{version}");
                 assert_eq!(
                     calculate_fee_details(&message, 5000, PRIORITY, off),
-                    FeeDetails::default(),
+                    FeeDetails::new(byte_fee, 0),
                     "{version}"
                 );
                 // Gate on: legacy exempt, v0 and v1 pay.
@@ -2443,7 +2727,11 @@ mod tests {
                     if legacy {
                         assert_eq!(fee, 0, "{version} {limit:?}");
                     } else {
-                        assert_eq!(fee, VOTE_FEE + PRIORITY, "{version} {limit:?}");
+                        assert_eq!(
+                            fee,
+                            VOTE_FEE.saturating_add(PRIORITY).saturating_add(byte_fee),
+                            "{version} {limit:?}"
+                        );
                     }
                 }
             }
@@ -2476,6 +2764,13 @@ mod tests {
             ];
             let after_genesis = features(true, true);
             for (version, message) in vote_messages(tower_sync) {
+                let byte_fee = if (base.v1_fee_rules() || base.enable_tx_v1_8k)
+                    && version == "v1"
+                {
+                    v1_byte_fee(&message)
+                } else {
+                    0
+                };
                 for (state, exempt_features) in exempt {
                     assert!(
                         is_vote_fee_exempt(&message, exempt_features),
@@ -2483,7 +2778,7 @@ mod tests {
                     );
                     assert_eq!(
                         calculate_fee_details(&message, 5000, PRIORITY, exempt_features),
-                        FeeDetails::default(),
+                        FeeDetails::new(byte_fee, 0),
                         "{version} {state}"
                     );
                     for limit in [None, Some(0), Some(200_000)] {
@@ -2495,7 +2790,7 @@ mod tests {
                                 limit,
                                 exempt_features
                             ),
-                            0,
+                            byte_fee,
                             "{version} {state} {limit:?}"
                         );
                     }
@@ -2505,11 +2800,17 @@ mod tests {
                 // charged, prioritization fee included.
                 assert!(!is_vote_fee_exempt(&message, after_genesis), "{version}");
                 let details = calculate_fee_details(&message, 5000, PRIORITY, after_genesis);
-                assert_eq!(details.transaction_fee(), VOTE_FEE, "{version}");
+                assert_eq!(
+                    details.transaction_fee(),
+                    VOTE_FEE.saturating_add(byte_fee),
+                    "{version}"
+                );
                 assert_eq!(details.prioritization_fee(), PRIORITY, "{version}");
                 assert_eq!(
                     calculate_fee(&message, 5000, PRIORITY, after_genesis),
-                    VOTE_FEE + PRIORITY,
+                    VOTE_FEE
+                        .saturating_add(byte_fee)
+                        .saturating_add(PRIORITY),
                     "{version}"
                 );
                 // Same answer with the configured compute-unit limit the bank
@@ -2523,7 +2824,9 @@ mod tests {
                             limit,
                             after_genesis
                         ),
-                        VOTE_FEE + PRIORITY,
+                        VOTE_FEE
+                            .saturating_add(byte_fee)
+                            .saturating_add(PRIORITY),
                         "{version} {limit:?}"
                     );
                 }
