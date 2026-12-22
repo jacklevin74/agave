@@ -111,11 +111,42 @@ the address.
      ANDs them) and genesis never activates it (`activate_x1_pq_features` leaves it out).
    * Activate it with its governance-derived id (SIGAUDIT NC1), by the governance key.
 
-## 6. Verified already / open
+## 6. Verified: native addresses as owners and authorities
 
-* Verified in tree: ML-DSA transfer and ML-DSA fee payer (`runtime/src/bank/tests.rs:14094`).
-* Open (tests to add): native ML-DSA address as durable-nonce authority, stake authority (core-BPF stake), upgrade
-  authority, SPL token owner. These programs only check the signer flag, so they should work, but this is UNVERIFIED.
+A native (off-curve) ML-DSA-44 or ML-DSA-87 address works as an owner and authority in the flows below. No runtime or
+program change was needed. Each case signs with real ML-DSA keys, passes `Bank::verify_transaction`
+(`FullVerification`) and then runs in a `Bank` against the program binaries of `solana-program-binaries`. The tests are
+in `runtime/tests/mldsa_offcurve_compat.rs` unless another file is named.
+
+| flow | result | covered | tests |
+|---|---|---|---|
+| ML-DSA transfer and fee payer | works | transfer, fee | `bank::tests::test_mldsa_native_account_fee_payer_and_transfer` |
+| durable nonce | works | create + initialize, durable transaction, replay refused, authorize, old authority refused, withdraw; authority that is not the fee payer | `test_offcurve_durable_nonce_authority`, `test_offcurve_nonce_authority_not_fee_payer` |
+| stake (core-BPF 5.1.0), `require_mldsa_stake_authority` off and on | works | seed account of a native base, initialize, delegate, deactivate, authorize staker and withdrawer, old authority refused, withdraw; `AuthorizeChecked` from Ed25519 to ML-DSA | `test_offcurve_stake_authorities`, `test_offcurve_stake_authorize_checked` |
+| BPF Loader Upgradeable | works | `SetAuthorityChecked` from Ed25519 to ML-DSA, buffer create and write, `Upgrade`, invoke, `SetAuthority`, old authority refused, `Close` | `test_offcurve_upgrade_authority` |
+| SPL Token (`p-token` 1.0.0) and Token-2022 (10.0.0), base instructions | works | token account owner, mint authority, freeze authority, delegate, transfer, burn, close account, `SetAuthority` of the mint | `test_offcurve_spl_token_and_ata` |
+| Associated Token Account (1.1.1) | works; `@solana/spl-token` derivation **needs `allowOwnerOffCurve = true`** | derivation, `Create`, `CreateIdempotent`, use | `test_offcurve_spl_token_and_ata`, `test_offcurve_ata_derivation_vector`, `tools/mldsa-js/test/offcurve.test.js` |
+| re-keyed Ed25519 address under the sunset | works | durable nonce authority; Ed25519 alone refused | `test_rekeyed_address_durable_nonce_authority_under_sunset` |
+
+**ATA derivation.** The ATA is a program-derived address whose seeds include the owner; the derivation accepts any 32
+bytes (`Pubkey::find_program_address`, `get_associated_token_address_with_program_id`,
+`PublicKey.findProgramAddressSync`). `getAssociatedTokenAddress[Sync]` of `@solana/spl-token` checks the owner itself
+and throws `TokenOwnerOffCurveError` unless `allowOwnerOffCurve` is true (checked by hand with 0.4.15; that package is
+not a dependency of this repository).
+
+**Constraints.**
+* **One ML-DSA signer per transaction.** An instruction that needs the current **and** the new authority to sign cannot
+  move control from one ML-DSA key to a different one: stake `AuthorizeChecked`, loader `SetAuthorityChecked`, and the
+  other `*Checked` forms. Use the unchecked instruction. Likewise a token multisig cannot collect two ML-DSA members'
+  signatures in one transaction.
+* **Re-keyed signers under the sunset** must list the re-key record among the account keys (§7), for every
+  instruction, for example by adding `prove(A)`. A durable-nonce transaction puts it after `advance_nonce_account`.
+* **`solana-program-test`.** By code reading, not tested: `BanksClient` verifies with `SanitizedTransaction::verify`
+  (`banks-server/src/banks_server.rs`), which is Ed25519 only, so it cannot process native ML-DSA transactions. Use a
+  `Bank` as the tests above do, or a test validator.
+
+**Not covered.** Token-2022 extensions; program binaries other than the versions above (a cluster runs what its genesis
+and upgrades put there); a multi-node or localnet run of these flows; wallets.
 
 ## 7. Implementation (phase 2)
 

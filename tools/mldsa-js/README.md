@@ -79,6 +79,20 @@ hard-coded. `rpc.confirm` reports the fee the cluster charged; ask the RPC (`get
 ML-DSA-87 transfer and hybrid are byte-identical to the Rust CLI's, and the `vectors_87` address vectors are shared
 with it.
 
+### SPL tokens and ATAs
+
+A native ML-DSA address is off the Ed25519 curve, like a program-derived address. It can own token accounts and be a
+mint, freeze or delegate authority, but `@solana/spl-token` refuses to derive its associated token account by default
+(`TokenOwnerOffCurveError`). Pass `allowOwnerOffCurve = true`:
+
+```js
+import { getAssociatedTokenAddressSync } from '@solana/spl-token';
+const ata = getAssociatedTokenAddressSync(mint, new PublicKey(kp.nativeAddress()), true /* allowOwnerOffCurve */);
+```
+
+The derivation itself (`PublicKey.findProgramAddressSync`, Rust `get_associated_token_address`) accepts any owner.
+`test/offcurve.test.js` holds addresses shared with the Rust runtime test.
+
 ## CLI
 
 ```sh

@@ -6813,6 +6813,10 @@ await rpc.confirm(sig);
 <h2 id="wallet-extension-guide-7-receiving-display-and-account-discovery">7. Receiving, display and account discovery</h2>
 <h3 id="wallet-extension-guide-7-1-receiving-in-pr-71-semantics">7.1 Receiving (In PR #71 semantics)</h3>
 <p>Sending XNT <strong>to</strong> an ML-DSA address is an ordinary system transfer to a 32-byte address. The sender can be Ed25519 or ML-DSA, and nothing about the receiver's key is checked. If the account does not exist yet, the transfer creates it. The full public key stays hidden until the owner spends. It works like Bitcoin pay-to-hash.</p>
+<p><strong>SPL tokens.</strong> An ML-DSA address can own token accounts. Because it is off-curve, pass <code>allowOwnerOffCurve = true</code> to
+<code>getAssociatedTokenAddress[Sync]</code> of <code>@solana/spl-token</code>, both for the wallet's own accounts and when sending tokens to
+an ML-DSA recipient; the default throws <code>TokenOwnerOffCurveError</code>. See
+<a href="../x1-pq/05-user-transactions.md"><code>05-user-transactions.md</code></a> §6.</p>
 <h3 id="wallet-extension-guide-7-2-display-proposed">7.2 Display (📝 PROPOSED)</h3>
 <ul>
 <li>Label the account type in the UI: "Post-quantum (ML-DSA-87)" or "Post-quantum (ML-DSA-44)". The address alone does <strong>not</strong> say which scheme it uses. The wallet knows the level only for its own keys, or after it has seen a spend (marker tag 1 or 3).</li>
@@ -8993,6 +8997,14 @@ they cost:</p>
   there; no wallet implements it yet.</li>
 <li><strong>Hardware wallets</strong> have no ML-DSA support yet.</li>
 <li><strong><code>x1-mldsa-sdk</code> is not published</strong> to npm.</li>
+<li><strong>Off-curve owners.</strong> A native address works as durable-nonce, stake and upgrade authority and as SPL Token /
+  Token-2022 owner, mint, freeze and delegate authority (<code>runtime/tests/mldsa_offcurve_compat.rs</code>; table in
+  <a href="../x1-pq/05-user-transactions.md"><code>05-user-transactions.md</code></a> §6). <code>@solana/spl-token</code> derives its associated token
+  account only with <strong><code>allowOwnerOffCurve = true</code></strong>; wallets and dApps that leave the default fail with
+  <code>TokenOwnerOffCurveError</code>.</li>
+<li><strong><code>*Checked</code> authority changes between two ML-DSA keys</strong> are impossible (one ML-DSA signer per transaction); use the
+  unchecked instruction.</li>
+<li><strong><code>solana-program-test</code>'s <code>BanksClient</code></strong> verifies Ed25519 only, so it cannot process native ML-DSA transactions.</li>
 <li>The SDKs sign deterministically only (see above); hedged signing exists only as a test helper
   (<code>resign_hedged</code>, behind <code>dev-context-only-utils</code>).</li>
 </ul>

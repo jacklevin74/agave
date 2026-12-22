@@ -354,6 +354,14 @@ they cost:
   there; no wallet implements it yet.
 * **Hardware wallets** have no ML-DSA support yet.
 * **`x1-mldsa-sdk` is not published** to npm.
+* **Off-curve owners.** A native address works as durable-nonce, stake and upgrade authority and as SPL Token /
+  Token-2022 owner, mint, freeze and delegate authority (`runtime/tests/mldsa_offcurve_compat.rs`; table in
+  [`05-user-transactions.md`](../x1-pq/05-user-transactions.md) §6). `@solana/spl-token` derives its associated token
+  account only with **`allowOwnerOffCurve = true`**; wallets and dApps that leave the default fail with
+  `TokenOwnerOffCurveError`.
+* **`*Checked` authority changes between two ML-DSA keys** are impossible (one ML-DSA signer per transaction); use the
+  unchecked instruction.
+* **`solana-program-test`'s `BanksClient`** verifies Ed25519 only, so it cannot process native ML-DSA transactions.
 * The SDKs sign deterministically only (see above); hedged signing exists only as a test helper
   (`resign_hedged`, behind `dev-context-only-utils`).
 
