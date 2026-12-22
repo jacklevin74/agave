@@ -11,6 +11,13 @@
 //! (c) NIST ACVP sigVer (external/pure) and Wycheproof verify vectors
 //!     (`tests/data`, see `tests/data/README.md`).
 //!
+//! `verify` includes the structural pre-check, so malformed hints and
+//! out-of-range `z` do not reach AWS-LC here. The unit tests in
+//! `src/precheck/tests.rs` also compare verdicts with AWS-LC called directly.
+//! AWS-LC rejects a forgery on either side of an encoding boundary, so the
+//! exact boundaries are established against RustCrypto's decoder and by the
+//! valid Wycheproof vectors that sit on them.
+//!
 //! Run with `--nocapture` to see the counts. `X1_MLDSA_DIFF_ITERS` scales the
 //! number of random keys per parameter set (default 24).
 #![allow(clippy::arithmetic_side_effects)]

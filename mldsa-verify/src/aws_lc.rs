@@ -44,10 +44,17 @@
 //! So a failure in steps 1-3, or step 4 returning anything but 1 without
 //! exactly that one error queued (the queue is cleared right before the call,
 //! see below), is an unexpected failure: rejected and logged with the step
-//! and the AWS-LC error code. The differential tests (well-sized garbage keys
-//! and signatures, ~140k tampered signatures, Wycheproof, ACVP) exercise the
-//! reject path; `invalid_signature_error_code` pins the expected error code
-//! so a classification change in a future AWS-LC shows up as a test failure.
+//! and the AWS-LC error code.
+//!
+//! `crate::verify` rejects malformed hints and out-of-range `z` in
+//! `crate::precheck`, before AWS-LC, so in `tests/differential.rs` only
+//! well-formed signatures (wrong challenge, key, message or context) reach
+//! AWS-LC's reject path. Its handling of malformed encodings is exercised by
+//! the tests that call this module directly (`compare` in
+//! `src/precheck/tests.rs`, `invalid_signature_error_code`) and by the
+//! start-up vectors below. `invalid_signature_error_code` also pins the
+//! expected error code, so a classification change in a future AWS-LC shows
+//! up as a test failure.
 //!
 //! # FFI hygiene (checked for every call below)
 //!
@@ -371,6 +378,9 @@ impl Drop for MdCtx {
 
 /// Verify; see the module docs for the FFI contract. An invalid signature is
 /// `false`; so is an unexpected AWS-LC failure (logged).
+///
+/// This is AWS-LC's own verdict, without `crate::precheck`: `crate::verify`
+/// runs the pre-check first, the tests compare the two.
 pub(crate) fn verify(
     level: Level,
     public_key: &[u8],
@@ -391,6 +401,12 @@ pub(crate) fn verify(
     checked_verify(level, public_key, message, context, signature)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Verifications this thread handed to AWS-LC.
+    pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `verify_inner` with the error queue cleared before (so the classification
 /// only sees what this verification queued) and after (so nothing leaks to
 /// the next call). Lengths must already be checked.
@@ -401,6 +417,8 @@ fn checked_verify(
     context: &[u8],
     signature: &[u8],
 ) -> bool {
+    #[cfg(test)]
+    CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
     clear_error_queue();
     let ok = verify_inner(level, public_key, message, context, signature);
     clear_error_queue();
