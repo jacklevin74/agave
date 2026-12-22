@@ -4049,7 +4049,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0392: Relaxation of post-execution min_balance check",
         ),
         (enable_tx_v1::id(), "SIMD-0385: Transaction V1"),
-        (enable_tx_v2::id(), "SIMD-0759: Transaction V2 (typed signatures)"),
+        (
+            enable_tx_v2::id(),
+            "SIMD-0759: Transaction V2 (typed signatures)",
+        ),
         (
             validate_fee_vote_transaction_instructions::id(),
             "X1: validate the instructions of fee-exempt vote transactions",
