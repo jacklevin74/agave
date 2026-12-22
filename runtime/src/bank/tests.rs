@@ -16346,7 +16346,10 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
         config,
     )
     .unwrap();
-    assert!(wincode::serialized_size(&tx).unwrap() <= 8192);
+    assert!(
+        wincode::serialized_size(&tx).unwrap() as usize
+            <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+    );
     assert_eq!(process_one(&bank, tx), Ok(()));
     let record = anchor_record(&bank, &vote2).unwrap();
     assert_eq!(record.node_identity, node_pk);
@@ -16519,7 +16522,10 @@ fn test_x1_cli_anchor_ops_with_mldsa_withdrawer() {
             &opts,
         )
         .unwrap();
-        assert!(wincode::serialized_size(&tx).unwrap() <= 8192);
+        assert!(
+            wincode::serialized_size(&tx).unwrap() as usize
+                <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+        );
         process_one(bank, tx)
     };
     let key1 = MlDsaIdentityKeypair::from_seed(Level::MlDsa44, &[53; 32]).unwrap();
@@ -18321,7 +18327,11 @@ mod tx_v2 {
         fund(&bank, &[payer, authority]);
         let destination = Pubkey::new_unique();
         let wire = transfer_wire(&bank, &[payer, authority], &destination);
-        assert!(wire.len() > 4096 && wire.len() <= 8192, "{}", wire.len());
+        assert!(
+            wire.len() > 4096 && wire.len() <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+            "{}",
+            wire.len()
+        );
 
         let tx = verify(&bank, &wire, FULL).unwrap();
         assert_eq!(tx.typed_mldsa_signer_mask(), 0b11);

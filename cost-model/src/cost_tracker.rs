@@ -1497,10 +1497,24 @@ mod block_tx_bytes_tests {
     }
 
     #[test]
-    fn test_block_tx_bytes_limit_enforced() {
+    fn test_block_tx_bytes_limit_enforced_8k() {
+        run_block_tx_bytes_limit_enforced(7_900, 8_192);
+    }
+
+    #[test]
+    fn test_block_tx_bytes_limit_enforced_12k() {
+        run_block_tx_bytes_limit_enforced(12_000, 12_288);
+    }
+
+    fn run_block_tx_bytes_limit_enforced(data_len: usize, max_size: u64) {
         let payer = Keypair::new();
         let txs: Vec<_> = (0..3)
-            .map(|_| runtime_tx(v1_tx(&payer, 7_900, v1::TransactionConfig::default()), None))
+            .map(|_| {
+                runtime_tx(
+                    v1_tx(&payer, data_len, v1::TransactionConfig::default()),
+                    None,
+                )
+            })
             .collect();
         let feature_set = feature_set();
         let costs: Vec<_> = txs
@@ -1508,7 +1522,7 @@ mod block_tx_bytes_tests {
             .map(|tx| CostModel::calculate_cost(tx, &feature_set))
             .collect();
         let size = transaction_wire_size(&txs[0]);
-        assert!(size > 8_000 && size <= 8_192, "{size}");
+        assert!(size > data_len as u64 && size <= max_size, "{size}");
 
         let mut tracker = CostTracker::default();
         tracker.set_block_tx_bytes_limit(Some(2 * size));

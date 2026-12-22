@@ -1040,7 +1040,7 @@ async fn run_large_transaction_limit_resend(transaction_size: usize) {
         None,
         QuicStreamerConfig {
             stream_receive_window_size: 4096,
-            max_stream_data_bytes: 8192,
+            max_stream_data_bytes: 12_288,
             max_large_transactions_in_flight_per_connection: 1,
             ..QuicStreamerConfig::default_for_tests()
         },
@@ -1102,6 +1102,11 @@ async fn test_large_transaction_limit_stop_is_resent_5000() {
 #[tokio::test]
 async fn test_large_transaction_limit_stop_is_resent_8192() {
     run_large_transaction_limit_resend(8_192).await;
+}
+
+#[tokio::test]
+async fn test_large_transaction_limit_stop_is_resent_12288() {
+    run_large_transaction_limit_resend(12_288).await;
 }
 
 /// X1 gap 8, phase 3 (`enable_mldsa_server_attestation`): an anchored

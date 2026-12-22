@@ -1879,6 +1879,11 @@ mod tests {
             large_transaction_size_fee(&at(8192), fee_features_8k(true)),
             40_960
         );
+        // the cap: (12,288 - 4,096) x 10
+        assert_eq!(
+            large_transaction_size_fee(&at(12_288), fee_features_8k(true)),
+            81_920
+        );
         // legacy: never a surcharge
         let payer = Keypair::new();
         let legacy = new_sanitized_message(Message::new(
@@ -2110,6 +2115,14 @@ mod tests {
         assert_eq!(
             calculate_fee(&vote_8k, 5000, 0, fee_features_8k(true)),
             40_960
+        );
+
+        // The same at the size cap.
+        let (vote_12k, wire) = padded_v1_vote(12_288 - probe_wire as usize);
+        assert_eq!(wire, 12_288);
+        assert_eq!(
+            calculate_fee(&vote_12k, 5000, 0, fee_features_8k(true)),
+            81_920
         );
 
         // Gate off: unchanged from before (0). Such a transaction cannot pass the

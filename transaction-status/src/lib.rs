@@ -1000,7 +1000,10 @@ mod test {
     use {
         super::*,
         solana_transaction::{
-            typed_signature::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, TypedSignature},
+            typed_signature::{
+                ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, ML_DSA_87_PUBLIC_KEY_LEN,
+                ML_DSA_87_SIGNATURE_LEN, TypedSignature,
+            },
             versioned::VersionedTransactionV2,
         },
     };
@@ -1368,5 +1371,21 @@ mod test {
                 }])
             );
         }
+    }
+
+    #[test]
+    fn test_v2_typed_signatures_print_ml_dsa_87_scheme() {
+        let VersionedMessage::V2(message, _) = v2_transaction().message else {
+            unreachable!();
+        };
+        let transaction = VersionedTransaction::from(VersionedTransactionV2 {
+            signatures: vec![TypedSignature::MlDsa87 {
+                bump: 1,
+                public_key: Box::new([2; ML_DSA_87_PUBLIC_KEY_LEN]),
+                signature: Box::new([3; ML_DSA_87_SIGNATURE_LEN]),
+            }],
+            message,
+        });
+        assert_eq!(ui_typed_signatures(&transaction).unwrap()[0].scheme, 128);
     }
 }

@@ -86,7 +86,7 @@ pub const STREAM_STOP_CODE_LARGE_TRANSACTION_LIMIT: u32 = 6;
 /// exists. Consumers that may hold a transaction for a long time (the banking
 /// stage buffer and the forwarding stage, up to the transaction's max age)
 /// must take its bytes through this function at the sigverify handoff: a
-/// large payload (at most 8 KiB) is copied into an owned buffer, so the slot
+/// large payload (at most 12 KiB) is copied into an owned buffer, so the slot
 /// is released as soon as the sigverified batch is dropped. Otherwise one
 /// sender could keep `max_large_transactions_in_flight_per_connection`
 /// transactions parked downstream and get every other large transaction on
@@ -175,8 +175,10 @@ impl PacketAccumulator {
     // length, which is acceptable for streams already past the expected chunk count.
     // Allocating the full cap up front is acceptable because handle_connection reads one
     // stream per connection at a time, so a peer can hold at most one such buffer per
-    // connection. Revisit this if streams are ever read concurrently or the cap grows
-    // well beyond a few KiB.
+    // connection. At the TPU's 12,288-byte cap a full-size stream is about 11
+    // datagrams, more than MAX_EXPECTED_TRANSACTION_CHUNKS, so it is normally
+    // coalesced into one 12,288-byte buffer. Revisit this if streams are ever read
+    // concurrently or the cap grows well beyond that.
     fn push(&mut self, chunk: Bytes, max_size: usize) {
         if self.coalesced.is_none() && self.chunks.len() >= MAX_EXPECTED_TRANSACTION_CHUNKS {
             let mut buf = BytesMut::with_capacity(max_size);
@@ -2716,11 +2718,20 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
-    /// The validator's TPU configuration (the audit's finding 8): an
-    /// 8,192-byte stream completes with a 4,096-byte per-stream receive
-    /// window, since the window is extended as the server reads.
+    /// The validator's TPU configuration (the audit's finding 8): a stream of
+    /// up to the cap (12,288 bytes) completes with a 4,096-byte per-stream
+    /// receive window, since the window is extended as the server reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_client_connection_accepts_8192_byte_stream_with_4096_window() {
+    async fn test_client_connection_accepts_stream_over_4096_window_8192() {
+        run_client_connection_accepts_stream_over_4096_window(8192).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_connection_accepts_stream_over_4096_window_12288() {
+        run_client_connection_accepts_stream_over_4096_window(12_288).await;
+    }
+
+    async fn run_client_connection_accepts_stream_over_4096_window(size: usize) {
         let SpawnTestServerResult {
             join_handle,
             receiver,
@@ -2731,7 +2742,7 @@ pub mod test {
             None,
             QuicStreamerConfig {
                 stream_receive_window_size: 4096,
-                max_stream_data_bytes: 8192,
+                max_stream_data_bytes: size as u32,
                 ..QuicStreamerConfig::default_for_tests()
             },
             SwQosConfig::default(),
@@ -2739,10 +2750,10 @@ pub mod test {
 
         let client_connection = make_client_endpoint(&server_address, None).await;
         let mut send_stream = client_connection.open_uni().await.unwrap();
-        send_stream.write_all(&[42; 8192]).await.unwrap();
+        send_stream.write_all(&vec![42; size]).await.unwrap();
         send_stream.finish().unwrap();
 
-        check_received_packets(receiver, 1, 8192).await;
+        check_received_packets(receiver, 1, size).await;
         assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
 
         cancel.cancel();
@@ -2757,7 +2768,7 @@ pub mod test {
         stats: &StreamerStats,
         limiter: &LargeTransactionLimiter,
     ) -> Result<StreamState, StreamError> {
-        feed_stream_with_max(len, 8192, sender, stats, limiter)
+        feed_stream_with_max(len, 12_288, sender, stats, limiter)
     }
 
     fn feed_stream_with_max(
@@ -2794,7 +2805,16 @@ pub mod test {
     }
 
     #[test]
-    fn test_large_transaction_in_flight_limit() {
+    fn test_large_transaction_in_flight_limit_8192() {
+        run_large_transaction_in_flight_limit(8192);
+    }
+
+    #[test]
+    fn test_large_transaction_in_flight_limit_12288() {
+        run_large_transaction_in_flight_limit(12_288);
+    }
+
+    fn run_large_transaction_in_flight_limit(size: usize) {
         let (sender, receiver) = unbounded();
         let stats = StreamerStats::default();
         let limiter = LargeTransactionLimiter::new(2);
@@ -2802,7 +2822,7 @@ pub mod test {
         // Two large transactions are admitted and stay in flight while the
         // packets are held downstream.
         assert_matches!(
-            feed_stream(8192, &sender, &stats, &limiter),
+            feed_stream(size, &sender, &stats, &limiter),
             Ok(StreamState::Finished)
         );
         assert_matches!(
@@ -2813,7 +2833,7 @@ pub mod test {
 
         // A third large one is dropped ...
         assert_eq!(
-            feed_stream(8192, &sender, &stats, &limiter).err(),
+            feed_stream(size, &sender, &stats, &limiter).err(),
             Some(StreamError::LargeTransactionLimit)
         );
         assert_eq!(
@@ -2834,16 +2854,16 @@ pub mod test {
         // Received packets keep their slot until the packet bytes are dropped.
         let first = receiver.try_recv().unwrap();
         assert_eq!(first.len(), 1);
-        assert_eq!(first.first().unwrap().meta().size, 8192);
+        assert_eq!(first.first().unwrap().meta().size, size);
         let first_bytes = first.first().unwrap().data(..).unwrap().to_vec();
-        assert_eq!(first_bytes, vec![7u8; 8192]);
+        assert_eq!(first_bytes, vec![7u8; size]);
         assert_eq!(limiter.in_flight(), 2);
         drop(first);
         assert_eq!(limiter.in_flight(), 1);
 
         // The freed slot admits the next large transaction.
         assert_matches!(
-            feed_stream(8192, &sender, &stats, &limiter),
+            feed_stream(size, &sender, &stats, &limiter),
             Ok(StreamState::Finished)
         );
         assert_eq!(limiter.in_flight(), 2);
@@ -2861,7 +2881,7 @@ pub mod test {
 
     /// The 1233..=4096-byte v1 class (the only large class while
     /// `enable_tx_v1_8k` is off) goes through the same in-flight limit as 8 KiB
-    /// transactions, with a 4096-byte stream limit as well as with 8192.
+    /// transactions, with a 4096-byte stream limit as well as with 8192 or 12,288.
     #[test]
     fn test_large_transaction_limit_covers_1233_to_4096_bytes_max_stream_4096() {
         run_large_transaction_limit_covers_1233_to_4096_bytes(4096);
@@ -2870,6 +2890,11 @@ pub mod test {
     #[test]
     fn test_large_transaction_limit_covers_1233_to_4096_bytes_max_stream_8192() {
         run_large_transaction_limit_covers_1233_to_4096_bytes(8192);
+    }
+
+    #[test]
+    fn test_large_transaction_limit_covers_1233_to_4096_bytes_max_stream_12288() {
+        run_large_transaction_limit_covers_1233_to_4096_bytes(12_288);
     }
 
     fn run_large_transaction_limit_covers_1233_to_4096_bytes(max_stream_data_bytes: u32) {
@@ -2943,12 +2968,12 @@ pub mod test {
 
         // Without the copy: the held packets pin every slot.
         for _ in 0..LIMIT {
-            assert_matches!(feed(8192), Ok(StreamState::Finished));
+            assert_matches!(feed(12_288), Ok(StreamState::Finished));
         }
         let held: Vec<PacketBatch> = receiver.try_iter().collect();
         assert_eq!(held.len(), LIMIT);
         assert_eq!(limiter.in_flight(), LIMIT);
-        assert_eq!(feed(8192).err(), Some(StreamError::LargeTransactionLimit));
+        assert_eq!(feed(12_288).err(), Some(StreamError::LargeTransactionLimit));
         assert_eq!(
             feed(PACKET_DATA_SIZE + 1).err(),
             Some(StreamError::LargeTransactionLimit)
@@ -2961,7 +2986,7 @@ pub mod test {
         let mut downstream = Vec::new();
         for round in 0..3 {
             for _ in 0..LIMIT {
-                assert_matches!(feed(8192), Ok(StreamState::Finished));
+                assert_matches!(feed(12_288), Ok(StreamState::Finished));
             }
             assert_matches!(feed(PACKET_DATA_SIZE), Ok(StreamState::Finished));
             for batch in receiver.try_iter() {
@@ -3001,7 +3026,7 @@ pub mod test {
         // max_stream_data_bytes takes a slot and gives it back when the
         // accumulator is dropped.
         assert_eq!(
-            feed_stream(8193, &sender, &stats, &limiter).err(),
+            feed_stream(12_289, &sender, &stats, &limiter).err(),
             Some(StreamError::Invalid)
         );
         assert_eq!(limiter.in_flight(), 0);
@@ -3020,12 +3045,21 @@ pub mod test {
     /// A coalesced stream (more than `MAX_EXPECTED_TRANSACTION_CHUNKS`
     /// chunks) keeps its slot through the packet buffer as well.
     #[test]
-    fn test_large_transaction_guard_held_by_coalesced_stream() {
+    fn test_large_transaction_guard_held_by_coalesced_stream_8192() {
+        run_large_transaction_guard_held_by_coalesced_stream(8192);
+    }
+
+    #[test]
+    fn test_large_transaction_guard_held_by_coalesced_stream_12288() {
+        run_large_transaction_guard_held_by_coalesced_stream(12_288);
+    }
+
+    fn run_large_transaction_guard_held_by_coalesced_stream(size: usize) {
         let (sender, receiver) = unbounded();
         let stats = StreamerStats::default();
         let limiter = LargeTransactionLimiter::new(1);
         let mut accum = PacketAccumulator::new(Meta::default());
-        let data = vec![5u8; 8192];
+        let data = vec![5u8; size];
         for chunk in data.chunks(256) {
             assert_matches!(
                 handle_chunks(
@@ -3035,7 +3069,7 @@ pub mod test {
                     &sender,
                     &stats,
                     ConnectionPeerType::Unstaked,
-                    8192,
+                    size as u32,
                     &limiter,
                 ),
                 Ok(StreamState::Receiving)
@@ -3050,7 +3084,7 @@ pub mod test {
                 &sender,
                 &stats,
                 ConnectionPeerType::Unstaked,
-                8192,
+                size as u32,
                 &limiter,
             ),
             Ok(StreamState::Finished)
@@ -3063,8 +3097,17 @@ pub mod test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_quic_large_transaction_in_flight_limit() {
-        let max_stream_data_bytes = 8192;
+    async fn test_quic_large_transaction_in_flight_limit_8192() {
+        run_quic_large_transaction_in_flight_limit(8192).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_quic_large_transaction_in_flight_limit_12288() {
+        run_quic_large_transaction_in_flight_limit(12_288).await;
+    }
+
+    async fn run_quic_large_transaction_in_flight_limit(size: usize) {
+        let max_stream_data_bytes = size as u32;
         let SpawnTestServerResult {
             join_handle,
             receiver,
@@ -3074,7 +3117,7 @@ pub mod test {
         } = setup_quic_server(
             None,
             QuicStreamerConfig {
-                stream_receive_window_size: max_stream_data_bytes,
+                stream_receive_window_size: 4096,
                 max_stream_data_bytes,
                 max_large_transactions_in_flight_per_connection: 2,
                 ..QuicStreamerConfig::default_for_tests()
@@ -3111,11 +3154,11 @@ pub mod test {
                 .load(Ordering::Relaxed)
         };
 
-        send(8192).await;
-        send(8192).await;
+        send(size).await;
+        send(size).await;
         wait_for(|| admitted() == 2).await;
         // Third large stream: dropped, connection kept.
-        send(8192).await;
+        send(size).await;
         wait_for(|| limited() == 1).await;
         // Small transactions still flow.
         send(PACKET_DATA_SIZE).await;
@@ -3130,11 +3173,11 @@ pub mod test {
             }
         }
         sizes.sort_unstable();
-        assert_eq!(sizes, vec![PACKET_DATA_SIZE, 8192, 8192]);
+        assert_eq!(sizes, vec![PACKET_DATA_SIZE, size, size]);
         assert!(client_connection.close_reason().is_none());
 
         // Large transactions are admitted again on the same connection.
-        send(8192).await;
+        send(size).await;
         wait_for(|| admitted() == 3).await;
         let now = Instant::now();
         let batch = loop {
@@ -3144,7 +3187,7 @@ pub mod test {
             assert!(now.elapsed() < Duration::from_secs(10), "timed out");
             sleep(Duration::from_millis(10)).await;
         };
-        assert_eq!(batch.first().unwrap().meta().size, 8192);
+        assert_eq!(batch.first().unwrap().meta().size, size);
         assert_eq!(limited(), 1);
         assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
         assert!(client_connection.close_reason().is_none());
