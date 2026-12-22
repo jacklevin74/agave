@@ -1,0 +1,82 @@
+# X1 Solana TxV2 Compatibility Design (SIMD-0759)
+
+## 1. Authoritative Specification Sources
+
+- **SIMD-0759 (Typed Transaction Signers):**
+  `https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0759-typed-transaction-signers.md`
+- **SIMD-0385 (Transaction V1):** Base message format extended by SIMD-0759 (identical message layout, differing only in `VersionByte` and `TypedSignatures`).
+- **SIMD-0742 (8,192 B Transaction Size Cap):** Matches X1's `enable_tx_v1_8k` 8,192 B cap.
+- **SIMD-0784 (12 KB Transaction Size Cap, proposed):** Noted as a future owner decision; not enabled by default.
+- **@solana/kit experimental/tx-v2 reference:**
+  `https://raw.githubusercontent.com/anza-xyz/kit/experimental/tx-v2/examples/v2-transactions/src/example.ts`
+
+## 2. Wire Format (SIMD-0759)
+
+A v2 transaction is identical to a SIMD-0385 v1 transaction except:
+
+1. **VersionByte:** `130` (`0x82`, i.e., `MESSAGE_VERSION_PREFIX | 2`) instead of `129` (`0x81`).
+2. **Message:** Identical to v1 (header, config mask, static account keys, lifetime/blockhash, instructions). Every field is encoded and sanitized identically to v1.
+3. **TypedSignatures:** Replaces v1's fixed-size `[Signature; num_required_signatures]` tail with `num_required_signatures` concatenated typed signatures ending at the exact end of the transaction buffer:
+
+```text
+typed_signature = scheme       (1 byte)
+               || bump         (BUMP_LEN bytes)
+               || public_key   (PK_LEN bytes)
+               || signature    (SIG_LEN bytes)
+```
+
+### Signature Schemes
+
+| Scheme | Algorithm | BUMP_LEN | PK_LEN | SIG_LEN | Total | Activation |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `0x00` | Ed25519 | 0 B | 0 B | 64 B | 65 B | `enable_tx_v2` (SIMD-0759) |
+| `0x01` | ML-DSA-44 | 1 B | 1,312 B | 2,420 B | 3,734 B | `enable_tx_v2` (SIMD-0759) |
+| `0x03` | ML-DSA-87 (X1 extension) | 1 B | 2,592 B | 4,627 B | 7,221 B | `enable_tx_v2` + `enable_mldsa_87` |
+
+`0x02` is reserved (ML-DSA-65 / future Solana schemes) and rejected.
+
+### Typed Signer Address Derivation (SIMD-0759)
+
+For non-Ed25519 schemes (`0x01`, `0x03`):
+
+```text
+address = sha256(
+    "typed-signer" ||
+    scheme ||
+    sha256(public_key) ||
+    bump ||
+    SYSTEM_PROGRAM_ID ||
+    "ProgramDerivedAddress"
+)
+```
+
+- `address` MUST be off-curve (fails Ed25519 point decompression, identical to `Pubkey::create_program_address`).
+- Validators MUST accept any bump in `0..=255` that yields an off-curve address equal to `Addresses[i]` (canonical bump is NOT enforced on-chain, though wallets SHOULD use `find_program_address`).
+
+### Signing Context (SIMD-0759)
+
+Pure ML-DSA (FIPS 204 Algorithm 3, `ML-DSA.Verify`) over the exact serialized message bytes (starting with `0x82`, prior to `TypedSignatures`), with the 32-byte signer address `Addresses[i]` as the FIPS 204 context string `ctx`. Verified through X1's single consensus verifier (`x1-mldsa-verify` / AWS-LC).
+
+### Entry Merkle Hashing (SIMD-0759)
+
+In `Entry::hash_transactions` / PoH Merkle tree construction, each typed signature contributes **only its raw `signature` field bytes** as a leaf (64 B for Ed25519, 2,420 B for ML-DSA-44, 4,627 B for ML-DSA-87). `scheme`, `bump`, and `public_key` are NOT hashed.
+
+### Transaction ID and Replay Deduplication
+
+- Because `TypedSignatures` sit outside the signed message, `message_hash = VersionedMessage::hash_raw_message(message_bytes)` is invariant under hedged re-signing by any signer. Standard status-cache `message_hash` deduplication prevents replay for **any number of ML-DSA signers** (removing the custom v1 `MAX_AUTH_ENTRIES = 1` restriction).
+- For internal 64-byte `Signature` maps (status cache, RPC `getSignatureStatuses`, `SVMTransaction::signature()`), an Ed25519 typed signature uses its 64-byte signature directly, and an ML-DSA typed signature derives a deterministic 64-byte representative ID `sha256(sig) || sha256(0x01 || sig)` (high entropy in every 20-byte window).
+
+## 3. X1 Integration & Coexistence
+
+- **Feature gate:** `enable_tx_v2` in `agave-feature-set`, gated alongside `enable_x1_tx_v1_fees` so v2 transactions are always priced under v1/v2 fee rules.
+- **Size limits:** 4,096 B default; **8,192 B** when `enable_tx_v1_8k` is active (matching SIMD-0742; fits 2x ML-DSA-44 at 7,468 B + message, or 1x ML-DSA-87 at 7,221 B + message). Static limits match v1 (12 signatures, 96 accounts).
+- **Fees & cost model:** v2 transactions use header `TransactionConfig` (CU limit, priority fee, heap, loaded data) and X1's v1 fee model (`enable_x1_tx_v1_fees`, `enable_mldsa_fee_model`, per-byte large transaction surcharge, and ML-DSA-44 / ML-DSA-87 verify CU accounting populated from v2 typed signatures).
+- **Coexistence with custom v1 (`enable_mldsa_accounts`):** Kept intact; existing v1 native ML-DSA accounts and `mldsa-rekey` continue working unchanged.
+- **Re-key and `require_mldsa_transaction_signers`:** Under `require_mldsa_transaction_signers`, any v2 signer using a PQ typed scheme (`0x01` or `0x03`) satisfies the requirement. Ed25519 (`0x00`) signers in v2 remain subject to `require_mldsa_rekey_signature` and `require_mldsa_transaction_signers`. Multi-signer flows (validator anchor/identity changes, vote account creation, payer != authority, `*Checked` authority handovers, 2-of-2 multisig) work natively in v2 with 2x ML-DSA-44.
+
+## 4. Owner Decisions Remaining
+
+1. **Custom v1 (`enable_mldsa_accounts`) lifecycle:** Keep both custom v1 and TxV2 permanently, or deprecate/drop custom v1 before public mainnet launch?
+2. **ML-DSA-87 scheme ID (`0x03`):** Keep X1's `0x03` extension in v2 (gated on `enable_mldsa_87`), move it to an experimental range (e.g. `0x80+`) to avoid any future Solana SIMD scheme-ID collision, or restrict v2 strictly to SIMD-0759's `0x00` + `0x01`?
+3. **Transaction size cap (8 KB vs 12 KB):** Keep 8,192 B (SIMD-0742 / `enable_tx_v1_8k`, fits 2x ML-DSA-44 or 1x ML-DSA-87) or raise to 12 KB (SIMD-0784, fits 3x ML-DSA-44, still does not fit 2x ML-DSA-87)?
+4. **PR #5 per-byte pricing:** Once PR #5 merges into `fix/audit-pr2-mustfix`, v2 transactions will automatically inherit every-byte pricing via the shared v1/v2 fee path.

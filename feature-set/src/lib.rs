@@ -86,6 +86,7 @@ pub struct FeatureSnapshot {
     pub loaderv3_programdata_size_floor: bool,
     // X1
     pub enable_tx_v1: bool,
+    pub enable_tx_v2: bool,
     pub enable_tx_v1_8k: bool,
     pub enable_x1_tx_v1_fees: bool,
     pub enable_mldsa_verify_syscall: bool,
@@ -112,6 +113,13 @@ impl FeatureSnapshot {
     /// the v1 block byte budget follows `enable_tx_v1` alone.
     pub fn accepts_tx_v1(&self) -> bool {
         self.enable_tx_v1 && self.enable_x1_tx_v1_fees
+    }
+
+    /// X1: v2 transactions (SIMD-0759, typed signatures) are accepted only with
+    /// both `enable_tx_v2` and `enable_x1_tx_v1_fees` active, so v2 cannot be
+    /// admitted without v1/v2 fee pricing.
+    pub fn accepts_tx_v2(&self) -> bool {
+        self.enable_tx_v2 && self.enable_x1_tx_v1_fees
     }
 }
 
@@ -221,6 +229,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             invoke_signed_v2: is_active(&invoke_signed_v2::ID),
             loaderv3_programdata_size_floor: is_active(&loaderv3_programdata_size_floor::ID),
             enable_tx_v1: is_active(&enable_tx_v1::ID),
+            enable_tx_v2: is_active(&enable_tx_v2::ID),
             enable_tx_v1_8k: is_active(&enable_tx_v1_8k::ID),
             enable_x1_tx_v1_fees: is_active(&enable_x1_tx_v1_fees::ID),
             enable_mldsa_verify_syscall: is_active(&enable_mldsa_verify_syscall::ID),
@@ -497,6 +506,7 @@ pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
 /// genesis that breaks one.
 pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     (enable_x1_tx_v1_fees::ID, &[enable_tx_v1::ID]),
+    (enable_tx_v2::ID, &[enable_x1_tx_v1_fees::ID]),
     (
         enable_mldsa_accounts::ID,
         &[
@@ -2064,6 +2074,17 @@ pub mod require_vote_submission_for_fee_exemption {
 ///
 /// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
 /// code: the team may rotate the key before a public release.
+pub mod enable_tx_v2 {
+    //! SIMD-0759: v2 transaction format with typed signatures (Ed25519 0x00,
+    //! ML-DSA-44 0x01, and X1 ML-DSA-87 0x03 when `enable_mldsa_87` is active).
+    //!
+    //! Accepted only when `enable_x1_tx_v1_fees` is also active
+    //! ([`FeatureSnapshot::accepts_tx_v2`]). Size cap follows
+    //! [`super::max_transaction_size`] (4096 B default, 8192 B with
+    //! `enable_tx_v1_8k`).
+    solana_pubkey::declare_id!("5E5aQuFrE6RbbZhdyxVHnGpw4QeteEmeKhs5JGajk677");
+}
+
 pub mod enable_tx_v1_8k {
     solana_pubkey::declare_id!("AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf");
 
@@ -4028,6 +4049,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0392: Relaxation of post-execution min_balance check",
         ),
         (enable_tx_v1::id(), "SIMD-0385: Transaction V1"),
+        (enable_tx_v2::id(), "SIMD-0759: Transaction V2 (typed signatures)"),
         (
             validate_fee_vote_transaction_instructions::id(),
             "X1: validate the instructions of fee-exempt vote transactions",
