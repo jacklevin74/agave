@@ -1,6 +1,12 @@
 //! The pre-check against explicit FIPS 204 boundaries, RustCrypto's signature
 //! decoder (which rejects exactly the same two conditions) and AWS-LC called
 //! without the pre-check.
+//!
+//! AWS-LC rejects a forged signature on either side of a boundary (the
+//! challenge does not match), so its verdict on forgeries does not locate the
+//! boundary. That the pre-check draws it in the right place is established
+//! against RustCrypto's decoder, and by the valid Wycheproof vectors that sit
+//! on it (`‖z‖∞ = γ1 − β − 1`, exactly ω hints), which AWS-LC accepts.
 #![allow(clippy::arithmetic_side_effects)]
 
 use {
@@ -65,7 +71,7 @@ fn set_u(level: Level, sig: &mut [u8], i: usize, u: u32) {
     }
 }
 
-/// `z = 0` and no hints: Class 3-minimal, up to `c~`.
+/// `z = 0`, no hints and `c~ = 0`: the simplest well-formed encoding.
 fn minimal(level: Level) -> Vec<u8> {
     let mut sig = vec![0; level.signature_size()];
     for i in 0..params(level).l * 256 {
@@ -416,9 +422,13 @@ fn z_every_value_in_every_lane() {
             }
         }
     }
-    run::<9>(18, 78, |g| z_in_range::<9, 18, BETA_44>(g));
-    run::<10>(20, 196, |g| z_in_range::<10, 20, BETA_65>(g));
-    run::<10>(20, 120, |g| z_in_range::<10, 20, BETA_87>(g));
+    run::<9>(18, 78, |g| z_in_range::<9, { P44.z_bits }, { P44.beta }>(g));
+    run::<10>(20, 196, |g| {
+        z_in_range::<10, { P65.z_bits }, { P65.beta }>(g)
+    });
+    run::<10>(20, 120, |g| {
+        z_in_range::<10, { P87.z_bits }, { P87.beta }>(g)
+    });
 }
 
 #[test]
@@ -462,15 +472,30 @@ fn length_errors_come_before_the_precheck() {
 
 // ---------------------------------------------------------------- differential
 
-/// The packet classes of the forged-signature benchmark, on both a random and
-/// a real public key.
+/// Random keys per parameter set, as in `tests/differential.rs`.
+fn iters() -> usize {
+    std::env::var("X1_MLDSA_DIFF_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24)
+}
+
+/// Valid signatures and the classes of invalid ones, by how far a verifier
+/// has to go to reject them. Each runs on a real and on a random public key.
+///
+/// * Class 1: random garbage, or `z` out of range. Malformed.
+/// * Class 2: `z` in range, malformed hints.
+/// * Class 3: forged but well-formed (random `z` in range, ω valid hints).
+///   Only the full verification rejects it.
+/// * Class 3-minimal: the cheapest Class 3 to make (`z = 0`, no hints, random
+///   `c~`).
 #[test]
 fn classes_match_aws_lc_and_rustcrypto() {
     let mut rng = Rng(2);
     for level in Level::ALL {
         let p = params(level);
         let h = hint_offset(level);
-        for i in 0..24 {
+        for i in 0..iters() {
             let msg_len = rng.below(512);
             let msg = rng.bytes(msg_len);
             let ctx_len = [0, 19, 32, 255][i % 4];
@@ -533,7 +558,7 @@ fn classes_match_aws_lc_and_rustcrypto() {
 
                 let mut sig = minimal(level);
                 sig[..p.c_tilde_len].copy_from_slice(&rng.bytes(p.c_tilde_len));
-                run("class 3 minimal", &sig, true);
+                run("class 3-minimal", &sig, true);
             }
 
             // Bit flips of a valid signature: whatever each verdict is.

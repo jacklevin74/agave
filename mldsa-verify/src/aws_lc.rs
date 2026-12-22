@@ -44,10 +44,17 @@
 //! So a failure in steps 1-3, or step 4 returning anything but 1 without
 //! exactly that one error queued (the queue is cleared right before the call,
 //! see below), is an unexpected failure: rejected and logged with the step
-//! and the AWS-LC error code. The differential tests (well-sized garbage keys
-//! and signatures, ~140k tampered signatures, Wycheproof, ACVP) exercise the
-//! reject path; `invalid_signature_error_code` pins the expected error code
-//! so a classification change in a future AWS-LC shows up as a test failure.
+//! and the AWS-LC error code.
+//!
+//! `crate::verify` rejects malformed hints and out-of-range `z` in
+//! `crate::precheck`, before AWS-LC, so in `tests/differential.rs` only
+//! well-formed signatures (wrong challenge, key, message or context) reach
+//! AWS-LC's reject path. Its handling of malformed encodings is exercised by
+//! the tests that call this module directly (`compare` in
+//! `src/precheck/tests.rs`, `invalid_signature_error_code`) and by the
+//! start-up vectors below. `invalid_signature_error_code` also pins the
+//! expected error code, so a classification change in a future AWS-LC shows
+//! up as a test failure.
 //!
 //! # FFI hygiene (checked for every call below)
 //!

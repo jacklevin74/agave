@@ -19,7 +19,7 @@
 use crate::Level;
 
 /// The FIPS 204 (Table 1) parameters that define the signature layout
-/// `c~ || z || h`.
+/// `c~ || z || h` and the bound on `z`.
 struct Params {
     /// Length of the challenge hash `c~`: λ/4 bytes.
     c_tilde_len: usize,
@@ -31,6 +31,8 @@ struct Params {
     omega: usize,
     /// Bits per packed `z` coefficient: `1 + bitlen(γ1 − 1)`, so `2·γ1 = 2^bits`.
     z_bits: usize,
+    /// `β = τ·η`.
+    beta: u64,
 }
 
 const fn params(level: Level) -> Params {
@@ -41,6 +43,7 @@ const fn params(level: Level) -> Params {
             k: 4,
             omega: 80,
             z_bits: 18,
+            beta: 78,
         },
         Level::MlDsa65 => Params {
             c_tilde_len: 48,
@@ -48,6 +51,7 @@ const fn params(level: Level) -> Params {
             k: 6,
             omega: 55,
             z_bits: 20,
+            beta: 196,
         },
         Level::MlDsa87 => Params {
             c_tilde_len: 64,
@@ -55,14 +59,14 @@ const fn params(level: Level) -> Params {
             k: 8,
             omega: 75,
             z_bits: 20,
+            beta: 120,
         },
     }
 }
 
-/// `β = τ·η` of each parameter set.
-const BETA_44: u64 = 78;
-const BETA_65: u64 = 196;
-const BETA_87: u64 = 120;
+const P44: Params = params(Level::MlDsa44);
+const P65: Params = params(Level::MlDsa65);
+const P87: Params = params(Level::MlDsa87);
 
 impl Params {
     /// Packed length of `z`: 256 coefficients of `z_bits` bits per polynomial.
@@ -98,9 +102,9 @@ pub(crate) fn well_formed(level: Level, signature: &[u8]) -> bool {
     };
     hints_well_formed(hints, p.omega)
         && match level {
-            Level::MlDsa44 => z_in_range::<9, 18, BETA_44>(z),
-            Level::MlDsa65 => z_in_range::<10, 20, BETA_65>(z),
-            Level::MlDsa87 => z_in_range::<10, 20, BETA_87>(z),
+            Level::MlDsa44 => z_in_range::<9, { P44.z_bits }, { P44.beta }>(z),
+            Level::MlDsa65 => z_in_range::<10, { P65.z_bits }, { P65.beta }>(z),
+            Level::MlDsa87 => z_in_range::<10, { P87.z_bits }, { P87.beta }>(z),
         }
 }
 
@@ -135,7 +139,9 @@ fn hints_well_formed(hints: &[u8], omega: usize) -> bool {
 /// A coefficient is packed as `u = γ1 − w` in `BITS` bits, so `|w| < γ1 − β`
 /// is `β < u < 2·γ1 − β`. Four coefficients take `GROUP` whole bytes.
 #[inline(always)]
-fn z_in_range<const GROUP: usize, const BITS: u32, const BETA: u64>(z: &[u8]) -> bool {
+fn z_in_range<const GROUP: usize, const BITS: usize, const BETA: u64>(z: &[u8]) -> bool {
+    // `BITS` and `BETA` come from `params`; `GROUP` must match `BITS`.
+    const { assert!(GROUP * 8 == 4 * BITS) };
     let (groups, rest) = z.as_chunks::<GROUP>();
     // No branch per coefficient, one early exit per polynomial (64 groups).
     rest.is_empty()
@@ -149,7 +155,7 @@ fn z_in_range<const GROUP: usize, const BITS: u32, const BETA: u64>(z: &[u8]) ->
 /// Zero iff the four coefficients of `group` (at bits 0, `BITS`, `2·BITS` and
 /// `3·BITS`) are all in range.
 #[inline(always)]
-fn group_out_of_range<const GROUP: usize, const BITS: u32, const BETA: u64>(
+fn group_out_of_range<const GROUP: usize, const BITS: usize, const BETA: u64>(
     group: &[u8; GROUP],
 ) -> u64 {
     // The first 8 bytes hold coefficients 0 and 2, the last 8 bytes hold 1 and
@@ -159,17 +165,17 @@ fn group_out_of_range<const GROUP: usize, const BITS: u32, const BETA: u64>(
     };
     let even = u64::from_le_bytes(*first);
     // The last 8 bytes start at bit 8·(GROUP − 8); bring coefficient 1 to bit 0.
-    let odd = u64::from_le_bytes(*last) >> const { BITS - 8 * (GROUP as u32 - 8) };
+    let odd = u64::from_le_bytes(*last) >> const { BITS - 8 * (GROUP - 8) };
     out_of_range::<BITS, BETA>(even) | out_of_range::<BITS, BETA>(odd)
 }
 
 /// Range check of two packed coefficients at once, at bits 0 and `2·BITS` of
 /// `pair` (other bits are ignored): zero iff both satisfy `β < u < 2^BITS − β`.
 ///
-/// At least `BITS` spare bits follow each coefficient (after masking), so the
-/// sums, both below `2^(BITS + 1)`, cannot carry into the other one.
+/// Bit `BITS` of each lane is free after masking, and each sum is below
+/// `2^(BITS + 1)`, so nothing carries past it.
 #[inline(always)]
-fn out_of_range<const BITS: u32, const BETA: u64>(pair: u64) -> u64 {
+fn out_of_range<const BITS: usize, const BETA: u64>(pair: u64) -> u64 {
     let lanes = const { 1 | (1 << (2 * BITS)) };
     let u = pair & const { ((1 << BITS) - 1) * (1 | (1 << (2 * BITS))) };
     // Bit BITS of a lane: set iff u ≥ 2^BITS − β.
