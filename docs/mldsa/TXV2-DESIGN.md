@@ -97,9 +97,11 @@ Remaining gaps:
 - `banks-server` (and so `banks-client` / `program-test`) can simulate a v2 transaction but not process one, including an Ed25519-only one: it verifies with `SanitizedTransaction::verify`.
 - Software built on the unpatched upstream `solana-transaction` crate cannot decode a block that holds a v2 transaction.
 
-## 4. Owner Decisions Remaining
+## 4. Owner Decisions
 
-1. **Custom v1 (`enable_mldsa_accounts`) lifecycle:** Keep both custom v1 and TxV2 permanently, or deprecate/drop custom v1 before public mainnet launch?
+Items marked **Decided** were decided on 2026-12-22.
+
+1. **Custom v1 (`enable_mldsa_accounts`) lifecycle. Decided: keep.** The X1 ML-DSA v1 format stays alongside TxV2. It is neither removed nor deprecated, and its own scheme byte (ML-DSA-87 = 3) is unchanged.
 2. **ML-DSA-87 scheme ID (`0x03`):** Keep X1's `0x03` extension in v2 (gated on `enable_mldsa_87`), move it to an experimental range (e.g. `0x80+`) to avoid any future Solana SIMD scheme-ID collision, or restrict v2 strictly to SIMD-0759's `0x00` + `0x01`?
 3. **Transaction size cap (8 KB vs 12 KB):** Keep 8,192 B (SIMD-0742 / `enable_tx_v1_8k`, fits 2x ML-DSA-44 or 1x ML-DSA-87) or raise to 12 KB (SIMD-0784, fits 3x ML-DSA-44, still does not fit 2x ML-DSA-87)?
 4. **PR #5 per-byte pricing:** Once PR #5 merges into `fix/audit-pr2-mustfix`, v2 transactions will automatically inherit every-byte pricing via the shared v1/v2 fee path.
