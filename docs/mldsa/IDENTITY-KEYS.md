@@ -416,7 +416,7 @@ together would make the harmless gossip gate a consensus gate.
 | precompile verify (per signature, fee model) | 38,400 CU | 14,400 CU |
 | vote-program instruction (flat, as every vote instruction) | 2,100 CU | 2,100 CU |
 | transaction size (set, signed by node identity and withdrawer; node identity pays the fee / separate fee payer) | 7,804 B / 7,900 B (bank test; R7 without the withdrawer: 7,699 / 7,795): needs `enable_tx_v1_8k` | 4,317 B / 4,413 B (bank test): needs `enable_tx_v1_8k` |
-| set on the e2e validator (`mldsa-cli identity-anchor`, CU limit 45,000; node identity pays, the vote keypair signs as withdrawer) | 7,772 B, fee 441,680 lamports (R7 without the withdrawer: 7,699 B, 440,950) | – |
+| set on the e2e validator (`mldsa-cli identity-anchor`, CU limit 45,000; node identity pays, the vote keypair signs as withdrawer) | 7,772 B, fee 482,640 lamports (R7 without the withdrawer: 7,699 B, 481,910) | – |
 
 The 2,100 CU flat price covers the vote-program side: a scan of the transaction's instructions and SHA-256 over at most
 2.7 KB (two commitments and a check hash), well under the cost of the vote instructions it is priced like. The
@@ -1005,7 +1005,7 @@ cases).
 | item | cost |
 |---|---|
 | gossip, binding refresh (phase 1) | 2.6 KB/s in per node; one verify (76 µs) per new binding |
-| anchor (phase 2) | once per validator (and per rotation): 7,772 B transaction (node identity pays; withdrawer signs), 40,500 CU, 441,680 lamports |
+| anchor (phase 2) | once per validator (and per rotation): 7,772 B transaction (node identity pays; withdrawer signs), 40,500 CU, 482,640 lamports |
 | shreds (phase 3) | one signature FEC set per slot: 7,263 B payload, 32 + 32 shreds (77,792 B, about 194 KB/s at 400 ms slots) per node; leader sign 866 µs per own slot; verify 62 µs per slot; replay of a signed slot: second shred read and chain walk 17-32 µs (small block) to 16-22 ms (full-size block); pin lookup one map lookup (the earlier scan: 0.18-0.36 ms at 10k vote accounts) |
 | votes (per-vote ML-DSA) | not viable: about 19 MB/s per node and 38.4 M CU per slot; decided: wait for a post-quantum Alpenglow certificate |
 
@@ -1155,7 +1155,7 @@ cases).
     in the withdrawer's place, is refused (missing signature), nothing anchored (the withdrawer's account present
     but not signing, or absent from the instruction, are covered by the runtime test and the local-cluster
     simulation; `mldsa-cli` always passes a signing withdrawer, so e2e does not build them); set in slot 36 with the node
-    identity and the withdrawer (the vote keypair) signing (7,772-byte transaction, fee 441,680 lamports); a replayed
+    identity and the withdrawer (the vote keypair) signing (7,772-byte transaction, fee 482,640 lamports); a replayed
     set, a tampered signature, a rotation signed by a non-anchored key, a wrong node identity and a rotation signed
     for another anchored slot are refused with the record unchanged; rotation to the next key (sequence 2, anchored slot still 36), its replay refused; A6:
     `UpdateValidatorIdentity` without the ML-DSA signature, with the rotated-away key and tampered, and a full

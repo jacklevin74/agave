@@ -13526,6 +13526,25 @@ fn verify_versioned_transaction(
     bank.verify_transaction(view, mode)
 }
 
+/// Expected v1 per-byte fee (10 lamports per billable byte) for a verified
+/// transaction.
+fn v1_byte_fee(message: &impl SVMStaticMessage) -> u64 {
+    solana_fee::v1_billable_transaction_size(message)
+        .saturating_mul(solana_fee::V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE)
+}
+
+/// Expected v1 per-byte fee for an unsigned `VersionedTransaction`: its wire
+/// size minus its `TransactionConfig` values.
+fn v1_tx_byte_fee(tx: &VersionedTransaction) -> u64 {
+    match &tx.message {
+        VersionedMessage::V1(message) => wincode::serialized_size(tx)
+            .unwrap()
+            .saturating_sub(message.config.size() as u64)
+            .saturating_mul(solana_fee::V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE),
+        _ => 0,
+    }
+}
+
 /// A bank with a non-zero fee rate, `enable_tx_v1` on or off, and a mock
 /// builtin program (priced by the fee model as a non-builtin instruction).
 fn v1_fee_test_bank(enable_tx_v1: bool) -> (Arc<Bank>, Arc<RwLock<BankForks>>, Keypair, Pubkey) {
@@ -13613,70 +13632,64 @@ fn test_v1_fee_follows_transaction_config() {
         ..base_config
     };
 
-    // 1,000,000-CU limit: pays for 1,000,000 CU (x 10 lamports).
-    let (quoted, charged) = quote_and_charge(
-        &bank,
-        &payer.pubkey(),
-        v1_tx(&[mock_ix()], limit(1_000_000)),
-    );
-    assert_eq!((quoted, charged), (10_000_000, 10_000_000));
+    // 1,000,000-CU limit: pays for 1,000,000 CU (x 10 lamports) plus 10
+    // lamports per billable v1 byte (wire size minus config values).
+    let tx = v1_tx(&[mock_ix()], limit(1_000_000));
+    let byte_fee = v1_tx_byte_fee(&tx);
+    assert!(byte_fee > 0);
+    let expected = 10_000_000u64.saturating_add(byte_fee);
+    let (quoted, charged) = quote_and_charge(&bank, &payer.pubkey(), tx);
+    assert_eq!((quoted, charged), (expected, expected));
 
     // A SetComputeUnitLimit(0) instruction no longer discounts a 1,400,000-CU
     // v1 limit (it used to be priced at 150 CU = 1,500 lamports). The
     // compute-budget instruction itself is a 150-CU builtin.
-    let (quoted, charged) = quote_and_charge(
-        &bank,
-        &payer.pubkey(),
-        v1_tx(
-            &[
-                ComputeBudgetInstruction::set_compute_unit_limit(0),
-                mock_ix(),
-            ],
-            limit(1_400_000),
-        ),
+    let tx = v1_tx(
+        &[
+            ComputeBudgetInstruction::set_compute_unit_limit(0),
+            mock_ix(),
+        ],
+        limit(1_400_000),
     );
-    assert_eq!((quoted, charged), (14_001_500, 14_001_500));
+    let expected = 14_001_500u64.saturating_add(v1_tx_byte_fee(&tx));
+    let (quoted, charged) = quote_and_charge(&bank, &payer.pubkey(), tx);
+    assert_eq!((quoted, charged), (expected, expected));
 
     // A small configured limit is not overcharged at 200,000 CU.
-    let (quoted, charged) =
-        quote_and_charge(&bank, &payer.pubkey(), v1_tx(&[mock_ix()], limit(5_000)));
-    assert_eq!((quoted, charged), (50_000, 50_000));
+    let tx = v1_tx(&[mock_ix()], limit(5_000));
+    let expected = 50_000u64.saturating_add(v1_tx_byte_fee(&tx));
+    let (quoted, charged) = quote_and_charge(&bank, &payer.pubkey(), tx);
+    assert_eq!((quoted, charged), (expected, expected));
 
-    // No limit (0 CU) still pays the minimum base fee.
-    let (quoted, charged) =
-        quote_and_charge(&bank, &payer.pubkey(), v1_tx(&[mock_ix()], base_config));
-    assert_eq!(
-        (quoted, charged),
-        (solana_fee::MINIMUM_BASE_FEE, solana_fee::MINIMUM_BASE_FEE)
-    );
+    // No limit (0 CU) still pays the minimum base fee, plus the byte fee.
+    let tx = v1_tx(&[mock_ix()], base_config);
+    let expected = solana_fee::MINIMUM_BASE_FEE.saturating_add(v1_tx_byte_fee(&tx));
+    let (quoted, charged) = quote_and_charge(&bank, &payer.pubkey(), tx);
+    assert_eq!((quoted, charged), (expected, expected));
 
     // The config priority fee is quoted and charged ...
-    let (quoted, charged) = quote_and_charge(
-        &bank,
-        &payer.pubkey(),
-        v1_tx(
-            &[mock_ix()],
-            v1::TransactionConfig {
-                priority_fee: Some(777_777),
-                ..limit(1_000_000)
-            },
-        ),
+    let tx = v1_tx(
+        &[mock_ix()],
+        v1::TransactionConfig {
+            priority_fee: Some(777_777),
+            ..limit(1_000_000)
+        },
     );
-    assert_eq!((quoted, charged), (10_777_777, 10_777_777));
+    let expected = 10_777_777u64.saturating_add(v1_tx_byte_fee(&tx));
+    let (quoted, charged) = quote_and_charge(&bank, &payer.pubkey(), tx);
+    assert_eq!((quoted, charged), (expected, expected));
     // ... and a SetComputeUnitPrice instruction is neither (it does not set
     // a v1 transaction's priority fee).
-    let (quoted, charged) = quote_and_charge(
-        &bank,
-        &payer.pubkey(),
-        v1_tx(
-            &[
-                ComputeBudgetInstruction::set_compute_unit_price(1_000_000),
-                mock_ix(),
-            ],
-            limit(1_000_000),
-        ),
+    let tx = v1_tx(
+        &[
+            ComputeBudgetInstruction::set_compute_unit_price(1_000_000),
+            mock_ix(),
+        ],
+        limit(1_000_000),
     );
-    assert_eq!((quoted, charged), (10_001_500, 10_001_500));
+    let expected = 10_001_500u64.saturating_add(v1_tx_byte_fee(&tx));
+    let (quoted, charged) = quote_and_charge(&bank, &payer.pubkey(), tx);
+    assert_eq!((quoted, charged), (expected, expected));
 }
 
 // Legacy fees are identical with `enable_tx_v1` on and off (the v1 config
@@ -14123,8 +14136,10 @@ fn test_mldsa_fee_model_gate(fee_model: bool, expected_fee: u64) {
     let payer = mint_keypair.pubkey();
 
     // A valid ML-DSA-44 precompile transaction (v1, CU limit 10,000): the
-    // bank charges `expected_fee` and RPC getFeeForMessage agrees.
+    // bank charges `expected_compute_fee` plus the per-byte fee, and RPC
+    // getFeeForMessage agrees.
     let tx = mldsa44_v1_transaction(&mint_keypair, bank.last_blockhash(), false, 1);
+    let expected_fee = expected_fee.saturating_add(v1_tx_byte_fee(&tx));
     assert_eq!(mldsa_fee_for_message(&bank, &tx), Some(expected_fee));
     let before = bank.get_balance(&payer);
     let results = bank.try_process_entry_transactions(vec![tx]).unwrap();
@@ -14211,9 +14226,10 @@ fn test_mldsa_precompile_on_fee_model_off_cost_and_fee() {
     );
     assert_eq!(cost.signature_cost(), SIGNATURE_COST + MLDSA_VERIFY_COST);
 
-    // Fee: compute budget (150 CU) + one ML-DSA signature (14,400 CU);
-    // SetComputeUnitLimit(0) in a v1 message is ignored.
-    let expected_fee = (150 + 14_400) * 10;
+    // Fee: compute budget (150 CU) + one ML-DSA signature (14,400 CU), plus
+    // 10 lamports per billable v1 byte; SetComputeUnitLimit(0) in a v1 message
+    // is ignored.
+    let expected_fee = ((150u64 + 14_400) * 10).saturating_add(v1_tx_byte_fee(&tx));
     assert_eq!(mldsa_fee_for_message(&bank, &tx), Some(expected_fee));
     let before = bank.get_balance(&mint_keypair.pubkey());
     assert_eq!(
@@ -14343,9 +14359,18 @@ fn test_mldsa_native_account_fee_payer_and_transfer() {
         solana_cost_model::block_cost_limits::SIGNATURE_COST
             + solana_cost_model::block_cost_limits::MLDSA_VERIFY_COST
     );
-    // X1 fee model: (system 150 + ML-DSA signer 14,400) CU x 10 lamports
+    // X1 fee model: (system 150 + ML-DSA signer 14,400) CU x 10 lamports,
+    // plus 10 lamports per billable v1 byte (wire size minus the 8 config
+    // bytes).
     let fee = fee_for_verified(&bank, &verified).unwrap();
-    assert_eq!(fee, (150 + 14_400) * 10);
+    assert_eq!(
+        v1_byte_fee(&verified),
+        (size as u64).saturating_sub(8).saturating_mul(10)
+    );
+    assert_eq!(
+        fee,
+        ((150u64 + 14_400) * 10).saturating_add(v1_byte_fee(&verified))
+    );
 
     // tampered message: fails signature verification
     let mut tampered = tx.clone();
@@ -14454,9 +14479,9 @@ fn unsigned_native_tx(
 }
 
 /// Integration of #63 (`enable_tx_v1_8k`) and #67 (native ML-DSA accounts): a
-/// native ML-DSA-44 transfer verifies, is priced identically (it is under
-/// 4096 bytes, so no size surcharge) and executes with `enable_tx_v1_8k` on
-/// and off.
+/// native ML-DSA-44 transfer verifies, is priced identically (the per-byte fee
+/// covers every billable v1 byte under both states) and executes with
+/// `enable_tx_v1_8k` on and off.
 #[test_case(false; "tx_v1_8k_off")]
 #[test_case(true; "tx_v1_8k_on")]
 fn test_mldsa_native_account_transfer_with_tx_v1_8k_gate(enable_tx_v1_8k: bool) {
@@ -14500,7 +14525,10 @@ fn test_mldsa_native_account_transfer_with_tx_v1_8k_gate(enable_tx_v1_8k: bool) 
     )
     .unwrap();
     let fee = fee_for_verified(&bank, &verified).unwrap();
-    assert_eq!(fee, (150 + 14_400) * 10);
+    assert_eq!(
+        fee,
+        ((150u64 + 14_400) * 10).saturating_add(v1_byte_fee(&verified))
+    );
     assert_eq!(
         bank.try_process_entry_transactions(vec![tx]).unwrap(),
         vec![Ok(())]
@@ -14510,8 +14538,8 @@ fn test_mldsa_native_account_transfer_with_tx_v1_8k_gate(enable_tx_v1_8k: bool) 
 }
 
 /// X1 `enable_mldsa_87`: a native ML-DSA-87 account funds, pays its own fee
-/// (ML-DSA-87 signer price + `enable_tx_v1_8k` size surcharge, equal to
-/// `get_fee_for_message` and the simulation fee) and transfers, with
+/// (ML-DSA-87 signer price + the per-byte fee for every billable v1 byte,
+/// equal to `get_fee_for_message` and the simulation fee) and transfers, with
 /// `enable_mldsa_87` and `enable_tx_v1_8k` active. With either gate off the
 /// transaction is rejected before any fee (size: `SanitizeFailure`, gate:
 /// `SignatureFailure`) while ML-DSA-44 keeps working.
@@ -14618,12 +14646,17 @@ fn test_mldsa_87_native_account_transfer(enable_mldsa_87: bool, enable_tx_v1_8k:
         solana_cost_model::block_cost_limits::SIGNATURE_COST
             + solana_cost_model::block_cost_limits::MLDSA_87_VERIFY_COST
     );
-    // (system 150 + ML-DSA-87 signer 38,400) CU x 10 + 10 lamports per v1
-    // byte above 4096 (wire size minus the 8 config bytes)
+    // (system 150 + ML-DSA-87 signer 38,400) CU x 10 + 10 lamports per
+    // billable v1 byte (wire size minus the 8 config bytes)
     let fee = fee_for_verified(&bank, &verified).unwrap();
-    let surcharge = (size as u64 - 8 - 4096) * 10;
-    assert_eq!(fee, (150 + 38_400) * 10 + surcharge);
-    assert_eq!(fee, 419_330);
+    let byte_fee = v1_byte_fee(&verified);
+    assert_eq!(
+        byte_fee,
+        (size as u64).saturating_sub(8).saturating_mul(10)
+    );
+    assert_eq!(fee, ((150u64 + 38_400) * 10).saturating_add(byte_fee));
+    assert_eq!(byte_fee, 74_790);
+    assert_eq!(fee, 460_290);
 
     // tampered message / wrong level fail signature verification
     let mut tampered = tx87.clone();

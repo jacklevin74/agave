@@ -12119,7 +12119,15 @@ pub mod tests {
                 ])),
             );
             let response: RpcResponse<u64> = parse_success_result(rpc.handle_request_sync(request));
-            assert_eq!(response.value, TEST_SIGNATURE_FEE + PRIORITY_FEE);
+            // Under the v1 fee rules every billable byte costs 10 lamports:
+            // 1 prefix + 3 header + 4 config mask + 32 blockhash + 2 vec
+            // prefixes + 1 address (32) + 1 signature (64) = 138 bytes; the
+            // config values (priority fee) are excluded.
+            const V1_BILLABLE_BYTES: u64 = 138;
+            assert_eq!(
+                response.value,
+                TEST_SIGNATURE_FEE + PRIORITY_FEE + V1_BILLABLE_BYTES * 10
+            );
         }
     }
 

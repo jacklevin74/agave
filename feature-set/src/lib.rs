@@ -2058,9 +2058,11 @@ pub mod require_vote_submission_for_fee_exemption {
 
 /// X1: raise the maximum serialized size of a v1 (SIMD-0385) transaction from
 /// `solana_message::v1::MAX_TRANSACTION_SIZE` (4096 bytes) to
-/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes). Legacy and v0
-/// transactions keep `PACKET_DATA_SIZE` (1232 bytes). Only meaningful while
-/// `enable_tx_v1` is active as well.
+/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes), and charge every
+/// billable v1 byte at `solana_fee::V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`
+/// (10 lamports; the v1 fee rules charge the same per byte regardless of this
+/// gate). Legacy and v0 transactions keep `PACKET_DATA_SIZE` (1232 bytes).
+/// Only meaningful while `enable_tx_v1` is active as well.
 ///
 /// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
 /// code: the team may rotate the key before a public release.
@@ -2103,8 +2105,8 @@ pub const LEGACY_MAX_TRANSACTION_SIZE: usize = 1232;
 
 /// `solana_message::v1::MAX_TRANSACTION_SIZE`: the v1 size cap while
 /// `enable_tx_v1_8k` is inactive (checked against the SDK constant in the
-/// tests below). v1 bytes above this size are subject to the size fee
-/// surcharge in `solana_fee` once `enable_tx_v1_8k` is active.
+/// tests below). Under the v1 fee rules (or `enable_tx_v1_8k`) every billable
+/// v1 byte is charged by `solana_fee`, not only bytes above this cap.
 pub const V1_DEFAULT_MAX_TRANSACTION_SIZE: usize = 4096;
 
 pub mod enable_x1_tx_v1_fees {
@@ -2112,7 +2114,9 @@ pub mod enable_x1_tx_v1_fees {
     //! (`solana_fee::FeeFeatures::v1_fee_rules`): the configured
     //! `TransactionConfig` compute-unit limit replaces the assumed 200,000 CU
     //! per non-builtin instruction, compute-budget instructions inside a v1
-    //! message are ignored, and the minimum base fee applies. v1
+    //! message are ignored, the minimum base fee applies, and every billable
+    //! v1 byte costs `solana_fee::V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE` (10
+    //! lamports; no free prefix below 4,096 bytes). v1
     //! transactions are rejected (`UnsupportedVersion`) unless this gate is
     //! active together with `enable_tx_v1` (`FeatureSnapshot::accepts_tx_v1`),
     //! so the order of the two activations cannot leave v1 underpriced; see
@@ -2161,7 +2165,8 @@ pub mod enable_mldsa_fee_model {
     //! instruction) instead of the 200,000-CU non-builtin default, every
     //! non-vote transaction pays at least the minimum base fee, and v1
     //! messages follow the v1 fee rules (which `enable_x1_tx_v1_fees` also
-    //! switches on; see `solana_fee::FeeFeatures::v1_fee_rules`).
+    //! switches on, including the per-billable-v1-byte fee; see
+    //! `solana_fee::FeeFeatures::v1_fee_rules`).
     //!
     //! Feature key held by the X1 dev team (keypair kept off-repo).
     solana_pubkey::declare_id!("DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8");

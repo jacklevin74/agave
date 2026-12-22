@@ -235,7 +235,7 @@ cluster.</p>
 <td>1</td>
 <td><code>enable_x1_tx_v1_fees</code></td>
 <td><code>8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ</code></td>
-<td>X1 v1 fee rules: configured CU limit prices the transaction, compute-budget instructions in v1 ignored, 1,500-lamport minimum</td>
+<td>X1 v1 fee rules: configured CU limit prices the transaction, compute-budget instructions in v1 ignored, 1,500-lamport minimum, 10 lamports per billable v1 byte</td>
 <td><code>enable_tx_v1</code> (alone it accepts nothing)</td>
 </tr>
 <tr>
@@ -277,7 +277,7 @@ cluster.</p>
 <td>4</td>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 ≤ 8,192 B, 10 lamports per byte above 4,096</td>
+<td>v1 ≤ 8,192 B, 10 lamports per billable v1 byte (all bytes, no free prefix)</td>
 <td>v1 accepted</td>
 </tr>
 <tr>
@@ -371,8 +371,8 @@ reasons: <a href="#rollout"><code>rollout.md</code></a>.</p>
 <td><code>V1_DEFAULT_MAX_TRANSACTION_SIZE</code>, <code>enable_tx_v1_8k::MAX_TRANSACTION_SIZE</code></td>
 </tr>
 <tr>
-<td>v1 size surcharge (<code>enable_tx_v1_8k</code>)</td>
-<td>10 lamports × (billable size − 4,096), at most 40,960; billable = wire size minus the <code>TransactionConfig</code> values (≤ 20 B)</td>
+<td>v1 byte fee (v1 fee rules; also <code>enable_tx_v1_8k</code>)</td>
+<td>10 lamports × billable size, every byte (at most 81,920 at 8,192 B); billable = wire size minus the <code>TransactionConfig</code> values (≤ 20 B)</td>
 <td><code>V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE</code>, <code>v1_billable_transaction_size</code></td>
 </tr>
 <tr>
@@ -382,12 +382,14 @@ reasons: <a href="#rollout"><code>rollout.md</code></a>.</p>
 </tr>
 </tbody>
 </table>
-<p>v1 fee (<code>calculate_fee_details_with_compute_unit_limit</code>): <code>max(1,500, CU × 10) + size surcharge + priority
-fee</code>, where CU = the builtin instructions' cost (e.g. 150 for a system transfer) + 14,400 / 38,400 per ML-DSA
-signature (precompile and native signer, additive) + the configured <code>TransactionConfig</code> CU limit if the message
-has a non-builtin instruction (unset = 0). A vote transaction pays only the size surcharge. Worked examples (all measured on localnet and equal to
-<code>getFeeForMessage</code>): native -44 transfer 4,000 B → 145,500; native -87 transfer 7,487 B → 419,330; precompile
--44 3,970 B → 144,000; precompile -87 7,457 B → 417,530 (guide §7). Legacy / v0 pricing changes only with
+<p>v1 fee (<code>calculate_fee_details_with_compute_unit_limit</code>): <code>max(1,500, CU × 10) + 10 × billable v1 bytes +
+priority fee</code>, where CU = the builtin instructions' cost (e.g. 150 for a system transfer) + 14,400 / 38,400 per
+ML-DSA signature (precompile and native signer, additive) + the configured <code>TransactionConfig</code> CU limit if the
+message has a non-builtin instruction (unset = 0). A vote transaction pays only the v1 byte fee (0 for legacy /
+v0, and every honest vote is legacy). Worked examples (fee figures computed under the every-byte fee rule
+from the recorded sizes, pending the next localnet <code>feature-report.sh</code> re-run; equal to <code>getFeeForMessage</code>):
+native -44 transfer 4,000 B → 185,420; native -87 transfer 7,487 B → 460,290; precompile
+-44 3,970 B → 183,620; precompile -87 7,457 B → 458,490 (guide §7). Legacy / v0 pricing changes only with
 <code>enable_mldsa_fee_model</code>. ML-DSA precompile instructions never execute in legacy / v0 messages, so no
 <code>builtins-default-costs</code> entry is needed (rejection instead).</p>
 <h2 id="readme-cli-sdk-and-wallets">CLI, SDK and wallets</h2>
@@ -441,8 +443,9 @@ at <code>80f2ecdf2e</code>, unchanged since. Clippy with the repository flags is
 <h2 id="readme-known-limits">Known limits</h2>
 <p>Summary (full list: <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>): no mixed-binary cluster test; dev gate keys must be
 rotated before any public cluster; <code>enable_tx_v1</code> must be re-checked inactive on every cluster before deploy;
-one ML-DSA signer per transaction; validators x86_64 only; the 16 MiB byte budget is cheaper to fill than the
-CU budget (follow-up); validator identity keys: slot signatures are enforced on TowerBFT blocks only (Alpenglow block
+one ML-DSA signer per transaction; validators x86_64 only; the 16 MiB byte budget now costs ~0.167-0.170 XNT
+to fill (~27× the old ~0.00614 XNT; up to ~0.174 XNT for 4,096-byte non-vote transactions; 0.6 XNT for the CU
+budget; every billable v1 byte is charged 10 lamports); validator identity keys: slot signatures are enforced on TowerBFT blocks only (Alpenglow block
 path phased), leaders without an anchor are not required to sign, gossip values and votes stay Ed25519 (votes: wait
 for a post-quantum Alpenglow certificate), a lost anchored key and an anchor set first by someone else lock the
 vote account (kept by decision), the identity-change gap (<a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a>).</p>
@@ -755,7 +758,7 @@ replay rule. The cost (one more slice per block) is the same as under Turbine.</
 <td><code>a3f375957</code></td>
 <td>Add X1 dynamic fees and vote-buffer admission [XLT-55]</td>
 <td><strong>needed (ported: fee part)</strong>; vote-buffer admission <strong>skipped</strong></td>
-<td>#71's fee rules (v1 fee rules, ML-DSA precompile and native-account pricing, minimum fee, size surcharge) are defined on top of X1's CU-based fee (<code>CU x 10</code>, vote fee exemption, <code>MINIMUM_BASE_FEE</code>); without it the ML-DSA prices of #71 do not exist. The vote-buffer admission (stake floor for fee-exempt vote transactions, GHSA-vv8w-rq7x-mrv5) is not used by #71, and under Alpenglow votes are not transactions after the migration; it must be re-done in X1's 4.5 release rebase (Q2)</td>
+<td>#71's fee rules (v1 fee rules, ML-DSA precompile and native-account pricing, minimum fee, v1 per-byte fee) are defined on top of X1's CU-based fee (<code>CU x 10</code>, vote fee exemption, <code>MINIMUM_BASE_FEE</code>); without it the ML-DSA prices of #71 do not exist. The vote-buffer admission (stake floor for fee-exempt vote transactions, GHSA-vv8w-rq7x-mrv5) is not used by #71, and under Alpenglow votes are not transactions after the migration; it must be re-done in X1's 4.5 release rebase (Q2)</td>
 </tr>
 <tr>
 <td><code>984718f6d</code></td>
@@ -1074,8 +1077,8 @@ validator, opt-in and behind feature gates, in three forms that build on each ot
 </tbody>
 </table>
 <p>They rest on two transport changes: <strong>v1 transactions</strong> (SIMD-0385) accepted through RPC and QUIC at up to
-<strong>4,096 bytes</strong> with a per-block byte budget, and up to <strong>8,192 bytes</strong> behind <code>enable_tx_v1_8k</code> with a
-per-byte surcharge above 4,096. v1 messages are priced under the X1 <strong>v1 fee rules</strong>
+<strong>4,096 bytes</strong> with a per-block byte budget, and up to <strong>8,192 bytes</strong> behind <code>enable_tx_v1_8k</code>, with every
+billable v1 byte charged at 10 lamports (no free prefix below 4,096). v1 messages are priced under the X1 <strong>v1 fee rules</strong>
 (<code>enable_x1_tx_v1_fees</code>, §6). All signature verification in the validator goes through one crate,
 <code>x1-mldsa-verify</code>, backed by <strong>AWS-LC</strong> on every architecture (the pure-Rust RustCrypto <code>ml-dsa</code> crate is
 not on the consensus path; it signs in the SDKs and tests and is the differential test oracle).</p>
@@ -1196,9 +1199,10 @@ fees, with no Ed25519 key involved:</p>
   release makes RPC <code>sendTransaction</code> / <code>simulateTransaction</code> and the TPU QUIC servers accept them. From
   this gate on, a per-block budget <code>MAX_BLOCK_TX_BYTES</code> = 16 MiB applies to the wire size of the v1
   transactions in a block (legacy and v0 count 0, so no block that was valid before changes).</li>
-<li><code>enable_x1_tx_v1_fees</code>: prices v1 messages under the v1 fee rules (§6).</li>
-<li><code>enable_tx_v1_8k</code>: v1 up to <strong>8,192 bytes</strong> and a surcharge of <strong>10 lamports per byte above 4,096</strong>.
-  Legacy and v0 stay at 1,232 bytes.</li>
+<li><code>enable_x1_tx_v1_fees</code>: prices v1 messages under the v1 fee rules (§6), including 10 lamports per billable
+  v1 byte.</li>
+<li><code>enable_tx_v1_8k</code>: v1 up to <strong>8,192 bytes</strong> and the same fee of <strong>10 lamports per billable v1 byte</strong>
+  (every byte; the v1 fee rules charge it without this gate too). Legacy and v0 stay at 1,232 bytes.</li>
 </ul>
 <h2 id="whitepaper-5-sizes">5. Sizes</h2>
 <table>
@@ -1250,9 +1254,9 @@ ML-DSA-44 + Ed25519 co-signer 4,096–4,146 (needs 8 KB above 4,096); native ML-
 minimum (<code>MINIMUM_BASE_FEE</code>). While <code>enable_x1_tx_v1_fees</code> is active (or <code>enable_mldsa_fee_model</code> or
 <code>enable_mldsa_precompile</code>), v1 messages are priced under the <strong>v1 fee rules</strong>: the configured
 <code>compute_unit_limit</code> prices non-builtin instructions (unset = 0), compute-budget instructions inside a v1
-message are ignored, the fee is at least 1,500 lamports, and ML-DSA verifications are priced per signature
-(at most 8 counted per precompile instruction, the precompile maximum). <code>enable_tx_v1</code> itself selects no fee
-rules. Legacy and v0 pricing changes only with <code>enable_mldsa_fee_model</code>.</p>
+message are ignored, the fee is at least 1,500 lamports, every billable v1 byte costs 10 lamports, and ML-DSA
+verifications are priced per signature (at most 8 counted per precompile instruction, the precompile maximum).
+<code>enable_tx_v1</code> itself selects no fee rules. Legacy and v0 pricing changes only with <code>enable_mldsa_fee_model</code>.</p>
 <table>
 <thead>
 <tr>
@@ -1273,8 +1277,8 @@ rules. Legacy and v0 pricing changes only with <code>enable_mldsa_fee_model</cod
 <td style="text-align: right;">the same + 24,000 = 38,400 + ⌊…/2⌋</td>
 </tr>
 <tr>
-<td>v1 size surcharge (<code>enable_tx_v1_8k</code>)</td>
-<td style="text-align: right;">10 lamports × (billable bytes − 4,096), if positive</td>
+<td>v1 byte fee (v1 fee rules; also <code>enable_tx_v1_8k</code>)</td>
+<td style="text-align: right;">10 lamports × billable bytes, every byte</td>
 <td style="text-align: right;">same</td>
 </tr>
 </tbody>
@@ -1282,7 +1286,9 @@ rules. Legacy and v0 pricing changes only with <code>enable_mldsa_fee_model</cod
 <p><strong>Why 38,400 CU.</strong> ML-DSA-44 keeps its existing price, which is already well above its measured cost
 (~26 µs, about 0.6× an Ed25519 verify). ML-DSA-87 is that price times 8/3 ≈ 2.67, rounded up from the highest measured ratio (2.65), so
 it is over-priced by the same margin, never under-priced.</p>
-<p>Fees measured on localnet (all gates on; the landed fee equals <code>getFeeForMessage</code> and the simulation fee):</p>
+<p>Fees under the every-byte fee rule (all gates on; computed from the recorded sizes and CU, not re-measured on
+localnet — pending the next localnet <code>feature-report.sh</code> re-run; the landed fee equals <code>getFeeForMessage</code> and
+the simulation fee):</p>
 <table>
 <thead>
 <tr>
@@ -1295,27 +1301,27 @@ it is over-priced by the same margin, never under-priced.</p>
 <tbody>
 <tr>
 <td>native transfer</td>
-<td style="text-align: right;"><strong>145,500</strong> (4,000 B)</td>
-<td style="text-align: right;"><strong>419,330</strong> (7,487 B)</td>
-<td>(150 + 14,400 / 38,400) × 10, + 33,830 surcharge for -87</td>
+<td style="text-align: right;"><strong>185,420</strong> (4,000 B)</td>
+<td style="text-align: right;"><strong>460,290</strong> (7,487 B)</td>
+<td>(150 + 14,400 / 38,400) × 10 + (size − 8) × 10</td>
 </tr>
 <tr>
 <td>precompile verify (one record, 32-byte message)</td>
-<td style="text-align: right;"><strong>144,000</strong> (3,970 B)</td>
-<td style="text-align: right;"><strong>417,530</strong> (7,457 B)</td>
-<td>14,400 / 38,400 × 10, + 33,530 surcharge for -87</td>
+<td style="text-align: right;"><strong>183,620</strong> (3,970 B)</td>
+<td style="text-align: right;"><strong>458,490</strong> (7,457 B)</td>
+<td>14,400 / 38,400 × 10 + (size − 8) × 10</td>
 </tr>
 <tr>
 <td>syscall verify, registered key</td>
-<td style="text-align: right;"><strong>400,000</strong> (2,668 B)</td>
-<td style="text-align: right;"><strong>1,007,710</strong> (4,875 B)</td>
-<td>the client's CU limit (40,000 / 100,000) × 10, + 7,710 surcharge for -87; actual use ~15,000 / ~39,000 CU</td>
+<td style="text-align: right;"><strong>426,600</strong> (2,668 B)</td>
+<td style="text-align: right;"><strong>1,048,670</strong> (4,875 B)</td>
+<td>the client's CU limit (40,000 / 100,000) × 10 + (size − 8) × 10; actual use ~15,000 / ~39,000 CU</td>
 </tr>
 <tr>
 <td>create + register a key account (verify-example)</td>
-<td style="text-align: right;"><strong>201,500</strong></td>
-<td style="text-align: right;"><strong>1,001,500</strong></td>
-<td>(20,000 / 100,000 CU limit + 150) × 10; level-87 Register probes the syscall</td>
+<td style="text-align: right;"><strong>218,250</strong></td>
+<td style="text-align: right;"><strong>1,031,050</strong></td>
+<td>(20,000 / 100,000 CU limit + 150) × 10 + 10 × billable bytes; level-87 Register probes the syscall</td>
 </tr>
 </tbody>
 </table>
@@ -1406,7 +1412,7 @@ and may differ between nodes; it is pinned, logged and cross-checked against the
   (<code>UpdateValidatorIdentity</code>) or withdrawing its whole balance (which closes the account) also needs the anchored
   key's ML-DSA signature. An identity change retires the record for good.</li>
 <li><strong>Size and fee.</strong> An ML-DSA-87 set is a 7,804-byte transaction (it needs <code>enable_tx_v1_8k</code>), an ML-DSA-44 set
-  4,317 bytes; the fee at -87 is about 441,680 lamports, once per validator.</li>
+  4,317 bytes; the fee at -87 is about 482,640 lamports, once per validator.</li>
 </ul>
 <h3 id="whitepaper-8-3-slot-signatures-and-the-replay-rule">8.3 Slot signatures and the replay rule</h3>
 <p>The leader signs the merkle root of the slot's last entry FEC set and ships the signature record (7,263 bytes at
@@ -1549,7 +1555,7 @@ or the <code>sol_mldsa_verify</code> syscall.</p>
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 ≤ 8,192 B, per-byte surcharge</td>
+<td>v1 ≤ 8,192 B, per-byte fee (every billable v1 byte)</td>
 </tr>
 <tr>
 <td><code>enable_mldsa_87</code></td>
@@ -1606,10 +1612,17 @@ are accepted only once both are active, so they are never priced from compute-bu
   on TowerBFT blocks only; the validator identity limits (identity-change gap, lockouts, 8 KB transactions,
   Alpenglow) are in §8.6 and <a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a>.</li>
 <li>Hardware wallets need ML-DSA signing and v1 display flows; none exists yet.</li>
-<li>Only bytes above 4,096 are surcharged, so the 16 MiB per-block byte budget (from <code>enable_tx_v1</code>) is the
-  cheapest block resource to fill: about 0.006 XNT of minimum fees (4,096 transactions of 4,096 bytes at
-  1,500 lamports) versus 0.6 XNT for the 60M-CU compute limit. Fee rules are unchanged here; pricing every v1 byte
-  (or counting bytes in scheduler priority) is a follow-up.</li>
+<li>Every billable v1 byte costs 10 lamports (no free prefix below 4,096). Filling the 16 MiB per-block byte
+  budget (from <code>enable_tx_v1</code>) now costs a true minimum of ~0.167-0.170 XNT (~27× the old ~0.00614 XNT when
+  only bytes above 4,096 were charged): 2,043 padded 8,192-byte exempt v1 votes (fee model off, pre-genesis;
+  the exemption waives the compute-unit fee, not the byte fee) at 81,920 lamports each cost 167,362,560
+  lamports ≈ 0.1674 XNT, and 2,043 padded 8,192-byte minimum-CU v1 transactions at 1,500 + 81,920 = 83,420
+  lamports each cost 170,427,060 lamports ≈ 0.1704 XNT (both with the cost tracker's +20 B config allowance).
+  With 4,096-byte non-vote transactions it costs up to ~0.174 XNT: 4,096 of them at 1,500 + 4,096 × 10 =
+  42,460 lamports each cost 173,916,160 lamports (4,076 fit with the allowance, 173,066,960 lamports
+  ≈ 0.1731 XNT), versus 0.6 XNT for the 60M-CU compute limit. Because the byte fee is part of <code>base_fee</code>,
+  scheduler priority (<code>core/src/transaction_priority.rs</code>) is not a separate defense; excluding byte fees from
+  priority or folding bytes into cost units remains a follow-up.</li>
 <li>Feature-gate keys are development keys; they are rotated at activation, before any public cluster.</li>
 <li>Not yet run: a mixed cluster of v4.1 validators and validators running this release.</li>
 </ul>
@@ -1723,7 +1736,7 @@ introspection of a <code>MLDSASigVerify1111…</code> instruction in the same tr
 </tr>
 <tr>
 <td><code>solana-fee</code> (<code>fee/</code>)</td>
-<td>v1 fee rules, ML-DSA per-signature pricing, v1 size surcharge</td>
+<td>v1 fee rules, ML-DSA per-signature pricing, v1 per-byte fee</td>
 </tr>
 <tr>
 <td><code>solana-cost-model</code> (<code>cost-model/</code>)</td>
@@ -1791,7 +1804,7 @@ take on the current behaviour.</p>
 <tr>
 <td><code>enable_x1_tx_v1_fees</code></td>
 <td><code>8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ</code></td>
-<td>the v1 fee rules (§7) for every v1 message</td>
+<td>the v1 fee rules (§7) for every v1 message, including 10 lamports per billable v1 byte</td>
 <td>–</td>
 </tr>
 <tr>
@@ -1821,7 +1834,7 @@ take on the current behaviour.</p>
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 ≤ 8,192 B, 10 lamports/byte above 4,096 (the block byte budget also applies)</td>
+<td>v1 ≤ 8,192 B, 10 lamports per billable v1 byte (all bytes, no free prefix; the block byte budget also applies)</td>
 <td><code>enable_tx_v1</code></td>
 </tr>
 <tr>
@@ -2021,7 +2034,7 @@ signing payloads; <code>mldsa-cli</code> and the JS SDK refuse reserved contexts
 too.</p>
 <h2 id="tech-design-guide-7-fees-and-costs">7. Fees and costs</h2>
 <p>Constants live in <strong><code>x1-mldsa-program</code></strong> (<code>mldsa-program/src/lib.rs:152,168</code>) and are re-exported by
-<code>solana-fee</code> (<code>fee/src/lib.rs:237</code>), <code>solana-cost-model</code> (<code>block_cost_limits.rs:27-34</code>), <code>x1-mldsa-account</code>
+<code>solana-fee</code> (<code>fee/src/lib.rs:276</code>), <code>solana-cost-model</code> (<code>block_cost_limits.rs:27-34</code>), <code>x1-mldsa-account</code>
 (<code>MLDSA_SIGNER_VERIFY_COMPUTE_UNITS</code>) and the syscall (<code>syscall.rs:97-102</code>).</p>
 <table>
 <thead>
@@ -2058,14 +2071,14 @@ too.</p>
 <td><code>syscall.rs:115</code></td>
 </tr>
 <tr>
-<td>v1 size surcharge (<code>enable_tx_v1_8k</code>)</td>
-<td>10 lamports × (billable size − 4,096); max 40,960</td>
-<td><code>fee/src/lib.rs:166,205</code></td>
+<td>v1 byte fee (v1 fee rules; also <code>enable_tx_v1_8k</code>)</td>
+<td>10 lamports × billable size, every byte; max 81,920 at 8,192 B</td>
+<td><code>fee/src/lib.rs:197,240</code></td>
 </tr>
 <tr>
 <td>billable size</td>
 <td>wire size minus <code>TransactionConfig</code> values (≤ 20 B)</td>
-<td><code>v1_billable_transaction_size</code>, <code>fee/src/lib.rs:179</code></td>
+<td><code>v1_billable_transaction_size</code>, <code>fee/src/lib.rs:208</code></td>
 </tr>
 <tr>
 <td>block byte budget (<code>enable_tx_v1</code>, also with <code>enable_tx_v1_8k</code>)</td>
@@ -2076,7 +2089,10 @@ too.</p>
 </table>
 <p><strong>v1 fee rules</strong> (<code>FeeFeatures::v1_fee_rules = enable_x1_tx_v1_fees || enable_mldsa_fee_model ||
 enable_mldsa_precompile</code>; <code>enable_tx_v1</code> does not select them): the configured CU limit prices non-builtin
-instructions (unset = 0); compute-budget instructions in v1 are ignored; the 1,500-lamport floor applies.
+instructions (unset = 0); compute-budget instructions in v1 are ignored; the 1,500-lamport floor applies; every
+billable v1 byte costs 10 lamports (no free prefix below 4,096 bytes; legacy / v0 pay no byte fee; the byte fee
+is also charged once <code>enable_tx_v1_8k</code> is active). The byte fee covers every v1 byte including the first 4,096,
+so a padded 4,096-byte minimum-CU v1 transaction pays 1,500 + 40,960 = 42,460 lamports.
 v1 transactions are accepted only while <code>enable_x1_tx_v1_fees</code> and <code>enable_tx_v1</code> are both active
 (<code>FeatureSnapshot::accepts_tx_v1</code>), so these rules always price them (§16). ML-DSA precompile signatures are priced
 when the precompile is active; the precompile runs only in v1 messages, so legacy / v0 never pay for it (and
@@ -2086,7 +2102,9 @@ precompile instruction (the precompile rejects more). Native signers are priced 
 Block cost counts ML-DSA signatures only while the matching gate is active, so validators with the gate off
 compute exactly the block cost of a validator without ML-DSA support. The block byte budget counts only v1
 transactions, which cannot exist before <code>enable_tx_v1</code>, so replay of blocks that were valid before is unaffected.</p>
-<p>Worked fees (localnet, all gates on; equal to <code>getFeeForMessage</code> and the simulation fee):</p>
+<p>Worked fees (all gates on; fee figures computed under the every-byte fee rule from the recorded sizes, not
+re-measured on localnet — pending the next localnet <code>feature-report.sh</code> re-run — and equal to
+<code>getFeeForMessage</code> and the simulation fee):</p>
 <table>
 <thead>
 <tr>
@@ -2100,50 +2118,50 @@ transactions, which cannot exist before <code>enable_tx_v1</code>, so replay of 
 <tr>
 <td>native ML-DSA-87 transfer</td>
 <td style="text-align: right;">7,487</td>
-<td style="text-align: right;">419,330</td>
-<td>(150 + 38,400) × 10 + (7,487 − 8 − 4,096) × 10</td>
+<td style="text-align: right;">460,290</td>
+<td>(150 + 38,400) × 10 + (7,487 − 8) × 10</td>
 </tr>
 <tr>
 <td>native ML-DSA-44 transfer</td>
 <td style="text-align: right;">4,000</td>
-<td style="text-align: right;">145,500</td>
-<td>(150 + 14,400) × 10</td>
+<td style="text-align: right;">185,420</td>
+<td>(150 + 14,400) × 10 + (4,000 − 8) × 10</td>
 </tr>
 <tr>
 <td>precompile ML-DSA-87, 32-byte message</td>
 <td style="text-align: right;">7,457</td>
-<td style="text-align: right;">417,530</td>
-<td>38,400 × 10 + 3,353 × 10</td>
+<td style="text-align: right;">458,490</td>
+<td>38,400 × 10 + (7,457 − 8) × 10</td>
 </tr>
 <tr>
 <td>precompile ML-DSA-44, 32-byte message</td>
 <td style="text-align: right;">3,970</td>
-<td style="text-align: right;">144,000</td>
-<td>14,400 × 10</td>
+<td style="text-align: right;">183,620</td>
+<td>14,400 × 10 + (3,970 − 8) × 10</td>
 </tr>
 <tr>
 <td>syscall verify -87 (CU limit 100,000)</td>
 <td style="text-align: right;">4,875</td>
-<td style="text-align: right;">1,007,710</td>
-<td>100,000 × 10 + 771 × 10 (uses ~38,974 CU)</td>
+<td style="text-align: right;">1,048,670</td>
+<td>100,000 × 10 + (4,875 − 8) × 10 (uses ~38,974 CU)</td>
 </tr>
 <tr>
 <td>syscall verify -44 (CU limit 40,000)</td>
 <td style="text-align: right;">2,668</td>
-<td style="text-align: right;">400,000</td>
-<td>40,000 × 10 (uses ~14,970 CU)</td>
+<td style="text-align: right;">426,600</td>
+<td>40,000 × 10 + (2,668 − 8) × 10 (uses ~14,970 CU)</td>
 </tr>
 <tr>
 <td>create + Register -87 (CU limit 100,000)</td>
 <td style="text-align: right;">2,963</td>
-<td style="text-align: right;">1,001,500</td>
-<td>(100,000 + 150) × 10 (probe ~39,244 CU)</td>
+<td style="text-align: right;">1,031,050</td>
+<td>(100,000 + 150) × 10 + (2,963 − 8) × 10 (probe ~39,244 CU)</td>
 </tr>
 <tr>
 <td>create + Register -44 (CU limit 20,000)</td>
 <td style="text-align: right;">1,683</td>
-<td style="text-align: right;">201,500</td>
-<td>(20,000 + 150) × 10</td>
+<td style="text-align: right;">218,250</td>
+<td>(20,000 + 150) × 10 + (1,683 − 8) × 10</td>
 </tr>
 </tbody>
 </table>
@@ -2209,7 +2227,7 @@ logged.</p>
   <code>skipPreflight</code> or <code>sigVerify: false</code>. Simulation with <code>sigVerify: false</code> accepts an unsigned ML-DSA
   transaction (all-zero slot) so wallets can preview fees before signing.</li>
 <li><strong><code>getFeeForMessage</code></strong> (<code>rpc.rs:4319</code> → <code>Bank::get_fee_for_message</code>) prices v1 from the message header (priority
-  fee, CU limit) under the same rules as execution, including the ML-DSA and size terms.</li>
+  fee, CU limit) under the same rules as execution, including the ML-DSA and per-byte terms.</li>
 </ul>
 <h2 id="tech-design-guide-10-quic-tpu">10. QUIC / TPU</h2>
 <ul>
@@ -2254,7 +2272,7 @@ const from = keypair.nativeAddress();              // off-curve v2 address; fund
 const rpc = new Rpc('http://127.0.0.1:8899');
 const tx = buildNativeTransferTx({ keypair, to, lamports: 1000n, recentBlockhash: await rpc.latestBlockhash() });
 if (needsTxV1_8k(tx.size)) console.log(`${tx.size} B: needs enable_tx_v1_8k`);   // ML-DSA-87: 7,487 B
-console.log(await rpc.feeForMessage(tx));          // getFeeForMessage, e.g. 419330n
+console.log(await rpc.feeForMessage(tx));          // getFeeForMessage, e.g. 460290n
 await rpc.sendWire(tx.wire);                       // to retry, resend tx.wire; never re-sign
 console.log(await rpc.confirm(tx.signature));
 </code></pre>
@@ -2327,8 +2345,10 @@ the same ones identically in such a sandbox. Benches need nightly and are not bu
 <p>The landed transactions were fetched with <code>getTransaction</code> in <code>json</code>, <code>jsonParsed</code> and <code>base64</code> encodings and
 decoded by <code>mldsa-tests/py/analyze.py</code>; <code>mldsa-tests/py/onchain_guide.py</code> groups them by type.
 "landed ok / total" counts successful vs all landed transactions of that type (failed ones are the expected
-rejections of the test matrix). Size, fee and CU are from the first successful example. Keys other than
-well-known program ids are shortened; long values are truncated.</p>
+rejections of the test matrix). Size and CU are from the first successful example; the fee column (and the
+<code>fee</code> fields in the excerpts below) is computed arithmetically under the every-byte fee rule from the
+recorded size and CU, not re-measured on localnet — pending the next localnet <code>feature-report.sh</code> re-run.
+Keys other than well-known program ids are shortened; long values are truncated.</p>
 <table>
 <thead>
 <tr>
@@ -2346,7 +2366,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>–</td>
 <td>0 / 5</td>
 <td>184</td>
-<td>144,000</td>
+<td>145,760</td>
 <td>0</td>
 </tr>
 <tr>
@@ -2354,7 +2374,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>7 / 12</td>
 <td>3,970</td>
-<td>144,000</td>
+<td>183,620</td>
 <td>0</td>
 </tr>
 <tr>
@@ -2362,7 +2382,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>3 / 8</td>
 <td>7,457</td>
-<td>417,530</td>
+<td>458,490</td>
 <td>0</td>
 </tr>
 <tr>
@@ -2370,7 +2390,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>18 / 18</td>
 <td>4,000</td>
-<td>145,500</td>
+<td>185,420</td>
 <td>150</td>
 </tr>
 <tr>
@@ -2378,7 +2398,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>17 / 17</td>
 <td>7,487</td>
-<td>419,330</td>
+<td>460,290</td>
 <td>150</td>
 </tr>
 <tr>
@@ -2386,7 +2406,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>1 / 1</td>
 <td>4,096</td>
-<td>145,500</td>
+<td>186,380</td>
 <td>150</td>
 </tr>
 <tr>
@@ -2394,7 +2414,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>1 / 1</td>
 <td>7,583</td>
-<td>420,290</td>
+<td>461,250</td>
 <td>150</td>
 </tr>
 <tr>
@@ -2402,7 +2422,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>–</td>
 <td>0 / 1</td>
 <td>191</td>
-<td>1,500</td>
+<td>3,330</td>
 <td>0</td>
 </tr>
 <tr>
@@ -2410,7 +2430,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>0 / 1</td>
 <td>4,195</td>
-<td>244,910</td>
+<td>285,870</td>
 <td>0</td>
 </tr>
 <tr>
@@ -2418,7 +2438,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>1 / 1</td>
 <td>7,682</td>
-<td>519,780</td>
+<td>560,740</td>
 <td>531</td>
 </tr>
 <tr>
@@ -2426,7 +2446,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>8 / 8</td>
 <td>1,683</td>
-<td>201,500</td>
+<td>218,250</td>
 <td>759</td>
 </tr>
 <tr>
@@ -2434,7 +2454,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>5 / 9</td>
 <td>2,963</td>
-<td>1,001,500</td>
+<td>1,031,050</td>
 <td>39,244</td>
 </tr>
 <tr>
@@ -2442,7 +2462,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>8 / 11</td>
 <td>2,668</td>
-<td>400,000</td>
+<td>426,600</td>
 <td>14,970</td>
 </tr>
 <tr>
@@ -2450,7 +2470,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>4 / 7</td>
 <td>4,875</td>
-<td>1,007,710</td>
+<td>1,048,670</td>
 <td>38,974</td>
 </tr>
 <tr>
@@ -2458,7 +2478,7 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>44</td>
 <td>1 / 1</td>
 <td>2,861</td>
-<td>400,000</td>
+<td>428,530</td>
 <td>15,501</td>
 </tr>
 <tr>
@@ -2466,14 +2486,14 @@ well-known program ids are shortened; long values are truncated.</p>
 <td>87</td>
 <td>1 / 1</td>
 <td>5,068</td>
-<td>1,009,640</td>
+<td>1,050,600</td>
 <td>39,505</td>
 </tr>
 </tbody>
 </table>
 <p>Selected excerpts (the full set is in the test results, <code>analysis/onchain-identification.md</code>):</p>
 <h4 id="tech-design-guide-ml-dsa-precompile-verify-ml-dsa-44">ML-DSA precompile verify, ML-DSA-44</h4>
-<p>Run <code>on</code>, <code>on-v0-44:precompile</code>, slot 479, v1, 3,970 bytes, fee 144,000, CU 0, status ok.</p>
+<p>Run <code>on</code>, <code>on-v0-44:precompile</code>, slot 479, v1, 3,970 bytes, fee 183,620, CU 0, status ok.</p>
 <ul>
 <li>ix 0: <strong>MLDSASigVerify11111111111111111111111111111</strong> — mldsa-precompile (num_signatures=1, padding=0, data_len=3788)</li>
 <li>record: parameter_set=44, sig 2420 B @ 1336 (ix 65535), pk 1312 B @ 24 (ix 65535), msg 32 B @ 3756 (ix 65535), ctx 0 B</li>
@@ -2512,7 +2532,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 144000,
+  &quot;fee&quot;: 183620,
   &quot;computeUnitsConsumed&quot;: 0,
   &quot;costUnits&quot;: 16375,
   &quot;logMessages&quot;: []
@@ -2520,7 +2540,7 @@ well-known program ids are shortened; long values are truncated.</p>
 }
 </code></pre>
 <h4 id="tech-design-guide-ml-dsa-precompile-verify-ml-dsa-87">ML-DSA precompile verify, ML-DSA-87</h4>
-<p>Run <code>on</code>, <code>on-v0-87:precompile</code>, slot 705, v1, 7,457 bytes, fee 417,530, CU 0, status ok.</p>
+<p>Run <code>on</code>, <code>on-v0-87:precompile</code>, slot 705, v1, 7,457 bytes, fee 458,490, CU 0, status ok.</p>
 <ul>
 <li>ix 0: <strong>MLDSASigVerify11111111111111111111111111111</strong> — mldsa-precompile (num_signatures=1, padding=0, data_len=7275)</li>
 <li>record: parameter_set=87, sig 4627 B @ 2616 (ix 65535), pk 2592 B @ 24 (ix 65535), msg 32 B @ 7243 (ix 65535), ctx 0 B</li>
@@ -2559,7 +2579,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 417530,
+  &quot;fee&quot;: 458490,
   &quot;computeUnitsConsumed&quot;: 0,
   &quot;costUnits&quot;: 41246,
   &quot;logMessages&quot;: []
@@ -2567,7 +2587,7 @@ well-known program ids are shortened; long values are truncated.</p>
 }
 </code></pre>
 <h4 id="tech-design-guide-native-ml-dsa-account-transaction-ml-dsa-44">native ML-DSA account transaction, ML-DSA-44</h4>
-<p>Run <code>on</code>, <code>44-T2</code>, slot 27, v1, 4,000 bytes, fee 145,500, CU 150, status ok.</p>
+<p>Run <code>on</code>, <code>44-T2</code>, slot 27, v1, 4,000 bytes, fee 185,420, CU 150, status ok.</p>
 <ul>
 <li>ix 0: <strong>11111111111111111111111111111111</strong> — system (data_len=12, sys_ix=2)</li>
 <li>ix 1: <strong>MLDSAAccountAuth111111111111111111111111111</strong> — mldsa-account-auth (num_entries=1, version=1, data_len=3736)</li>
@@ -2618,7 +2638,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 145500,
+  &quot;fee&quot;: 185420,
   &quot;computeUnitsConsumed&quot;: 150,
   &quot;costUnits&quot;: 16815,
   &quot;logMessages&quot;: [
@@ -2629,7 +2649,7 @@ well-known program ids are shortened; long values are truncated.</p>
 }
 </code></pre>
 <h4 id="tech-design-guide-native-ml-dsa-account-transaction-ml-dsa-87">native ML-DSA account transaction, ML-DSA-87</h4>
-<p>Run <code>on</code>, <code>87-T2</code>, slot 238, v1, 7,487 bytes, fee 419,330, CU 150, status ok.</p>
+<p>Run <code>on</code>, <code>87-T2</code>, slot 238, v1, 7,487 bytes, fee 460,290, CU 150, status ok.</p>
 <ul>
 <li>ix 0: <strong>11111111111111111111111111111111</strong> — system (data_len=12, sys_ix=2)</li>
 <li>ix 1: <strong>MLDSAAccountAuth111111111111111111111111111</strong> — mldsa-account-auth (num_entries=1, version=1, data_len=7223)</li>
@@ -2680,7 +2700,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 419330,
+  &quot;fee&quot;: 460290,
   &quot;computeUnitsConsumed&quot;: 150,
   &quot;costUnits&quot;: 41686,
   &quot;logMessages&quot;: [
@@ -2691,7 +2711,7 @@ well-known program ids are shortened; long values are truncated.</p>
 }
 </code></pre>
 <h4 id="tech-design-guide-native-ml-dsa-account-transaction-ed25519-co-signer-hybrid-ml-dsa-87">native ML-DSA account transaction + Ed25519 co-signer (hybrid), ML-DSA-87</h4>
-<p>Run <code>on</code>, <code>87-T6</code>, slot 242, v1, 7,583 bytes, fee 420,290, CU 150, status ok.</p>
+<p>Run <code>on</code>, <code>87-T6</code>, slot 242, v1, 7,583 bytes, fee 461,250, CU 150, status ok.</p>
 <ul>
 <li>ix 0: <strong>11111111111111111111111111111111</strong> — system (data_len=12, sys_ix=2)</li>
 <li>ix 1: <strong>MLDSAAccountAuth111111111111111111111111111</strong> — mldsa-account-auth (num_entries=1, version=1, data_len=7223)</li>
@@ -2744,7 +2764,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 420290,
+  &quot;fee&quot;: 461250,
   &quot;computeUnitsConsumed&quot;: 150,
   &quot;costUnits&quot;: 42706,
   &quot;logMessages&quot;: [
@@ -2755,7 +2775,7 @@ well-known program ids are shortened; long values are truncated.</p>
 }
 </code></pre>
 <h4 id="tech-design-guide-syscall-program-verify-sol-mldsa-verify-ml-dsa-44">syscall program Verify (sol_mldsa_verify), ML-DSA-44</h4>
-<p>Run <code>on</code>, <code>on-v0-44:syscall-only</code>, slot 699, v1, 2,668 bytes, fee 400,000, CU 14,970, status ok.</p>
+<p>Run <code>on</code>, <code>on-v0-44:syscall-only</code>, slot 699, v1, 2,668 bytes, fee 426,600, CU 14,970, status ok.</p>
 <ul>
 <li>ix 0: <strong>54YscWN3QhMd3TtGjU6wsFjfV37rPzf6v9GucRJ63ahU</strong> — verify-example Verify (sol_mldsa_verify) (tag=1, data_len=2453, sig_plus_msg=2452)</li>
 </ul>
@@ -2796,7 +2816,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 400000,
+  &quot;fee&quot;: 426600,
   &quot;computeUnitsConsumed&quot;: 14970,
   &quot;costUnits&quot;: 16611,
   &quot;logMessages&quot;: [
@@ -2809,7 +2829,7 @@ well-known program ids are shortened; long values are truncated.</p>
 }
 </code></pre>
 <h4 id="tech-design-guide-syscall-program-verify-sol-mldsa-verify-ml-dsa-87">syscall program Verify (sol_mldsa_verify), ML-DSA-87</h4>
-<p>Run <code>on</code>, <code>on-v0-87:syscall-only</code>, slot 710, v1, 4,875 bytes, fee 1,007,710, CU 38,974, status ok.</p>
+<p>Run <code>on</code>, <code>on-v0-87:syscall-only</code>, slot 710, v1, 4,875 bytes, fee 1,048,670, CU 38,974, status ok.</p>
 <ul>
 <li>ix 0: <strong>54YscWN3QhMd3TtGjU6wsFjfV37rPzf6v9GucRJ63ahU</strong> — verify-example Verify (sol_mldsa_verify) (tag=1, data_len=4660, sig_plus_msg=4659)</li>
 </ul>
@@ -2850,7 +2870,7 @@ well-known program ids are shortened; long values are truncated.</p>
  },
  &quot;meta&quot;: {
   &quot;err&quot;: null,
-  &quot;fee&quot;: 1007710,
+  &quot;fee&quot;: 1048670,
   &quot;computeUnitsConsumed&quot;: 38974,
   &quot;costUnits&quot;: 41167,
   &quot;logMessages&quot;: [
@@ -2918,14 +2938,21 @@ safe while all ML-DSA gates are inactive.</p>
   from account data could stay under 4,096 bytes.</li>
 <li>The ML-DSA precompile runs only in v1 transactions; legacy / v0 transactions that reference it are rejected
   once it is active.</li>
-<li><strong>Block byte budget is cheap to fill (follow-up, inherited from #63).</strong> Only bytes above 4,096 are surcharged.
-  Once <code>enable_tx_v1</code> is active, 4,096 minimum-fee v1 transactions of 4,096 bytes (1,500 lamports each,
-  6,144,000 lamports ≈ 0.006 XNT in base fees) fill the 16 MiB <code>MAX_BLOCK_TX_BYTES</code> budget, while filling the
-  block compute limit at 10 lamports/CU costs 0.6 XNT (60M CU; 1 XNT at 100M CU). Normal fee payers still
-  outrank such transactions in the scheduler, so an attacker has to add priority fees, but bytes remain the
-  cheapest block resource, and a byte-full block is reported as <code>WouldExceedMaxBlockCostLimit</code>. Fee semantics are
-  unchanged in this release; a follow-up should either price every v1 byte (a small per-byte term below 4,096)
-  or include bytes in the scheduler's priority, and add a byte-full metric.</li>
+<li><strong>Block byte budget is priced per v1 byte (was cheap to fill below 4,096 bytes).</strong> Every billable v1 byte is
+  charged 10 lamports under the v1 fee rules (or <code>enable_tx_v1_8k</code>), with no free prefix below 4,096 bytes.
+  The true minimum to fill the 16 MiB <code>MAX_BLOCK_TX_BYTES</code> budget is ~0.167-0.170 XNT (~27× the old ~0.00614
+  XNT when only bytes above 4,096 were charged): 2,043 padded 8,192-byte exempt v1 votes (fee model off,
+  pre-genesis; the exemption waives the compute-unit fee, not the byte fee) at 81,920 lamports each cost
+  167,362,560 lamports ≈ 0.1674 XNT, and 2,043 padded 8,192-byte minimum-CU v1 transactions at
+  1,500 + 81,920 = 83,420 lamports each cost 170,427,060 lamports ≈ 0.1704 XNT (both with the cost tracker's
+  +20 B config allowance). With 4,096-byte non-vote transactions it costs up to ~0.174 XNT: 4,096 of them at
+  1,500 + 4,096 × 10 = 42,460 lamports each cost 173,916,160 lamports (4,076 fit with the allowance,
+  173,066,960 lamports ≈ 0.1731 XNT). Filling the block compute limit at 10 lamports/CU costs 0.6 XNT (60M CU;
+  1 XNT at 100M CU), so bytes remain cheaper than CU. Because the byte fee is part of <code>base_fee</code>, scheduler
+  priority (<code>core/src/transaction_priority.rs</code>) is not a separate defense: it ranks by <code>(priority_fee + 50% *
+  base_fee) / cost_units</code>, so a padded v1 transaction earns ~5 lamports per byte against ~0.25 cost units per
+  byte. Excluding byte fees from prioritization or folding bytes into cost units remains a follow-up, as does a
+  byte-full metric; a byte-full block is reported as <code>WouldExceedMaxBlockCostLimit</code>.</li>
 <li>Not every gate combination has a localnet run: the matrix covers the setups in §13 (including every gate off
   and <code>enable_tx_v1</code> alone). Single-gate-off runs for <code>enable_mldsa_precompile</code>, <code>enable_mldsa_verify_syscall</code> and <code>enable_x1_tx_v1_fees</code>,
   and a mixed-binary run (base v4.1 binary next to this one, gates off), are covered only by unit and bank tests
@@ -3275,8 +3302,9 @@ key, so <code>InvalidPublicKey</code> is unreachable in practice.</p>
 38,400 CU for a parameter-set-87 record once <code>enable_mldsa_87</code> is active; an instruction declaring 0 signatures is
 charged as 1, and one declaring more than 8 as 8 (the precompile rejects both). The fee charges it at 10 lamports per CU when the precompile is active and the fee model or the v1
 fee rules (<code>enable_x1_tx_v1_fees</code>) apply; block cost charges it whenever the precompile is active (<code>cost_model.rs</code>). The precompile
-itself consumes 0 compute units. An ML-DSA-44 verify of a 32-byte message costs 144,000 lamports; ML-DSA-87
-costs 417,530 including the 8 KB size surcharge. Details: <code>TECH-DESIGN-GUIDE.md</code> §7.</p>
+itself consumes 0 compute units. An ML-DSA-44 precompile verify of a 32-byte message (3,970-byte v1 tx) costs
+183,620 lamports; ML-DSA-87 (7,457 bytes) costs 458,490, including 10 lamports per billable v1 byte (no free
+prefix below 4,096). Details: <code>TECH-DESIGN-GUIDE.md</code> §7.</p>
 <h2 id="design-9-errors">9. Errors</h2>
 <p><code>PrecompileError</code> (from <code>solana-precompile-error</code> 3.0.0) is converted with <code>InstructionError::from</code> (via <code>ToPrimitive</code>) into <code>InstructionError::Custom(n)</code>, where <code>n</code> is the variant's discriminant:</p>
 <table>
@@ -3524,7 +3552,8 @@ different block costs than an older leader and could reject its blocks. The X1
 fee is compute-unit based; with the feature active the auth instruction is
 priced as a builtin at 14,400 CU per signer (otherwise it would be charged the
 200,000-CU non-builtin default). A native transfer costs
-(150 + 14,400) x 10 = 145,500 lamports.</p>
+(150 + 14,400) x 10 + (4,000 - 8) x 10 = 185,420 lamports (ML-DSA-87: 460,290):
+the compute fee plus 10 lamports per billable v1 byte.</p>
 <p>Interaction with <code>enable_mldsa_fee_model</code> (ML-DSA precompile pricing): the two
 gates price different program ids and are additive. A transaction that has a
 native ML-DSA signer <em>and</em> an ML-DSA precompile instruction pays both. The v1
@@ -3942,21 +3971,21 @@ maximum measured ratio of 2.65.</p>
 <td>385,500</td>
 </tr>
 <tr>
-<td>v1 size surcharge: (7,487 − 8 config bytes − 4,096) × 10</td>
-<td>33,830</td>
+<td>v1 byte fee: (7,487 − 8 config bytes) × 10</td>
+<td>74,790</td>
 </tr>
 <tr>
 <td><strong>total</strong> (= <code>getFeeForMessage</code> = simulation fee)</td>
-<td><strong>419,330</strong></td>
+<td><strong>460,290</strong></td>
 </tr>
 </tbody>
 </table>
-<p>The surcharge counts the billable size above 4,096 bytes. The <code>solana-fee</code>
-test <code>test_native_transfer_fee_per_level</code> and the bank test
+<p>The byte fee counts every billable v1 byte: there is no free prefix below 4,096 bytes (under the v1 fee rules
+or <code>enable_tx_v1_8k</code>). The <code>solana-fee</code> test <code>test_native_transfer_fee_per_level</code> and the bank test
 <code>test_mldsa_87_native_account_transfer</code> check the total against
 <code>get_fee_for_message</code>, the simulation fee and the balance change.</p>
-<p>The ML-DSA-44 native transfer is unchanged: (150 + 14,400) × 10 = 145,500
-lamports, with no surcharge (4,000 bytes).</p>
+<p>The ML-DSA-44 native transfer also pays the per-byte fee: (150 + 14,400) × 10
++ (4,000 − 8) × 10 = 185,420 lamports.</p>
 <h2 id="mldsa-87-sizes-4-096-8-192">Sizes (4,096 / 8,192)</h2>
 <table>
 <thead>
@@ -4635,7 +4664,7 @@ together would make the harmless gossip gate a consensus gate.</p>
 </tr>
 <tr>
 <td>set on the e2e validator (<code>mldsa-cli identity-anchor</code>, CU limit 45,000; node identity pays, the vote keypair signs as withdrawer)</td>
-<td>7,772 B, fee 441,680 lamports (R7 without the withdrawer: 7,699 B, 440,950)</td>
+<td>7,772 B, fee 482,640 lamports (R7 without the withdrawer: 7,699 B, 481,910)</td>
 <td>–</td>
 </tr>
 </tbody>
@@ -5374,7 +5403,7 @@ cases).</p>
 </tr>
 <tr>
 <td>anchor (phase 2)</td>
-<td>once per validator (and per rotation): 7,772 B transaction (node identity pays; withdrawer signs), 40,500 CU, 441,680 lamports</td>
+<td>once per validator (and per rotation): 7,772 B transaction (node identity pays; withdrawer signs), 40,500 CU, 482,640 lamports</td>
 </tr>
 <tr>
 <td>shreds (phase 3)</td>
@@ -5532,7 +5561,7 @@ cases).</p>
     in the withdrawer's place, is refused (missing signature), nothing anchored (the withdrawer's account present
     but not signing, or absent from the instruction, are covered by the runtime test and the local-cluster
     simulation; <code>mldsa-cli</code> always passes a signing withdrawer, so e2e does not build them); set in slot 36 with the node
-    identity and the withdrawer (the vote keypair) signing (7,772-byte transaction, fee 441,680 lamports); a replayed
+    identity and the withdrawer (the vote keypair) signing (7,772-byte transaction, fee 482,640 lamports); a replayed
     set, a tampered signature, a rotation signed by a non-anchored key, a wrong node identity and a rotation signed
     for another anchored slot are refused with the record unchanged; rotation to the next key (sequence 2, anchored slot still 36), its replay refused; A6:
     <code>UpdateValidatorIdentity</code> without the ML-DSA signature, with the rotated-away key and tampered, and a full
@@ -5623,8 +5652,8 @@ cases).</p>
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 transactions up to 8,192 bytes, 10 lamports per byte above 4,096</td>
-<td><code>enable_tx_v1</code> + <code>enable_x1_tx_v1_fees</code> (the size applies to v1 only)</td>
+<td>v1 transactions up to 8,192 bytes, 10 lamports per billable v1 byte (every byte; no free prefix below 4,096; the v1 fee rules charge the same per byte without this gate)</td>
+<td><code>enable_tx_v1</code> + <code>enable_x1_tx_v1_fees</code> (the fee applies to v1 only)</td>
 <td>4</td>
 </tr>
 <tr>
@@ -5741,9 +5770,12 @@ cases).</p>
 <li>The configured <code>TransactionConfig.compute_unit_limit</code> prices the non-builtin instructions. An unset limit is 0.</li>
 <li>Compute-budget instructions inside the v1 message are ignored for the fee, just as they are ignored for execution limits.</li>
 <li>The fee is at least <code>MINIMUM_BASE_FEE</code> (1,500 lamports).</li>
+<li>Every billable v1 byte (wire size minus the <code>TransactionConfig</code> values) costs 10 lamports, with no free prefix
+  below 4,096 bytes; the same byte fee is charged once <code>enable_tx_v1_8k</code> is active. Legacy / v0 pay no byte fee.</li>
 <li>Once <code>enable_mldsa_precompile</code> is active, each ML-DSA precompile signature costs 14,400 CU (144,000 lamports; ML-DSA-87 38,400 CU with <code>enable_mldsa_87</code>). A 0-signature instruction is charged as 1, an instruction declaring more than 8 as 8 (the precompile rejects both).</li>
 </ul>
 <p>Legacy and v0 pricing is unchanged by <code>enable_tx_v1</code>, <code>enable_x1_tx_v1_fees</code> and <code>enable_mldsa_precompile</code>. Only <code>enable_mldsa_fee_model</code> changes it. ML-DSA precompile instructions never run in legacy / v0 messages (rejected while the precompile is active), so the precompile needs no builtin-cost entry for them.</p>
+<p><strong>Pricing every billable v1 byte (2026-12-21) is a consensus-rule change under the existing gate IDs</strong> (<code>enable_x1_tx_v1_fees</code>, <code>enable_tx_v1_8k</code>), with no new gate: it changes the fee, and so the bank hash, of every v1 transaction while the v1 fee rules or <code>enable_tx_v1_8k</code> are active. Every node must run this release before those gates activate, and any dev or test cluster already running with these gates active needs a new genesis (or every node upgraded together and the cluster reset), because an older node charges a different fee for the same v1 transaction.</p>
 <h2 id="rollout-activation-order">Activation order</h2>
 <ul>
 <li><strong><code>enable_x1_tx_v1_fees</code> and <code>enable_tx_v1</code>: either order, enforced in code.</strong> v1 transactions are accepted only while both are active (<code>FeatureSnapshot::accepts_tx_v1</code>: bank verification, <code>check_transactions</code>, sigverify, RPC). Without this a v1 transaction could execute while priced from compute-budget instructions (a <code>SetComputeUnitLimit(0)</code> instruction would buy a 1,400,000-CU transaction for 1,500 lamports). Activating <code>enable_tx_v1</code> alone therefore enables nothing but the byte budget (e2e run <code>tx-v1-only</code>).</li>
@@ -5819,7 +5851,7 @@ cases).</p>
 <p>The time between deploying this binary and the certificate is still the exposure window for legacy vote-shaped transactions; keep it short (schedule <code>alpenglow</code> activation soon after the release is deployed). During vote-only mode the exposure is smaller: honest leaders admit only simple-vote-shaped transactions and drop votes from unstaked vote accounts.</p>
 <p>What an identity pays for voting under this rule:</p>
 <ul>
-<li><strong>TowerBFT, the pending epoch, and the migration (including vote-only mode):</strong> nothing, as before. An exempt vote pays no compute-unit, signature or priority fee (only the <code>enable_tx_v1_8k</code> size surcharge, 0 for every honest vote), so an identity cannot run dry by voting and the migration does not depend on identity balances.</li>
+<li><strong>TowerBFT, the pending epoch, and the migration (including vote-only mode):</strong> nothing, as before. An exempt vote pays no compute-unit, signature or priority fee (only the v1 per-byte fee, 0 for every honest legacy vote; a padded v1 vote still pays 10 lamports per billable byte), so an identity cannot run dry by voting and the migration does not depend on identity balances.</li>
 <li><strong>After the genesis certificate:</strong> nothing in practice. Alpenglow votes are BLS consensus messages, not transactions. A vote-program transaction sent after that point (e.g. by a node that has not switched yet) pays the normal fee, or fails <code>InsufficientFundsForFee</code> and is dropped; neither matters to consensus.</li>
 </ul>
 <p>The one requirement that remains is the TowerBFT one: the identity (the vote fee payer) must exist as a system account (more than 0 lamports), or its votes fail <code>InvalidAccountForFee</code> even when they are free. Every identity that has been voting meets it.</p>
@@ -5963,7 +5995,7 @@ are not active yet, only ML-DSA-44 accounts can send.</p>
 <li>Show the address <code>nativeAddress(level, pk)</code> (<code>TECH-DESIGN-GUIDE.md</code> §5) and its balance.</li>
 <li>Build a v1 transaction with the ML-DSA signer as fee payer, set <code>compute_unit_limit</code> and
    <code>loaded_accounts_data_size_limit</code> in the v1 config (they default to 0).</li>
-<li>Price it with <code>getFeeForMessage</code> (ML-DSA-44 transfer 145,500 lamports, ML-DSA-87 419,330); preview with
+<li>Price it with <code>getFeeForMessage</code> (ML-DSA-44 transfer 185,420 lamports, ML-DSA-87 460,290); preview with
    <code>simulateTransaction</code> and <code>sigVerify: false</code> before asking the user to sign.</li>
 <li>Sign the message (deterministically, §2.4) with all auth-entry signature bytes zeroed under context
    <code>"x1-mldsa-account-v1"</code>, insert the signature and the marker slot, send with <code>sendTransaction</code> (JSON-RPC accepts v1 up to the gate limit).</li>
@@ -6345,7 +6377,7 @@ which a transaction does not need but which change its fee) are in <a href="#rol
 <tr>
 <td>Simple transfer fee</td>
 <td>1 signature × 5,000 lamports base</td>
-<td>419,330 (-87) / 145,500 (-44)</td>
+<td>460,290 (-87) / 185,420 (-44)</td>
 </tr>
 <tr>
 <td>Quantum-safe</td>
@@ -6700,32 +6732,32 @@ await rpc.confirm(sig);
 <tr>
 <td>native ML-DSA-44 transfer</td>
 <td style="text-align: right;">4,000</td>
-<td style="text-align: right;">145,500</td>
-<td>(150 + 14,400) × 10</td>
+<td style="text-align: right;">185,420</td>
+<td>(150 + 14,400) × 10 + (4,000 − 8) × 10</td>
 </tr>
 <tr>
 <td>native ML-DSA-87 transfer</td>
 <td style="text-align: right;">7,487</td>
-<td style="text-align: right;">419,330</td>
-<td>(150 + 38,400) × 10 + (7,487 − 8 − 4,096) × 10</td>
+<td style="text-align: right;">460,290</td>
+<td>(150 + 38,400) × 10 + (7,487 − 8) × 10</td>
 </tr>
 <tr>
 <td>native -44 + Ed25519 co-signer</td>
 <td style="text-align: right;">4,096</td>
-<td style="text-align: right;">145,500</td>
-<td>fits 4 KB exactly</td>
+<td style="text-align: right;">186,380</td>
+<td>fits 4 KB exactly; (150 + 14,400) × 10 + (4,096 − 8) × 10</td>
 </tr>
 <tr>
 <td>native -87 + Ed25519 co-signer</td>
 <td style="text-align: right;">7,583</td>
-<td style="text-align: right;">420,290</td>
-<td>8 KB only</td>
+<td style="text-align: right;">461,250</td>
+<td>8 KB only; (150 + 38,400) × 10 + (7,583 − 8) × 10</td>
 </tr>
 </tbody>
 </table>
 <ul>
 <li>The verify price is <strong>14,400 CU per ML-DSA-44 signature</strong> and <strong>38,400 CU per ML-DSA-87 signature</strong> (14,400 × 8/3). The fee is 10 lamports per CU. The price constants live in <code>x1-mldsa-program</code> (<code>MLDSA_VERIFY_COMPUTE_UNITS</code>, <code>MLDSA_87_VERIFY_COMPUTE_UNITS</code>).</li>
-<li><strong>v1 size surcharge</strong> (<code>enable_tx_v1_8k</code>): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the <code>TransactionConfig</code> values.</li>
+<li><strong>v1 byte fee</strong> (v1 fee rules; also <code>enable_tx_v1_8k</code>): 10 lamports × billable size, every byte (no free prefix below 4,096). The billable size is the wire size minus the <code>TransactionConfig</code> values.</li>
 <li>Compute-unit budget: the auth instruction is a builtin priced at 14,400 / 38,400 CU for <strong>fees</strong>, but a native transfer <strong>consumed 150 CU</strong> in the e2e run. Keep the SDK default <code>computeUnitLimit: 1_000</code> for plain transfers, and raise it when the transaction calls programs.</li>
 <li><strong>Always show the fee from <code>getFeeForMessage</code></strong> (or from <code>simulateTransaction</code> with <code>sigVerify: false</code>, which accepts an unsigned ML-DSA transaction with an all-zero slot). Both equal the charged fee.</li>
 </ul>
@@ -6747,7 +6779,7 @@ await rpc.confirm(sig);
 <tr>
 <td><code>enable_x1_tx_v1_fees</code></td>
 <td><code>8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ</code></td>
-<td>the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted</td>
+<td>the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, 10 lamports per billable v1 byte, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted</td>
 </tr>
 <tr>
 <td><code>enable_mldsa_accounts</code></td>
@@ -6981,7 +7013,7 @@ export type X1MldsaFeature = {
 <li>All feature-gate keys are <strong>dev-team keys</strong> and must be replaced before any public cluster, so <strong>do not hard-code them as final</strong>; keep them configurable per cluster.</li>
 <li><strong>Release rule:</strong> all gates stay inactive until every validator runs this release. Expect "gates off" for a while.</li>
 <li>One ML-DSA signer per transaction; no hardware-wallet support yet.</li>
-<li>Bytes up to 4,096 are not surcharged, so the 16 MiB block byte budget (v1 wire bytes only) is cheap to fill (follow-up from #63; no wallet impact).</li>
+<li>Every billable v1 byte is charged 10 lamports, so the 16 MiB block byte budget (v1 wire bytes only) costs ~0.167-0.170 XNT to fill (up to ~0.174 XNT for 4,096-byte non-vote transactions; still below the 0.6 XNT compute budget; no wallet impact).</li>
 <li>ML-DSA-65 is not available for native accounts.</li>
 </ul>
 <h2 id="wallet-extension-guide-16-references-in-pr-71">16. References in PR #71</h2>
@@ -7136,7 +7168,7 @@ including expected rejections. The active gates of every run were read back from
 <td style="text-align: right;">3</td>
 <td style="text-align: right;">1</td>
 <td style="text-align: right;">43</td>
-<td>validator refuses to start with genesis programs that call the missing <code>sol_mldsa_verify</code>; then native ML-DSA refused, precompile refused (<code>ProgramAccountNotFound</code>), Ed25519 legacy and v1 transfers at 1,500 lamports</td>
+<td>validator refuses to start with genesis programs that call the missing <code>sol_mldsa_verify</code>; then native ML-DSA refused, precompile refused (<code>ProgramAccountNotFound</code>), Ed25519 legacy transfer at 1,500 lamports and v1 transfer at 1,500 lamports plus 10 lamports per billable v1 byte</td>
 </tr>
 <tr>
 <td>7</td>
@@ -7206,7 +7238,7 @@ including expected rejections. The active gates of every run were read back from
 <td style="text-align: right;">–</td>
 <td style="text-align: right;">8</td>
 <td style="text-align: right;">8</td>
-<td>a set signed by the node identity and the key but not by the vote account's withdrawer is refused (missing signature, A7); the identity anchor is set in the vote account in slot 36 with the node identity and the withdrawer signing (7,772-byte transaction, fee 441,680 lamports, level 87, sequence 1); a replayed set, a tampered signature, a non-anchored key, a wrong node identity and a rotation signed for another anchored slot are refused, record unchanged; rotation K1 -&gt; K2 (sequence 2, anchored slot still 36), its replay refused; <code>UpdateValidatorIdentity</code> without the ML-DSA signature, with the rotated-away key K1 and tampered, and a full withdraw without it, are refused (missing signature) with the record unchanged, and the identity change signed by K2 simulates clean; the leader's slots carry the signature FEC set (64 shreds) and switch to K2 in the block right after the rotation's block (rotation in slot 38, first K2 slot 39); <code>agave-ledger-tool verify</code> replays the ledger from genesis with every block valid</td>
+<td>a set signed by the node identity and the key but not by the vote account's withdrawer is refused (missing signature, A7); the identity anchor is set in the vote account in slot 36 with the node identity and the withdrawer signing (7,772-byte transaction, fee 482,640 lamports, level 87, sequence 1); a replayed set, a tampered signature, a non-anchored key, a wrong node identity and a rotation signed for another anchored slot are refused, record unchanged; rotation K1 -&gt; K2 (sequence 2, anchored slot still 36), its replay refused; <code>UpdateValidatorIdentity</code> without the ML-DSA signature, with the rotated-away key K1 and tampered, and a full withdraw without it, are refused (missing signature) with the record unchanged, and the identity change signed by K2 simulates clean; the leader's slots carry the signature FEC set (64 shreds) and switch to K2 in the block right after the rotation's block (rotation in slot 38, first K2 slot 39); <code>agave-ledger-tool verify</code> replays the ledger from genesis with every block valid</td>
 </tr>
 <tr>
 <td>14</td>
@@ -7787,9 +7819,9 @@ Earlier reviews of the individual PRs #62-#70 are reflected in those PRs and in 
 <tr>
 <td>F-4</td>
 <td>LOW (inherited from #63)</td>
-<td>bytes up to 4,096 are not surcharged, so the 16 MiB block byte budget is cheaper to fill than the compute budget</td>
-<td>fee semantics deliberately unchanged; documented as a known limit and follow-up with the numbers (<a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>)</td>
-<td><code>37a597a90e</code></td>
+<td>bytes up to 4,096 were not surcharged, so the 16 MiB block byte budget was cheaper to fill than the compute budget</td>
+<td>fixed: every billable v1 byte is charged 10 lamports under the v1 fee rules (or <code>enable_tx_v1_8k</code>), raising the 16 MiB fill cost from ~0.00614 XNT to a true minimum of ~0.167-0.170 XNT (~27×; up to ~0.174 XNT for 4,096-byte non-vote transactions); documented in <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a></td>
+<td><code>37a597a90e</code>; byte-pricing fix</td>
 </tr>
 <tr>
 <td>F-5</td>
@@ -7890,7 +7922,7 @@ gate is active on a public cluster. Our summary, with the owner's response (2026
 <tr>
 <td>transaction format and fees</td>
 <td>the v1 transaction size, its fee rules and the ML-DSA prices become part of what every client must reproduce</td>
-<td>the X1 v1 fee rules have their own gate; every gate stays inactive until all validators run the release; prices, caps and the byte surcharge are documented and covered by tests (<a href="#readme-fees-compute-units-and-bytes"><code>README.md</code></a>)</td>
+<td>the X1 v1 fee rules have their own gate; every gate stays inactive until all validators run the release; prices, caps and the per-byte fee are documented and covered by tests (<a href="#readme-fees-compute-units-and-bytes"><code>README.md</code></a>)</td>
 </tr>
 </tbody>
 </table>
@@ -8210,10 +8242,14 @@ draft, and if they stay, should pricing and scheduling of bytes change (earlier 
 votes, bytes in prioritization, a lower limit)?</em></p>
 <p>Decided: 8 KB stays behind its own gate, <code>enable_tx_v1_8k</code>, activated late (step 4); every ML-DSA-87 transaction
 that carries a signature needs it. The byte budget applies from <code>enable_tx_v1</code> and counts v1 bytes only, so votes
-do not share it. Bytes above 4,096 cost 10 lamports each. Not decided: charging bytes from 1,232 rather than 4,096, keeping block
+do not share it. Every billable v1 byte costs 10 lamports (no free prefix below 4,096; updated 2026-12-21, was
+only bytes above 4,096). Not decided: keeping block
 space aside for votes, weighting bytes when the scheduler orders transactions, lowering the limit, and the
-16 MiB number itself: <strong>[Jack to confirm]</strong> for each. The economics (4,096 minimum-fee v1 transactions fill 16 MiB for about 0.006 XNT, against 0.6 XNT for
-60M CU) are a documented follow-up in <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>. Our docs only build on SIMD-0385 (v1
+16 MiB number itself: <strong>[Jack to confirm]</strong> for each. The economics: filling 16 MiB costs a true minimum of
+~0.167-0.170 XNT (~27× the old ~0.00614 XNT; 2,043 padded 8,192-byte exempt v1 votes at 81,920 lamports each
+≈ 0.1674 XNT, or 2,043 padded 8,192-byte minimum-CU transactions ≈ 0.1704 XNT), up to ~0.174 XNT for 4,096-byte
+non-vote transactions (173,916,160 lamports), against 0.6 XNT for 60M CU; documented in
+<a href="#known-limits"><code>KNOWN-LIMITS.md</code></a>. Our docs only build on SIMD-0385 (v1
 transactions); I make no claim about SIMD-0742 beyond the review's note that it is a draft.</p>
 <h2 id="review-answers-13-reserved-signing-contexts">13. Reserved signing contexts</h2>
 <p><em>Could a general-purpose signing call be tricked into producing a signature that the protocol accepts for an
@@ -8330,6 +8366,13 @@ implemented in code the commit is given (branch <code>feat/mldsa-v41-combined</c
 </tr>
 </thead>
 <tbody>
+<tr>
+<td>2026-12-21</td>
+<td><strong>v1 byte-pricing DoS fix: every billable v1 byte costs 10 lamports</strong>, charged whenever the v1 fee rules are active (<code>enable_x1_tx_v1_fees</code> or an ML-DSA fee gate) or <code>enable_tx_v1_8k</code> is active. Removes the 4,096-byte free prefix and the requirement that <code>enable_tx_v1_8k</code> be active for the byte fee; legacy / v0 pay 0. <strong>A consensus-rule change under the existing gate IDs (<code>enable_x1_tx_v1_fees</code>, <code>enable_tx_v1_8k</code>), with no new gate.</strong> Every node must run it, and any dev / test cluster already running with these gates active needs a new genesis.</td>
+<td>dev team (audit fix)</td>
+<td>4,096 padded minimum-fee v1 transactions could fill the 16 MiB <code>MAX_BLOCK_TX_BYTES</code> lane for ~0.006 XNT; the true minimum fill now costs ~0.167-0.170 XNT (~27× more: 2,043 padded 8,192-byte exempt v1 votes at 81,920 lamports each ≈ 0.1674 XNT, or 2,043 padded 8,192-byte minimum-CU txs ≈ 0.1704 XNT; up to ~0.174 XNT for 4,096-byte non-vote txs at 42,460 lamports each). Supersedes the "above 4,096" part of the 2026-12-06 row</td>
+<td><a href="../../fee/src/lib.rs"><code>fee/src/lib.rs</code></a>, <a href="#known-limits"><code>KNOWN-LIMITS.md</code></a></td>
+</tr>
 <tr>
 <td>2026-12-16</td>
 <td><strong>SIMD-0772 safety rules for PQ finality checkpoints, owner decisions 1-4</strong> (4:52 PM, on the gap analysis). (1) <strong>Durable last PQ vote: in scope, built</strong>: the last checkpoint vote per identity is synced to the ledger directory before it is sent, and a node signs only the same block or a descendant (by block id), never after a halt; a lost record waits for a PQ-certified checkpoint of the own chain. (2) <strong>A never-proven epoch stalls <code>finalized</code> and SnapshotHashes for good</strong>, with an error, the <code>x1-pq-epoch-gap</code> alert and a documented operator reset. (3) <strong>Below the 80 % keyed-stake margin <code>finalized</code> falls back to BLS finality explicitly</strong> (error, <code>x1-pq-bls-fallback</code>, <code>blsFallback</code> in RPC <code>getX1PqFinality</code>) and capping re-engages automatically at the margin, never moving <code>finalized</code> back; BLS-only epochs need no proof (the epoch-gap chain re-bases at the recovery root); a restart above the margin keeps the saved PQ-final cap. (4) <strong>The two-epoch rule never stops rooting or Votor consensus</strong>: the consensus binding's cap and fork choice count certificates at 60 % of the checkpoint's own epoch; only PQ finality needs both epochs. All under <code>enable_mldsa_finality_checkpoints</code>; gate off: unchanged, no files.</td>
@@ -8612,7 +8655,7 @@ implemented in code the commit is given (branch <code>feat/mldsa-v41-combined</c
 </tr>
 <tr>
 <td>2026-12-06</td>
-<td><strong>8 KB v1 transactions behind <code>enable_tx_v1_8k</code></strong>, 10 lamports per byte above 4,096; QUIC streams sized to 8,192 with a per-connection limit on large in-flight transactions.</td>
+<td><strong>8 KB v1 transactions behind <code>enable_tx_v1_8k</code></strong>, 10 lamports per byte above 4,096 (superseded 2026-12-21: every billable v1 byte is charged); QUIC streams sized to 8,192 with a per-connection limit on large in-flight transactions.</td>
 <td>dev team (#69)</td>
 <td>an ML-DSA-87 signature alone is 4,627 bytes</td>
 <td><code>feature-set</code>, <code>fee</code>, <code>streamer</code></td>
@@ -8975,13 +9018,23 @@ they cost:</p>
 </ul>
 <h2 id="known-limits-economic-follow-ups">Economic follow-ups</h2>
 <ul>
-<li><strong>The block byte budget is cheaper to fill than the compute budget</strong> (inherited from #63). Only bytes above
-  4,096 are surcharged. 4,096 minimum-fee v1 transactions of 4,096 bytes (1,500 lamports each, 6,144,000
-  lamports ≈ 0.006 XNT) fill the 16 MiB budget, while filling 60M CU at 10 lamports per CU costs 0.6 XNT.
-  Fee payers still outrank such transactions in the scheduler, so an attacker must add priority fees. A byte-full
-  block is reported as <code>WouldExceedMaxBlockCostLimit</code>. Follow-up: price every v1 byte (a small term below
-  4,096) or include bytes in scheduler priority, and add a byte-full metric. The 16 MiB value itself is a
-  policy value that may need tuning after measuring turbine / repair bandwidth on a multi-node cluster.</li>
+<li><strong>The block byte budget is cheaper to fill than the compute budget (mitigated: ~27× dearer, still ~3.5×
+  cheaper than 60M CU)</strong> (follow-up from #63; pricing every v1 byte closed the free-prefix gap). Every
+  billable v1 byte is charged 10 lamports under the v1 fee rules (or <code>enable_tx_v1_8k</code>), with no free prefix
+  below 4,096 bytes. The true minimum to fill the 16 MiB budget is ~0.167-0.170 XNT (~27× the old ~0.00614
+  XNT, when only bytes above 4,096 were charged): 2,043 padded 8,192-byte exempt v1 votes (fee model off,
+  pre-genesis; the exemption waives the compute-unit fee, not the byte fee) at 81,920 lamports each cost
+  167,362,560 lamports ≈ 0.1674 XNT, and 2,043 padded 8,192-byte minimum-CU v1 transactions at
+  1,500 + 81,920 = 83,420 lamports each cost 170,427,060 lamports ≈ 0.1704 XNT (both with the cost tracker's
+  +20 B config allowance). With 4,096-byte non-vote transactions it costs up to ~0.174 XNT: 4,096 of them at
+  1,500 + 4,096 × 10 = 42,460 lamports each cost 173,916,160 lamports (4,076 fit with the allowance,
+  173,066,960 lamports ≈ 0.1731 XNT). Filling 60M CU at 10 lamports per CU costs 0.6 XNT. Because the byte
+  fee is part of <code>base_fee</code>, scheduler priority (<code>core/src/transaction_priority.rs</code>) is not a separate
+  defense: it ranks by <code>(priority_fee + 50% * base_fee) / cost_units</code>, so a padded v1 transaction earns
+  ~5 lamports per byte against ~0.25 cost units per byte. Excluding byte fees from priority or folding bytes
+  into cost units remains a follow-up, as does a byte-full metric; a byte-full block is reported as
+  <code>WouldExceedMaxBlockCostLimit</code>. The 16 MiB value itself is a policy value that may need tuning after
+  measuring turbine / repair bandwidth on a multi-node cluster.</li>
 <li><strong>Per-connection large-transaction memory.</strong> The QUIC limit of 64 in-flight transactions over 1,232 bytes per
   connection × 8 KiB bounds memory at 512 KiB per connection; with thousands of staked connections, tune
   <code>--tpu-max-large-transactions-in-flight-per-connection</code> if needed (from #69).</li>
@@ -9052,7 +9105,7 @@ repository owner (not done by the authors of #71). Merging #71 is not being purs
 <td>tx v1 RPC / 4 KB</td>
 <td><code>886b6edad2</code></td>
 <td><code>rpc/src/rpc.rs</code> (v1 size caps, decode guard), <code>perf</code> / <code>core</code> sigverify, <code>streamer</code> + <code>validator</code> + <code>test-validator</code> (QUIC limits), <code>fee</code> (v1 fee rules), <code>cost-model</code> (block byte budget), <code>ledger</code>, <code>runtime</code>, <code>transaction-view</code>, <code>scheduling-utils</code>, <code>rpc-client</code></td>
-<td>in #71; changed: v1 accepted only with <code>enable_tx_v1</code> <strong>and</strong> <code>enable_x1_tx_v1_fees</code> (<code>accepts_tx_v1</code>), fee rules on their own gate, byte budget from <code>enable_tx_v1</code> on v1 bytes only</td>
+<td>in #71; changed: v1 accepted only with <code>enable_tx_v1</code> <strong>and</strong> <code>enable_x1_tx_v1_fees</code> (<code>accepts_tx_v1</code>), fee rules on their own gate, byte budget from <code>enable_tx_v1</code> on v1 bytes only, every billable v1 byte charged (no 4,096-byte free prefix)</td>
 </tr>
 <tr>
 <td><a href="https://github.com/x1-labs/tachyon/pull/64">#64</a></td>
@@ -9093,8 +9146,8 @@ repository owner (not done by the authors of #71). Merging #71 is not being purs
 <td><a href="https://github.com/x1-labs/tachyon/pull/69">#69</a></td>
 <td>8 KB v1 (merged into #63's branch)</td>
 <td><code>fe0f14a067</code></td>
-<td><code>feature-set</code> (<code>enable_tx_v1_8k</code>), <code>fee</code> (10 lamports/byte above 4,096), <code>streamer</code> (8 KB streams, large-transaction limiter), <code>validator</code> flag, banking buffers</td>
-<td>in #71; changed: new gate id; byte budget moved to <code>enable_tx_v1</code></td>
+<td><code>feature-set</code> (<code>enable_tx_v1_8k</code>), <code>fee</code> (10 lamports per billable v1 byte; every byte, no free prefix below 4,096), <code>streamer</code> (8 KB streams, large-transaction limiter), <code>validator</code> flag, banking buffers</td>
+<td>in #71; changed: new gate id; byte budget moved to <code>enable_tx_v1</code>; per-byte fee also applies under the v1 fee rules without <code>enable_tx_v1_8k</code></td>
 </tr>
 <tr>
 <td><a href="https://github.com/x1-labs/tachyon/pull/70">#70</a></td>
@@ -9411,7 +9464,7 @@ patch id.</p>
 <td><code>rpc/src/rpc.rs</code> (size guard via <code>accepts_tx_v1</code>), <code>perf/src/sigverify.rs</code>, <code>test-validator/src/lib.rs</code>, <code>validator/src/commands/run/execute.rs</code></td>
 </tr>
 <tr>
-<td>8 KB cap, byte surcharge, per-connection large-transaction flag</td>
+<td>8 KB cap, per-byte fee (every billable v1 byte), per-connection large-transaction flag</td>
 <td><code>feature-set</code> <code>enable_tx_v1_8k::MAX_TRANSACTION_SIZE</code>, <code>fee</code> <code>V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE</code>, <code>--tpu-max-large-transactions-in-flight-per-connection</code> (<code>streamer/src/quic.rs</code>, default 64)</td>
 </tr>
 <tr>

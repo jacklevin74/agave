@@ -155,10 +155,14 @@ votes, bytes in prioritization, a lower limit)?*
 
 Decided: 8 KB stays behind its own gate, `enable_tx_v1_8k`, activated late (step 4); every ML-DSA-87 transaction
 that carries a signature needs it. The byte budget applies from `enable_tx_v1` and counts v1 bytes only, so votes
-do not share it. Bytes above 4,096 cost 10 lamports each. Not decided: charging bytes from 1,232 rather than 4,096, keeping block
+do not share it. Every billable v1 byte costs 10 lamports (no free prefix below 4,096; updated 2026-12-21, was
+only bytes above 4,096). Not decided: keeping block
 space aside for votes, weighting bytes when the scheduler orders transactions, lowering the limit, and the
-16 MiB number itself: **[Jack to confirm]** for each. The economics (4,096 minimum-fee v1 transactions fill 16 MiB for about 0.006 XNT, against 0.6 XNT for
-60M CU) are a documented follow-up in [`KNOWN-LIMITS.md`](KNOWN-LIMITS.md). Our docs only build on SIMD-0385 (v1
+16 MiB number itself: **[Jack to confirm]** for each. The economics: filling 16 MiB costs a true minimum of
+~0.167-0.170 XNT (~27× the old ~0.00614 XNT; 2,043 padded 8,192-byte exempt v1 votes at 81,920 lamports each
+≈ 0.1674 XNT, or 2,043 padded 8,192-byte minimum-CU transactions ≈ 0.1704 XNT), up to ~0.174 XNT for 4,096-byte
+non-vote transactions (173,916,160 lamports), against 0.6 XNT for 60M CU; documented in
+[`KNOWN-LIMITS.md`](KNOWN-LIMITS.md). Our docs only build on SIMD-0385 (v1
 transactions); I make no claim about SIMD-0742 beyond the review's note that it is a draft.
 
 ## 13. Reserved signing contexts

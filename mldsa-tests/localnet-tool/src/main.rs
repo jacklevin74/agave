@@ -422,7 +422,8 @@ fn main() {
             }
             "zero-cu" => {
                 // Non-builtin ix with a zero v1 CU limit: cannot execute; the
-                // fee model prices it at 0 CU, the floor charges 1,500.
+                // fee model prices it at 0 CU, the floor charges 1,500, and
+                // the per-byte fee is added on top of the floor.
                 let tx = ctx.v1_tx(&[ctx.consume_ix()], config(0), &[]);
                 ctx.run(
                     scenario,

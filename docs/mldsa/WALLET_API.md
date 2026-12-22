@@ -34,7 +34,7 @@ Steps for a native account:
 2. Show the address `nativeAddress(level, pk)` (`TECH-DESIGN-GUIDE.md` §5) and its balance.
 3. Build a v1 transaction with the ML-DSA signer as fee payer, set `compute_unit_limit` and
    `loaded_accounts_data_size_limit` in the v1 config (they default to 0).
-4. Price it with `getFeeForMessage` (ML-DSA-44 transfer 145,500 lamports, ML-DSA-87 419,330); preview with
+4. Price it with `getFeeForMessage` (ML-DSA-44 transfer 185,420 lamports, ML-DSA-87 460,290); preview with
    `simulateTransaction` and `sigVerify: false` before asking the user to sign.
 5. Sign the message (deterministically, §2.4) with all auth-entry signature bytes zeroed under context
    `"x1-mldsa-account-v1"`, insert the signature and the marker slot, send with `sendTransaction` (JSON-RPC accepts v1 up to the gate limit).

@@ -233,10 +233,11 @@ fn build_custom(
 }
 
 /// Expected fee of a native transfer: (150 + signer price) CU x 10 + 10
-/// lamports per billable v1 byte above 4,096 (wire size minus 8 config bytes).
+/// lamports per billable v1 byte (wire size minus 8 config bytes; every byte
+/// is charged, no 4,096-byte free prefix).
 fn expected_transfer_fee(level: u8, size: u64) -> u64 {
     let signer = x1_mldsa_program::verify_compute_units(level, true);
-    (150 + signer) * 10 + size.saturating_sub(8).saturating_sub(4096) * 10
+    (150 + signer) * 10 + size.saturating_sub(8) * 10
 }
 
 impl E {
@@ -1270,9 +1271,11 @@ fn main() {
         }
         "all-off" => {
             // Every ML-DSA gate inactive (precompile, syscall, fee model,
-            // accounts, -87, 8 KB); enable_tx_v1 stays on. Native ML-DSA
-            // signers are refused at both levels, Ed25519 transfers work
-            // and cost what they cost without this release (150 CU x 10).
+            // accounts, -87, 8 KB); enable_tx_v1 and enable_x1_tx_v1_fees
+            // stay on. Native ML-DSA signers are refused at both levels,
+            // Ed25519 transfers work: legacy costs what it costs without this
+            // release (150 CU x 10), while v1 is only accepted with the v1
+            // fee rules active and also pays the per-byte fee.
             let tx = e.build(&Who::Ml(&k44[1]), &ed2.pubkey(), 1_000_000, false);
             e.rejected(
                 "H1-44",
@@ -1301,6 +1304,18 @@ fn main() {
                 sim,
             );
             for (id, legacy, what) in [("H2", true, "legacy"), ("H3", false, "v1")] {
+                let expected_fee = if legacy {
+                    1_500
+                } else {
+                    // builder::default_config(): CU limit + loaded-data limit
+                    // = 8 TransactionConfig bytes (excluded from the billable
+                    // size). Every billable v1 byte costs 10 lamports on top
+                    // of the 150 CU x 10 fee.
+                    let probe =
+                        e.build(&Who::Ed(&ed2), &funder.pubkey(), 1_000_000, false);
+                    let size = wincode::serialized_size(&probe).unwrap();
+                    1_500 + size.saturating_sub(8) * 10
+                };
                 let (ok, fee) = e.transfer(
                     id,
                     &format!("all ML-DSA gates OFF control: Ed25519 {what} transfer"),
@@ -1309,12 +1324,21 @@ fn main() {
                     1_000_000,
                     legacy,
                 );
+                let expect = if legacy {
+                    "1,500 lamports (system program 150 CU x 10), as without this release"
+                        .to_string()
+                } else {
+                    format!(
+                        "1,500 lamports (system program 150 CU x 10) + 10 lamports per billable \
+                         v1 byte = {expected_fee}, with the v1 fee rules active"
+                    )
+                };
                 e.row(
                     &format!("{id}f"),
                     &format!("all ML-DSA gates OFF: Ed25519 {what} transfer fee"),
-                    "1,500 lamports (system program 150 CU x 10), as without this release",
-                    ok && fee == 1_500,
-                    json!({"fee": fee}),
+                    &expect,
+                    ok && fee == expected_fee,
+                    json!({"fee": fee, "expected": expected_fee}),
                 );
             }
         }
