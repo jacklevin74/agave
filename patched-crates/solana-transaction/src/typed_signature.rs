@@ -34,6 +34,9 @@ pub enum TypedSignatureError {
     TrailingBytes,
     /// The signature count does not match `num_required_signatures`.
     SignatureCountMismatch,
+    /// A transaction's signatures are not the identifiers of its typed
+    /// signatures.
+    IdentifierMismatch,
     /// The transaction does not start with a well-formed v2 message.
     InvalidMessage,
 }
@@ -45,6 +48,7 @@ impl fmt::Display for TypedSignatureError {
             Self::Truncated => f.write_str("truncated transaction"),
             Self::TrailingBytes => f.write_str("trailing bytes after the last signature"),
             Self::SignatureCountMismatch => f.write_str("signature count mismatch"),
+            Self::IdentifierMismatch => f.write_str("signature identifier mismatch"),
             Self::InvalidMessage => f.write_str("invalid v2 message"),
         }
     }

@@ -354,4 +354,51 @@ mod tests {
             assert!(wincode::serialize(&changed).is_err());
         }
     }
+
+    #[test]
+    fn test_sanitize_rejects_mismatched_identifiers() {
+        let tx = VersionedTransaction::from(transaction(vec![ed25519(), ml_dsa_44(10)]));
+        for index in 0..2 {
+            let mut changed = tx.clone();
+            changed.signatures[index] = Signature::from([9; 64]);
+            assert_eq!(changed.sanitize(), Err(SanitizeError::InvalidValue));
+            assert!(
+                crate::versioned::sanitized::SanitizedVersionedTransaction::try_from(changed)
+                    .is_err()
+            );
+        }
+        let mut swapped = tx;
+        swapped.signatures.swap(0, 1);
+        assert_eq!(swapped.sanitize(), Err(SanitizeError::InvalidValue));
+    }
+
+    /// Even a valid Ed25519 typed signature is not verified this way.
+    #[cfg(all(feature = "blake3", feature = "verify"))]
+    #[test]
+    fn test_sanitized_transaction_verify_rejects_v2() {
+        use {
+            crate::sanitized::{MessageHash, SanitizedTransaction},
+            solana_keypair::Keypair,
+            solana_message::SimpleAddressLoader,
+            solana_signer::Signer,
+            solana_transaction_error::TransactionError,
+        };
+
+        let keypair = Keypair::new();
+        let mut message = message(1);
+        message.account_keys[0] = keypair.pubkey();
+        let signature = keypair.sign_message(&v2::serialize(&message));
+        let tx = SanitizedTransaction::try_create(
+            VersionedTransaction::from(VersionedTransactionV2 {
+                signatures: vec![TypedSignature::Ed25519(signature)],
+                message,
+            }),
+            MessageHash::Compute,
+            Some(false),
+            SimpleAddressLoader::Disabled,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(tx.verify(), Err(TransactionError::SignatureFailure));
+    }
 }

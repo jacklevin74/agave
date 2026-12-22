@@ -24,6 +24,7 @@ use {
         sanitized::{MessageHash, SanitizedTransaction},
         versioned::VersionedTransaction,
     },
+    solana_transaction_error::TransactionError,
     std::{
         sync::{Arc, RwLock},
         thread::Builder,
@@ -231,11 +232,16 @@ impl Banks for BanksServer {
             .get_blockhash_last_valid_block_height(blockhash)
             .unwrap();
         let signature = transaction.signatures.first().cloned().unwrap_or_default();
+        // A v2 transaction without its typed signatures cannot be encoded.
+        // This RPC has no error to return: drop it.
+        let Ok(wire_transaction) = wincode::serialize(&transaction) else {
+            return;
+        };
         let info = TransactionInfo::new(
             message_hash,
             signature,
             *blockhash,
-            wincode::serialize(&transaction).unwrap(),
+            wire_transaction,
             last_valid_block_height,
             None,
             None,
@@ -322,7 +328,9 @@ impl Banks for BanksServer {
         commitment: CommitmentLevel,
     ) -> Option<transaction::Result<()>> {
         let blockhash = *transaction.message.recent_blockhash();
-        let wire_transaction = wincode::serialize(&transaction).unwrap();
+        let Ok(wire_transaction) = wincode::serialize(&transaction) else {
+            return Some(Err(TransactionError::SanitizeFailure));
+        };
 
         let bank = self.bank(commitment);
         let sanitized_transaction = match SanitizedTransaction::try_create(
@@ -441,4 +449,60 @@ pub async fn start_local_server(
         });
     tokio::spawn(server);
     client_transport
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        solana_message::{MessageHeader, VersionedMessage, v1},
+        solana_runtime::genesis_utils::create_genesis_config,
+        tarpc::context,
+    };
+
+    /// A v2 transaction without its typed signatures cannot be encoded.
+    #[tokio::test]
+    async fn test_v2_without_typed_signatures_is_rejected() {
+        let genesis_config = create_genesis_config(1_000_000_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let blockhash = bank_forks.read().unwrap().working_bank().last_blockhash();
+        let (transaction_sender, transaction_receiver) = unbounded();
+        let server = BanksServer::new(
+            bank_forks,
+            Arc::new(RwLock::new(BlockCommitmentCache::default())),
+            transaction_sender,
+            Duration::from_millis(1),
+        );
+        let transaction = VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V2(
+                v1::Message {
+                    header: MessageHeader {
+                        num_required_signatures: 1,
+                        ..MessageHeader::default()
+                    },
+                    lifetime_specifier: blockhash,
+                    account_keys: vec![Pubkey::new_unique()],
+                    ..v1::Message::default()
+                },
+                Default::default(),
+            ),
+        };
+
+        server
+            .clone()
+            .send_transaction_with_context(context::current(), transaction.clone())
+            .await;
+        assert_eq!(
+            server
+                .process_transaction_with_commitment_and_context(
+                    context::current(),
+                    transaction,
+                    CommitmentLevel::Processed,
+                )
+                .await,
+            Some(Err(TransactionError::SanitizeFailure))
+        );
+        assert!(transaction_receiver.try_recv().is_err());
+    }
 }

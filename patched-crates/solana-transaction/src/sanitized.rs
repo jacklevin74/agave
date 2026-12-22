@@ -289,6 +289,11 @@ impl SanitizedTransaction {
     #[cfg(feature = "verify")]
     /// Verify the transaction signatures
     pub fn verify(&self) -> TransactionResult<()> {
+        // `signatures` of v2 are identifiers of typed signatures, which cannot
+        // be verified here; fail closed.
+        if matches!(self.message, SanitizedMessage::V2(..)) {
+            return Err(TransactionError::SignatureFailure);
+        }
         let message_bytes = self.message_data();
         crate::verify_signatures(
             &self.signatures,

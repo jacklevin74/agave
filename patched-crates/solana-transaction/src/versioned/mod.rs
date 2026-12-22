@@ -353,6 +353,21 @@ impl VersionedTransaction {
         Ok(signatures)
     }
 
+    /// Fails unless this v2 transaction retains its typed signatures and
+    /// [`Self::signatures`] are their identifiers.
+    fn check_typed_signature_ids(&self) -> Result<(), TypedSignatureError> {
+        if self
+            .typed_signature_refs()?
+            .iter()
+            .map(TypedSignatureRef::id)
+            .eq(self.signatures.iter().copied())
+        {
+            Ok(())
+        } else {
+            Err(TypedSignatureError::IdentifierMismatch)
+        }
+    }
+
     pub fn sanitize(&self) -> Result<(), SanitizeError> {
         self.message.sanitize()?;
         self.sanitize_signatures()?;
@@ -360,8 +375,10 @@ impl VersionedTransaction {
     }
 
     pub(crate) fn sanitize_signatures(&self) -> Result<(), SanitizeError> {
-        // A v2 transaction is only complete with its typed signatures.
-        if matches!(self.message, VersionedMessage::V2(..)) && self.typed_signature_refs().is_err()
+        // A v2 transaction is only complete with its typed signatures, and
+        // `signatures` must identify them.
+        if matches!(self.message, VersionedMessage::V2(..))
+            && self.check_typed_signature_ids().is_err()
         {
             return Err(SanitizeError::InvalidValue);
         }
@@ -532,17 +549,12 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                     .map_err(|_| wincode::WriteError::Custom("invalid v2 message"))?;
                 // `signatures` are identifiers of the typed signatures; they
                 // must still agree, or a change to them would be dropped.
-                if !src
-                    .typed_signature_refs()
-                    .map_err(|_| wincode::WriteError::Custom(V2_INCOMPLETE))?
-                    .iter()
-                    .map(TypedSignatureRef::id)
-                    .eq(src.signatures.iter().copied())
-                {
-                    return Err(wincode::WriteError::Custom(
+                src.check_typed_signature_ids().map_err(|err| match err {
+                    TypedSignatureError::IdentifierMismatch => wincode::WriteError::Custom(
                         "v2 signatures differ from the typed signatures",
-                    ));
-                }
+                    ),
+                    _ => wincode::WriteError::Custom(V2_INCOMPLETE),
+                })?;
                 <VersionedMessage as SchemaWrite<C>>::write(writer.by_ref(), &src.message)?;
                 writer.write(tail).map_err(wincode::WriteError::Io)
             }
