@@ -455,6 +455,9 @@ mod tests {
     /// `reenable_sbpf_v0_execution` shares its first eight bytes with
     /// `disable_sbpf_v0_execution`, so leaving it in would re-add the same id
     /// and `feature_set_from_proto` would resolve it to either feature.
+    ///
+    /// The X1 opt-in gates are left out too, as in `FeatureSet::all_enabled`
+    /// and dev genesis: some reject the classical signers these fixtures use.
     fn proto_feature_set() -> ProtoFeatureSet {
         let disabled = feature_id(&disable_sbpf_v0_execution::id());
         ProtoFeatureSet {
@@ -462,6 +465,11 @@ mod tests {
                 .keys()
                 .map(feature_id)
                 .filter(|id| *id != disabled)
+                .filter(|id| {
+                    !agave_feature_set::X1_OPT_IN_FEATURES
+                        .iter()
+                        .any(|key| feature_id(key) == *id)
+                })
                 .collect(),
         }
     }
