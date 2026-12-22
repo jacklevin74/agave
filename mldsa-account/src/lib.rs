@@ -118,6 +118,7 @@ use {solana_pubkey::Pubkey, solana_signature::Signature, std::fmt};
 
 #[cfg(feature = "builder")]
 pub mod builder;
+pub mod tx_v2;
 
 solana_pubkey::declare_id!("MLDSAAccountAuth111111111111111111111111111");
 
