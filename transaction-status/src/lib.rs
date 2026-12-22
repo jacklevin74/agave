@@ -65,6 +65,21 @@ fn serialize_versioned_transaction(transaction: &VersionedTransaction) -> Vec<u8
     wincode::serialize(transaction).expect("serialize versioned transaction")
 }
 
+/// V2 wire bytes carry typed signatures, which [`VersionedTransaction`] does not
+/// retain, so such a transaction cannot be serialized from it.
+fn has_wire_encoding(transaction: &VersionedTransaction) -> bool {
+    !matches!(transaction.message, VersionedMessage::V2(_))
+}
+
+fn is_binary_encoding(encoding: UiTransactionEncoding) -> bool {
+    matches!(
+        encoding,
+        UiTransactionEncoding::Binary
+            | UiTransactionEncoding::Base58
+            | UiTransactionEncoding::Base64
+    )
+}
+
 pub struct BlockEncodingOptions {
     pub transaction_details: TransactionDetails,
     pub show_rewards: bool,
@@ -526,6 +541,9 @@ impl VersionedTransactionWithStatusMeta {
         show_rewards: bool,
     ) -> Result<EncodedTransactionWithStatusMeta, EncodeError> {
         let version = self.validate_version(max_supported_transaction_version)?;
+        if is_binary_encoding(encoding) && !has_wire_encoding(&self.transaction) {
+            return Err(EncodeError::UnsupportedTransactionVersion(2));
+        }
 
         Ok(EncodedTransactionWithStatusMeta {
             transaction: self.transaction.encode_with_meta(encoding, &self.meta),
@@ -572,7 +590,9 @@ impl VersionedTransactionWithStatusMeta {
                 );
                 parse_v0_message_accounts(&loaded_message)
             }
-            VersionedMessage::V1(message) => parse_v1_message_accounts(message),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                parse_v1_message_accounts(message)
+            }
         };
 
         Ok(EncodedTransactionWithStatusMeta {
@@ -639,6 +659,9 @@ impl EncodableWithMeta for VersionedTransaction {
         encoding: UiTransactionEncoding,
         meta: &TransactionStatusMeta,
     ) -> Self::Encoded {
+        if is_binary_encoding(encoding) && !has_wire_encoding(self) {
+            return self.json_encode();
+        }
         match encoding {
             UiTransactionEncoding::Binary => EncodedTransaction::LegacyBinary(
                 bs58::encode(serialize_versioned_transaction(self)).into_string(),
@@ -661,7 +684,7 @@ impl EncodableWithMeta for VersionedTransaction {
                     VersionedMessage::V0(message) => {
                         message.encode_with_meta(UiTransactionEncoding::JsonParsed, meta)
                     }
-                    VersionedMessage::V1(message) => {
+                    VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
                         message.encode(UiTransactionEncoding::JsonParsed)
                     }
                 },
@@ -674,7 +697,9 @@ impl EncodableWithMeta for VersionedTransaction {
             message: match &self.message {
                 VersionedMessage::Legacy(message) => message.encode(UiTransactionEncoding::Json),
                 VersionedMessage::V0(message) => message.json_encode(),
-                VersionedMessage::V1(message) => message.encode(UiTransactionEncoding::Json),
+                VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                    message.encode(UiTransactionEncoding::Json)
+                }
             },
         })
     }
@@ -682,7 +707,12 @@ impl EncodableWithMeta for VersionedTransaction {
 
 impl Encodable for VersionedTransaction {
     type Encoded = EncodedTransaction;
+    /// A binary encoding of a v2 transaction is not available here, so JSON is
+    /// returned instead.
     fn encode(&self, encoding: UiTransactionEncoding) -> Self::Encoded {
+        if is_binary_encoding(encoding) && !has_wire_encoding(self) {
+            return self.json_encode();
+        }
         match encoding {
             UiTransactionEncoding::Binary => EncodedTransaction::LegacyBinary(
                 bs58::encode(serialize_versioned_transaction(self)).into_string(),
@@ -705,7 +735,7 @@ impl Encodable for VersionedTransaction {
                         VersionedMessage::V0(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
-                        VersionedMessage::V1(message) => {
+                        VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
                     },
@@ -1117,5 +1147,131 @@ mod test {
             EncodedTransaction::Binary(encoded, TransactionBinaryEncoding::Base64).decode(),
             Some(transaction)
         );
+    }
+
+    fn v2_transaction() -> VersionedTransaction {
+        let message = solana_message::v1::Message::new(
+            solana_message::MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            solana_message::v1::TransactionConfig::empty().with_compute_unit_limit(1_000),
+            solana_hash::Hash::new_from_array([7; solana_hash::HASH_BYTES]),
+            vec![
+                solana_pubkey::Pubkey::new_from_array([2; 32]),
+                spl_memo_interface::v3::id(),
+            ],
+            vec![solana_message::compiled_instruction::CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![],
+                data: b"hello".to_vec(),
+            }],
+        );
+        VersionedTransaction {
+            signatures: vec![Signature::from([1; 64])],
+            message: VersionedMessage::V2(message),
+        }
+    }
+
+    fn v2_with_meta() -> VersionedTransactionWithStatusMeta {
+        VersionedTransactionWithStatusMeta {
+            transaction: v2_transaction(),
+            meta: TransactionStatusMeta::default(),
+        }
+    }
+
+    #[test]
+    fn test_v2_json_encoding() {
+        let transaction = v2_transaction();
+        let VersionedMessage::V2(message) = &transaction.message else {
+            unreachable!();
+        };
+
+        for encoding in [
+            UiTransactionEncoding::Json,
+            UiTransactionEncoding::JsonParsed,
+        ] {
+            let encoded = v2_with_meta().encode(encoding, Some(2), false).unwrap();
+            assert_eq!(encoded.version, Some(TransactionVersion::Number(2)));
+            let EncodedTransaction::Json(ui_transaction) = encoded.transaction else {
+                panic!("expected JSON output");
+            };
+            assert_eq!(
+                ui_transaction.signatures,
+                vec![transaction.signatures[0].to_string()]
+            );
+            let config = match (encoding, ui_transaction.message) {
+                (UiTransactionEncoding::Json, UiMessage::Raw(raw)) => {
+                    assert_eq!(raw.header, message.header);
+                    assert_eq!(raw.instructions.len(), 1);
+                    assert_eq!(raw.address_table_lookups, None);
+                    raw.transaction_config
+                }
+                (UiTransactionEncoding::JsonParsed, UiMessage::Parsed(parsed)) => {
+                    assert_eq!(parsed.account_keys, parse_v1_message_accounts(message));
+                    assert!(matches!(
+                        parsed.instructions.as_slice(),
+                        [UiInstruction::Parsed(UiParsedInstruction::Parsed(memo))]
+                            if memo.program == "spl-memo"
+                    ));
+                    assert_eq!(parsed.address_table_lookups, None);
+                    parsed.transaction_config
+                }
+                _ => panic!("unexpected message representation"),
+            };
+            assert_eq!(config, Some(UiTransactionConfig::from(&message.config)));
+        }
+    }
+
+    #[test]
+    fn test_v2_accounts_encoding() {
+        let encoded = v2_with_meta().build_json_accounts(Some(2), false).unwrap();
+
+        assert_eq!(encoded.version, Some(TransactionVersion::Number(2)));
+        let EncodedTransaction::Accounts(accounts) = encoded.transaction else {
+            panic!("expected accounts output");
+        };
+        let VersionedMessage::V2(message) = v2_transaction().message else {
+            unreachable!();
+        };
+        assert_eq!(accounts.account_keys.len(), message.account_keys.len());
+        assert!(accounts.account_keys[0].signer);
+        assert!(accounts.account_keys[0].writable);
+        assert!(!accounts.account_keys[1].signer);
+        assert!(!accounts.account_keys[1].writable);
+    }
+
+    #[test]
+    fn test_v2_requires_max_supported_version() {
+        for (max_version, encoding) in [
+            (None, UiTransactionEncoding::Json),
+            (Some(1), UiTransactionEncoding::JsonParsed),
+        ] {
+            assert_eq!(
+                v2_with_meta().encode(encoding, max_version, false),
+                Err(EncodeError::UnsupportedTransactionVersion(2))
+            );
+        }
+    }
+
+    #[test]
+    fn test_v2_binary_encoding_is_unavailable() {
+        for encoding in [
+            UiTransactionEncoding::Binary,
+            UiTransactionEncoding::Base58,
+            UiTransactionEncoding::Base64,
+        ] {
+            assert_eq!(
+                v2_with_meta().encode(encoding, Some(2), false),
+                Err(EncodeError::UnsupportedTransactionVersion(2))
+            );
+            let transaction = v2_transaction();
+            assert_eq!(transaction.encode(encoding), transaction.json_encode());
+            assert_eq!(
+                transaction.encode_with_meta(encoding, &TransactionStatusMeta::default()),
+                transaction.json_encode()
+            );
+        }
     }
 }
