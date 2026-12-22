@@ -5,8 +5,8 @@
 - **SIMD-0759 (Typed Transaction Signers):**
   `https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0759-typed-transaction-signers.md`
 - **SIMD-0385 (Transaction V1):** Base message format extended by SIMD-0759 (identical message layout, differing only in `VersionByte` and `TypedSignatures`).
-- **SIMD-0742 (8,192 B Transaction Size Cap):** Matches X1's `enable_tx_v1_8k` 8,192 B cap.
-- **SIMD-0784 (12 KB Transaction Size Cap, proposed):** Noted as a future owner decision; not enabled by default.
+- **SIMD-0742 (8,192 B Transaction Size Cap):** X1 used this cap for `enable_tx_v1_8k` until 2026-12-22.
+- **SIMD-0784 (12 KB Transaction Size Cap, proposed):** X1's `enable_tx_v1_8k` cap is now 12,288 B.
 - **@solana/kit experimental/tx-v2 reference:**
   `https://raw.githubusercontent.com/anza-xyz/kit/experimental/tx-v2/examples/v2-transactions/src/example.ts`
 
@@ -69,7 +69,11 @@ In `Entry::hash_transactions` / PoH Merkle tree construction, each typed signatu
 ## 3. X1 Integration & Coexistence
 
 - **Feature gate:** `enable_tx_v2` in `agave-feature-set`, gated alongside `enable_x1_tx_v1_fees` so v2 transactions are always priced under v1/v2 fee rules.
-- **Size limits:** 4,096 B default; **8,192 B** when `enable_tx_v1_8k` is active (matching SIMD-0742; fits 2x ML-DSA-44 at 7,468 B + message, or 1x ML-DSA-87 at 7,221 B + message). Static limits match v1 (12 signatures, 96 accounts).
+- **Size limits:** legacy / v0 1,232 B; v1 and v2 4,096 B by default and **12,288 B** when `enable_tx_v1_8k` is active. Static limits match v1 (12 signatures, 96 accounts). 12,288 B fits 3x ML-DSA-44 (11,202 B of typed signatures) or 1x ML-DSA-87 (7,221 B) plus a message, but not 2x ML-DSA-87 (14,442 B).
+- **Gate name:** the cap reuses the `enable_tx_v1_8k` gate and its key, so the gate, `TX_V1_8K_MAX_TRANSACTION_SIZE`, `MAX_V1_TX_SIZE_8K` and `needsTxV1_8k` still say "8k" while the value is 12,288. Changing the value changes consensus for a cluster that already has the gate active: all its validators must switch binaries together.
+- **Transport and buffers:** TPU and TPU-forward QUIC streams take 12,288 B (the per-stream receive window stays 4,096 B, so a full-size stream needs more round trips); at 64 large transactions in flight, one connection holds at most 768 KiB. RPC accepts 16,384 base64 characters; base58 stays capped at 1,232 raw bytes. The greedy scheduler's entry target (about 4.6 KB) is below one full-size transaction, which is then sent on its own.
+- **Cannot carry 12,288 B:** the external scheduler bridge (`--enable-scheduler-bindings`) is limited to 4,096 B by its shared-memory allocator and drops larger packets (`tpu_to_pack` `dropped_oversize`).
+- **Numbers at 12,288 B (fee and cost rules unchanged):** the size surcharge is at most (12,288 - 4,096) x 10 = 81,920 lamports; the 16 MiB per-block v1 byte budget holds 1,365 full-size transactions (2,048 at 8,192 B); the instruction-data cost (bytes / 4) is at most about 3,072 CU.
 - **Fees & cost model:** v2 transactions use header `TransactionConfig` (CU limit, priority fee, heap, loaded data) and X1's v1 fee model (`enable_x1_tx_v1_fees`, `enable_mldsa_fee_model`, per-byte large transaction surcharge, and ML-DSA-44 / ML-DSA-87 verify CU accounting populated from v2 typed signatures).
 - **Deliberate deviation from SIMD-0759 (fees):** SIMD-0759 charges one signature fee per signature whatever its scheme. X1 additionally prices ML-DSA typed signers: the ML-DSA-44 / ML-DSA-87 verify compute units and the per-byte surcharge on large transactions. A fee computed from the SIMD alone is therefore too low on X1 for a transaction with ML-DSA signers.
 - **Coexistence with custom v1 (`enable_mldsa_accounts`):** Kept intact; existing v1 native ML-DSA accounts and `mldsa-rekey` continue working unchanged.
@@ -103,5 +107,5 @@ Items marked **Decided** were decided on 2026-12-22.
 
 1. **Custom v1 (`enable_mldsa_accounts`) lifecycle. Decided: keep.** The X1 ML-DSA v1 format stays alongside TxV2. It is neither removed nor deprecated, and its own scheme byte (ML-DSA-87 = 3) is unchanged.
 2. **ML-DSA-87 scheme ID (`0x03`):** Keep X1's `0x03` extension in v2 (gated on `enable_mldsa_87`), move it to an experimental range (e.g. `0x80+`) to avoid any future Solana SIMD scheme-ID collision, or restrict v2 strictly to SIMD-0759's `0x00` + `0x01`?
-3. **Transaction size cap (8 KB vs 12 KB):** Keep 8,192 B (SIMD-0742 / `enable_tx_v1_8k`, fits 2x ML-DSA-44 or 1x ML-DSA-87) or raise to 12 KB (SIMD-0784, fits 3x ML-DSA-44, still does not fit 2x ML-DSA-87)?
+3. **Transaction size cap. Decided: 12,288 B** for v1 and v2, by raising the value behind `enable_tx_v1_8k` (same gate and key).
 4. **PR #5 per-byte pricing:** Once PR #5 merges into `fix/audit-pr2-mustfix`, v2 transactions will automatically inherit every-byte pricing via the shared v1/v2 fee path.

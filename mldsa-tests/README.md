@@ -1,7 +1,7 @@
 # mldsa-tests — ML-DSA test suite
 
 Unit, lint and localnet end-to-end tests for X1's ML-DSA support (precompile,
-`sol_mldsa_verify` syscall, native ML-DSA accounts, ML-DSA-87, 8 KB v1
+`sol_mldsa_verify` syscall, native ML-DSA accounts, ML-DSA-87, 12 KB v1
 transactions). Design: `docs/mldsa/TECH-DESIGN-GUIDE.md`.
 
 Nothing in this directory is a workspace member: the localnet tool has its own

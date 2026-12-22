@@ -66,7 +66,7 @@
 //!
 //!    An ML-DSA-44 entry is 3734 bytes (auth data 3736), an ML-DSA-87 entry
 //!    7221 bytes (auth data 7223): an ML-DSA-87 transaction is larger than
-//!    4096 bytes and needs `enable_tx_v1_8k` (8192-byte v1 transactions).
+//!    4096 bytes and needs `enable_tx_v1_8k` (12288-byte v1 transactions).
 //!
 //!    `num_entries` is the first byte so the runtime can count the entries
 //!    cheaply (`num_mldsa_account_signatures`, priced by the cost model and

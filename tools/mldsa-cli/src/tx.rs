@@ -3,8 +3,8 @@
 //!
 //! ML-DSA-44 public key + signature is 3732 bytes, so these transactions
 //! only fit the v1 format (`enable_tx_v1`, 4096 bytes). ML-DSA-87 (7219
-//! bytes) and anything else over 4096 bytes needs the 8 KiB v1 cap of
-//! `enable_tx_v1_8k` (8192 bytes); [`check_size`] allows up to 8192. RPC
+//! bytes) and anything else over 4096 bytes needs the 12 KiB v1 cap of
+//! `enable_tx_v1_8k` (12288 bytes); [`check_size`] allows up to 12288. RPC
 //! `sendTransaction` accepts v1 transactions on branches that carry tachyon
 //! PR #63.
 
@@ -34,8 +34,8 @@ pub const SYSTEM_PROGRAM_ID: Pubkey = solana_pubkey::pubkey!("111111111111111111
 
 /// Maximum serialized v1 transaction size without `enable_tx_v1_8k` (4096).
 pub const MAX_V1_TX_SIZE: usize = v1::MAX_TRANSACTION_SIZE;
-/// Maximum serialized v1 transaction size with `enable_tx_v1_8k` (8192).
-pub const MAX_V1_TX_SIZE_8K: usize = 8192;
+/// Maximum serialized v1 transaction size with `enable_tx_v1_8k` (12288).
+pub const MAX_V1_TX_SIZE_8K: usize = 12 * 1024;
 
 /// v1 transaction-config knobs. v1 transactions default to a zero
 /// compute-unit and loaded-accounts-data budget, so both are set by default.
@@ -278,7 +278,7 @@ pub fn wire_bytes(tx: &VersionedTransaction) -> Result<Vec<u8>> {
 }
 
 /// Fail early, with the byte count, if `tx` is too large for v1 even with
-/// `enable_tx_v1_8k` (8192 bytes). A size over 4096 is accepted here but
+/// `enable_tx_v1_8k` (12288 bytes). A size over 4096 is accepted here but
 /// needs `enable_tx_v1_8k` on the cluster (see [`needs_tx_v1_8k`]).
 pub fn check_size(tx: &VersionedTransaction) -> Result<usize> {
     let size = wire_bytes(tx)?.len();
@@ -584,17 +584,17 @@ mod tests {
         assert_eq!(size, 4138);
         assert!(needs_tx_v1_8k(size));
         assert!(!needs_tx_v1_8k(4096));
-        // Over 8192 bytes: refused with the count.
-        let err = check_size(&build(4300)).unwrap_err().to_string();
+        // Over 12288 bytes: refused with the count.
+        let err = check_size(&build(8396)).unwrap_err().to_string();
         assert!(
-            err.contains("over the 8192-byte v1 limit (enable_tx_v1_8k) by 46 bytes"),
+            err.contains("over the 12288-byte v1 limit (enable_tx_v1_8k) by 46 bytes"),
             "{err}"
         );
     }
 
-    /// Exact boundary: a real v1 transaction of 8192 bytes passes, 8193 fails.
+    /// Exact boundary: a real v1 transaction of 12288 bytes passes, 12289 fails.
     #[test]
-    fn size_boundary_8192_8193() {
+    fn size_boundary_12288_12289() {
         let payer = Keypair::new();
         let bh = Hash::new_from_array([42u8; 32]);
         let build = |n: usize| {
@@ -607,14 +607,14 @@ mod tests {
         };
         let base = wire_bytes(&build(0)).unwrap().len();
         let at = |size: usize| build(size - base);
-        assert_eq!(wire_bytes(&at(8192)).unwrap().len(), 8192);
-        assert_eq!(check_size(&at(8192)).unwrap(), 8192);
-        assert_eq!(wire_bytes(&at(8193)).unwrap().len(), 8193);
-        let err = check_size(&at(8193)).unwrap_err().to_string();
+        assert_eq!(wire_bytes(&at(12_288)).unwrap().len(), 12_288);
+        assert_eq!(check_size(&at(12_288)).unwrap(), 12_288);
+        assert_eq!(wire_bytes(&at(12_289)).unwrap().len(), 12_289);
+        let err = check_size(&at(12_289)).unwrap_err().to_string();
         assert!(err.contains("by 1 bytes"), "{err}");
         assert_eq!(check_size(&at(4097)).unwrap(), 4097);
         assert!(check_wire_size(MAX_V1_TX_SIZE_8K).is_ok());
         assert!(check_wire_size(MAX_V1_TX_SIZE_8K + 1).is_err());
-        assert_eq!((MAX_V1_TX_SIZE, MAX_V1_TX_SIZE_8K), (4096, 8192));
+        assert_eq!((MAX_V1_TX_SIZE, MAX_V1_TX_SIZE_8K), (4096, 12_288));
     }
 }

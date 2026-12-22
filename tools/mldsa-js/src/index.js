@@ -20,7 +20,7 @@ export const ENABLE_MLDSA_ACCOUNTS_FEATURE = 'J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMT
 export const ENABLE_MLDSA_FEE_MODEL_FEATURE = 'DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8';
 /** Required for any ML-DSA-87 object (native -87 tx, precompile parameter set 87, syscall level 87). */
 export const ENABLE_MLDSA_87_FEATURE = 'GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB';
-/** Raises the v1 transaction cap from 4096 to 8192 bytes (every native ML-DSA-87 tx needs it). */
+/** Raises the v1 transaction cap from 4096 to 12288 bytes (every native ML-DSA-87 tx needs it). */
 export const ENABLE_TX_V1_8K_FEATURE = 'AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf';
 
 export const NATIVE_ADDRESS_DOMAIN = utf8('x1-mldsa-account-v2');
@@ -32,7 +32,7 @@ export const V1_PREFIX = 0x81;
 /** v1 transaction size limit without `enable_tx_v1_8k`. */
 export const MAX_V1_TX_SIZE = 4096;
 /** v1 transaction size limit with `enable_tx_v1_8k` (the builders' cap). */
-export const MAX_V1_TX_SIZE_8K = 8192;
+export const MAX_V1_TX_SIZE_8K = 12288;
 export const CURRENT_INSTRUCTION_INDEX = 0xffff;
 
 /** Parameter sets: name byte -> sizes and noble implementation. */
@@ -618,8 +618,8 @@ export function buildHybridTx({ payer, keypair, ed25519Signer, message, context,
 }
 
 /**
- * Refuse a transaction over 8192 bytes (the v1 cap with `enable_tx_v1_8k`).
- * Sizes 4097..=8192 are accepted but only land where `enable_tx_v1_8k` is
+ * Refuse a transaction over 12288 bytes (the v1 cap with `enable_tx_v1_8k`).
+ * Sizes 4097..=12288 are accepted but only land where `enable_tx_v1_8k` is
  * active (see `needsTxV1_8k`).
  */
 export function checkSize(tx) {

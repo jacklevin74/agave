@@ -253,7 +253,7 @@ for RUN in $RUNS; do
       ;;
     all-off)
       # Every ML-DSA gate off (precompile, syscall, fee model, accounts, -87,
-      # 8 KB); enable_tx_v1 stays on so each ML-DSA gate has to refuse on its
+      # 12 KB); enable_tx_v1 stays on so each ML-DSA gate has to refuse on its
       # own (with v1 off too, every ML-DSA transaction is refused earlier as
       # an unsupported version or too large; bank and RPC tests cover that).
       ALLOFF=(--deactivate-feature "$G_PRECOMPILE" --deactivate-feature "$G_SYSCALL"
@@ -276,7 +276,7 @@ for RUN in $RUNS; do
       ;;
     none|tx-v1-only)
       # none: every gate off (enable_tx_v1, enable_x1_tx_v1_fees and the six
-      # ML-DSA / 8 KB gates), the state this binary ships in.
+      # ML-DSA / 12 KB gates), the state this binary ships in.
       # tx-v1-only: enable_tx_v1 alone (enable_x1_tx_v1_fees and every ML-DSA
       # gate off): v1 is not accepted without the v1 fee gate.
       # In both: native ML-DSA and Ed25519 v1 transfers refused, the
@@ -413,7 +413,7 @@ for RUN in $RUNS; do
         read -r anchored current level seq <<< "$(anchor_show)"
         SET_SLOT=$(anchor_slot)
         check "$RUN" A1 "$([ "$rc" = 0 ] && [ "$anchored" = True ] && [ "$current" = True ] && [ "$seq" = 1 ] && echo 1 || echo 0)" \
-          "identity-anchor set: node identity + withdrawer + ML-DSA-87 key, v1 8 KB tx" "anchored in the vote account, sequence 1" \
+          "identity-anchor set: node identity + withdrawer + ML-DSA-87 key, v1 12 KB tx" "anchored in the vote account, sequence 1" \
           "exit=$rc anchored=$anchored current=$current level=$level sequence=$seq $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); print("cu=%s fee=%s size=%s" % (v.get("compute_units"), v.get("fee"), v.get("size")))' "$OUT/anchor-$RUN-set.json" 2>/dev/null)"
         # A2: negative anchor transactions; the record must not move.
         r_replay=$(anchor_cli "$RUN" replay-set "${ID[@]}" --key "$K1" --sequence 0)

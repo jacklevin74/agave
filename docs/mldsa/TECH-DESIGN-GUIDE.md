@@ -16,9 +16,9 @@ transactions on chain · 16 Upgrade and activation · 17 Known limits · 18 Rela
 
 ```
             wallet / CLI / JS SDK (mldsa-cli, x1-mldsa-sdk)
-                         | v1 transaction (<= 4,096 B, <= 8,192 B with enable_tx_v1_8k)
+                         | v1 transaction (<= 4,096 B, <= 12,288 B with enable_tx_v1_8k)
           +--------------+---------------+
-          | RPC sendTransaction /        |  TPU QUIC (streams up to 8,192 B,
+          | RPC sendTransaction /        |  TPU QUIC (streams up to 12,288 B,
           | simulateTransaction          |  per-connection large-tx limiter)
           | size caps, gate checks,      |
           | sanitize, preflight sigverify+--+
@@ -82,7 +82,7 @@ take on the current behaviour.
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | `MLDSASigVerify1111…` (levels 44, 65) in v1 transactions only (legacy / v0 with an instruction to it → `UnsupportedVersion`, no fee); ML-DSA block cost; per-signature fee (at most 8 counted per instruction); the v1 fee rules; reserved context refused | `enable_tx_v1` (to fit) |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` (levels 44, 65); reserved context refused (`ReservedContext`, 6) | – |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA-44 signers, `MLDSAAccountAuth111…`, their fee and block cost; signing-payload status-cache key | `enable_tx_v1` |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, 10 lamports/byte above 4,096 (the block byte budget also applies) | `enable_tx_v1` |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 12,288 B, 10 lamports/byte above 4,096 (the block byte budget also applies) | `enable_tx_v1` |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 in the precompile, the syscall and native accounts (tag 3), priced at 38,400 CU per signature | `enable_tx_v1_8k` for every ML-DSA-87 transaction that carries a signature (4,627 bytes): native, precompile, syscall verify |
 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | ML-DSA validator identity bindings in gossip (`MlDsaIdentityBindingChunk`, [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md)); gossip only, no bank-hash effect | – |
 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | vote-program instruction: ML-DSA identity key commitment in the last 128 bytes of the vote account, set / rotated with the Ed25519 signatures of the node identity and the vote account's withdrawer and an ML-DSA precompile signature ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) §5) | `enable_mldsa_precompile`, `enable_tx_v1_8k` |
@@ -118,7 +118,7 @@ message = header (3) | config mask (4) | lifetime (32) | num_instructions (1) | 
 No address lookup tables. `TransactionConfig.compute_unit_limit` and `loaded_accounts_data_size_limit`
 default to **0** when unset, so every v1 client must set them. Compute-budget instructions inside a v1
 message are ignored (execution and, under the v1 fee rules, fee). Size limit: `max_transaction_size(is_v1,
-enable_tx_v1_8k)` = 1,232 (legacy/v0), 4,096 (v1), 8,192 (v1 + `enable_tx_v1_8k`). v1 payloads must deserialize
+enable_tx_v1_8k)` = 1,232 (legacy/v0), 4,096 (v1), 12,288 (v1 + `enable_tx_v1_8k`). v1 payloads must deserialize
 exactly (no trailing bytes). Clients serialize v1 with `wincode` (the message precedes the signatures;
 `rpc-client` overrides `serialize_to_wire` for `VersionedTransaction`, `rpc-client/src/rpc_client.rs:119`).
 
@@ -259,7 +259,7 @@ Constants live in **`x1-mldsa-program`** (`mldsa-program/src/lib.rs:152,168`) an
 | ML-DSA-44/65 verify | 14,400 CU (`MLDSA_VERIFY_COMPUTE_UNITS`, = 30 × 480) | precompile per declared signature (0 declared counts as 1, more than 8 as 8), native signer, block cost, syscall base |
 | ML-DSA-87 verify (`enable_mldsa_87`) | 38,400 CU = 14,400 × 8/3 (`MLDSA_87_VERIFY_COMPUTE_UNITS`); +24,000 extra | precompile record, native signer, block cost, syscall |
 | syscall variable cost | ⌊(message + context) / 2⌋ CU | `syscall.rs:115` |
-| v1 size surcharge (`enable_tx_v1_8k`) | 10 lamports × (billable size − 4,096); max 40,960 | `fee/src/lib.rs:166,205` |
+| v1 size surcharge (`enable_tx_v1_8k`) | 10 lamports × (billable size − 4,096); max 81,920 | `fee/src/lib.rs:166,205` |
 | billable size | wire size minus `TransactionConfig` values (≤ 20 B) | `v1_billable_transaction_size`, `fee/src/lib.rs:179` |
 | block byte budget (`enable_tx_v1`, also with `enable_tx_v1_8k`) | `MAX_BLOCK_TX_BYTES` = 16 MiB of v1 wire bytes (legacy / v0 count 0) | `block_cost_limits.rs:81`, `cost_tracker.rs` |
 
@@ -309,8 +309,8 @@ logged.
 ## 9. RPC
 
 * **Size caps before decoding** (`rpc/src/rpc.rs:4417`): raw limit 1,232 without `enable_tx_v1`, 4,096 with
-  it, 8,192 with `enable_tx_v1_8k`; encoded caps `⌈n·1.365659⌉` base58 / `⌈n/3⌉·4` base64 (11,188 / 10,924
-  characters at 8,192). Errors: `"base58 encoded {T} too large: {len} bytes (max: encoded/raw {enc}/{raw})"`,
+  it, 12,288 with `enable_tx_v1_8k`; encoded caps 1,683 base58 characters (base58 is
+  limited to 1,232 raw bytes) and `⌈n/3⌉·4` base64 (16,384 characters at 12,288). Errors: `"base58 encoded {T} too large: {len} bytes (max: encoded/raw {enc}/{raw})"`,
   `"decoded {T} too large: {n} bytes (max: {m} bytes)"`.
 * **Gate errors** (`check_mldsa_accounts_gate`, `rpc.rs:4588`), on `sendTransaction` and `simulateTransaction`
   even with `skipPreflight`: `"transaction has a native ML-DSA signer but feature enable_mldsa_accounts
@@ -325,14 +325,14 @@ logged.
 
 ## 10. QUIC / TPU
 
-* TPU and TPU-forward streams accept up to 8,192 bytes (`validator/src/commands/run/execute.rs:1103,1131`);
-  the streamer does not see the feature set, so sigverify / banking / bank / RPC enforce 4,096 vs 8,192 by gate.
+* TPU and TPU-forward streams accept up to 12,288 bytes (`validator/src/commands/run/execute.rs:1103,1131`);
+  the streamer does not see the feature set, so sigverify / banking / bank / RPC enforce 4,096 vs 12,288 by gate.
 * Streams over 1,232 bytes take a slot in a per-connection `LargeTransactionLimiter`
   (`streamer/src/nonblocking/quic.rs:135-176`); new flag `--tpu-max-large-transactions-in-flight-per-connection`
-  (default 64, i.e. ≤ 512 KiB pinned per connection). Over the limit the stream gets `STOP_SENDING` code 6;
+  (default 64, i.e. ≤ 768 KiB pinned per connection). Over the limit the stream gets `STOP_SENDING` code 6;
   the connection stays open. Over `max_stream_data_bytes` the connection is closed (`invalid_stream`, code 5).
   The slot is held until the last reference to the packet bytes is dropped (sigverify and banking included).
-* `tachyon-test-validator` uses 8,192-byte TPU limits (`test-validator/src/lib.rs:796`).
+* `tachyon-test-validator` uses 12,288-byte TPU limits (`test-validator/src/lib.rs:796`).
 
 ## 11. Holding funds and verifying ML-DSA in programs
 
@@ -451,7 +451,7 @@ What to look for (values from the full e2e matrix of §13 at code head `80f2ecdf
   `Program log: ML-DSA signature verified`); the transaction carries the signature and message but no public
   key, which sits in a registered key account. CU consumed ~14,970 (-44) / ~38,974 (-87) for a 32-byte
   message; the signature length (2,420 / 4,627 bytes) shows the level.
-* **8 KB v1:** `version: 1` and a wire size above 4,096 bytes (base64 length > 5,464).
+* **12 KB v1:** `version: 1` and a wire size above 4,096 bytes (base64 length > 5,464).
 
 The landed transactions were fetched with `getTransaction` in `json`, `jsonParsed` and `base64` encodings and
 decoded by `mldsa-tests/py/analyze.py`; `mldsa-tests/py/onchain_guide.py` groups them by type.
@@ -909,7 +909,7 @@ Run `on`, `on-v0-87:syscall-only`, slot 710, v1, 4,875 bytes, fee 1,007,710, CU 
 
 **What changes with the binary, not with a gate.** Every consensus change is gated: with all gates inactive a
 validator computes the same bank hashes, fees and block costs as one without this release. Some non-consensus
-behaviour changes as soon as the binary runs: TPU and TPU-forward QUIC streams accept up to 8,192 bytes (oversized
+behaviour changes as soon as the binary runs: TPU and TPU-forward QUIC streams accept up to 12,288 bytes (oversized
 packets are dropped later, by gate, in sigverify) with a per-connection limit on transactions over 1,232 bytes;
 ML-DSA verification uses AWS-LC on every architecture, and `x1_mldsa_verify::init` aborts start-up if the linked
 AWS-LC version or its self-check is wrong (an unexpected AWS-LC error after start-up rejects the signature and
@@ -945,7 +945,7 @@ safe while all ML-DSA gates are inactive.
   in the status cache, or in the same batch (in-batch signing-payload check, so a leader never executes both); on a fork without the first copy, or after its blockhash has expired, the re-signed
   copy is a new transaction. Wallets must resend the same signed bytes (§4.4).
 * ML-DSA-65: precompile and syscall only.
-* Every ML-DSA-87 transaction that carries a signature needs 8 KB transactions (the signature alone is 4,627
+* Every ML-DSA-87 transaction that carries a signature needs `enable_tx_v1_8k` (the signature alone is 4,627
   bytes; a syscall verify of a 32-byte message is 4,875 bytes). Only a program that reads a stored signature
   from account data could stay under 4,096 bytes.
 * The ML-DSA precompile runs only in v1 transactions; legacy / v0 transactions that reference it are rejected

@@ -66,7 +66,7 @@ enum Cmd {
     /// identity key: the new key for a first set, the anchored key for a
     /// rotation (--new-key). An ML-DSA-87 signer needs enable_tx_v1_8k (the
     /// transaction is ~7.7 KB); with --withdrawer-mldsa use ML-DSA-44 keys
-    /// (two ML-DSA-87 signatures do not fit in 8 KB).
+    /// (two ML-DSA-87 signatures do not fit in 12 KB).
     IdentityAnchor {
         #[command(flatten)]
         net: NetArgs,
@@ -1154,13 +1154,13 @@ fn run_vote(cmd: VoteCmd) -> Result<()> {
             x1_mldsa_identity::anchor::AnchorRecord::for_identity(&account.data, &node)
         });
     // Review 16 S6: an ML-DSA-87 anchor plus a native ML-DSA withdrawer
-    // (with its own auth entry) does not fit in 8 KB: rotation, identity
-    // change and close would all be impossible afterwards.
+    // (with its own auth entry) may not fit the 12 KB cap: rotation,
+    // identity change and close could then be impossible afterwards.
     if check_anchor_level && record.is_some_and(|r| r.level == 87) {
         bail!(
-            "{vote_account} is anchored with an ML-DSA-87 key: with a native ML-DSA withdrawer no \
-             rotation, identity change or close fits in 8 KB. Rotate the anchor to an ML-DSA-44 \
-             key first (identity-anchor --new-key), or pass --force"
+            "{vote_account} is anchored with an ML-DSA-87 key: with a native ML-DSA withdrawer a \
+             rotation, identity change or close may not fit in 12 KB. Rotate the anchor to an \
+             ML-DSA-44 key first (identity-anchor --new-key), or pass --force"
         );
     }
     // Review 16 S7: withdrawing the whole balance closes the account, which

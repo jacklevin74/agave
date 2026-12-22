@@ -1624,8 +1624,8 @@ mod block_tx_bytes_tests {
 
     #[test]
     fn test_max_block_tx_bytes_value() {
-        // 16 MiB: 2,048 maximal 8 KiB v1 transactions.
+        // 16 MiB: 1,365 maximal 12 KiB v1 transactions.
         assert_eq!(MAX_BLOCK_TX_BYTES, 16 * 1024 * 1024);
-        assert_eq!(MAX_BLOCK_TX_BYTES / 8192, 2048);
+        assert_eq!(MAX_BLOCK_TX_BYTES / 12_288, 1365);
     }
 }

@@ -13819,12 +13819,14 @@ fn test_verify_transaction_tx_v1_8k_size_gate(enable_tx_v1_8k: bool) {
     assert!(verify(4096).is_ok());
     if enable_tx_v1_8k {
         assert!(verify(4097).is_ok());
-        assert!(verify(8192).is_ok());
+        assert!(verify(8193).is_ok());
+        assert!(verify(12_288).is_ok());
     } else {
         assert_matches!(verify(4097), Err(TransactionError::SanitizeFailure));
-        assert_matches!(verify(8192), Err(TransactionError::SanitizeFailure));
+        assert_matches!(verify(8193), Err(TransactionError::SanitizeFailure));
+        assert_matches!(verify(12_288), Err(TransactionError::SanitizeFailure));
     }
-    assert_matches!(verify(8193), Err(TransactionError::SanitizeFailure));
+    assert_matches!(verify(12_289), Err(TransactionError::SanitizeFailure));
 
     // Legacy stays at PACKET_DATA_SIZE whatever the gate.
     let ix = Instruction::new_with_bytes(Pubkey::new_unique(), &[7u8; 1200], vec![]);
@@ -15147,9 +15149,11 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
             "ML-DSA-{level} anchor set transaction: {node_pays} bytes (node identity pays), \
              {separate} bytes (separate fee payer)"
         );
-        // Over the 4096-byte v1 limit for -87, and within 8192 bytes
-        // (enable_tx_v1_8k) for both.
-        assert!(separate <= 8192 && node_pays < separate);
+        // Over the 4096-byte v1 limit for -87, and within the
+        // enable_tx_v1_8k cap for both.
+        assert!(
+            separate <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE && node_pays < separate
+        );
         if level == 87 {
             assert!(node_pays as usize > v1::MAX_TRANSACTION_SIZE);
         }
@@ -15455,10 +15459,13 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
             "ML-DSA-{level} identity change + set transaction: {size} bytes (new identity pays, \
              separate withdrawer)"
         );
-        // Over the 8,192-byte limit at both levels with a separate withdrawer.
-        assert!(size > 8192);
+        // With a separate withdrawer, ML-DSA-44 fits the cap; ML-DSA-87 does not.
+        assert_eq!(
+            size as usize <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+            level == 44
+        );
         // R9b: with the new identity as the vote account's withdrawer too (one
-        // signer fewer), the ML-DSA-44 transaction fits; ML-DSA-87 does not.
+        // signer fewer), likewise.
         let mut one_signer = vec![
             identity_change_authorization(&old_key, &genesis, &vote, &record_now, &new_node_pk)
                 .unwrap(),
@@ -15480,7 +15487,10 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
             "ML-DSA-{level} identity change + set transaction: {one_signer_size} bytes (new \
              identity pays and is the withdrawer)"
         );
-        assert_eq!(one_signer_size <= 8192, level == 44);
+        assert_eq!(
+            one_signer_size as usize <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+            level == 44
+        );
     }
     let vote_before = bank.get_account(&vote).unwrap();
     // Without the ML-DSA signature (the withdrawer and the new identity sign).
@@ -16365,11 +16375,11 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
     }
 
     // SIGAUDIT GD4: creating and anchoring a new vote account in one
-    // transaction does not fit: with an ML-DSA withdrawer (required for
-    // OP_SET under the gate) InitializeAccount plus OP_SET carries two
-    // ML-DSA-44 signatures and exceeds the 8,192-byte v1 limit. So the
-    // account is created and initialized first; until OP_SET it has no
-    // vote weight and, under the gate, changes no authority.
+    // transaction: with an ML-DSA withdrawer (required for OP_SET under the
+    // gate) InitializeAccount plus OP_SET carries two ML-DSA-44 signatures,
+    // over 8,192 bytes but within the 12,288-byte cap. The account is still
+    // created and initialized first here; until OP_SET it has no vote weight
+    // and, under the gate, changes no authority.
     let vote3 = Keypair::new_from_array([44; 32]);
     let vote3_pk = vote3.pubkey();
     let create = vote_instruction::create_account_with_config(
@@ -16403,7 +16413,11 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
         config,
     )
     .unwrap();
-    assert!(wincode::serialized_size(&one_tx).unwrap() > 8192);
+    let one_size = wincode::serialized_size(&one_tx).unwrap() as usize;
+    assert!(
+        one_size > 8192 && one_size <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+        "{one_size}"
+    );
     let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
         &create,
         Some(&payer.pubkey()),
@@ -18157,7 +18171,7 @@ mod tx_v2 {
 
     type VerifiedTransaction = RuntimeTransaction<ResolvedTransactionView<Bytes>>;
 
-    /// A bank accepting v2 with 8192-byte transactions and ML-DSA-87.
+    /// A bank accepting v2 with 12288-byte transactions and ML-DSA-87.
     fn v2_bank() -> Bank {
         let GenesisConfigInfo {
             mut genesis_config, ..
@@ -18467,8 +18481,9 @@ mod tx_v2 {
         for (size, accepted) in [
             (4096, true),
             (4097, enable_tx_v1_8k),
-            (8192, enable_tx_v1_8k),
-            (8193, false),
+            (8193, enable_tx_v1_8k),
+            (12_288, enable_tx_v1_8k),
+            (12_289, false),
         ] {
             let wire = wire(size - overhead);
             assert_eq!(wire.len(), size);

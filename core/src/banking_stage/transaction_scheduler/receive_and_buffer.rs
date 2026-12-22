@@ -168,7 +168,7 @@ pub(crate) fn translate_to_runtime_view<D: AsRef<[u8]>>(
 }
 
 /// Largest v1 transaction the banking stage accepts on `bank`: 4096 bytes, or
-/// 8192 bytes once `enable_tx_v1_8k` is active. (Whether v1 is accepted at
+/// 12288 bytes once `enable_tx_v1_8k` is active. (Whether v1 is accepted at
 /// all is checked separately by sigverify and the bank.)
 pub(crate) fn max_v1_transaction_size(bank: &Bank) -> usize {
     agave_feature_set::max_transaction_size(true, bank.feature_set.snapshot().enable_tx_v1_8k)
@@ -908,7 +908,7 @@ mod tests {
     }
 
     /// X1 `enable_tx_v1_8k`: the banking stage accepts v1 transactions up to
-    /// 4096 bytes, or 8192 bytes once the gate is active on the bank used for
+    /// 4096 bytes, or 12288 bytes once the gate is active on the bank used for
     /// translation; legacy transactions keep `PACKET_DATA_SIZE`
     /// (transaction-view sanitization).
     // (enable_tx_v1_8k, size, expected_ok)
@@ -917,7 +917,9 @@ mod tests {
     #[test_case(false, 8192, false; "gate_off_8192")]
     #[test_case(true, 4097, true; "gate_on_4097")]
     #[test_case(true, 8192, true; "gate_on_8192")]
-    #[test_case(true, 8193, false; "gate_on_8193")]
+    #[test_case(true, 8193, true; "gate_on_8193")]
+    #[test_case(true, 12_288, true; "gate_on_12288")]
+    #[test_case(true, 12_289, false; "gate_on_12289")]
     fn test_translate_to_runtime_view_tx_v1_size(
         enable_tx_v1_8k: bool,
         size: usize,
@@ -930,7 +932,7 @@ mod tests {
         }
         assert_eq!(
             max_v1_transaction_size(&bank),
-            if enable_tx_v1_8k { 8192 } else { 4096 }
+            if enable_tx_v1_8k { 12_288 } else { 4096 }
         );
         let bytes = v1_transaction_bytes_of_size(&Keypair::new(), size);
         let result = translate_to_runtime_view(

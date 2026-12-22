@@ -10,7 +10,7 @@ The single gate table (checked against `feature-set/src/lib.rs`: ids, `FEATURE_N
 |---|---|---|---|---|
 | `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` (the X1 v4.1 id; the upstream id `txv1aq4pp281…` is not used) | v1 (SIMD-0385) transactions, up to 4,096 bytes, **accepted only while `enable_x1_tx_v1_fees` is active as well** (X1); the per-block budget `MAX_BLOCK_TX_BYTES` (16 MiB) on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (enforced in code: v1 is accepted only while both are active) | 1 |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the **v1 fee rules** (below) for every v1 message; v1 transactions are rejected (`UnsupportedVersion`) unless it is active together with `enable_tx_v1` | `enable_tx_v1` (on its own it accepts nothing) | 1 |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 transactions up to 8,192 bytes, 10 lamports per byte above 4,096 | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the size applies to v1 only) | 4 |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 transactions up to 12,288 bytes, 10 lamports per byte above 4,096 | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the size applies to v1 and v2) | 4 |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the ML-DSA precompile (`MLDSASigVerify1111…`) verifies signatures, in v1 transactions only (a legacy / v0 transaction with an instruction to it is rejected, `UnsupportedVersion`, no fee); block cost and the v1 fee charge 14,400 CU per ML-DSA signature (at most 8 counted per instruction); the reserved context `x1-mldsa-account-v1` is refused | v1 accepted (`enable_tx_v1` + `enable_x1_tx_v1_fees`): the precompile runs in v1 only | 2 |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | the per-signature price and the 1,500-lamport minimum fee for every message, the v1 fee rules, and the vote fee exemption for legacy messages only | – | 1 |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | the `sol_mldsa_verify` syscall (public key read from account data); refuses the reserved context (`ReservedContext`, 6) | – in code; in practice v1, since a signature carried in the transaction (2,420 / 4,627 B) does not fit a 1,232-byte legacy one | 2 or 3 (with the precompile or later) |
@@ -175,7 +175,7 @@ below**. These changes take effect as soon as a validator runs the binary (revie
   holds a vote-shaped transaction. **Rule: every node runs PR #3 or later before `alpenglow` activates.** Nothing in
   the code enforces it.
 
-- TPU and TPU-forward QUIC streams accept up to 8,192 bytes (oversized transactions are dropped later in
+- TPU and TPU-forward QUIC streams accept up to 12,288 bytes (oversized transactions are dropped later in
   sigverify according to the gates), with a per-connection limit on transactions larger than 1,232 bytes in
   flight (`--tpu-max-large-transactions-in-flight-per-connection`, default 64).
 - ML-DSA verification uses AWS-LC on every architecture. `x1_mldsa_verify::init` aborts start-up if the linked

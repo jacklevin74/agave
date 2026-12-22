@@ -163,7 +163,7 @@ impl Ctx {
             "note": note,
             "size": size,
             "fits_4096": size <= 4096,
-            "fits_8192": size <= 8192,
+            "fits_12288": size <= 12_288,
         });
 
         // simulateTransaction (sigVerify on) through RpcClient (wincode wire).
@@ -678,12 +678,12 @@ fn main() {
                      x1-mldsa-account-v1 (expected to fail)",
                 );
             }
-            "size-8192" | "size-8193" => {
-                // The 8 KB v1 cap (enable_tx_v1_8k): one ML-DSA precompile
+            "size-12288" | "size-12289" => {
+                // The 12 KB v1 cap (enable_tx_v1_8k): one ML-DSA precompile
                 // instruction (valid signature) over a message whose length
                 // is chosen so that the whole wire transaction is exactly
-                // 8,192 bytes (largest accepted) or 8,193 bytes (refused).
-                let target: usize = if scenario == "size-8192" { 8192 } else { 8193 };
+                // 12,288 bytes (largest accepted) or 12,289 bytes (refused).
+                let target: usize = if scenario == "size-12288" { 12_288 } else { 12_289 };
                 let build = |ctx: &Ctx, len: usize| {
                     let msg = vec![0x5au8; len];
                     let sig = ctx.mldsa_sign(&msg);
@@ -711,14 +711,14 @@ fn main() {
                 }
                 let size = wincode::serialize(&tx).unwrap().len();
                 assert_eq!(size, target, "could not build a {target}-byte transaction");
-                let note = if target == 8192 {
-                    "v1 tx of exactly 8,192 bytes (ML-DSA-44 precompile over a long message): at \
+                let note = if target == 12_288 {
+                    "v1 tx of exactly 12,288 bytes (ML-DSA-44 precompile over a long message): at \
                      the enable_tx_v1_8k cap, accepted"
                 } else {
-                    "v1 tx of 8,193 bytes (one byte over the enable_tx_v1_8k cap): refused \
+                    "v1 tx of 12,289 bytes (one byte over the enable_tx_v1_8k cap): refused \
                      (expected to fail)"
                 };
-                ctx.run(scenario, &tx, target == 8192, note);
+                ctx.run(scenario, &tx, target == 12_288, note);
             }
             other => println!("unknown scenario {other}"),
         }

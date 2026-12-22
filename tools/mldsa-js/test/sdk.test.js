@@ -223,15 +223,15 @@ test('S18: hybrid-send refuses a transaction message (legacy, v0, v1), as the Ru
   }
 });
 
-test('oversize hybrid is rejected (8192-byte cap; > 4096 needs enable_tx_v1_8k)', async () => {
+test('oversize hybrid is rejected (12288-byte cap; > 4096 needs enable_tx_v1_8k)', async () => {
   const { needsTxV1_8k } = await import('../src/index.js');
   const kp = new MlDsaKeypair(44, SEED);
   const tx = buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: new Uint8Array(64), recentBlockhash: BLOCKHASH });
   assert.equal(tx.size, 4150);
   assert.ok(needsTxV1_8k(tx.size));
   assert.throws(
-    () => buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: new Uint8Array(4200), recentBlockhash: BLOCKHASH }),
-    /over the 8192-byte v1 limit \(enable_tx_v1_8k\) by 94$/,
+    () => buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: new Uint8Array(8296), recentBlockhash: BLOCKHASH }),
+    /over the 12288-byte v1 limit \(enable_tx_v1_8k\) by 94$/,
   );
 });
 
@@ -477,7 +477,7 @@ test('native scheme tags, auth data and slot (ML-DSA-87 = tag 3, 65 reserved)', 
   assert.throws(() => sdk.nativeSignatureSlot(new Uint8Array(3309)), /pass it explicitly/);
   assert.equal(sdk.ENABLE_MLDSA_87_FEATURE, 'GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB');
   assert.equal(sdk.ENABLE_TX_V1_8K_FEATURE, 'AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf');
-  assert.deepEqual([sdk.MAX_V1_TX_SIZE, sdk.MAX_V1_TX_SIZE_8K], [4096, 8192]);
+  assert.deepEqual([sdk.MAX_V1_TX_SIZE, sdk.MAX_V1_TX_SIZE_8K], [4096, 12288]);
 });
 
 test('native ML-DSA-44 and -87 transfer + hybrid: sizes, zeroed payload, local verification', async () => {
@@ -570,7 +570,7 @@ test('native ML-DSA-87: tampered and wrong-level entries fail local verification
   assert.throws(edit((w) => { w.set(k44.publicKey, at + 4); }), /address mismatch/);
 });
 
-test('v1 size boundary: 8192 bytes accepted, 8193 rejected (native -87 and plain v1)', async () => {
+test('v1 size boundary: 12288 bytes accepted, 12289 rejected (native -87 and plain v1)', async () => {
   const sdk = await import('../src/index.js');
   const to = bs58encode(new Uint8Array(32).fill(3));
   const recentBlockhash = bs58encode(new Uint8Array(32).fill(42));
@@ -578,9 +578,9 @@ test('v1 size boundary: 8192 bytes accepted, 8193 rejected (native -87 and plain
   const memo = (n) => ({ programId: bs58encode(new Uint8Array(32).fill(9)), accounts: [], data: new Uint8Array(n).fill(7) });
   const native = (n) => sdk.buildNativeTx({ keypair: k87, instructions: [nativeTransferIx(k87.nativeAddress(), to, 1n), memo(n)], recentBlockhash });
   const base = native(0).size;
-  assert.equal(native(8192 - base).size, 8192);
-  sdk.verifyNativeTx(native(8192 - base).wire);
-  assert.throws(() => native(8193 - base), /8193 bytes, over the 8192-byte v1 limit \(enable_tx_v1_8k\) by 1$/);
+  assert.equal(native(12288 - base).size, 12288);
+  sdk.verifyNativeTx(native(12288 - base).wire);
+  assert.throws(() => native(12289 - base), /12289 bytes, over the 12288-byte v1 limit \(enable_tx_v1_8k\) by 1$/);
   // Plain Ed25519-signed v1 tx.
   const { ed25519 } = await import('@noble/curves/ed25519.js');
   const plain = (n) => {
@@ -588,8 +588,8 @@ test('v1 size boundary: 8192 bytes accepted, 8193 rejected (native -87 and plain
     return sdk.signV1Transaction(msg, [payer]);
   };
   const pbase = plain(0).size;
-  assert.equal(sdk.checkSize(plain(8192 - pbase)).size, 8192);
-  assert.throws(() => sdk.checkSize(plain(8193 - pbase)), /by 1$/);
+  assert.equal(sdk.checkSize(plain(12288 - pbase)).size, 12288);
+  assert.throws(() => sdk.checkSize(plain(12289 - pbase)), /by 1$/);
   assert.equal(sdk.checkSize(plain(4097 - pbase)).size, 4097);
   assert.ok(sdk.needsTxV1_8k(4097) && !sdk.needsTxV1_8k(4096));
 });

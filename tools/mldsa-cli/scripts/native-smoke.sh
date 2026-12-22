@@ -7,7 +7,7 @@
 #
 # --level 44 uses an ML-DSA-44 key (4000-byte transfer).
 # --level 87 (default) uses an ML-DSA-87 key (7487-byte transfer, scheme tag 3): the
-# cluster needs enable_mldsa_87 and enable_tx_v1_8k (v1 up to 8192 bytes) as
+# cluster needs enable_mldsa_87 and enable_tx_v1_8k (v1 up to 12288 bytes) as
 # well. For 87 the gate-off RPC is any cluster where one of the three gates is
 # off; the expected outcome there is a rejection (override the error text
 # with GATE_OFF_EXPECT, default "error:not active" for 44; for 87 the default

@@ -172,7 +172,7 @@ fn test_config_message_hash_and_conversions() {
 
 #[test]
 fn test_limits() {
-    // Two ML-DSA-44 signatures fit under 8192 bytes, well over 4096.
+    // Two ML-DSA-44 signatures fit under the cap, well over 4096.
     let bytes = v2_bytes(&[Kind::MlDsa44, Kind::MlDsa44], 1, 8);
     assert!(bytes.len() > 4096);
     assert!(load(&bytes).is_ok());
@@ -188,6 +188,11 @@ fn test_limits() {
         ))
         .is_err()
     );
+
+    // Three ML-DSA-44 signatures need more than 8192 bytes.
+    let bytes = v2_bytes(&[Kind::MlDsa44; 3], 1, 8);
+    assert!(bytes.len() > 8192 && bytes.len() <= max);
+    assert!(load(&bytes).is_ok());
 
     assert!(load(&v2_bytes(&[Kind::Ed25519; 12], 1, 0)).is_ok());
     assert!(load(&v2_bytes(&[Kind::Ed25519; 13], 1, 0)).is_err());

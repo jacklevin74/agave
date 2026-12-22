@@ -2072,16 +2072,19 @@ pub mod enable_tx_v2 {
     //!
     //! Accepted only when `enable_x1_tx_v1_fees` is also active
     //! ([`FeatureSnapshot::accepts_tx_v2`]). Size cap follows
-    //! [`super::max_transaction_size`] (4096 B default, 8192 B with
+    //! [`super::max_transaction_size`] (4096 B default, 12288 B with
     //! `enable_tx_v1_8k`).
     solana_pubkey::declare_id!("5E5aQuFrE6RbbZhdyxVHnGpw4QeteEmeKhs5JGajk677");
 }
 
 /// X1: raise the maximum serialized size of a v1 (SIMD-0385) transaction from
 /// `solana_message::v1::MAX_TRANSACTION_SIZE` (4096 bytes) to
-/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes). Legacy and v0
+/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (12288 bytes, 12 KiB). Legacy and v0
 /// transactions keep `PACKET_DATA_SIZE` (1232 bytes). Only meaningful while
-/// `enable_tx_v1` is active as well.
+/// `enable_tx_v1` is active as well. The cap applies to SIMD-0759 v2
+/// transactions too.
+///
+/// The gate keeps its `8k` name and key from when the cap was 8192 bytes.
 ///
 /// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
 /// code: the team may rotate the key before a public release.
@@ -2095,7 +2098,7 @@ pub mod enable_tx_v1_8k {
     /// those layers cannot see the feature set; acceptance of anything above
     /// `solana_message::v1::MAX_TRANSACTION_SIZE` is gated by this feature in
     /// sigverify, banking, the bank and RPC (see [`super::max_transaction_size`]).
-    pub const MAX_TRANSACTION_SIZE: usize = 8192;
+    pub const MAX_TRANSACTION_SIZE: usize = 12 * 1024;
 }
 
 /// Maximum serialized size of a transaction of the given kind.
@@ -2104,7 +2107,7 @@ pub mod enable_tx_v1_8k {
 /// * v1 with `enable_tx_v1_8k` inactive: 4096 bytes
 ///   (`solana_message::v1::MAX_TRANSACTION_SIZE`)
 /// * v1 with `enable_tx_v1_8k` active: [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`]
-///   (8192 bytes)
+///   (12288 bytes)
 ///
 /// Whether v1 is accepted at all ([`FeatureSnapshot::accepts_tx_v1`]) is
 /// checked separately by the callers; this only answers the size question.
@@ -4067,7 +4070,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_tx_v1_8k::id(),
-            "X1: raise the v1 transaction size cap to 8192 bytes",
+            "X1: raise the v1 and v2 transaction size cap to 12288 bytes",
         ),
         (
             enable_x1_tx_v1_fees::id(),
@@ -4430,13 +4433,13 @@ mod test {
             V1_DEFAULT_MAX_TRANSACTION_SIZE,
             solana_message::v1::MAX_TRANSACTION_SIZE
         );
-        assert_eq!(enable_tx_v1_8k::MAX_TRANSACTION_SIZE, 8192);
+        assert_eq!(enable_tx_v1_8k::MAX_TRANSACTION_SIZE, 12_288);
         // legacy / v0 are unaffected by the gate
         assert_eq!(max_transaction_size(false, false), 1232);
         assert_eq!(max_transaction_size(false, true), 1232);
-        // v1: 4096 with the gate off, 8192 with it on
+        // v1: 4096 with the gate off, 12288 with it on
         assert_eq!(max_transaction_size(true, false), 4096);
-        assert_eq!(max_transaction_size(true, true), 8192);
+        assert_eq!(max_transaction_size(true, true), 12_288);
     }
 
     #[test]

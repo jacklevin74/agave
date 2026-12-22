@@ -5063,10 +5063,10 @@ fn rpc_perf_sample_from_perf_sample(slot: u64, sample: PerfSample) -> RpcPerfSam
 // Base58 encoding is deprecated, not increased for v1 transactions
 const MAX_BASE58_SIZE: usize = 1683; // Golden, bump if PACKET_DATA_SIZE changes
 // Cap base64 based on the largest supported transaction version,
-// which is v1 (and SIMD-0759 v2): X1 8192 bytes with `enable_tx_v1_8k` (the
+// which is v1 (and SIMD-0759 v2): X1 12288 bytes with `enable_tx_v1_8k` (the
 // bank's feature set, checked by `verify_transaction_size` once the bank is
-// known, decides between 4096 and 8192).
-const MAX_BASE64_SIZE: usize = 10924; // ceil(8192 / 3) * 4
+// known, decides between 4096 and 12288).
+const MAX_BASE64_SIZE: usize = 16384; // ceil(12288 / 3) * 4
 // X1: the largest v1 payload any feature set accepts.
 const MAX_V1_RAW_SIZE: usize = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
 // Legacy/v0 transactions are still capped at PACKET_DATA_SIZE (1232 bytes).
@@ -5133,7 +5133,7 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
 
 /// X1: reject a decoded transaction or message that is larger than `bank`'s
 /// feature set allows: v1 and v2 payloads over 4096 bytes need
-/// `enable_tx_v1_8k` (`decode_wire` admits up to 8192 before the bank is
+/// `enable_tx_v1_8k` (`decode_wire` admits up to 12288 before the bank is
 /// known). Legacy / v0 keep `PACKET_DATA_SIZE` (already enforced by
 /// `decode_wire` and sanitization). v2 is also refused while the bank does not
 /// accept it (`accepts_tx_v2`), since TPU sigverify would drop it silently.
@@ -11518,7 +11518,7 @@ pub mod tests {
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
         // Base64 is sized for the largest supported transaction version (v1,
-        // X1: 8192 bytes with `enable_tx_v1_8k`).
+        // X1: 12288 bytes with `enable_tx_v1_8k`).
         let ff_tx64_input = vec![0xffu8; MAX_V1_RAW_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
         assert_eq!(tx64.len(), MAX_BASE64_SIZE);
@@ -11542,9 +11542,9 @@ pub mod tests {
 
     #[test]
     fn test_decode_and_deserialize_too_large_encoded_base64_v1_payload_fails() {
-        // +3: 8192 % 3 == 2, so 8193 bytes still encode to the 10924-char
-        // base64 worst case; 8194 and up do not.
-        let too_big = MAX_V1_RAW_SIZE + 3;
+        // 12288 is a multiple of 3, so every payload over the cap also
+        // exceeds the 16384-char base64 worst case.
+        let too_big = MAX_V1_RAW_SIZE + 1;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -11636,7 +11636,7 @@ pub mod tests {
 
     #[test]
     fn test_decode_and_deserialize_v1_sized_payload_passes_size_checks() {
-        // V1-prefixed payload at the V1 max size (X1: 8192 bytes, the
+        // V1-prefixed payload at the V1 max size (X1: 12288 bytes, the
         // feature-dependent limit is applied by `verify_transaction_size`).
         // Random bytes will fail wincode deserialization, but should pass the
         // size gates.
@@ -11655,22 +11655,6 @@ pub mod tests {
             err.message.starts_with("failed to deserialize transaction"),
             "unexpected error: {}",
             err.message
-        );
-    }
-
-    #[test]
-    fn test_decode_and_deserialize_v1_oversize_payload_fails() {
-        // V1-prefixed payload one byte over the V1 max (X1: 8192 bytes).
-        let too_big = MAX_V1_RAW_SIZE + 1;
-        let mut tx_ser = vec![0xffu8; too_big];
-        tx_ser[0] = solana_message::v1::V1_PREFIX;
-
-        let tx64 = BASE64_STANDARD.encode(&tx_ser);
-        assert_eq!(
-            decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
-            Error::invalid_params(format!(
-                "decoded data too large: {too_big} bytes (max: {MAX_V1_RAW_SIZE} bytes)",
-            ))
         );
     }
 
@@ -11705,8 +11689,8 @@ pub mod tests {
         x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 5, blockhash).unwrap()
     }
 
-    /// X1 `enable_tx_v1_8k`: `decode_wire` admits v1 payloads up to 8192
-    /// bytes; the bank's feature set decides between 4096 and 8192.
+    /// X1 `enable_tx_v1_8k`: `decode_wire` admits v1 payloads up to 12288
+    /// bytes; the bank's feature set decides between 4096 and 12288.
     #[test_case(false; "tx_v1_8k_off")]
     #[test_case(true; "tx_v1_8k_on")]
     fn test_verify_transaction_size_tx_v1_8k_gate(enable_tx_v1_8k: bool) {
@@ -11725,8 +11709,8 @@ pub mod tests {
 
         // v1 at the old cap is always fine.
         assert!(check(&v1_transaction_of_size(&payer, 4096, Hash::default())).is_ok());
-        // 4097..=8192 only with the gate.
-        for size in [4097, 8192] {
+        // 4097..=12288 only with the gate.
+        for size in [4097, 8192, 8193, 12_288] {
             let wire = v1_transaction_of_size(&payer, size, Hash::default());
             // decode itself accepts it either way ...
             let decoded = decode_wire(
@@ -11747,8 +11731,8 @@ pub mod tests {
                 );
             }
         }
-        // 8193 never decodes.
-        let wire = v1_transaction_of_size(&payer, 8193, Hash::default());
+        // 12289 never decodes.
+        let wire = v1_transaction_of_size(&payer, 12_289, Hash::default());
         assert!(
             decode_wire(
                 BASE64_STANDARD.encode(&wire),
@@ -11842,9 +11826,9 @@ pub mod tests {
         build_v2_transaction(&message, signers).unwrap().serialize()
     }
 
-    /// SIMD-0759: `decode_wire` admits v2 payloads up to the v1 8192 bytes;
+    /// SIMD-0759: `decode_wire` admits v2 payloads up to the v1 12288 bytes;
     /// the bank's feature set decides whether v2 is accepted and whether the
-    /// limit is 4096 or 8192.
+    /// limit is 4096 or 12288.
     #[test]
     fn test_tx_v2_decode_wire_and_verify_transaction_size() {
         use base64::{Engine, prelude::BASE64_STANDARD};
@@ -11859,10 +11843,10 @@ pub mod tests {
                 TransactionBinaryEncoding::Base64,
             )
         };
-        for size in [1233, 4096, 8192] {
+        for size in [1233, 4096, 8193, 12_288] {
             assert_eq!(decode(size).unwrap(), wire(size));
         }
-        assert!(decode(8193).is_err());
+        assert!(decode(12_289).is_err());
 
         let genesis = create_genesis_config(100);
         let mut bank = Bank::new_for_tests(&genesis.genesis_config);
@@ -11880,8 +11864,9 @@ pub mod tests {
             }
             assert!(check(4096, &bank).is_ok());
             assert_eq!(check(4097, &bank).is_ok(), enable_tx_v1_8k);
-            assert_eq!(check(8192, &bank).is_ok(), enable_tx_v1_8k);
-            assert!(check(8193, &bank).is_err());
+            assert_eq!(check(8193, &bank).is_ok(), enable_tx_v1_8k);
+            assert_eq!(check(12_288, &bank).is_ok(), enable_tx_v1_8k);
+            assert!(check(12_289, &bank).is_err());
         }
 
         for feature in [

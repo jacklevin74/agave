@@ -8,7 +8,7 @@ export declare const ENABLE_MLDSA_ACCOUNTS_FEATURE: string;
 export declare const ENABLE_MLDSA_FEE_MODEL_FEATURE: string;
 /** `enable_mldsa_87`: required for any ML-DSA-87 object (native tx, precompile, syscall). */
 export declare const ENABLE_MLDSA_87_FEATURE: string;
-/** `enable_tx_v1_8k`: v1 transactions up to 8192 bytes (4096 without it). */
+/** `enable_tx_v1_8k`: v1 transactions up to 12288 bytes (4096 without it). */
 export declare const ENABLE_TX_V1_8K_FEATURE: string;
 export declare const NATIVE_ADDRESS_DOMAIN: Uint8Array;
 export declare const KEY_FILE_KIND: 'x1-mldsa-key';
@@ -18,7 +18,7 @@ export declare const V1_PREFIX: 0x81;
 /** v1 limit without `enable_tx_v1_8k`. */
 export declare const MAX_V1_TX_SIZE: 4096;
 /** v1 limit with `enable_tx_v1_8k`; the builders refuse anything larger. */
-export declare const MAX_V1_TX_SIZE_8K: 8192;
+export declare const MAX_V1_TX_SIZE_8K: 12288;
 export declare const CURRENT_INSTRUCTION_INDEX: 0xffff;
 export declare const PARAMETER_SETS: Readonly<Record<ParameterSet, { publicKeySize: number; signatureSize: number }>>;
 export declare const DEFAULT_V1_CONFIG: Readonly<V1Config>;
@@ -119,7 +119,7 @@ export declare function isTransactionMessage(message: Uint8Array): boolean;
 export declare function buildHybridTx(o: {
   payer: Uint8Array; keypair: MlDsaKeypair; ed25519Signer: Uint8Array; message: Uint8Array; context?: Uint8Array; recentBlockhash: Address; config?: V1Config;
 }): SignedTx;
-/** Throws if `tx.size` > 8192 (MAX_V1_TX_SIZE_8K); returns `tx`. */
+/** Throws if `tx.size` > 12288 (MAX_V1_TX_SIZE_8K); returns `tx`. */
 export declare function checkSize<T extends { size: number }>(tx: T): T;
 /** True if `size` > 4096, i.e. the tx lands only with `enable_tx_v1_8k`. */
 export declare function needsTxV1_8k(size: number): boolean;

@@ -42,7 +42,7 @@ Steps for a native account:
 `x1-mldsa-sdk` does steps 2–5 (`MlDsaKeypair`, `buildNativeTransferTx`, `buildNativeTx`, `Rpc`), see
 `tools/mldsa-js/README.md`; `mldsa-cli account …` does the same from the shell.
 
-Sizes: an ML-DSA-87 native transfer is 7,487 bytes (8 KB v1 only), ML-DSA-44 is 4,000 bytes (fits 4 KB v1). Legacy
+Sizes: an ML-DSA-87 native transfer is 7,487 bytes (needs `enable_tx_v1_8k`), ML-DSA-44 is 4,000 bytes (fits 4 KB v1). Legacy
 and v0 transactions (1,232 bytes) cannot carry an ML-DSA signature.
 
 ## 2. Key generation and storage
@@ -182,7 +182,7 @@ export interface X1MldsaHybridOutput {
   `sol_mldsa_verify` (`ReservedContext`, 6) refuse that context anyway, but a wallet must refuse it before signing.
 * Sign deterministically (§2.4).
 * Show the context and the decoded action, and warn when a dApp asks to sign under a context that belongs to a program it is not interacting with.
-* `signAndSendHybridTransaction` fills in the ML-DSA signature, re-checks that the precompile instruction's public key, message and context match `mldsa`, then signs with Ed25519, so both halves cover the same intent. It also rejects transactions larger than the cluster's v1 limit (4,096 bytes, or 8,192 with `enable_tx_v1_8k`).
+* `signAndSendHybridTransaction` fills in the ML-DSA signature, re-checks that the precompile instruction's public key, message and context match `mldsa`, then signs with Ed25519, so both halves cover the same intent. It also rejects transactions larger than the cluster's v1 limit (4,096 bytes, or 12,288 with `enable_tx_v1_8k`).
 
 **Errors** (📝 PROPOSED, wallet-standard style `{ code, message }`):
 
@@ -192,7 +192,7 @@ export interface X1MldsaHybridOutput {
 | 4100 | `Unauthorized` | the account is not connected |
 | 4200 | `UnsupportedParameterSet` | not in `supportedParameterSets` |
 | 4201 | `ContextTooLong` | context > 255 bytes |
-| 4202 | `TransactionTooLarge` | over the cluster's v1 limit (4,096 / 8,192 bytes) |
+| 4202 | `TransactionTooLarge` | over the cluster's v1 limit (4,096 / 12,288 bytes) |
 | 4203 | `ClusterFeatureInactive` | a gate the transaction needs (`enable_tx_v1`, `enable_mldsa_precompile`, `enable_mldsa_accounts`, `enable_tx_v1_8k`, `enable_mldsa_87`) is not active |
 | 4204 | `ReservedContext` | `signMldsa` asked for a reserved context (`x1-mldsa-account-v1`) |
 
@@ -223,7 +223,7 @@ A failing precompile fails the transaction with `TransactionError::InstructionEr
 | `UnsupportedVersion` | `enable_tx_v1` is not active, or a legacy / v0 transaction calls the ML-DSA precompile while `enable_mldsa_precompile` is active (the precompile is v1-only; no fee is charged) |
 | `SignatureFailure` | a native ML-DSA signature is invalid, or `enable_mldsa_accounts` (or, for ML-DSA-87, `enable_mldsa_87`) is not active; no fee is charged |
 | RPC `transaction has a native ML-DSA signer but feature enable_mldsa_accounts (…) is not active` | the cluster does not accept native ML-DSA signers yet (also returned with `skipPreflight`) |
-| RPC `decoded … too large: N bytes (max: M bytes)` | over the cluster's size limit: 1,232 without `enable_tx_v1`, 4,096 with it, 8,192 with `enable_tx_v1_8k` |
+| RPC `decoded … too large: N bytes (max: M bytes)` | over the cluster's size limit: 1,232 without `enable_tx_v1`, 4,096 with it, 12,288 with `enable_tx_v1_8k` |
 | `AlreadyProcessed` | the transaction, or a re-signed copy of the same native ML-DSA signing payload, is already in the status cache (§2.4) |
 | syscall program `Custom(n)` | `sol_mldsa_verify` return code: 1 InvalidParameterSet (also level 87 while `enable_mldsa_87` is inactive), 2 signature length, 3 key length, 4 context too long, 5 InvalidSignature, 6 ReservedContext |
 

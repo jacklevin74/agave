@@ -41,12 +41,12 @@ pub(crate) fn new_config(
         usize
     )?;
     // X1: TPU and TPU-forward streams accept the largest transaction any
-    // feature set accepts (8192-byte v1 transactions once `enable_tx_v1_8k` is
+    // feature set accepts (12288-byte v1 transactions once `enable_tx_v1_8k` is
     // active); the streamer cannot see the feature set, so sigverify / banking
     // enforce the active limit (4096 bytes for v1 until `enable_tx_v1_8k`).
     //
     // The per-stream receive window stays at upstream's 4096 bytes: an
-    // 8192-byte stream still completes (QUIC extends a stream's credit as the
+    // 12288-byte stream still completes (QUIC extends a stream's credit as the
     // server reads it, at most one extra flow-control update), while the
     // memory a peer can make the server buffer across its concurrent streams
     // is not doubled before `enable_tx_v1_8k` is active.
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(config.sigverify_threads, num_threads.tpu_sigverify_threads);
     }
 
-    /// X1: TPU and TPU-forward accept 8192-byte streams (v1 transactions with
+    /// X1: TPU and TPU-forward accept 12288-byte streams (v1 transactions with
     /// `enable_tx_v1_8k`); votes keep `PACKET_DATA_SIZE`.
     #[test]
     fn test_tpu_stream_sizes() {
@@ -304,8 +304,8 @@ mod tests {
             &config.tpu_quic_server_config.quic_streamer_config,
             &config.tpu_fwd_quic_server_config.quic_streamer_config,
         ] {
-            // 8192-byte v1 transactions are accepted ...
-            assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
+            // 12288-byte v1 transactions are accepted ...
+            assert_eq!(quic_streamer_config.max_stream_data_bytes, 12_288);
             assert_eq!(
                 quic_streamer_config.max_stream_data_bytes as usize,
                 agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE

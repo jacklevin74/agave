@@ -80,7 +80,7 @@ struct TpuToPackStats {
     written: u64,
     /// Packets larger than the shared-memory allocator's largest size class
     /// (`rts_alloc::MAX_ALLOC_SIZE`, 4,096 bytes), e.g. v1 transactions of
-    /// 4,097..=8,192 bytes once `enable_tx_v1_8k` is active. They cannot be
+    /// 4,097..=12,288 bytes once `enable_tx_v1_8k` is active. They cannot be
     /// passed to the external scheduler and are dropped.
     dropped_oversize: u64,
     /// Packets that fit a size class but could not be allocated (the shared
@@ -370,7 +370,7 @@ mod tests {
         BytesPacket::new(vec![fill; len].into(), meta)
     }
 
-    /// The audit's finding 11: an 8 KB packet (larger than any rts-alloc size
+    /// The audit's finding 11: a 12 KB packet (larger than any rts-alloc size
     /// class) is dropped on its own; the packets behind it in the same batch
     /// are still written.
     #[test]
@@ -383,7 +383,7 @@ mod tests {
 
         let batch: BankingPacketBatch = Arc::new(PacketBatch::from(vec![
             packet_of_len(200, 1),
-            packet_of_len(8192, 2),
+            packet_of_len(12_288, 2),
             packet_of_len(rts_alloc::MAX_ALLOC_SIZE, 3),
             packet_of_len(300, 4),
         ]));
@@ -412,9 +412,9 @@ mod tests {
         assert_eq!(received, vec![(200, 1), (4096, 3), (300, 4)]);
     }
 
-    /// Exactly the case in the audit: [small, 8 KB, small] writes two messages.
+    /// Exactly the case in the audit: [small, 12 KB, small] writes two messages.
     #[test]
-    fn test_handle_packet_batch_small_8k_small() {
+    fn test_handle_packet_batch_small_12k_small() {
         let file = tempfile::tempfile().unwrap();
         // SAFETY: `file` is a fresh, empty file used only for this allocator.
         let allocator = unsafe { Allocator::create(&file, 4 << 20, 1, 64 << 10) }.unwrap();
@@ -422,7 +422,7 @@ mod tests {
 
         let batch: BankingPacketBatch = Arc::new(PacketBatch::from(vec![
             packet_of_len(176, 1),
-            packet_of_len(8192, 2),
+            packet_of_len(12_288, 2),
             packet_of_len(176, 3),
         ]));
         let stats = handle_packet_batch(&allocator, &mut producer, batch);

@@ -94,7 +94,7 @@ pub struct FeeFeatures {
     /// `x1_mldsa_program::MLDSA_87_VERIFY_COMPUTE_UNITS` instead of
     /// [`MLDSA_VERIFY_COMPUTE_UNITS`] (see `x1_mldsa_program::verify_compute_units`).
     pub enable_mldsa_87: bool,
-    /// X1 `enable_tx_v1_8k`: when active, v1 transactions may be up to 8192
+    /// X1 `enable_tx_v1_8k`: when active, v1 transactions may be up to 12288
     /// bytes and every v1 byte above 4096 is charged
     /// [`V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`].
     pub enable_tx_v1_8k: bool,
@@ -185,8 +185,8 @@ impl From<&FeatureSet> for FeeFeatures {
 /// [`V1_DEFAULT_MAX_TRANSACTION_SIZE`] (4096) once `enable_tx_v1_8k` is active.
 ///
 /// 10 lamports/byte is one compute unit per byte at [`BASE_FEE_MULTIPLIER`],
-/// so a maximal 8192-byte v1 transaction pays at most
-/// `(8192 - 4096) * 10 = 40,960` lamports on top of its compute-unit fee.
+/// so a maximal 12288-byte v1 transaction pays at most
+/// `(12288 - 4096) * 10 = 81,920` lamports on top of its compute-unit fee.
 /// Transactions that fit in 4096 bytes (all legacy / v0 transactions, and
 /// every v1 transaction that was valid before the gate) pay nothing extra.
 pub const V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE: u64 = 10;

@@ -323,7 +323,7 @@ mod tests {
 
     /// The v1 size limit sigverify derives from `SigverifyFeatures` matches
     /// the feature-set's `max_transaction_size` (perf cannot depend on the
-    /// feature-set crate, so it keeps its own copy of the 8192 constant).
+    /// feature-set crate, so it keeps its own copy of the 12288 constant).
     #[test_case(false, false; "v1_off")]
     #[test_case(false, true; "v1_off_8k_on")]
     #[test_case(true, false; "v1_4k")]

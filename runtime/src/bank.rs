@@ -5923,7 +5923,7 @@ impl Bank {
         {
             return Err(TransactionError::UnsupportedVersion);
         }
-        // legacy / v0: PACKET_DATA_SIZE; v1 and v2: 4096, or 8192 once
+        // legacy / v0: PACKET_DATA_SIZE; v1 and v2: 4096, or 12288 once
         // `enable_tx_v1_8k` is active (versions that are not accepted were
         // rejected above). X1 4.5 port: replaces the hard-coded
         // `solana_message::v1::MAX_TRANSACTION_SIZE`; the external

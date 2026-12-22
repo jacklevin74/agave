@@ -177,9 +177,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).
 * **Identity change gap.** After a node identity change (with the anchored key): the old identity's remaining leader
   slots (current and next epoch) are unprotected, since no vote account names it any more (without
   `require_mldsa_identity_anchor`; under it the changed account's retired record still anchors them); the new identity
-  is unanchored until its own set lands; and change + set do not fit in one 8 KB transaction (two self-contained
+  is unanchored until its own set lands; and change + set do not fit in one 12 KB transaction at ML-DSA-87 (two self-contained
   precompile signatures, about 7.4 KB each at ML-DSA-87; built and measured: 15,236 B at -87, 8,262 B at -44 with a
-  separate withdrawer, both over 8,192; at -44 with the new identity also the withdrawer it is 8,166 B and fits). Send
+  separate withdrawer; under the 12,288-byte cap both -44 forms fit and the -87 ones do not). Send
   the set right after the change; keep the old keys two epochs. **Owner decision (R9b): stays documented**, no combined
   instruction; a back-to-back CLI helper is optional future work ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) section 5).
 * **Anchor messages bind one life of the vote account** (message version 3: the stored record's anchored slot), so a
@@ -189,8 +189,8 @@ lost-key and anchor-first lockouts are kept as they are (decided).
   account; it needs the node identity's and the withdrawer's signatures again, so its impact is the anchor-first
   lockout above. **Owner decision (R9b): stays accepted, no message version 4.**
 * **Multisig or program withdrawers** reach the anchor, identity change and close through CPI (the precompile
-  instruction is found at the top level; not tested), but at ML-DSA-87 the ML-DSA part is about 7.3 KB of the 8 KB
-  transaction, leaving under 400 bytes for the multisig program; ML-DSA-44 leaves about 3.8 KB.
+  instruction is found at the top level; not tested), but at ML-DSA-87 the ML-DSA part is about 7.3 KB of the 12 KB
+  transaction, leaving about 4.5 KB for the multisig program; ML-DSA-44 leaves about 3.8 KB.
 * **Test clusters that activated `enable_mldsa_identity_anchor` on an older build must be reset**: record version 2
   and message versions 2 and 3 replaced earlier layouts under the same gate id.
 * **The vote-state size guard is not behind the gate.** `set_vote_account_state` refuses a state that would reach the
@@ -344,7 +344,7 @@ they cost:
   4,096) or include bytes in scheduler priority, and add a byte-full metric. The 16 MiB value itself is a
   policy value that may need tuning after measuring turbine / repair bandwidth on a multi-node cluster.
 * **Per-connection large-transaction memory.** The QUIC limit of 64 in-flight transactions over 1,232 bytes per
-  connection × 8 KiB bounds memory at 512 KiB per connection; with thousands of staked connections, tune
+  connection × 12 KiB bounds memory at 768 KiB per connection; with thousands of staked connections, tune
   `--tpu-max-large-transactions-in-flight-per-connection` if needed (from #69).
 
 ## Wallets and clients

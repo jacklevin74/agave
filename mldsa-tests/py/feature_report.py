@@ -19,7 +19,7 @@ GROUPS = [
     ("native", "Native ML-DSA accounts (v1 transactions signed by ML-DSA keys)"),
     ("precompile", "ML-DSA precompile"),
     ("syscall", "sol_mldsa_verify syscall (verify-example programs)"),
-    ("size", "8 KB v1 transactions (enable_tx_v1_8k)"),
+    ("size", "12 KB v1 transactions (enable_tx_v1_8k)"),
     ("fees", "Fees (X1 v1 fee model)"),
     ("rpc", "RPC"),
     ("versions", "Transaction versions"),
@@ -193,12 +193,12 @@ def tool(rep, d):
               lambda rs: (all(r.get("ok") is False and "Custom" in json.dumps(r.get("err")) for r in rs),
                           "program error " + ", ".join(sorted({json.dumps(r.get("err")) for r in rs}))))
     # size
-    group("size", "v1 tx of exactly 8,192 bytes accepted (ML-DSA-44 and -87 precompile)",
-          [("v0-44", "size-8192"), ("v0-87", "size-8192")],
-          lambda rs: (all(r.get("size") == 8192 and r.get("stored_size") == 8192 for r in rs), "stored size 8,192 B"))
-    need = "decoded data too large: 8193 bytes (max: 8192 bytes)"
-    group("size", "v1 tx of 8,193 bytes refused", [("v0-44", "size-8193"), ("v0-87", "size-8193")],
-          lambda rs: (all(r.get("size") == 8193 and r.get("ok") is None and need in (r.get("send_error") or "") for r in rs),
+    group("size", "v1 tx of exactly 12,288 bytes accepted (ML-DSA-44 and -87 precompile)",
+          [("v0-44", "size-12288"), ("v0-87", "size-12288")],
+          lambda rs: (all(r.get("size") == 12288 and r.get("stored_size") == 12288 for r in rs), "stored size 12,288 B"))
+    need = "decoded data too large: 12289 bytes (max: 12288 bytes)"
+    group("size", "v1 tx of 12,289 bytes refused", [("v0-44", "size-12289"), ("v0-87", "size-12289")],
+          lambda rs: (all(r.get("size") == 12289 and r.get("ok") is None and need in (r.get("send_error") or "") for r in rs),
                       f'RPC error "{need}" (skipPreflight), never lands'))
     # versions
     group("versions", "legacy / v0 transaction with an ML-DSA precompile instruction refused",
@@ -210,7 +210,7 @@ def tool(rep, d):
     # and the X1 v1 formula where the composition is known.
     def formula(r):
         lvl, sc, size = r["level"], r["scenario"], r["size"]
-        if sc in ("precompile", "precompile-bad-sig", "precompile-wrong-message", "reserved-context", "size-8192"):
+        if sc in ("precompile", "precompile-bad-sig", "precompile-wrong-message", "reserved-context", "size-12288"):
             return max(MIN_FEE, LAMPORTS_PER_CU * PRICE[lvl] + surcharge(size))
         if sc == "zero-sig":  # 0 declared signatures are charged as 1
             return max(MIN_FEE, LAMPORTS_PER_CU * PRICE[lvl] + surcharge(size))
@@ -239,8 +239,8 @@ def tool(rep, d):
                 if f != r["fee"]:
                     fmis.append(f'{r["validator"]}/{r["scenario"]}: fee {r["fee"]} expected {f}')
         ex = {r["scenario"] + "-" + str(r["level"]): r["fee"] for r in landed_rows
-              if r["scenario"] in ("precompile", "syscall-only", "size-8192")}
-        rep.judge("fees", "precompile / syscall / 8 KB tx fee = getFeeForMessage = simulate fee = X1 v1 formula",
+              if r["scenario"] in ("precompile", "syscall-only", "size-12288")}
+        rep.judge("fees", "precompile / syscall / 12 KB tx fee = getFeeForMessage = simulate fee = X1 v1 formula",
                   not mism and not fmis,
                   f"{len(landed_rows)} landed txs, fee == getFeeForMessage == simulate for all"
                   + (" EXCEPT " + "; ".join(mism) if mism else "")
@@ -248,7 +248,7 @@ def tool(rep, d):
                     "+ 10 lamports per byte over 4,096 (min 1,500)" + (": MISMATCH " + "; ".join(fmis) if fmis else ": all match")
                   + "; e.g. " + ", ".join(f"{k} {v}" for k, v in sorted(ex.items())))
     else:
-        rep.judge("fees", "precompile / syscall / 8 KB tx fee = getFeeForMessage = simulate fee = X1 v1 formula", False,
+        rep.judge("fees", "precompile / syscall / 12 KB tx fee = getFeeForMessage = simulate fee = X1 v1 formula", False,
                   "no landed tool transactions", missing=True)
     cb = by.get(("v0-44", "v1-cbix"))
     pc = by.get(("v0-44", "precompile"))
@@ -268,9 +268,9 @@ def tool(rep, d):
         bad = [f'{r["validator"]}/{r["scenario"]}' for r in lr if not (r.get("stored_matches_sent") and r.get("json_encoding_ok"))]
         rep.judge("rpc", "getTransaction of v1 ML-DSA transactions (base64 bytes == sent, json encoding)", not bad,
                   f"{len(lr)} landed v1 txs read back (up to {max(r['size'] for r in lr)} B)" + (": MISMATCH " + ", ".join(bad) if bad else ": all identical"))
-    rep.judge("rpc", "base64 v1 transaction of 8,192 bytes accepted by sendTransaction / simulateTransaction",
-              all(by.get((f"v0-{l}", "size-8192"), {}).get("ok") is True for l in (44, 87)),
-              "see the 8 KB rows (RpcClient sends base64)")
+    rep.judge("rpc", "base64 v1 transaction of 12,288 bytes accepted by sendTransaction / simulateTransaction",
+              all(by.get((f"v0-{l}", "size-12288"), {}).get("ok") is True for l in (44, 87)),
+              "see the 12 KB rows (RpcClient sends base64)")
     bad_exit = [e for e in zip(exits[0::2], exits[1::2]) if e[1] != "0"]
     rep.judge("precompile", "localnet tool runs completed", len(exits) >= 8 and not bad_exit,
               f"{len(exits) // 2} tool runs, {len(rows)} transactions" + (", non-zero exit: " + str(bad_exit) if bad_exit else ", all exit 0"))

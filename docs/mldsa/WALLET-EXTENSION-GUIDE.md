@@ -19,7 +19,7 @@ All code snippets use the real exports of `x1-mldsa-sdk` (`tools/mldsa-js/src/in
 | Public key | 32 B | 2,592 B (ML-DSA-87, default) or 1,312 B (ML-DSA-44) |
 | Signature | 64 B | 4,627 B (-87) or 2,420 B (-44) |
 | Address | the public key itself | 32-byte **off-curve hash** of the level and the public key |
-| Transaction format | legacy / v0 (1,232 B) | **v1 only** (4,096 B, or 8,192 B with `enable_tx_v1_8k`) |
+| Transaction format | legacy / v0 (1,232 B) | **v1 only** (4,096 B, or 12,288 B with `enable_tx_v1_8k`) |
 | Where the signature sits | signature slot | a 64-byte **marker** in the slot; the real signature sits in an auth instruction |
 | Simple transfer size | about 200 B | 7,487 B (-87) / 4,000 B (-44) |
 | Simple transfer fee | 1 signature × 5,000 lamports base | 419,330 (-87) / 145,500 (-44) |
@@ -175,7 +175,7 @@ message = header (3) | config mask (4) | lifetime (32) | num_instructions (1) | 
 - There are **no address lookup tables** in v1, and legacy and v0 transactions (1,232 B) cannot carry an ML-DSA signature.
 - In the v1 config, `compute_unit_limit` and `loaded_accounts_data_size_limit` **default to 0** when unset, so every v1 client must set them. Compute-budget instructions inside a v1 message are ignored.
 - The SDK's `NATIVE_DEFAULT_CONFIG` is `{ computeUnitLimit: 1_000, loadedAccountsDataSizeLimit: 65_536 }`. The e2e native -44 transfer ran with `computeUnitLimit: 1000` and `loadedAccountsDataSizeLimit: 65536` and used 150 CU.
-- Size limit: 1,232 B for legacy/v0, 4,096 B for v1, and 8,192 B for v1 with `enable_tx_v1_8k`.
+- Size limit: 1,232 B for legacy/v0, 4,096 B for v1, and 12,288 B for v1 with `enable_tx_v1_8k`.
 
 ### 4.2 Signature-slot marker (`TECH-DESIGN-GUIDE.md` §4.4)
 
@@ -217,7 +217,7 @@ The entry is 3,734 B (-44) or 7,221 B (-87), and the data is 3,736 / 7,223 B. SD
 2. `compileV1Message(payer, [...instructions, auth], recentBlockhash, config)`, and check that `accountKeys[0] === payer`.
 3. Sign `msg.bytes` deterministically under `NATIVE_SIGNING_CONTEXT` while the signature bytes are still zero (an internal signing path: the public `keypair.sign` refuses this reserved context), then write the signature into the auth data.
 4. Put `nativeSignatureSlot(sig, scheme)` in slot 0, and sign with the Ed25519 co-signers over the final message.
-5. `wire = message || slots`, then `checkSize` refuses anything over 8,192 B.
+5. `wire = message || slots`, then `checkSize` refuses anything over 12,288 B.
 
 ```ts
 import { MlDsaKeypair, buildNativeTx, buildNativeTransferTx, verifyNativeTx, needsTxV1_8k, Rpc } from 'x1-mldsa-sdk';
@@ -251,7 +251,7 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 | native ML-DSA-44 transfer | 4,000 | 145,500 | (150 + 14,400) × 10 |
 | native ML-DSA-87 transfer | 7,487 | 419,330 | (150 + 38,400) × 10 + (7,487 − 8 − 4,096) × 10 |
 | native -44 + Ed25519 co-signer | 4,096 | 145,500 | fits 4 KB exactly |
-| native -87 + Ed25519 co-signer | 7,583 | 420,290 | 8 KB only |
+| native -87 + Ed25519 co-signer | 7,583 | 420,290 | `enable_tx_v1_8k` only |
 
 - The verify price is **14,400 CU per ML-DSA-44 signature** and **38,400 CU per ML-DSA-87 signature** (14,400 × 8/3). The fee is 10 lamports per CU. The price constants live in `x1-mldsa-program` (`MLDSA_VERIFY_COMPUTE_UNITS`, `MLDSA_87_VERIFY_COMPUTE_UNITS`).
 - **v1 size surcharge** (`enable_tx_v1_8k`): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the `TransactionConfig` values.
@@ -265,7 +265,7 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 | `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | any v1 transaction (≤ 4,096 B) |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA signers and the auth program |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 up to 8,192 B (every -87 transaction) |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 up to 12,288 B (every -87 transaction) |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 anywhere (native tag 3, precompile, syscall) |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | precompile verifications (v1 transactions only) |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` |
@@ -301,7 +301,7 @@ async function gateActive(rpc: Rpc, gate: string, currentSlot: bigint): Promise<
   - `SignatureFailure`: invalid ML-DSA signature, or the accounts gate (or -87 gate) is inactive. No fee is charged.
   - `UnsupportedVersion`: `enable_tx_v1` is inactive (or a legacy / v0 transaction calls the ML-DSA precompile, which is v1-only).
   - `AlreadyProcessed`: the transaction, or a re-signed copy of it, already landed (section 4.4).
-  - RPC `decoded … too large: N bytes (max: M bytes)`: over the size limit (1,232 / 4,096 / 8,192).
+  - RPC `decoded … too large: N bytes (max: M bytes)`: over the size limit (1,232 / 4,096 / 12,288).
   - `ProgramAccountNotFound`: the auth program's gate is inactive.
 
 ## 7. Receiving, display and account discovery
@@ -404,7 +404,7 @@ Proposed error codes: 4001 UserRejected, 4100 Unauthorized, 4200 UnsupportedPara
 
 ## 10. RPC and explorer considerations
 
-- `sendTransaction` and `simulateTransaction` accept v1. The RPC rejects oversize payloads before decoding: 1,232 B without `enable_tx_v1`, 4,096 B with it, 8,192 B with `enable_tx_v1_8k` (`TECH-DESIGN-GUIDE.md` §9). Use **base64** encoding for large transactions.
+- `sendTransaction` and `simulateTransaction` accept v1. The RPC rejects oversize payloads before decoding: 1,232 B without `enable_tx_v1`, 4,096 B with it, 12,288 B with `enable_tx_v1_8k` (`TECH-DESIGN-GUIDE.md` §9). Use **base64** encoding for large transactions.
 - `getTransaction` returns `"version": 1`. For native ML-DSA transactions:
   - `transaction.signatures[0]` is the **marker**, base58, decoding to 64 bytes ending in `0378316d6c647361` (-87) or `0178316d6c647361` (-44).
   - the account keys include `MLDSAAccountAuth111111111111111111111111111`;
@@ -457,7 +457,7 @@ Proposed error codes: 4001 UserRejected, 4100 Unauthorized, 4200 UnsupportedPara
 
 - **Unit and conformance:** the address vectors (20), the recovery-phrase vectors (2), marker-slot parsing (`nativeSlotScheme`), and auth-data layout sizes (3,736 / 7,223).
 - **JS SDK tests:** `cd tools/mldsa-js && npm test`.
-- **Localnet:** `mldsa-tests/run.sh e2e` runs the validator setups all on, -87 off, 8 KB off, accounts off, register on, register with -87 off, and all ML-DSA gates off, plus precompile on with the fee model off (legacy / v0 precompile transactions rejected) and a re-signed duplicate rejected. Pass counts are in `mldsa-tests/README.md`. `mldsa-tests/run.sh e2e on tx8k-off` selects runs. The localnet tool is in `mldsa-tests/localnet-tool/`.
+- **Localnet:** `mldsa-tests/run.sh e2e` runs the validator setups all on, -87 off, `enable_tx_v1_8k` off, accounts off, register on, register with -87 off, and all ML-DSA gates off, plus precompile on with the fee model off (legacy / v0 precompile transactions rejected) and a re-signed duplicate rejected. Pass counts are in `mldsa-tests/README.md`. `mldsa-tests/run.sh e2e on tx8k-off` selects runs. The localnet tool is in `mldsa-tests/localnet-tool/`.
 - **CLI for manual checks:**
   - `mldsa-cli keygen` (ML-DSA-87; `--param 44` for -44)
   - `mldsa-cli account airdrop --url … --key k.json --lamports N`

@@ -214,14 +214,14 @@ test `test_native_transfer_fee_per_level` and the bank test
 The ML-DSA-44 native transfer is unchanged: (150 + 14,400) × 10 = 145,500
 lamports, with no surcharge (4,000 bytes).
 
-## Sizes (4,096 / 8,192)
+## Sizes (4,096 / 12,288)
 
-| transaction | bytes | `enable_tx_v1` (4,096) | `enable_tx_v1_8k` (8,192) |
+| transaction | bytes | `enable_tx_v1` (4,096) | `enable_tx_v1_8k` (12,288) |
 |---|---|---|---|
 | native ML-DSA-44 transfer | 4,000 | fits | fits |
 | native ML-DSA-44 + Ed25519 co-signer (hybrid; size depends on the instructions: 4,096 with one Ed25519 → new-account transfer, 4,114 in the `mldsa-account` test, 4,146 with two transfers) | 4,096–4,146 | too large | fits |
 | ML-DSA-44 precompile verify + send | 3,970 | fits | fits |
-| native ML-DSA-87 transfer | 7,487 | too large | fits (705 bytes headroom) |
+| native ML-DSA-87 transfer | 7,487 | too large | fits (4,801 bytes headroom) |
 | native ML-DSA-87 + Ed25519 co-signer (hybrid; 7,583 in the e2e run, 7,601 in the `mldsa-account` test) | 7,583–7,601 | too large | fits |
 | ML-DSA-87 precompile verify (7,275 B instruction data, one Ed25519 payer) | 7,457 | too large | fits |
 | `sol_mldsa_verify` level 87 (signature + 32-byte message, key in account) | 4,875 | too large | fits |
@@ -232,7 +232,7 @@ large"). ML-DSA-44 at up to 4,096 bytes is unaffected.
 
 These boundaries are tested:
 
-- 4,096 / 4,097 / 8,192 / 8,193 bytes: `solana-perf`, `solana-rpc`,
+- 4,096 / 4,097 / 8,193 / 12,288 / 12,289 bytes: `solana-perf`, `solana-rpc`,
   `solana-fee`, `mldsa-cli` and `mldsa-js`.
 
 ## Block byte cap

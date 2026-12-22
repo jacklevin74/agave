@@ -72,12 +72,12 @@ pub const MAX_BLOCK_ACCOUNTS_DATA_SIZE_DELTA: u64 = 100_000_000;
 /// (32,768) data shreds; a chained Merkle data shred in a 32:32 erasure batch
 /// carries 963 bytes of payload (899 in the retransmitter-signed last batch),
 /// so a slot carries at most ~31.5 MB of serialized entries. v1 transactions
-/// (4 KiB, or 8 KiB with `enable_tx_v1_8k`) are large and cheap per compute
+/// (4 KiB, or 12 KiB with `enable_tx_v1_8k`) are large and cheap per compute
 /// unit, so without a budget the v1 transactions alone could exceed that.
 /// 16 MiB is ~53% of that ceiling, which leaves room for entry framing (48
 /// bytes per entry plus an 8-byte transaction count), the slot's ticks, the
 /// padding of partially filled erasure batches and the legacy / v0
-/// transactions of the same block. It still admits 2,048 maximal 8,192-byte
+/// transactions of the same block. It still admits 1,365 maximal 12,288-byte
 /// or 4,096 maximal 4,096-byte v1 transactions per block. Enforced once
 /// `enable_tx_v1` is active (also when only `enable_tx_v1_8k` is).
 pub const MAX_BLOCK_TX_BYTES: u64 = 16 * 1024 * 1024;

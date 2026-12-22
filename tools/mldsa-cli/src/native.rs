@@ -4,7 +4,7 @@
 //! * ML-DSA-44 (scheme tag 1) and ML-DSA-87 (scheme tag 3) keys; tag 2
 //!   (ML-DSA-65) is reserved and not a native scheme. ML-DSA-87 objects need
 //!   `enable_mldsa_87`, and an ML-DSA-87 transaction (~7.4 KB) needs the
-//!   8 KiB v1 cap of `enable_tx_v1_8k`;
+//!   12 KiB v1 cap of `enable_tx_v1_8k`;
 //! * address = v2 off-curve grind: first `bump` in 255..=0 for which
 //!   `sha256(b"x1-mldsa-account-v2" || p || pubkey || bump)` (p = 44 or 87)
 //!   is not an Ed25519 point (see `derive::native_address`);
@@ -50,7 +50,7 @@ pub const FEATURE_ID: Pubkey =
 /// `enable_mldsa_87` feature id (any ML-DSA-87 native transaction).
 pub const FEATURE_ID_MLDSA_87: Pubkey =
     solana_pubkey::pubkey!("GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB");
-/// `enable_tx_v1_8k` feature id (v1 transactions up to 8192 bytes; every
+/// `enable_tx_v1_8k` feature id (v1 transactions up to 12288 bytes; every
 /// ML-DSA-87 native transaction is larger than 4096 bytes).
 pub const FEATURE_ID_TX_V1_8K: Pubkey =
     solana_pubkey::pubkey!("AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf");

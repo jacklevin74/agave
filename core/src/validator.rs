@@ -667,7 +667,7 @@ impl ValidatorTpuConfig {
     /// A convenient function to build a ValidatorTpuConfig for testing with good
     /// default.
     pub fn new_for_tests() -> Self {
-        // X1: TPU and TPU-forward streams accept 8,192-byte v1 transactions
+        // X1: TPU and TPU-forward streams accept 12,288-byte v1 transactions
         // with upstream's 4,096-byte per-stream receive window, as the
         // validator binary configures them
         // (`validator/src/commands/run/args/tpu_config.rs`); sigverify and
@@ -3553,7 +3553,7 @@ const SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE: usize = rts_alloc::MAX_ALLOC_SIZE
 
 /// The startup warning for `--enable-scheduler-bindings`, if this binary can
 /// accept transactions the bridge cannot carry: v1 transactions of up to
-/// 8,192 bytes once `enable_tx_v1_8k` is active. The bridge drops each such
+/// 12,288 bytes once `enable_tx_v1_8k` is active. The bridge drops each such
 /// packet (`tpu_to_pack` `dropped_oversize`), so they never land in blocks
 /// produced by this leader.
 fn scheduler_bindings_transaction_size_warning() -> Option<String> {
@@ -3610,10 +3610,10 @@ mod tests {
     fn test_scheduler_bindings_transaction_size_warning() {
         assert_eq!(SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE, 4096);
         let warning = scheduler_bindings_transaction_size_warning()
-            .expect("this binary accepts 8 KB v1 transactions");
+            .expect("this binary accepts 12 KB v1 transactions");
         assert!(warning.contains("--enable-scheduler-bindings"), "{warning}");
         assert!(warning.contains("4096"), "{warning}");
-        assert!(warning.contains("8192"), "{warning}");
+        assert!(warning.contains("12288"), "{warning}");
     }
 
     #[test]
@@ -4313,7 +4313,7 @@ mod tests {
         );
     }
 
-    /// X1: test validators / local clusters accept 8,192-byte v1 transactions
+    /// X1: test validators / local clusters accept 12,288-byte v1 transactions
     /// on TPU and TPU-forward (sigverify enforces the active limit), with
     /// upstream's 4,096-byte per-stream receive window.
     #[test]
@@ -4323,7 +4323,7 @@ mod tests {
             &config.tpu_quic_server_config.quic_streamer_config,
             &config.tpu_fwd_quic_server_config.quic_streamer_config,
         ] {
-            assert_eq!(quic_streamer_config.max_stream_data_bytes, 8192);
+            assert_eq!(quic_streamer_config.max_stream_data_bytes, 12_288);
             assert_eq!(quic_streamer_config.stream_receive_window_size, 4096);
         }
     }

@@ -351,7 +351,7 @@ authorize a signer, not a message. The vote program itself never runs ML-DSA.
 through the program: it invokes the vote program by CPI with the PDA as a signer. That reaches the anchor instruction,
 `UpdateValidatorIdentity` and `Withdraw` alike, and the vote program still finds the ML-DSA precompile instruction,
 because it scans the transaction's **top-level** instructions (the precompile cannot run as an inner instruction).
-Not tested. The limit is size: everything goes into one transaction of at most 8,192 bytes, and the ML-DSA part alone
+Not tested. The limit is size: everything goes into one transaction of at most 12,288 bytes, and the ML-DSA part alone
 is about 7.3 KB at ML-DSA-87 (a 7,804-byte set leaves under 400 bytes for the multisig program's accounts, data and
 approvals), about 3.8 KB at ML-DSA-44. With ML-DSA-87, a multisig whose approvals are collected in earlier
 transactions (a proposal account that the final transaction only executes) may fit; one that verifies several
@@ -475,10 +475,11 @@ anchored key. Three things are unprotected for a while afterwards:
 * **Not one transaction.** Change plus set needs two self-contained ML-DSA precompile instructions (the anchored
   key's authorization and the new key's proof of possession), each with its public key, signature and 147-byte
   message: about 7.4 KB each at ML-DSA-87. Built in the runtime test (round R9, the new identity paying, node
-  identity and withdrawer signing): **15,236 B at ML-DSA-87 and 8,262 B at ML-DSA-44**, both over the 8,192-byte
+  identity and withdrawer signing): **15,236 B at ML-DSA-87 and 8,262 B at ML-DSA-44**, both over the then 8,192-byte
   transaction limit (at -44 by 70 bytes). With the new identity also the vote account's withdrawer (one signer
   fewer, 96 bytes less) it is **8,166 B at ML-DSA-44, which fits**, and 15,140 B at ML-DSA-87 (built, R9b; sizes
-  only: no test sends the combined transaction). Closing the gap in one instruction would need a new instruction
+  only: no test sends the combined transaction). Under the current 12,288-byte cap both -44 sizes fit and the
+  -87 sizes do not. Closing the gap in one instruction would need a new instruction
   that carries the new commitment (its own design and gate); **decided (R9b): not built**, the gap stays
   documented; a CLI helper that sends the set right after the change is optional future work.
 
@@ -1022,7 +1023,7 @@ cases).
   instruction, or another key in its place (R8, `MissingRequiredSignature`), tampered ML-DSA signature, a signature
   by another key, no ML-DSA instruction; set (signed by node identity and withdrawer; prints the transaction sizes:
   7,804 / 7,900 B at -87, 4,317 / 4,413 B at -44, node identity paying / separate payer; and, built only, an
-  identity change plus the new identity's set in one transaction: 15,236 B at -87, 8,262 B at -44, both over 8,192
+  identity change plus the new identity's set in one transaction: 15,236 B at -87, 8,262 B at -44, both over the then cap of 8,192 (now 12,288: the -44 forms fit)
   with a separate withdrawer; with the new identity also the withdrawer 15,140 B at -87 and 8,166 B at -44, which
   fits (R9b)); replayed set; a "rotation"
   signed by the new key itself; a rotation with a stale sequence or another anchored slot; a rotation without the

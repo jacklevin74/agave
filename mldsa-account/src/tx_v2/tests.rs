@@ -7,8 +7,8 @@ use {
     solana_signer::Signer,
 };
 
-/// SIMD-0742 transaction size cap.
-const MAX_SIZE: usize = 8192;
+/// X1 transaction size cap with `enable_tx_v1_8k`.
+const MAX_SIZE: usize = 12_288;
 
 fn key44(n: u8) -> TypedMlDsaKeypair {
     TypedMlDsaKeypair::from_seed_44(&[n; 32])

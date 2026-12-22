@@ -149,8 +149,8 @@ timeout 900 "$E2E_ACCOUNTS" --url "$URL" --mode on --keys-dir "$KEYS/accounts" \
 echo "$?" > "$S/accounts.exit"
 
 # ---------------------------------------------------------------- localnet tool
-ALL44=precompile,precompile-bad-sig,precompile-wrong-message,zero-sig,zero-cu,v1-cbix,legacy-precompile,v0-precompile,reserved-context,register,syscall-only,syscall-only-bad-sig,syscall-wrong-message,hybrid-syscall,hybrid-precompile-bad-mldsa,size-8192,size-8193
-ALL87=precompile,precompile-bad-sig,precompile-wrong-message,reserved-context,register,syscall-only,syscall-only-bad-sig,syscall-wrong-message,hybrid-syscall,hybrid-precompile-32,size-8192,size-8193
+ALL44=precompile,precompile-bad-sig,precompile-wrong-message,zero-sig,zero-cu,v1-cbix,legacy-precompile,v0-precompile,reserved-context,register,syscall-only,syscall-only-bad-sig,syscall-wrong-message,hybrid-syscall,hybrid-precompile-bad-mldsa,size-12288,size-12289
+ALL87=precompile,precompile-bad-sig,precompile-wrong-message,reserved-context,register,syscall-only,syscall-only-bad-sig,syscall-wrong-message,hybrid-syscall,hybrid-precompile-32,size-12288,size-12289
 tool() { # label program level scenarios
   timeout 600 "$LOCALNET_TOOL" --url "$URL" --label "$1" --program "$2" --level "$3" \
     --out "$S/tool.jsonl" --scenarios "$4" >> "$S/tool.log" 2>&1
@@ -176,8 +176,8 @@ def call(method, payload, enc):
         url, json.dumps(req).encode(), {"Content-Type": "application/json"}), timeout=30))
     return r.get("error", {}).get("message") if "error" in r else "accepted: " + json.dumps(r.get("result"))[:120]
 cases = [
-  ("base64 v1 payload over the encoded cap", "gQ" + "A" * (10928 - 2), "base64",
-   "base64 encoded data too large: 10928 bytes (max: encoded/raw 10924/8192)"),
+  ("base64 v1 payload over the encoded cap", "gQ" + "A" * (16388 - 2), "base64",
+   "base64 encoded data too large: 16388 bytes (max: encoded/raw 16384/12288)"),
   ("base64 legacy/v0 payload over the encoded cap", "AQ" + "A" * (1648 - 2), "base64",
    "base64 encoded data too large: 1648 bytes (max: encoded/raw 1644/1232)"),
   ("base58 payload over the encoded cap", "2" * 1700, "base58",
@@ -263,12 +263,12 @@ if [ "$LOCAL" = 1 ]; then
       "sent: exit $r7, missing required signature=$ms, anchored after=$a7"
     rs=$(cli set identity-anchor "${ID[@]}" --key "$IDKEY")
     show > "$S/anchor-after.json"
-    check anchor "identity anchor set (node identity + withdrawer + ML-DSA-87 key, v1 8 KB tx)" \
+    check anchor "identity anchor set (node identity + withdrawer + ML-DSA-87 key, v1 12 KB tx)" \
       "$(pf "$([ "$rs" = 0 ] && [ "$(jget anchored < "$S/anchor-after.json")" = true ] && [ "$(jget current < "$S/anchor-after.json")" = true ] && echo 1 || echo 0)")" \
       "exit $rs; $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); a=json.load(open(sys.argv[2])); print("slot=%s fee=%s size=%s; record: anchored_slot=%s level=%s sequence=%s" % (v.get("slot"), v.get("fee"), v.get("size"), a["anchored_slot"], a["level"], a["sequence"]))' "$S/anchor-set.json" "$S/anchor-after.json" 2>/dev/null)"
   else
     cp "$S/anchor-before.json" "$S/anchor-after.json"
-    check anchor "identity anchor set (node identity + withdrawer + ML-DSA-87 key, v1 8 KB tx)" \
+    check anchor "identity anchor set (node identity + withdrawer + ML-DSA-87 key, v1 12 KB tx)" \
       "$(pf "$([ "$(jget current < "$S/anchor-after.json")" = true ] && echo 1 || echo 0)")" \
       "already anchored by an earlier run: $(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); print("anchored_slot=%s level=%s sequence=%s current=%s" % (a["anchored_slot"], a["level"], a["sequence"], a["current"]))' "$S/anchor-after.json")"
   fi

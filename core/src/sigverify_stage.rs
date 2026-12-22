@@ -575,7 +575,9 @@ mod tests {
     #[test_case(true, false, 8192, false; "gate_off_8192")]
     #[test_case(true, true, 4097, true; "gate_on_4097")]
     #[test_case(true, true, 8192, true; "gate_on_8192")]
-    #[test_case(true, true, 8193, false; "gate_on_8193")]
+    #[test_case(true, true, 8193, true; "gate_on_8193")]
+    #[test_case(true, true, 12_288, true; "gate_on_12288")]
+    #[test_case(true, true, 12_289, false; "gate_on_12289")]
     #[test_case(false, true, 8192, false; "tx_v1_disabled_8192")]
     fn test_sigverify_stage_tx_v1_8k_feature_gate(
         enable_tx_v1: bool,
