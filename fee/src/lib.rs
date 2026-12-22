@@ -1,4 +1,5 @@
 #![cfg(feature = "agave-unstable-api")]
+pub use x1_mldsa_account::AuthSignatureCount;
 use {
     agave_feature_set::{
         FeatureSet, V1_DEFAULT_MAX_TRANSACTION_SIZE, alpenglow, enable_mldsa_87,
@@ -27,12 +28,8 @@ use {
     solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMStaticMessage},
     solana_transaction::versioned::TransactionVersion,
     solana_vote_interface::instruction::VoteInstruction,
-    x1_mldsa_account::{
-        AuthSignatureCount,
-        tx_v2::{
-            ED25519_TYPED_SIGNATURE_LEN, ML_DSA_44_TYPED_SIGNATURE_LEN,
-            ML_DSA_87_TYPED_SIGNATURE_LEN,
-        },
+    x1_mldsa_account::tx_v2::{
+        ED25519_TYPED_SIGNATURE_LEN, ML_DSA_44_TYPED_SIGNATURE_LEN, ML_DSA_87_TYPED_SIGNATURE_LEN,
     },
 };
 

@@ -26,6 +26,7 @@ use {
         transaction_processing_result::TransactionProcessingResultExtensions,
         transaction_processor::{ExecutionRecordingConfig, TransactionProcessingConfig},
     },
+    solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_vote::vote_parser,
     std::num::Saturating,
@@ -214,6 +215,20 @@ impl Consumer {
                     .execute_and_commit_transactions_locked(bank, &batch, flags),
             };
         }
+
+        // SIMD-0759 v2 transactions cannot be recorded yet: entries hold
+        // `VersionedTransaction`s, which have no typed signatures, and
+        // shredding such an entry panics. Keep them out of this node's blocks
+        // until entries can carry them.
+        let pre_results = pre_results.zip(txs).map(|(result, tx)| {
+            result.and_then(|()| {
+                if tx.version() == TransactionVersion::Number(2) {
+                    Err(TransactionError::UnsupportedVersion)
+                } else {
+                    Ok(())
+                }
+            })
+        });
 
         let (
             (transaction_qos_cost_results, cost_model_throttled_transactions_count),
@@ -562,13 +577,18 @@ impl Consumer {
         let transaction_configuration = transaction.transaction_configuration(&bank.feature_set)?;
         // X1: the v1 fee rules price a v1 transaction from its configured
         // compute-unit limit (as `check_transactions` charges it).
-        let fee = solana_fee::calculate_fee_with_compute_unit_limit(
+        let fee = solana_fee::calculate_fee_details_with_typed_signers(
             transaction,
             bank.fee_structure().lamports_per_signature,
             transaction_configuration.priority_fee_lamports,
             Some(transaction_configuration.compute_unit_limit),
+            solana_fee::AuthSignatureCount {
+                total: transaction.num_mldsa_account_signatures(),
+                mldsa_87: transaction.num_mldsa_87_account_signatures(),
+            },
             bank.fee_features(),
-        );
+        )
+        .total_fee();
         let mut fee_payer_account = bank
             .get_account_if(fee_payer, fee_payer_load_filter)
             .ok_or(TransactionError::InvalidAccountForFee)?;
@@ -782,6 +802,70 @@ mod tests {
         bank.store_account(&account_address, &account);
 
         account
+    }
+
+    /// Entries cannot carry SIMD-0759 v2 typed signatures yet, so the leader
+    /// records no v2 transaction even on a bank that accepts them.
+    #[test]
+    fn test_v2_transaction_is_not_recorded() {
+        use {
+            agave_transaction_view::{
+                resolved_transaction_view::ResolvedTransactionView,
+                transaction_view::SanitizedTransactionView,
+            },
+            solana_message::v1,
+            x1_mldsa_account::tx_v2::builder::{TypedSigner, build_v2_transaction},
+        };
+        let TestFrame {
+            mint_keypair,
+            bank,
+            bank_forks: _bank_forks,
+            record_receiver,
+            consumer,
+        } = setup_test(None);
+        assert!(bank.feature_set.snapshot().accepts_tx_v2());
+
+        let message = v1::Message::try_compile_with_config(
+            &mint_keypair.pubkey(),
+            &[solana_system_interface::instruction::transfer(
+                &mint_keypair.pubkey(),
+                &Pubkey::new_unique(),
+                1,
+            )],
+            bank.confirmed_last_blockhash(),
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let wire = build_v2_transaction(&message, &[TypedSigner::Ed25519(&mint_keypair)])
+            .unwrap()
+            .serialize();
+        let view = SanitizedTransactionView::try_new_sanitized(wire.as_slice()).unwrap();
+        let view = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+            view,
+            MessageHash::Compute,
+            None,
+        )
+        .unwrap();
+        let transaction = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+            view,
+            None,
+            bank.get_reserved_account_keys(),
+        )
+        .unwrap();
+
+        let output = consumer.process_and_record_transactions(&bank, slice::from_ref(&transaction));
+        let output = output.execute_and_commit_transactions_output;
+        assert_eq!(output.transaction_counts.processed_count, 0);
+        assert!(output.retryable_transaction_indexes.is_empty());
+        assert_matches!(
+            output.commit_transactions_result.unwrap().as_slice(),
+            [CommitTransactionDetails::NotCommitted(
+                TransactionError::UnsupportedVersion
+            )]
+        );
+        while let Ok(record) = record_receiver.try_recv() {
+            assert!(record.transactions.is_empty());
+        }
     }
 
     #[test]

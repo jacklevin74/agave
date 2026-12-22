@@ -2066,14 +2066,6 @@ pub mod require_vote_submission_for_fee_exemption {
     solana_pubkey::declare_id!("HhtwM53u6wMoeLM5gAFNjY9Epx16mx2YVPzDZeUzq2a3");
 }
 
-/// X1: raise the maximum serialized size of a v1 (SIMD-0385) transaction from
-/// `solana_message::v1::MAX_TRANSACTION_SIZE` (4096 bytes) to
-/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes). Legacy and v0
-/// transactions keep `PACKET_DATA_SIZE` (1232 bytes). Only meaningful while
-/// `enable_tx_v1` is active as well.
-///
-/// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
-/// code: the team may rotate the key before a public release.
 pub mod enable_tx_v2 {
     //! SIMD-0759: v2 transaction format with typed signatures (Ed25519 0x00,
     //! ML-DSA-44 0x01, and X1 ML-DSA-87 0x03 when `enable_mldsa_87` is active).
@@ -2085,6 +2077,14 @@ pub mod enable_tx_v2 {
     solana_pubkey::declare_id!("5E5aQuFrE6RbbZhdyxVHnGpw4QeteEmeKhs5JGajk677");
 }
 
+/// X1: raise the maximum serialized size of a v1 (SIMD-0385) transaction from
+/// `solana_message::v1::MAX_TRANSACTION_SIZE` (4096 bytes) to
+/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes). Legacy and v0
+/// transactions keep `PACKET_DATA_SIZE` (1232 bytes). Only meaningful while
+/// `enable_tx_v1` is active as well.
+///
+/// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
+/// code: the team may rotate the key before a public release.
 pub mod enable_tx_v1_8k {
     solana_pubkey::declare_id!("AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf");
 

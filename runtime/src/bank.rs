@@ -5915,18 +5915,23 @@ impl Bank {
     {
         let feature_snapshot = self.feature_set.snapshot();
         let is_v1 = matches!(tx.version(), TransactionVersion::V1);
-        // Discard v1 transactions until the feature gates are activated
-        // (X1: `enable_tx_v1` and `enable_x1_tx_v1_fees`).
-        if is_v1 && !feature_snapshot.accepts_tx_v1() {
+        let is_v2 = matches!(tx.version(), TransactionVersion::V2);
+        // Discard v1 and v2 transactions until the feature gates are activated
+        // (X1: `enable_tx_v1` resp. `enable_tx_v2`, and
+        // `enable_x1_tx_v1_fees`).
+        if is_v1 && !feature_snapshot.accepts_tx_v1() || is_v2 && !feature_snapshot.accepts_tx_v2()
+        {
             return Err(TransactionError::UnsupportedVersion);
         }
-        // legacy / v0: PACKET_DATA_SIZE; v1: 4096, or 8192 once
-        // `enable_tx_v1_8k` is active (v1 that is not accepted was rejected
-        // above). X1 4.5 port: replaces the hard-coded
+        // legacy / v0: PACKET_DATA_SIZE; v1 and v2: 4096, or 8192 once
+        // `enable_tx_v1_8k` is active (versions that are not accepted were
+        // rejected above). X1 4.5 port: replaces the hard-coded
         // `solana_message::v1::MAX_TRANSACTION_SIZE`; the external
         // agave-transaction-view sanitizer does not check the v1 size.
-        let max_transaction_size =
-            agave_feature_set::max_transaction_size(is_v1, feature_snapshot.enable_tx_v1_8k);
+        let max_transaction_size = agave_feature_set::max_transaction_size(
+            is_v1 || is_v2,
+            feature_snapshot.enable_tx_v1_8k,
+        );
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
@@ -5947,23 +5952,31 @@ impl Bank {
             // in `UnverifiedSignatures::verify`, which also receives the
             // gates; rejecting early fails the block before any signature
             // work.
+            // v2 typed signatures have no marker slots; their ML-DSA-87
+            // signers need `enable_mldsa_87` just the same.
             let mldsa_account_features = self.mldsa_account_features();
-            if mldsa_account_features
-                .check_slots(sanitized_tx.signatures())
-                .is_err()
-            {
+            let disabled_signer = if is_v2 {
+                !mldsa_account_features.enable_mldsa_87
+                    && sanitized_tx.typed_signatures_iter().any(|signature| {
+                        signature.scheme() == x1_mldsa_account::tx_v2::SCHEME_ML_DSA_87
+                    })
+            } else {
+                mldsa_account_features
+                    .check_slots(sanitized_tx.signatures())
+                    .is_err()
+            };
+            if disabled_signer {
                 return Err(TransactionError::SignatureFailure);
             }
 
             // X1 4.5 port: `x1_mldsa_account::verify_transaction_signatures`
             // replaces `verify_transaction_view_signatures`; it verifies the
             // Ed25519 signatures the same way (strict, over the message bytes)
-            // and the native ML-DSA signers.
+            // and the native ML-DSA signers. It also verifies the typed
+            // signatures of v2 transactions.
             if verification_mode == TransactionVerificationMode::FullVerification
-                && !x1_mldsa_account::verify_transaction_signatures(
-                    sanitized_tx.message_data(),
-                    sanitized_tx.signatures(),
-                    sanitized_tx.static_account_keys(),
+                && !solana_perf::sigverify::verify_transaction_view_signatures(
+                    &sanitized_tx,
                     mldsa_account_features,
                 )
             {
@@ -5998,7 +6011,9 @@ impl Bank {
         view: &SanitizedTransactionView<D>,
     ) -> std::result::Result<(Option<LoadedAddresses>, Slot), AddressLoaderError> {
         match view.version() {
-            TransactionVersion::Legacy | TransactionVersion::V1 => Ok((None, u64::MAX)),
+            TransactionVersion::Legacy | TransactionVersion::V1 | TransactionVersion::V2 => {
+                Ok((None, u64::MAX))
+            }
             TransactionVersion::V0 => self
                 .load_addresses_from_ref(view.address_table_lookup_iter())
                 .map(|(loaded_addresses, deactivation_slot)| {

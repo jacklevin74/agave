@@ -4,7 +4,7 @@ use {
     solana_accounts_db::blockhash_queue::BlockhashQueue,
     solana_clock::Slot,
     solana_compute_budget::compute_budget::SVMTransactionExecutionBudget,
-    solana_fee::calculate_fee_details_with_compute_unit_limit,
+    solana_fee::calculate_fee_details_with_typed_signers,
     solana_nonce::{
         NONCED_TX_MARKER_IX_INDEX,
         state::{Data as NonceData, DurableNonce, State as NonceState},
@@ -12,8 +12,9 @@ use {
     solana_nonce_account as nonce_account,
     solana_program_runtime::execution_budget::SVMTransactionExecutionAndFeeBudgetLimits,
     solana_pubkey::Pubkey,
-    solana_runtime_transaction::transaction_with_meta::{
-        StaticMessageWithMeta, StaticTransactionWithMeta,
+    solana_runtime_transaction::{
+        transaction_meta::TransactionMeta,
+        transaction_with_meta::{StaticMessageWithMeta, StaticTransactionWithMeta},
     },
     solana_signature::Signature,
     solana_svm::{
@@ -23,8 +24,17 @@ use {
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
-    x1_mldsa_account::AccountFeatures,
+    x1_mldsa_account::{AccountFeatures, AuthSignatureCount},
 };
+
+/// The ML-DSA signers of `tx` for v2 fee pricing (the fee model ignores them
+/// for other versions).
+pub(super) fn typed_signers(tx: &impl TransactionMeta) -> AuthSignatureCount {
+    AuthSignatureCount {
+        total: tx.num_mldsa_account_signatures(),
+        mldsa_87: tx.num_mldsa_87_account_signatures(),
+    }
+}
 
 impl Bank {
     /// A single-transaction check function that validates nonces with strict size and
@@ -201,11 +211,12 @@ impl Bank {
         let raise_cpi_limit = feature_snapshot.raise_cpi_nesting_limit_to_8;
 
         let compute_budget_and_limits = tx.transaction_configuration(feature_set).map(|config| {
-            let fee_details = calculate_fee_details_with_compute_unit_limit(
+            let fee_details = calculate_fee_details_with_typed_signers(
                 tx,
                 self.fee_structure.lamports_per_signature,
                 config.priority_fee_lamports,
                 Some(config.compute_unit_limit),
+                typed_signers(tx),
                 fee_features,
             );
             if let Some(compute_budget) = self.compute_budget {
@@ -364,6 +375,7 @@ impl Bank {
 #[derive(Clone, Copy)]
 pub(super) struct X1TransactionRules {
     accepts_tx_v1: bool,
+    accepts_tx_v2: bool,
     mldsa_account_features: AccountFeatures,
     enable_mldsa_precompile: bool,
     /// `require_mldsa_rekey_signature` (gap 5): `Bank::check_rekeyed_signers`.
@@ -450,7 +462,9 @@ impl Bank {
     /// only before the sunset (registration is closed under it) and never
     /// closed, so the set of records is fixed while this check runs.
     /// Signers without a record are unaffected; native ML-DSA signers (marker
-    /// slots) are off-curve and never have one.
+    /// slots) and v2 ML-DSA typed signers are off-curve, never have one and
+    /// are not checked. A v2 Ed25519 signer is checked like any other, and
+    /// cannot carry auth entries: one with a record is refused.
     ///
     /// Cost: one PDA derivation and one account lookup per Ed25519 signer
     /// the first time the bank sees it, then none for a signer without a
@@ -473,7 +487,16 @@ impl Bank {
         for (index, (signature, signer)) in
             tx.signatures().iter().zip(account_keys.iter()).enumerate()
         {
-            if x1_mldsa_account::slot_scheme(signature).is_some() {
+            // A native ML-DSA account (marker slot), or a v2 signer with an
+            // ML-DSA typed signature: post-quantum already.
+            let typed_mldsa = tx.version() == TransactionVersion::Number(2)
+                && 1u16
+                    .checked_shl(index as u32)
+                    .is_some_and(|bit| tx.typed_mldsa_signer_mask() & bit != 0);
+            if typed_mldsa
+                || tx.version() != TransactionVersion::Number(2)
+                    && x1_mldsa_account::slot_scheme(signature).is_some()
+            {
                 continue;
             }
             // Existence from the cache (fixed under the sunset, the only
@@ -519,6 +542,7 @@ impl X1TransactionRules {
     pub(super) fn new(bank: &Bank) -> Self {
         Self {
             accepts_tx_v1: bank.feature_set.snapshot().accepts_tx_v1(),
+            accepts_tx_v2: bank.feature_set.snapshot().accepts_tx_v2(),
             mldsa_account_features: bank.mldsa_account_features(),
             enable_mldsa_precompile: bank
                 .feature_set
@@ -533,18 +557,24 @@ impl X1TransactionRules {
     }
 
     pub(super) fn check(&self, tx: &impl StaticTransactionWithMeta) -> TransactionResult<()> {
-        self.check_v1(tx)?;
+        self.check_version(tx)?;
         self.check_mldsa_account_transaction(tx)?;
         self.check_legacy_mldsa_precompile_transaction(tx)
     }
 
-    /// Discard v1 transactions until the feature gates are activated
-    /// (X1: `enable_tx_v1` and `enable_x1_tx_v1_fees`).
-    fn check_v1(&self, tx: &impl SVMStaticMessage) -> TransactionResult<()> {
-        if !self.accepts_tx_v1 && tx.version() == TransactionVersion::Number(1) {
-            Err(TransactionError::UnsupportedVersion)
-        } else {
+    /// Discard v1 and v2 transactions until the feature gates are activated
+    /// (X1: `enable_tx_v1` resp. `enable_tx_v2`, and
+    /// `enable_x1_tx_v1_fees`).
+    fn check_version(&self, tx: &impl SVMStaticMessage) -> TransactionResult<()> {
+        let accepted = match tx.version() {
+            TransactionVersion::Number(1) => self.accepts_tx_v1,
+            TransactionVersion::Number(2) => self.accepts_tx_v2,
+            _ => true,
+        };
+        if accepted {
             Ok(())
+        } else {
+            Err(TransactionError::UnsupportedVersion)
         }
     }
 
@@ -590,6 +620,21 @@ impl X1TransactionRules {
         tx: &impl StaticTransactionWithMeta,
     ) -> TransactionResult<()> {
         let features = self.mldsa_account_features;
+        if tx.version() == TransactionVersion::Number(2) {
+            // v2 signers are typed signatures, not marker slots, and auth
+            // entries are never verified for v2: with the accounts gate on,
+            // an auth instruction would succeed without any verification.
+            let invalid = !features.enable_mldsa_87 && tx.num_mldsa_87_account_signatures() > 0
+                || features.enable_mldsa_accounts
+                    && tx
+                        .program_instructions_iter()
+                        .any(|(program_id, _)| x1_mldsa_account::check_id(program_id));
+            return if invalid {
+                Err(TransactionError::SignatureFailure)
+            } else {
+                Ok(())
+            };
+        }
         let has_mldsa_signer = x1_mldsa_account::has_mldsa_slots(tx.signatures());
         let invalid = if features.enable_mldsa_accounts {
             // `enable_mldsa_87` off: an ML-DSA-87 signer slot is
@@ -611,7 +656,7 @@ impl X1TransactionRules {
         }
     }
 
-    /// X1 `enable_mldsa_precompile`: the ML-DSA precompile is v1-only. A
+    /// X1 `enable_mldsa_precompile`: the ML-DSA precompile is v1 / v2 only. A
     /// legacy or v0 transaction with an instruction to
     /// `MLDSASigVerify111…` is rejected with `UnsupportedVersion` (not
     /// processed, no fee) on every path (banking stage, replay, simulation).
@@ -633,7 +678,7 @@ impl X1TransactionRules {
         tx: &impl SVMStaticMessage,
     ) -> TransactionResult<()> {
         if self.enable_mldsa_precompile
-            && tx.version() != TransactionVersion::Number(1)
+            && !matches!(tx.version(), TransactionVersion::Number(1 | 2))
             && tx
                 .program_instructions_iter()
                 .any(|(program_id, _)| x1_mldsa_program::check_id(program_id))

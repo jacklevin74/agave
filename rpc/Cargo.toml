@@ -110,6 +110,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec", "compat", "rt"] }
 wincode = { workspace = true }
+x1-mldsa-account = { workspace = true }
 
 [dev-dependencies]
 agave-fs = { path = "../fs" }

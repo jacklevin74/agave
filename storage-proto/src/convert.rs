@@ -348,6 +348,7 @@ impl From<LegacyMessage> for generated::Message {
             versioned: false,
             address_table_lookups: vec![],
             config: None,
+            typed_signatures: false,
         }
     }
 }
@@ -374,6 +375,7 @@ impl From<v0::Message> for generated::Message {
                 .map(|lookup| lookup.into())
                 .collect(),
             config: None,
+            typed_signatures: false,
         }
     }
 }
@@ -401,6 +403,7 @@ impl From<v1::Message> for generated::Message {
                 loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
                 heap_size: message.config.heap_size,
             }),
+            typed_signatures: false,
         }
     }
 }
@@ -411,6 +414,10 @@ impl From<VersionedMessage> for generated::Message {
             VersionedMessage::Legacy(message) => Self::from(message),
             VersionedMessage::V0(message) => Self::from(message),
             VersionedMessage::V1(message) => Self::from(message),
+            VersionedMessage::V2(message) => Self {
+                typed_signatures: true,
+                ..Self::from(message)
+            },
         }
     }
 }
@@ -428,11 +435,12 @@ impl From<generated::Message> for VersionedMessage {
             .unwrap();
         let instructions = value.instructions.into_iter().map(|ix| ix.into()).collect();
 
-        // `config` is written only for V1 messages, whose lifetime specifier travels in
+        // `config` is written only for V1 and V2 messages (told apart by
+        // `typed_signatures`), whose lifetime specifier travels in
         // `recent_blockhash` and which have no address table lookups. It has to be checked before
         // `versioned`, which is true for V0 *and* V1 and so cannot tell them apart on its own.
         if let Some(config) = value.config {
-            return Self::V1(v1::Message {
+            let message = v1::Message {
                 header,
                 config: v1::TransactionConfig {
                     priority_fee: config.priority_fee,
@@ -443,7 +451,12 @@ impl From<generated::Message> for VersionedMessage {
                 lifetime_specifier: recent_blockhash,
                 account_keys,
                 instructions,
-            });
+            };
+            return if value.typed_signatures {
+                Self::V2(message)
+            } else {
+                Self::V1(message)
+            };
         }
 
         let address_table_lookups = value
@@ -2206,6 +2219,19 @@ mod test {
         let message = VersionedMessage::V1(v1::Message {
             header: header(),
             config: v1::TransactionConfig::empty(),
+            lifetime_specifier: Hash::new_unique(),
+            account_keys: account_keys(),
+            instructions: instructions(),
+        });
+        assert_eq!(round_trip(message.clone()), message);
+    }
+
+    /// V2 has the V1 layout; only `typed_signatures` tells them apart.
+    #[test]
+    fn v2_message_round_trips() {
+        let message = VersionedMessage::V2(v1::Message {
+            header: header(),
+            config: v1::TransactionConfig::empty().with_compute_unit_limit(30_000),
             lifetime_specifier: Hash::new_unique(),
             account_keys: account_keys(),
             instructions: instructions(),

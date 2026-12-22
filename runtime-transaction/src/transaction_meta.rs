@@ -60,6 +60,11 @@ pub trait TransactionMeta {
     fn mldsa_signers_are_typed(&self) -> bool {
         false
     }
+    /// Bit `i` is set if required signer `i` of a SIMD-0759 v2 transaction
+    /// has an ML-DSA typed signature. Always 0 for other versions.
+    fn typed_mldsa_signer_mask(&self) -> u16 {
+        0
+    }
     /// For a native ML-DSA account transaction (one with an ML-DSA signer
     /// slot and a well-formed auth instruction): a hash of its signing
     /// payload, i.e. of the message with every auth entry signature zeroed.
@@ -105,6 +110,7 @@ pub(crate) struct CachedTransactionMeta {
     pub(crate) num_mldsa_87_instruction_signatures: u64,
     pub(crate) num_mldsa_87_account_signatures: u64,
     pub(crate) mldsa_signers_are_typed: bool,
+    pub(crate) typed_mldsa_signer_mask: u16,
     pub(crate) mldsa_signing_payload_hash: Option<Hash>,
 }
 

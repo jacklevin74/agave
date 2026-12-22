@@ -18138,3 +18138,425 @@ fn test_require_mldsa_transaction_signers(sunset: bool) {
     let tx = transfer(&native, &mint.pubkey(), 4, bank.last_blockhash()).unwrap();
     assert_eq!(run(tx), Ok(()));
 }
+
+/// SIMD-0759 v2 transactions (typed signatures) through
+/// `Bank::verify_transaction` and execution.
+mod tx_v2 {
+    use {
+        super::*,
+        solana_message::v1,
+        solana_runtime_transaction::transaction_meta::TransactionMeta,
+        solana_svm_transaction::svm_transaction::SVMStaticTransaction,
+        test_case::test_case,
+        x1_mldsa_account::tx_v2::builder::{TypedMlDsaKeypair, TypedSigner, build_v2_transaction},
+    };
+
+    const FUNDS: u64 = 10_000_000_000;
+    const AMOUNT: u64 = 1_000_000_000;
+    const FULL: TransactionVerificationMode = TransactionVerificationMode::FullVerification;
+
+    type VerifiedTransaction = RuntimeTransaction<ResolvedTransactionView<Bytes>>;
+
+    /// A bank accepting v2 with 8192-byte transactions and ML-DSA-87.
+    fn v2_bank() -> Bank {
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_leader(
+            1_000_000 * LAMPORTS_PER_SOL,
+            &Pubkey::new_unique(),
+            42 * LAMPORTS_PER_SOL,
+        );
+        genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        for id in [
+            feature_set::enable_tx_v1::id(),
+            feature_set::enable_x1_tx_v1_fees::id(),
+            feature_set::enable_tx_v2::id(),
+            feature_set::enable_tx_v1_8k::id(),
+            feature_set::enable_mldsa_87::id(),
+        ] {
+            bank.activate_feature(&id);
+        }
+        bank
+    }
+
+    fn mldsa_key(seed: u8) -> TypedMlDsaKeypair {
+        TypedMlDsaKeypair::from_seed_44(&[seed; 32])
+    }
+
+    fn fund(bank: &Bank, signers: &[TypedSigner]) {
+        for signer in signers {
+            bank.store_account(
+                &signer.address().unwrap(),
+                &AccountSharedData::new(FUNDS, 0, &system_program::id()),
+            );
+        }
+    }
+
+    fn config() -> v1::TransactionConfig {
+        v1::TransactionConfig {
+            compute_unit_limit: Some(10_000),
+            loaded_accounts_data_size_limit: Some(64 * 1024),
+            ..v1::TransactionConfig::empty()
+        }
+    }
+
+    fn v2_wire(bank: &Bank, signers: &[TypedSigner], instructions: &[Instruction]) -> Vec<u8> {
+        let message = v1::Message::try_compile_with_config(
+            &signers[0].address().unwrap(),
+            instructions,
+            bank.last_blockhash(),
+            config(),
+        )
+        .unwrap();
+        build_v2_transaction(&message, signers).unwrap().serialize()
+    }
+
+    /// A transfer to `destination` from the last signer; the first pays.
+    fn transfer_wire(bank: &Bank, signers: &[TypedSigner], destination: &Pubkey) -> Vec<u8> {
+        let authority = signers.last().unwrap().address().unwrap();
+        v2_wire(
+            bank,
+            signers,
+            &[system_instruction::transfer(
+                &authority,
+                destination,
+                AMOUNT,
+            )],
+        )
+    }
+
+    fn verify(
+        bank: &Bank,
+        wire: &[u8],
+        mode: TransactionVerificationMode,
+    ) -> Result<VerifiedTransaction> {
+        let view = UnsanitizedTransactionView::try_new_unsanitized(Bytes::from(wire.to_vec()))
+            .map_err(|_| TransactionError::SanitizeFailure)?;
+        bank.verify_transaction(view, mode)
+    }
+
+    /// Execute an already verified transaction; the fee it paid on success.
+    fn execute(bank: &Bank, tx: &VerifiedTransaction) -> Result<FeeDetails> {
+        let batch = bank.prepare_sanitized_batch(std::slice::from_ref(tx));
+        let (mut results, _) = bank.load_execute_and_commit_transactions(
+            &batch,
+            ExecutionRecordingConfig::new_single_setting(false),
+            &mut ExecuteTimings::default(),
+            None,
+        );
+        let committed = results.remove(0)?;
+        committed.status.map(|()| committed.fee_details)
+    }
+
+    fn run(bank: &Bank, wire: &[u8]) -> Result<FeeDetails> {
+        execute(bank, &verify(bank, wire, FULL)?)
+    }
+
+    /// The fee of a system transfer with `num_mldsa_44` ML-DSA-44 signers
+    /// whose wire size is `size`: builtin and verify compute units, plus
+    /// every billable byte above 4096.
+    fn expected_fee(num_mldsa_44: u64, size: usize) -> u64 {
+        // `v1_billable_transaction_size` leaves out the two config values.
+        let billable = (size as u64) - 8;
+        (150 + 14_400 * num_mldsa_44) * 10 + billable.saturating_sub(4096) * 10
+    }
+
+    #[test]
+    fn test_tx_v2_mldsa_44_transfer() {
+        let bank = v2_bank();
+        let key = mldsa_key(1);
+        let payer = TypedSigner::ml_dsa(&key).unwrap();
+        fund(&bank, &[payer]);
+        let destination = Pubkey::new_unique();
+        let wire = transfer_wire(&bank, &[payer], &destination);
+
+        let tx = verify(&bank, &wire, FULL).unwrap();
+        assert_eq!(tx.num_mldsa_account_signatures(), 1);
+        assert_eq!(tx.typed_mldsa_signer_mask(), 0b1);
+        let budget_bytes =
+            solana_cost_model::cost_model::CostModel::calculate_cost(&tx, &bank.feature_set)
+                .block_budget_bytes();
+        // An upper bound: the largest config section is counted.
+        assert!((wire.len() as u64..=wire.len() as u64 + 20).contains(&budget_bytes));
+
+        let fee = execute(&bank, &tx).unwrap().total_fee();
+        assert_eq!(fee, expected_fee(1, wire.len()));
+        assert_eq!(bank.get_balance(&destination), AMOUNT);
+        assert_eq!(
+            bank.get_balance(&payer.address().unwrap()),
+            FUNDS - AMOUNT - fee
+        );
+
+        // A changed signature verifies in neither position of the pipeline.
+        let mut tampered = transfer_wire(&bank, &[payer], &Pubkey::new_unique());
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            verify(&bank, &tampered, FULL).err(),
+            Some(TransactionError::SignatureFailure)
+        );
+    }
+
+    #[test]
+    fn test_tx_v2_two_mldsa_44_signers() {
+        let bank = v2_bank();
+        let (first, second) = (mldsa_key(1), mldsa_key(2));
+        let payer = TypedSigner::ml_dsa(&first).unwrap();
+        let authority = TypedSigner::ml_dsa(&second).unwrap();
+        fund(&bank, &[payer, authority]);
+        let destination = Pubkey::new_unique();
+        let wire = transfer_wire(&bank, &[payer, authority], &destination);
+        assert!(wire.len() > 4096 && wire.len() <= 8192, "{}", wire.len());
+
+        let tx = verify(&bank, &wire, FULL).unwrap();
+        assert_eq!(tx.typed_mldsa_signer_mask(), 0b11);
+        let fee = execute(&bank, &tx).unwrap().total_fee();
+        assert_eq!(fee, expected_fee(2, wire.len()));
+        assert_eq!(bank.get_balance(&destination), AMOUNT);
+        assert_eq!(bank.get_balance(&payer.address().unwrap()), FUNDS - fee);
+        assert_eq!(
+            bank.get_balance(&authority.address().unwrap()),
+            FUNDS - AMOUNT
+        );
+    }
+
+    #[test]
+    fn test_tx_v2_hedged_resign_is_already_processed() {
+        let bank = v2_bank();
+        let (first, second) = (mldsa_key(1), mldsa_key(2));
+        let hedged = |key, rnd| match TypedSigner::ml_dsa(key).unwrap() {
+            TypedSigner::MlDsa { key, bump, .. } => TypedSigner::MlDsa {
+                key,
+                bump,
+                rnd: Some([rnd; 32]),
+            },
+            signer => signer,
+        };
+        let original = [hedged(&first, 1), hedged(&second, 2)];
+        fund(&bank, &original);
+        let destination = Pubkey::new_unique();
+        let wire = transfer_wire(&bank, &original, &destination);
+        // Every signer re-signs, then only the second.
+        let resigned = [
+            transfer_wire(
+                &bank,
+                &[hedged(&first, 3), hedged(&second, 4)],
+                &destination,
+            ),
+            transfer_wire(
+                &bank,
+                &[hedged(&first, 1), hedged(&second, 5)],
+                &destination,
+            ),
+        ];
+        let tx = verify(&bank, &wire, FULL).unwrap();
+        // The first copy also has another transaction signature.
+        assert_ne!(
+            verify(&bank, &resigned[0], FULL).unwrap().signature(),
+            tx.signature()
+        );
+        assert!(resigned.iter().all(|copy| *copy != wire));
+        execute(&bank, &tx).unwrap();
+        let balance = bank.get_balance(&original[0].address().unwrap());
+
+        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let replay = |bank: &Bank| {
+            for wire in &resigned {
+                let copy = verify(bank, wire, FULL).unwrap();
+                assert_eq!(copy.message_hash(), tx.message_hash());
+                assert_eq!(
+                    execute(bank, &copy),
+                    Err(TransactionError::AlreadyProcessed)
+                );
+            }
+        };
+        replay(&bank);
+        replay(&new_from_parent_with_fork_next_slot(
+            bank.clone(),
+            bank_forks.as_ref(),
+        ));
+        assert_eq!(bank.get_balance(&destination), AMOUNT);
+        assert_eq!(bank.get_balance(&original[0].address().unwrap()), balance);
+    }
+
+    #[test]
+    fn test_tx_v2_hybrid_ed25519_and_mldsa_44() {
+        let bank = v2_bank();
+        let keypair = Keypair::new();
+        let key = mldsa_key(1);
+        let payer = TypedSigner::Ed25519(&keypair);
+        let authority = TypedSigner::ml_dsa(&key).unwrap();
+        fund(&bank, &[payer, authority]);
+        let destination = Pubkey::new_unique();
+        let wire = transfer_wire(&bank, &[payer, authority], &destination);
+        let tx = verify(&bank, &wire, FULL).unwrap();
+        assert_eq!(tx.num_mldsa_account_signatures(), 1);
+        assert_eq!(tx.typed_mldsa_signer_mask(), 0b10);
+        execute(&bank, &tx).unwrap();
+        assert_eq!(bank.get_balance(&destination), AMOUNT);
+    }
+
+    #[test]
+    fn test_tx_v2_mldsa_87_gate() {
+        let mut bank = v2_bank();
+        let key = TypedMlDsaKeypair::from_xi_87(&[3; 32]);
+        let payer = TypedSigner::ml_dsa(&key).unwrap();
+        fund(&bank, &[payer]);
+        let destination = Pubkey::new_unique();
+        let wire = transfer_wire(&bank, &[payer], &destination);
+        let verified = verify(&bank, &wire, FULL).unwrap();
+
+        bank.deactivate_feature(&feature_set::enable_mldsa_87::id());
+        for mode in [FULL, TransactionVerificationMode::HashOnly] {
+            assert_eq!(
+                verify(&bank, &wire, mode).err(),
+                Some(TransactionError::SignatureFailure)
+            );
+        }
+        // Verified on a bank with the gate on, refused by execution here.
+        assert_eq!(
+            execute(&bank, &verified),
+            Err(TransactionError::SignatureFailure)
+        );
+        assert_eq!(bank.get_balance(&payer.address().unwrap()), FUNDS);
+
+        bank.activate_feature(&feature_set::enable_mldsa_87::id());
+        run(&bank, &wire).unwrap();
+        assert_eq!(bank.get_balance(&destination), AMOUNT);
+    }
+
+    #[test_case(feature_set::enable_tx_v2::id(); "enable_tx_v2")]
+    #[test_case(feature_set::enable_x1_tx_v1_fees::id(); "enable_x1_tx_v1_fees")]
+    fn test_tx_v2_feature_gate_off(gate: Pubkey) {
+        let mut bank = v2_bank();
+        let keypair = Keypair::new();
+        let payer = TypedSigner::Ed25519(&keypair);
+        fund(&bank, &[payer]);
+        let wire = transfer_wire(&bank, &[payer], &Pubkey::new_unique());
+        let verified = verify(&bank, &wire, FULL).unwrap();
+
+        bank.deactivate_feature(&gate);
+        for mode in [FULL, TransactionVerificationMode::HashOnly] {
+            assert_eq!(
+                verify(&bank, &wire, mode).err(),
+                Some(TransactionError::UnsupportedVersion)
+            );
+        }
+        assert_eq!(
+            execute(&bank, &verified),
+            Err(TransactionError::UnsupportedVersion)
+        );
+        assert_eq!(bank.get_balance(&payer.address().unwrap()), FUNDS);
+    }
+
+    #[test_case(false; "tx_v1_8k_off")]
+    #[test_case(true; "tx_v1_8k_on")]
+    fn test_tx_v2_size_cap(enable_tx_v1_8k: bool) {
+        let mut bank = v2_bank();
+        if !enable_tx_v1_8k {
+            bank.deactivate_feature(&feature_set::enable_tx_v1_8k::id());
+        }
+        let keypair = Keypair::new();
+        let payer = TypedSigner::Ed25519(&keypair);
+        let program_id = Pubkey::new_unique();
+        let wire = |data_len: usize| {
+            let instruction = Instruction::new_with_bytes(program_id, &vec![7; data_len], vec![]);
+            v2_wire(&bank, &[payer], &[instruction])
+        };
+        let overhead = wire(512).len() - 512;
+        for (size, accepted) in [
+            (4096, true),
+            (4097, enable_tx_v1_8k),
+            (8192, enable_tx_v1_8k),
+            (8193, false),
+        ] {
+            let wire = wire(size - overhead);
+            assert_eq!(wire.len(), size);
+            let result = verify(&bank, &wire, FULL);
+            if accepted {
+                assert!(result.is_ok(), "{size}");
+            } else {
+                assert_eq!(result.err(), Some(TransactionError::SanitizeFailure));
+            }
+        }
+
+        // Two ML-DSA-44 signers need the larger cap.
+        let (first, second) = (mldsa_key(1), mldsa_key(2));
+        let signers = [
+            TypedSigner::ml_dsa(&first).unwrap(),
+            TypedSigner::ml_dsa(&second).unwrap(),
+        ];
+        let wire = transfer_wire(&bank, &signers, &Pubkey::new_unique());
+        assert_eq!(verify(&bank, &wire, FULL).is_ok(), enable_tx_v1_8k);
+    }
+
+    /// Auth instruction entries are verified in v1 only, so a v2 transaction
+    /// cannot carry one.
+    #[test]
+    fn test_tx_v2_mldsa_auth_instruction_is_refused() {
+        let mut bank = v2_bank();
+        bank.activate_feature(&feature_set::enable_mldsa_accounts::id());
+        bank.activate_feature(&feature_set::enable_mldsa_account_rekey::id());
+        let keypair = Keypair::new();
+        let payer = TypedSigner::Ed25519(&keypair);
+        fund(&bank, &[payer]);
+        let instruction = Instruction::new_with_bytes(x1_mldsa_account::id(), &[1, 0], vec![]);
+        let wire = v2_wire(&bank, &[payer], &[instruction]);
+        assert_eq!(run(&bank, &wire), Err(TransactionError::SignatureFailure));
+        assert_eq!(bank.get_balance(&payer.address().unwrap()), FUNDS);
+    }
+
+    /// Under `require_mldsa_transaction_signers` an ML-DSA typed signature
+    /// satisfies the rule and an Ed25519 one does not.
+    #[test]
+    fn test_tx_v2_require_mldsa_transaction_signers() {
+        let mut bank = v2_bank();
+        // Each gate one boundary after its prerequisites.
+        for step in [
+            vec![
+                feature_set::enable_mldsa_precompile::id(),
+                feature_set::enable_mldsa_accounts::id(),
+            ],
+            vec![feature_set::enable_mldsa_account_rekey::id()],
+            vec![feature_set::require_mldsa_rekey_signature::id()],
+            vec![feature_set::require_mldsa_transaction_signers::id()],
+        ] {
+            for id in &step {
+                bank.store_account(id, &feature::create_account(&Feature::default(), 42));
+            }
+            bank.compute_and_apply_new_feature_activations();
+        }
+        let snapshot = bank.feature_set.snapshot();
+        assert!(snapshot.require_mldsa_rekey_signature);
+        assert!(snapshot.require_mldsa_transaction_signers);
+
+        let keypair = Keypair::new();
+        let (first, second) = (mldsa_key(1), mldsa_key(2));
+        let ed25519 = TypedSigner::Ed25519(&keypair);
+        let first = TypedSigner::ml_dsa(&first).unwrap();
+        let second = TypedSigner::ml_dsa(&second).unwrap();
+        fund(&bank, &[ed25519, first, second]);
+
+        for signers in [vec![first], vec![first, second]] {
+            let destination = Pubkey::new_unique();
+            run(&bank, &transfer_wire(&bank, &signers, &destination)).unwrap();
+            assert_eq!(bank.get_balance(&destination), AMOUNT);
+        }
+        // Ed25519 alone, as fee payer beside a post-quantum signer, or as the
+        // other signer of a post-quantum fee payer.
+        for signers in [vec![ed25519], vec![ed25519, first], vec![first, ed25519]] {
+            let balances: Vec<u64> = signers
+                .iter()
+                .map(|signer| bank.get_balance(&signer.address().unwrap()))
+                .collect();
+            let destination = Pubkey::new_unique();
+            assert_eq!(
+                run(&bank, &transfer_wire(&bank, &signers, &destination)),
+                Err(TransactionError::SignatureFailure)
+            );
+            for (signer, balance) in signers.iter().zip(balances) {
+                assert_eq!(bank.get_balance(&signer.address().unwrap()), balance);
+            }
+        }
+    }
+}

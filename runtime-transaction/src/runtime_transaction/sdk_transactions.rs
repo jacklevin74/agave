@@ -95,6 +95,7 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
                 // A `VersionedTransaction` cannot carry v2 typed signatures
                 // (sanitization rejects v2 above).
                 mldsa_signers_are_typed: false,
+                typed_mldsa_signer_mask: 0,
                 // Set once the signatures are available (`try_from` below).
                 mldsa_signing_payload_hash: None,
             },
@@ -232,6 +233,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
                     .precompile_signature_details
                     .num_mldsa_87_account_signatures,
                 mldsa_signers_are_typed: false,
+                typed_mldsa_signer_mask: 0,
                 mldsa_signing_payload_hash: mldsa_signing_payload_hash(
                     transaction.signatures(),
                     &transaction.to_versioned_transaction().message.serialize(),
