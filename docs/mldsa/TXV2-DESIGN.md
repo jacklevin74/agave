@@ -74,14 +74,24 @@ In `Entry::hash_transactions` / PoH Merkle tree construction, each typed signatu
 - **Coexistence with custom v1 (`enable_mldsa_accounts`):** Kept intact; existing v1 native ML-DSA accounts and `mldsa-rekey` continue working unchanged.
 - **Re-key and `require_mldsa_transaction_signers`:** Under `require_mldsa_transaction_signers`, any v2 signer using a PQ typed scheme (`0x01` or `0x03`) satisfies the requirement. Ed25519 (`0x00`) signers in v2 remain subject to `require_mldsa_rekey_signature` and `require_mldsa_transaction_signers`. Multi-signer flows (validator anchor/identity changes, vote account creation, payer != authority, `*Checked` authority handovers, 2-of-2 multisig) work natively in v2 with 2x ML-DSA-44.
 
-### Not yet supported: v2 in blocks (do not activate `enable_tx_v2`)
+### v2 in blocks
 
-`Entry` holds `VersionedTransaction`s, which have no typed signatures and refuse to serialize a v2 message. Until entries can carry v2:
+The leader records v2 transactions into entries, and they are read back from the ledger.
 
-- The leader (`banking_stage::consumer`) drops v2 transactions with `UnsupportedVersion`. RPC still accepts, simulates and forwards them, so a sent v2 transaction passes preflight and never lands.
-- `Bank::verify_transaction` and execution accept v2, and replay parses v2 entries, but code that deserializes `Vec<Entry>` (blockstore history reads such as `getBlock` / `getTransaction`) cannot read a block containing one. Only a modified leader could produce such a block.
+- **Representation:** `VersionedTransaction.signatures` holds the 64-byte identifiers. The encoded typed signatures travel as an opaque `TypedSignatureTail` (one pointer) in the second field of `VersionedMessage::V2` and `SanitizedMessage::V2`. It is not part of the message and serde skips it.
+- **Wire format:** wincode writes and reads `0x82 || message || typed signatures` for `VersionedTransaction`, so `Vec<Entry>` and `BlockComponent` round trip byte for byte. Legacy, v0 and v1 encodings are unchanged. `VersionedTransactionV2` converts to and from it.
+- **Fail closed:** a v2 value without its typed signatures (for example one built by hand, or passed through serde) does not sanitize or serialize. So does one whose `signatures` no longer match the typed signatures. `VersionedTransaction::verify_and_hash_message` rejects every v2 transaction; typed signatures are verified from transaction views.
+- **PoH:** `hash_transactions` and `next_hash` hash the raw signature fields, matching replay.
+- **RPC:** `binary`, `base58` and `base64` return the wire bytes. `json` and `jsonParsed` add `typedSignatures`, a list of `{scheme, signer, signature}` with a base64 signature.
+- **Protobuf storage:** `Message.typed_signature_tail` keeps the typed signatures through bigtable.
 
-Also open: `getFeeForMessage` sees only the message, which does not name signature schemes, so it does not include ML-DSA typed signer costs.
+Remaining gaps:
+
+- `getFeeForMessage` sees only the message, which does not name signature schemes, so it does not include ML-DSA typed signer costs.
+- The `accounts` transaction detail level lists identifiers only, not typed signatures.
+- `solana-cli` and `ledger-tool` display output shows identifiers only.
+- Signing through `VersionedTransaction` (`try_new`, `try_partial_sign`) rejects v2.
+- Software built on the unpatched upstream `solana-transaction` crate cannot decode a block that holds a v2 transaction.
 
 ## 4. Owner Decisions Remaining
 

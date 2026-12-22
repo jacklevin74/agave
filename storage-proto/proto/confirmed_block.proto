@@ -34,6 +34,9 @@ message Message {
     // SIMD-0759: a v2 message, laid out as v1. The field number is far from
     // upstream's to avoid a later collision.
     bool typed_signatures = 100;
+    // The encoded typed signatures of a v2 transaction. Empty if they were not
+    // retained; `Transaction.signatures` only holds their identifiers.
+    bytes typed_signature_tail = 101;
 }
 
 message MessageHeader {

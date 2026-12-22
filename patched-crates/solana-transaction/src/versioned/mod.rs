@@ -2,19 +2,25 @@
 
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{frozen_abi, AbiExample, StableAbi};
+#[cfg(feature = "wincode")]
 use {
-    crate::Transaction,
+    crate::typed_signature::SignatureScheme,
+    alloc::string::ToString,
+    solana_signer::{signers::Signers, SignerError},
+};
+use {
+    crate::{
+        typed_signature::{TypedSignatureError, TypedSignatureRef},
+        Transaction,
+    },
     alloc::{vec, vec::Vec},
     core::cmp::Ordering,
-    solana_message::{inline_nonce::is_advance_nonce_instruction_data, VersionedMessage},
+    solana_message::{
+        inline_nonce::is_advance_nonce_instruction_data, v2::TypedSignatureTail, VersionedMessage,
+    },
     solana_sanitize::SanitizeError,
     solana_sdk_ids::system_program,
     solana_signature::Signature,
-};
-#[cfg(feature = "wincode")]
-use {
-    alloc::string::ToString,
-    solana_signer::{signers::Signers, SignerError},
 };
 #[cfg(feature = "wincode")]
 use {
@@ -322,6 +328,31 @@ impl VersionedTransaction {
         })
     }
 
+    /// The typed signatures of a v2 transaction, in signer order.
+    ///
+    /// Fails if this is not a v2 transaction, if its typed signatures were not
+    /// retained, or if their number is not the number of required signatures
+    /// and of [`Self::signatures`].
+    pub fn typed_signature_refs(&self) -> Result<Vec<TypedSignatureRef<'_>>, TypedSignatureError> {
+        let VersionedMessage::V2(message, tail) = &self.message else {
+            return Err(TypedSignatureError::InvalidMessage);
+        };
+        let mut bytes = tail
+            .as_encoded()
+            .ok_or(TypedSignatureError::SignatureCountMismatch)?;
+        let count = usize::from(message.header.num_required_signatures);
+        if self.signatures.len() != count {
+            return Err(TypedSignatureError::SignatureCountMismatch);
+        }
+        let signatures = (0..count)
+            .map(|_| TypedSignatureRef::parse(&mut bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !bytes.is_empty() {
+            return Err(TypedSignatureError::TrailingBytes);
+        }
+        Ok(signatures)
+    }
+
     pub fn sanitize(&self) -> Result<(), SanitizeError> {
         self.message.sanitize()?;
         self.sanitize_signatures()?;
@@ -329,9 +360,9 @@ impl VersionedTransaction {
     }
 
     pub(crate) fn sanitize_signatures(&self) -> Result<(), SanitizeError> {
-        // V2 signatures are typed and cannot be carried by this type, see
-        // [`VersionedTransactionV2`].
-        if matches!(self.message, VersionedMessage::V2(_)) {
+        // A v2 transaction is only complete with its typed signatures.
+        if matches!(self.message, VersionedMessage::V2(..)) && self.typed_signature_refs().is_err()
+        {
             return Err(SanitizeError::InvalidValue);
         }
         Self::sanitize_signatures_inner(
@@ -367,7 +398,7 @@ impl VersionedTransaction {
             VersionedMessage::Legacy(_) => TransactionVersion::LEGACY,
             VersionedMessage::V0(_) => TransactionVersion::Number(0),
             VersionedMessage::V1(_) => TransactionVersion::Number(1),
-            VersionedMessage::V2(_) => TransactionVersion::Number(2),
+            VersionedMessage::V2(..) => TransactionVersion::Number(2),
         }
     }
 
@@ -388,6 +419,10 @@ impl VersionedTransaction {
         &self,
     ) -> solana_transaction_error::TransactionResult<solana_hash::Hash> {
         self.sanitize()?;
+        // Typed signatures cannot be verified here; fail closed.
+        if matches!(self.message, VersionedMessage::V2(..)) {
+            return Err(solana_transaction_error::TransactionError::SignatureFailure);
+        }
         let message_bytes = self.message.serialize();
         crate::verify_signatures(
             &self.signatures,
@@ -415,13 +450,29 @@ impl VersionedTransaction {
 }
 
 #[cfg(feature = "wincode")]
-const V2_UNSUPPORTED: &str = "v2 transactions require VersionedTransactionV2";
+const V2_UNSUPPORTED: &str = "v2 transactions require VersionedTransactionV2 for signing";
+
+#[cfg(feature = "wincode")]
+const V2_INCOMPLETE: &str = "v2 transaction is missing its typed signatures";
+
+/// The bytes that follow the message of a v2 transaction.
+#[cfg(feature = "wincode")]
+fn v2_tail(transaction: &VersionedTransaction) -> WriteResult<&[u8]> {
+    transaction
+        .typed_signature_refs()
+        .map_err(|_| wincode::WriteError::Custom(V2_INCOMPLETE))?;
+    match &transaction.message {
+        VersionedMessage::V2(_, tail) => tail.as_encoded(),
+        _ => None,
+    }
+    .ok_or(wincode::WriteError::Custom(V2_INCOMPLETE))
+}
 
 /// Signing through `VersionedTransaction` would yield untyped signatures.
 #[cfg(feature = "wincode")]
 fn reject_v2(message: &VersionedMessage) -> Result<(), SignerError> {
     match message {
-        VersionedMessage::V2(_) => Err(SignerError::InvalidInput(V2_UNSUPPORTED.to_string())),
+        VersionedMessage::V2(..) => Err(SignerError::InvalidInput(V2_UNSUPPORTED.to_string())),
         _ => Ok(()),
     }
 }
@@ -447,7 +498,10 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                 <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?
                     + src.signatures.len() * SIGNATURE_SIZE,
             ),
-            VersionedMessage::V2(_) => Err(wincode::WriteError::Custom(V2_UNSUPPORTED)),
+            VersionedMessage::V2(..) => {
+                Ok(<VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?
+                    + v2_tail(src)?.len())
+            }
         }
     }
 
@@ -470,7 +524,28 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                         .map_err(wincode::WriteError::Io)
                 }
             }
-            VersionedMessage::V2(_) => Err(wincode::WriteError::Custom(V2_UNSUPPORTED)),
+            VersionedMessage::V2(ref message, _) => {
+                // Check everything before writing anything.
+                let tail = v2_tail(src)?;
+                message
+                    .validate()
+                    .map_err(|_| wincode::WriteError::Custom("invalid v2 message"))?;
+                // `signatures` are identifiers of the typed signatures; they
+                // must still agree, or a change to them would be dropped.
+                if !src
+                    .typed_signature_refs()
+                    .map_err(|_| wincode::WriteError::Custom(V2_INCOMPLETE))?
+                    .iter()
+                    .map(TypedSignatureRef::id)
+                    .eq(src.signatures.iter().copied())
+                {
+                    return Err(wincode::WriteError::Custom(
+                        "v2 signatures differ from the typed signatures",
+                    ));
+                }
+                <VersionedMessage as SchemaWrite<C>>::write(writer.by_ref(), &src.message)?;
+                writer.write(tail).map_err(wincode::WriteError::Io)
+            }
         }
     }
 }
@@ -490,7 +565,10 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
         // - For `V1` messages, the first byte is the message version byte, which is always
         //   `> 128` and the top bit is always `1`.
 
-        use solana_message::v1::V1_PREFIX;
+        // - `V2` messages start with their own version byte, and are followed
+        //   by typed signatures.
+
+        use solana_message::{v1::V1_PREFIX, v2::V2_PREFIX};
         let discriminator = reader.take_byte()?;
 
         if discriminator & MESSAGE_VERSION_PREFIX == 0 {
@@ -539,6 +617,36 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
             dst.write(Self {
                 signatures,
                 message,
+            });
+        } else if discriminator == V2_PREFIX {
+            let message = <VersionedMessage as SchemaReadContext<C, _>>::get_with_context(
+                discriminator,
+                reader.by_ref(),
+            )?;
+            let VersionedMessage::V2(message, _) = message else {
+                return Err(ReadError::Custom("invalid message version"));
+            };
+
+            let mut signatures =
+                Vec::with_capacity(usize::from(message.header.num_required_signatures));
+            let mut tail = Vec::new();
+            for _ in 0..message.header.num_required_signatures {
+                let scheme = reader.take_byte()?;
+                let body_len = SignatureScheme::try_from(scheme)
+                    .map_err(|_| ReadError::Custom("unknown signature scheme"))?
+                    .encoded_len()
+                    - 1;
+                let start = tail.len();
+                tail.push(scheme);
+                tail.extend_from_slice(reader.take_scoped(body_len)?);
+                let signature = TypedSignatureRef::parse(&mut &tail[start..])
+                    .map_err(|_| ReadError::Custom("invalid typed signature"))?;
+                signatures.push(signature.id());
+            }
+
+            dst.write(Self {
+                signatures,
+                message: VersionedMessage::V2(message, TypedSignatureTail::from_encoded(tail)),
             });
         } else {
             return Err(ReadError::Custom("invalid transaction discriminator"));
@@ -697,7 +805,7 @@ mod tests {
         match &mut tx.message {
             VersionedMessage::Legacy(message) => message.account_keys.clear(),
             VersionedMessage::V0(message) => message.account_keys.clear(),
-            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+            VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                 message.account_keys.clear()
             }
         }

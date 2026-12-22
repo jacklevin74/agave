@@ -35,7 +35,7 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
             serialized_size,
         )?;
         if let solana_message::VersionedMessage::V1(message)
-        | solana_message::VersionedMessage::V2(message) =
+        | solana_message::VersionedMessage::V2(message, _) =
             &sanitized_versioned_tx.get_message().message
         {
             crate::transaction_limits::validate_transaction_config(&message.config)?;
@@ -184,8 +184,17 @@ impl StaticTransactionWithMeta for RuntimeTransaction<SanitizedTransaction> {
     }
 
     fn serialized_size(&self) -> usize {
-        wincode::serialized_size(&self.to_versioned_transaction())
-            .expect("versioned transaction serialization should succeed") as usize
+        let transaction = self.to_versioned_transaction();
+        match wincode::serialized_size(&transaction) {
+            Ok(size) => size as usize,
+            // Only a v2 transaction built without its typed signatures, which
+            // cannot be serialized: count what it holds.
+            Err(_) => transaction
+                .message
+                .serialize()
+                .len()
+                .saturating_add(std::mem::size_of_val(transaction.signatures.as_slice())),
+        }
     }
 }
 

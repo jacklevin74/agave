@@ -2708,7 +2708,10 @@ mod tests {
         };
         (
             sanitize(solana_message::VersionedMessage::V1(message.clone())),
-            sanitize(solana_message::VersionedMessage::V2(message)),
+            sanitize(solana_message::VersionedMessage::V2(
+                message,
+                solana_message::v2::TypedSignatureTail::default(),
+            )),
         )
     }
 

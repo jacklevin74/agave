@@ -63,8 +63,9 @@ pub enum VersionedMessage {
     Legacy(LegacyMessage),
     V0(v0::Message),
     V1(v1::Message),
-    /// SIMD-0759: same layout as v1, different version byte.
-    V2(v1::Message),
+    /// SIMD-0759: same layout as v1, different version byte. The second field
+    /// carries the transaction's typed signatures, if they were retained.
+    V2(v1::Message, v2::TypedSignatureTail),
 }
 
 impl VersionedMessage {
@@ -72,7 +73,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => message.sanitize(),
             Self::V0(message) => message.sanitize(),
-            Self::V1(message) | Self::V2(message) => message.sanitize(),
+            Self::V1(message) | Self::V2(message, _) => message.sanitize(),
         }
     }
 
@@ -80,7 +81,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.header,
             Self::V0(message) => &message.header,
-            Self::V1(message) | Self::V2(message) => &message.header,
+            Self::V1(message) | Self::V2(message, _) => &message.header,
         }
     }
 
@@ -88,7 +89,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.account_keys,
             Self::V0(message) => &message.account_keys,
-            Self::V1(message) | Self::V2(message) => &message.account_keys,
+            Self::V1(message) | Self::V2(message, _) => &message.account_keys,
         }
     }
 
@@ -96,7 +97,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(_) => None,
             Self::V0(message) => Some(&message.address_table_lookups),
-            Self::V1(_) | Self::V2(_) => None,
+            Self::V1(_) | Self::V2(..) => None,
         }
     }
 
@@ -125,7 +126,7 @@ impl VersionedMessage {
             Self::V0(message) => {
                 message.is_maybe_writable_with_reserved_addresses(index, reserved_addresses)
             }
-            Self::V1(message) | Self::V2(message) => {
+            Self::V1(message) | Self::V2(message, _) => {
                 message.is_maybe_writable_with_reserved_addresses(index, reserved_addresses)
             }
         }
@@ -147,7 +148,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => message.is_key_called_as_program(key_index),
             Self::V0(message) => message.is_key_called_as_program(key_index),
-            Self::V1(message) | Self::V2(message) => message.is_key_called_as_program(key_index),
+            Self::V1(message) | Self::V2(message, _) => message.is_key_called_as_program(key_index),
         }
     }
 
@@ -161,7 +162,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.recent_blockhash,
             Self::V0(message) => &message.recent_blockhash,
-            Self::V1(message) | Self::V2(message) => &message.lifetime_specifier,
+            Self::V1(message) | Self::V2(message, _) => &message.lifetime_specifier,
         }
     }
 
@@ -169,7 +170,9 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => message.recent_blockhash = recent_blockhash,
             Self::V0(message) => message.recent_blockhash = recent_blockhash,
-            Self::V1(message) | Self::V2(message) => message.lifetime_specifier = recent_blockhash,
+            Self::V1(message) | Self::V2(message, _) => {
+                message.lifetime_specifier = recent_blockhash
+            }
         }
     }
 
@@ -180,7 +183,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.instructions,
             Self::V0(message) => &message.instructions,
-            Self::V1(message) | Self::V2(message) => &message.instructions,
+            Self::V1(message) | Self::V2(message, _) => &message.instructions,
         }
     }
 
@@ -240,7 +243,7 @@ impl serde::Serialize for VersionedMessage {
                 seq.serialize_element(message)?;
                 seq.end()
             }
-            Self::V2(message) => {
+            Self::V2(message, _) => {
                 let mut seq = serializer.serialize_tuple(2)?;
                 seq.serialize_element(&crate::v2::V2_PREFIX)?;
                 seq.serialize_element(message)?;
@@ -367,12 +370,13 @@ impl<'de> serde::Deserialize<'de> for VersionedMessage {
                                 )?))
                             }
                             2 => {
-                                Ok(VersionedMessage::V2(seq.next_element()?.ok_or_else(
-                                    || {
+                                Ok(VersionedMessage::V2(
+                                    seq.next_element()?.ok_or_else(|| {
                                         // will never happen since tuple length is always 2
                                         de::Error::invalid_length(1, &self)
-                                    },
-                                )?))
+                                    })?,
+                                    v2::TypedSignatureTail::default(),
+                                ))
                             }
                             127 => {
                                 // 0xff is used as the first byte of the off-chain messages
@@ -410,7 +414,9 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedMessage {
             VersionedMessage::V0(message) => {
                 Ok(1 + <v0::Message as SchemaWrite<C>>::size_of(message)?)
             }
-            VersionedMessage::V1(message) | VersionedMessage::V2(message) => Ok(1 + message.size()),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
+                Ok(1 + message.size())
+            }
         }
     }
 
@@ -430,7 +436,7 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedMessage {
                 <u8 as SchemaWrite<C>>::write(writer.by_ref(), &crate::v1::V1_PREFIX)?;
                 <v1::Message as SchemaWrite<C>>::write(writer, message)
             }
-            VersionedMessage::V2(message) => {
+            VersionedMessage::V2(message, _) => {
                 <u8 as SchemaWrite<C>>::write(writer.by_ref(), &crate::v2::V2_PREFIX)?;
                 <v1::Message as SchemaWrite<C>>::write(writer, message)
             }
@@ -469,7 +475,10 @@ unsafe impl<'de, C: Config> SchemaReadContext<'de, C, u8> for VersionedMessage {
                 }
                 2 => {
                     let message = <v1::Message as SchemaRead<C>>::get(reader)?;
-                    dst.write(VersionedMessage::V2(message));
+                    dst.write(VersionedMessage::V2(
+                        message,
+                        v2::TypedSignatureTail::default(),
+                    ));
                     Ok(())
                 }
                 _ => Err(invalid_tag_encoding(version as usize)),
@@ -835,20 +844,20 @@ mod tests {
     fn test_v2_differs_from_v1_only_in_version_byte() {
         let message = v2_test_message();
         let v1_bytes = VersionedMessage::V1(message.clone()).serialize();
-        let v2_bytes = VersionedMessage::V2(message.clone()).serialize();
+        let v2_bytes = VersionedMessage::V2(message.clone(), Default::default()).serialize();
         assert_eq!(v2_bytes[0], 130);
         assert_eq!(v2_bytes[0], crate::v2::V2_PREFIX);
         assert_eq!(v2_bytes[1..], v1_bytes[1..]);
         assert_eq!(v2_bytes, crate::v2::serialize(&message));
         assert_eq!(
             wincode::deserialize::<VersionedMessage>(&v2_bytes).unwrap(),
-            VersionedMessage::V2(message)
+            VersionedMessage::V2(message, Default::default())
         );
     }
 
     #[test]
     fn test_v2_serde_roundtrip_and_sanitize() {
-        let versioned = VersionedMessage::V2(v2_test_message());
+        let versioned = VersionedMessage::V2(v2_test_message(), Default::default());
         let json = serde_json::to_string(&versioned).unwrap();
         assert_eq!(
             serde_json::from_str::<VersionedMessage>(&json).unwrap(),
@@ -858,7 +867,9 @@ mod tests {
 
         let mut invalid = v2_test_message();
         invalid.header.num_required_signatures = 0;
-        assert!(VersionedMessage::V2(invalid).sanitize().is_err());
+        assert!(VersionedMessage::V2(invalid, Default::default())
+            .sanitize()
+            .is_err());
     }
 
     #[cfg(all(feature = "wincode", feature = "blake3"))]
@@ -867,14 +878,14 @@ mod tests {
         let message = v2_test_message();
         assert_ne!(
             VersionedMessage::V1(message.clone()).hash(),
-            VersionedMessage::V2(message).hash()
+            VersionedMessage::V2(message, Default::default()).hash()
         );
     }
 
     #[cfg(feature = "wincode")]
     #[test]
     fn test_unknown_message_version_rejected() {
-        let mut bytes = VersionedMessage::V2(v2_test_message()).serialize();
+        let mut bytes = VersionedMessage::V2(v2_test_message(), Default::default()).serialize();
         bytes[0] = MESSAGE_VERSION_PREFIX | 3;
         assert!(wincode::deserialize::<VersionedMessage>(&bytes).is_err());
     }

@@ -47,6 +47,13 @@ impl SanitizedVersionedTransaction {
     /// if any signature is invalid.
     #[cfg(feature = "verify")]
     pub fn verify_and_hash_message(&self) -> TransactionResult<solana_hash::Hash> {
+        // Typed signatures cannot be verified here; fail closed.
+        if matches!(
+            self.message.message,
+            solana_message::VersionedMessage::V2(..)
+        ) {
+            return Err(solana_transaction_error::TransactionError::SignatureFailure);
+        }
         let message_bytes = self.message.message.serialize();
         crate::verify_signatures(
             &self.signatures,

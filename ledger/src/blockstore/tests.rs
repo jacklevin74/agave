@@ -8629,3 +8629,92 @@ fn test_connectivity_does_not_propagate_through_incomplete_slot() {
     assert!(!blockstore.meta(60).unwrap().unwrap().is_connected());
     assert!(!blockstore.meta(70).unwrap().unwrap().is_connected());
 }
+
+/// Blocks holding SIMD-0759 v2 transactions are readable, with their typed
+/// signatures.
+#[test]
+fn test_read_v2_transactions() {
+    use {
+        solana_message::{MessageHeader, v1},
+        solana_transaction::{
+            typed_signature::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, TypedSignature},
+            versioned::{VersionedTransaction, VersionedTransactionV2},
+        },
+    };
+
+    // The blockstore does not verify signatures, so these are placeholders.
+    let ed25519 = |fill| TypedSignature::Ed25519(Signature::from([fill; 64]));
+    let ml_dsa_44 = |fill| TypedSignature::MlDsa44 {
+        bump: 255,
+        public_key: Box::new([fill; ML_DSA_44_PUBLIC_KEY_LEN]),
+        signature: Box::new([fill; ML_DSA_44_SIGNATURE_LEN]),
+    };
+    let transaction = |signatures: Vec<TypedSignature>| {
+        let mut account_keys: Vec<_> = signatures.iter().map(|_| Pubkey::new_unique()).collect();
+        account_keys.push(Pubkey::new_unique());
+        let message = v1::Message {
+            header: MessageHeader {
+                num_required_signatures: signatures.len() as u8,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: v1::TransactionConfig::empty(),
+            lifetime_specifier: Hash::new_unique(),
+            instructions: vec![CompiledInstruction {
+                program_id_index: signatures.len() as u8,
+                accounts: vec![0],
+                data: vec![1],
+            }],
+            account_keys,
+        };
+        VersionedTransaction::from(VersionedTransactionV2 {
+            signatures,
+            message,
+        })
+    };
+    let transactions = vec![
+        transaction(vec![ed25519(1)]),
+        transaction(vec![ml_dsa_44(2)]),
+        transaction(vec![ml_dsa_44(3), ml_dsa_44(4)]),
+    ];
+    let entries = vec![Entry {
+        num_hashes: 1,
+        hash: Hash::new_unique(),
+        transactions: transactions.clone(),
+    }];
+
+    let slot = 1;
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let shreds = entries_to_test_shreds(&entries, slot, slot - 1, true, 0);
+    blockstore.insert_shreds(shreds, false).unwrap();
+    blockstore.set_roots([slot - 1, slot].iter()).unwrap();
+    for transaction in &transactions {
+        let status = TransactionStatusMeta::default().into();
+        blockstore
+            .transaction_status_cf
+            .put_protobuf((transaction.signatures[0], slot), &status)
+            .unwrap();
+    }
+
+    assert_eq!(blockstore.get_slot_entries(slot, 0).unwrap(), entries);
+
+    let block = blockstore.get_rooted_block(slot, false).unwrap();
+    assert_eq!(
+        block
+            .transactions
+            .iter()
+            .map(|tx| &tx.transaction)
+            .collect::<Vec<_>>(),
+        transactions.iter().collect::<Vec<_>>()
+    );
+
+    for transaction in &transactions {
+        let confirmed = blockstore
+            .get_rooted_transaction(transaction.signatures[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(&confirmed.get_transaction(), transaction);
+        assert_eq!(transaction.sanitize(), Ok(()));
+    }
+}

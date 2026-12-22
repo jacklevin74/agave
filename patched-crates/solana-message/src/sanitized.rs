@@ -4,7 +4,7 @@ use {
         legacy,
         v0::{self, LoadedAddresses},
         v1::CachedMessage,
-        AccountKeys, AddressLoader, MessageHeader, SanitizedVersionedMessage, VersionedMessage,
+        v2, AccountKeys, AddressLoader, MessageHeader, SanitizedVersionedMessage, VersionedMessage,
     },
     alloc::{borrow::Cow, vec::Vec},
     solana_address::Address,
@@ -75,8 +75,9 @@ pub enum SanitizedMessage {
     V0(v0::LoadedMessage<'static>),
     /// Sanitized version #1 message (4KB transactions, no address lookup tables)
     V1(CachedMessage<'static>),
-    /// Sanitized version #2 message (SIMD-0759 typed transaction signers)
-    V2(CachedMessage<'static>),
+    /// Sanitized version #2 message (SIMD-0759 typed transaction signers), with
+    /// the transaction's typed signatures if they were retained
+    V2(CachedMessage<'static>, v2::TypedSignatureTail),
 }
 
 impl SanitizedMessage {
@@ -104,8 +105,8 @@ impl SanitizedMessage {
             VersionedMessage::V1(message) => {
                 SanitizedMessage::V1(CachedMessage::new(message, reserved_account_keys))
             }
-            VersionedMessage::V2(message) => {
-                SanitizedMessage::V2(CachedMessage::new(message, reserved_account_keys))
+            VersionedMessage::V2(message, tail) => {
+                SanitizedMessage::V2(CachedMessage::new(message, reserved_account_keys), tail)
             }
         })
     }
@@ -127,7 +128,7 @@ impl SanitizedMessage {
         match self {
             SanitizedMessage::Legacy(message) => message.has_duplicates(),
             SanitizedMessage::V0(message) => message.has_duplicates(),
-            SanitizedMessage::V1(message) | SanitizedMessage::V2(message) => {
+            SanitizedMessage::V1(message) | SanitizedMessage::V2(message, _) => {
                 message.has_duplicates()
             }
         }
@@ -139,7 +140,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(legacy_message) => &legacy_message.message.header,
             Self::V0(loaded_msg) => &loaded_msg.message.header,
-            Self::V1(cached_msg) | Self::V2(cached_msg) => &cached_msg.message.header,
+            Self::V1(cached_msg) | Self::V2(cached_msg, _) => &cached_msg.message.header,
         }
     }
 
@@ -164,7 +165,9 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(legacy_message) => &legacy_message.message.recent_blockhash,
             Self::V0(loaded_msg) => &loaded_msg.message.recent_blockhash,
-            Self::V1(cached_msg) | Self::V2(cached_msg) => &cached_msg.message.lifetime_specifier,
+            Self::V1(cached_msg) | Self::V2(cached_msg, _) => {
+                &cached_msg.message.lifetime_specifier
+            }
         }
     }
 
@@ -174,7 +177,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(legacy_message) => &legacy_message.message.instructions,
             Self::V0(loaded_msg) => &loaded_msg.message.instructions,
-            Self::V1(cached_msg) | Self::V2(cached_msg) => &cached_msg.message.instructions,
+            Self::V1(cached_msg) | Self::V2(cached_msg, _) => &cached_msg.message.instructions,
         }
     }
 
@@ -198,7 +201,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(legacy_message) => &legacy_message.message.account_keys,
             Self::V0(loaded_msg) => &loaded_msg.message.account_keys,
-            Self::V1(cached_msg) | Self::V2(cached_msg) => &cached_msg.message.account_keys,
+            Self::V1(cached_msg) | Self::V2(cached_msg, _) => &cached_msg.message.account_keys,
         }
     }
 
@@ -207,7 +210,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(message) => message.account_keys(),
             Self::V0(message) => message.account_keys(),
-            Self::V1(message) | Self::V2(message) => message.account_keys(),
+            Self::V1(message) | Self::V2(message, _) => message.account_keys(),
         }
     }
 
@@ -226,7 +229,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(message) => message.is_key_called_as_program(key_index),
             Self::V0(message) => message.is_key_called_as_program(key_index),
-            Self::V1(message) | Self::V2(message) => message.is_key_called_as_program(key_index),
+            Self::V1(message) | Self::V2(message, _) => message.is_key_called_as_program(key_index),
         }
     }
 
@@ -236,7 +239,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(message) => message.is_writable(index),
             Self::V0(message) => message.is_writable(index),
-            Self::V1(message) | Self::V2(message) => message.is_writable(index),
+            Self::V1(message) | Self::V2(message, _) => message.is_writable(index),
         }
     }
 
@@ -297,7 +300,7 @@ impl SanitizedMessage {
         match self {
             Self::Legacy(message) => message.is_upgradeable_loader_present(),
             Self::V0(message) => message.is_upgradeable_loader_present(),
-            Self::V1(message) | Self::V2(message) => message.is_upgradeable_loader_present(),
+            Self::V1(message) | Self::V2(message, _) => message.is_upgradeable_loader_present(),
         }
     }
 

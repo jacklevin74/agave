@@ -1,20 +1,21 @@
 //! SIMD-0759 v2 transactions.
 //!
-//! [`VersionedTransaction`](super::VersionedTransaction) only holds 64-byte
-//! signatures, so v2 transactions have their own type:
+//! [`VersionedTransaction`](super::VersionedTransaction) holds 64-byte
+//! signature identifiers, and carries a v2 transaction's typed signatures
+//! alongside its message. This type is the typed form:
 //!
 //! ```text
 //! 0x82 || message (as v1) || typed_signature x num_required_signatures
 //! ```
 
-use {
-    crate::typed_signature::TypedSignature, alloc::vec::Vec, solana_message::v1,
-    solana_sanitize::SanitizeError,
-};
 #[cfg(feature = "wincode")]
+use solana_message::v2::{self, V2_PREFIX};
 use {
-    crate::typed_signature::TypedSignatureError,
-    solana_message::v2::{self, V2_PREFIX},
+    super::VersionedTransaction,
+    crate::typed_signature::{TypedSignature, TypedSignatureError},
+    alloc::vec::Vec,
+    solana_message::{v1, v2::TypedSignatureTail, VersionedMessage},
+    solana_sanitize::SanitizeError,
 };
 
 /// An atomic transaction with typed signatures.
@@ -24,6 +25,46 @@ pub struct VersionedTransactionV2 {
     pub signatures: Vec<TypedSignature>,
     /// Message to sign.
     pub message: v1::Message,
+}
+
+impl From<VersionedTransactionV2> for VersionedTransaction {
+    fn from(transaction: VersionedTransactionV2) -> Self {
+        let mut tail = Vec::new();
+        for signature in &transaction.signatures {
+            signature.encode_into(&mut tail);
+        }
+        Self {
+            signatures: transaction
+                .signatures
+                .iter()
+                .map(TypedSignature::id)
+                .collect(),
+            message: VersionedMessage::V2(
+                transaction.message,
+                TypedSignatureTail::from_encoded(tail),
+            ),
+        }
+    }
+}
+
+/// Fails unless `transaction` is v2 and retains its typed signatures.
+impl TryFrom<&VersionedTransaction> for VersionedTransactionV2 {
+    type Error = TypedSignatureError;
+
+    fn try_from(transaction: &VersionedTransaction) -> Result<Self, Self::Error> {
+        let signatures = transaction
+            .typed_signature_refs()?
+            .into_iter()
+            .map(TypedSignature::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let VersionedMessage::V2(message, _) = &transaction.message else {
+            return Err(TypedSignatureError::InvalidMessage);
+        };
+        Ok(Self {
+            signatures,
+            message: message.clone(),
+        })
+    }
 }
 
 impl VersionedTransactionV2 {
@@ -256,10 +297,10 @@ mod tests {
     }
 
     #[test]
-    fn test_versioned_transaction_rejects_v2() {
+    fn test_versioned_transaction_without_typed_signatures() {
         let tx = VersionedTransaction {
             signatures: vec![Signature::default()],
-            message: VersionedMessage::V2(message(1)),
+            message: VersionedMessage::V2(message(1), Default::default()),
         };
         assert_eq!(
             tx.version(),
@@ -267,8 +308,50 @@ mod tests {
         );
         assert_eq!(tx.sanitize(), Err(SanitizeError::InvalidValue));
         assert!(wincode::serialize(&tx).is_err());
+        assert!(wincode::serialized_size(&tx).is_err());
+        assert!(VersionedTransactionV2::try_from(&tx).is_err());
+    }
 
-        let bytes = transaction(vec![ed25519()]).serialize().unwrap();
-        assert!(wincode::deserialize::<VersionedTransaction>(&bytes).is_err());
+    #[test]
+    fn test_versioned_transaction_carries_v2() {
+        for signatures in [
+            vec![ed25519()],
+            vec![ml_dsa_44(10)],
+            vec![ml_dsa_44(10), ml_dsa_44(20)],
+            vec![ed25519(), ml_dsa_87()],
+        ] {
+            let v2 = transaction(signatures);
+            let bytes = v2.serialize().unwrap();
+            let tx = VersionedTransaction::from(v2.clone());
+            assert_eq!(tx.sanitize(), Ok(()));
+            assert_eq!(
+                tx.signatures,
+                v2.signatures
+                    .iter()
+                    .map(TypedSignature::id)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(wincode::serialize(&tx).unwrap(), bytes);
+            assert_eq!(wincode::serialized_size(&tx).unwrap(), bytes.len() as u64);
+            let decoded: VersionedTransaction = wincode::deserialize(&bytes).unwrap();
+            assert_eq!(decoded, tx);
+            assert_eq!(VersionedTransactionV2::try_from(&decoded), Ok(v2));
+            for len in 0..bytes.len() {
+                assert!(wincode::deserialize::<VersionedTransaction>(&bytes[..len]).is_err());
+            }
+
+            // Two transactions back to back, as in an entry.
+            let pair = vec![tx.clone(), tx.clone()];
+            let pair_bytes = wincode::serialize(&pair).unwrap();
+            assert_eq!(
+                wincode::deserialize::<Vec<VersionedTransaction>>(&pair_bytes).unwrap(),
+                pair
+            );
+
+            // Changed identifiers are not silently dropped.
+            let mut changed = tx;
+            changed.signatures[0] = Signature::default();
+            assert!(wincode::serialize(&changed).is_err());
+        }
     }
 }

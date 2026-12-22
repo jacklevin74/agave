@@ -123,6 +123,21 @@ pub struct UiConfirmedBlock {
 pub struct UiTransaction {
     pub signatures: Vec<String>,
     pub message: UiMessage,
+    /// SIMD-0759 v2 only. `signatures` then holds their 64-byte identifiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_signatures: Option<Vec<UiTypedSignature>>,
+}
+
+/// A SIMD-0759 typed signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTypedSignature {
+    /// `0` Ed25519, `1` ML-DSA-44, `3` ML-DSA-87.
+    pub scheme: u8,
+    /// The signer's address.
+    pub signer: String,
+    /// The raw signature field, base64.
+    pub signature: String,
 }
 
 /// A duplicate representation of a Message, in parsed format, for pretty JSON serialization

@@ -82,8 +82,8 @@ impl SanitizedTransaction {
             VersionedMessage::V1(message) => {
                 SanitizedMessage::V1(CachedMessage::new(message, reserved_account_keys))
             }
-            VersionedMessage::V2(message) => {
-                SanitizedMessage::V2(CachedMessage::new(message, reserved_account_keys))
+            VersionedMessage::V2(message, tail) => {
+                SanitizedMessage::V2(CachedMessage::new(message, reserved_account_keys), tail)
             }
         };
 
@@ -221,10 +221,11 @@ impl SanitizedTransaction {
                 message: VersionedMessage::V1(v1::Message::clone(&sanitized_msg.message)),
                 signatures,
             },
-            // The typed signatures are not retained here, so the result
-            // cannot be serialized or sanitized.
-            SanitizedMessage::V2(sanitized_msg) => VersionedTransaction {
-                message: VersionedMessage::V2(v1::Message::clone(&sanitized_msg.message)),
+            SanitizedMessage::V2(sanitized_msg, tail) => VersionedTransaction {
+                message: VersionedMessage::V2(
+                    v1::Message::clone(&sanitized_msg.message),
+                    tail.clone(),
+                ),
                 signatures,
             },
         }
@@ -265,7 +266,7 @@ impl SanitizedTransaction {
     /// Return the list of addresses loaded from on-chain address lookup tables
     pub fn get_loaded_addresses(&self) -> LoadedAddresses {
         match &self.message {
-            SanitizedMessage::Legacy(_) | SanitizedMessage::V1(_) | SanitizedMessage::V2(_) => {
+            SanitizedMessage::Legacy(_) | SanitizedMessage::V1(_) | SanitizedMessage::V2(..) => {
                 LoadedAddresses::default()
             }
             SanitizedMessage::V0(message) => LoadedAddresses::clone(&message.loaded_addresses),
@@ -279,7 +280,9 @@ impl SanitizedTransaction {
             SanitizedMessage::Legacy(legacy_message) => legacy_message.message.serialize(),
             SanitizedMessage::V0(loaded_msg) => loaded_msg.message.serialize(),
             SanitizedMessage::V1(cached_msg) => cached_msg.message.serialize(),
-            SanitizedMessage::V2(cached_msg) => solana_message::v2::serialize(&cached_msg.message),
+            SanitizedMessage::V2(cached_msg, _) => {
+                solana_message::v2::serialize(&cached_msg.message)
+            }
         }
     }
 
