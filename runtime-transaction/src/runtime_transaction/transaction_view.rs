@@ -117,8 +117,9 @@ where
     // signatures sit outside the message, so `message_hash` is already the
     // same for every re-signing and no signing payload key is needed.
     let is_v2 = matches!(transaction.version(), TransactionVersion::V2);
+    let typed_signers = count_typed_mldsa_signatures(transaction);
     let (num_mldsa_account_signatures, num_mldsa_87_account_signatures) = if is_v2 {
-        count_typed_mldsa_signatures(transaction)
+        (typed_signers.total, typed_signers.mldsa_87)
     } else {
         (
             precompile_signature_details.num_mldsa_account_signatures,
@@ -144,23 +145,38 @@ where
             .num_mldsa_87_instruction_signatures,
         num_mldsa_87_account_signatures,
         mldsa_signers_are_typed: is_v2,
+        typed_mldsa_signer_mask: typed_signers.mask,
         mldsa_signing_payload_hash,
     })
 }
 
-/// `(all, ML-DSA-87)` ML-DSA typed signatures of a v2 transaction.
+/// The ML-DSA typed signatures of a transaction; all zero unless it is v2.
+#[derive(Default)]
+struct TypedMlDsaSigners {
+    total: u64,
+    mldsa_87: u64,
+    /// Bit `i` for required signer `i`.
+    mask: u16,
+}
+
 fn count_typed_mldsa_signatures<D: AsRef<[u8]>>(
     transaction: &SanitizedTransactionView<D>,
-) -> (u64, u64) {
-    transaction
-        .typed_signatures_iter()
-        .fold((0u64, 0u64), |(all, mldsa_87), signature| {
-            match signature.scheme() {
-                SCHEME_ML_DSA_44 => (all.saturating_add(1), mldsa_87),
-                SCHEME_ML_DSA_87 => (all.saturating_add(1), mldsa_87.saturating_add(1)),
-                _ => (all, mldsa_87),
-            }
-        })
+) -> TypedMlDsaSigners {
+    let mut signers = TypedMlDsaSigners::default();
+    for (index, signature) in (0u32..).zip(transaction.typed_signatures_iter()) {
+        let scheme = signature.scheme();
+        if scheme != SCHEME_ML_DSA_44 && scheme != SCHEME_ML_DSA_87 {
+            continue;
+        }
+        signers.total = signers.total.saturating_add(1);
+        if scheme == SCHEME_ML_DSA_87 {
+            signers.mldsa_87 = signers.mldsa_87.saturating_add(1);
+        }
+        // Sanitization allows at most 12 signatures; a signer past the mask
+        // would count as not post-quantum.
+        signers.mask |= 1u16.checked_shl(index).unwrap_or(0);
+    }
+    signers
 }
 
 impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {

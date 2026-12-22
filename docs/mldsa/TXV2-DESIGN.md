@@ -74,6 +74,15 @@ In `Entry::hash_transactions` / PoH Merkle tree construction, each typed signatu
 - **Coexistence with custom v1 (`enable_mldsa_accounts`):** Kept intact; existing v1 native ML-DSA accounts and `mldsa-rekey` continue working unchanged.
 - **Re-key and `require_mldsa_transaction_signers`:** Under `require_mldsa_transaction_signers`, any v2 signer using a PQ typed scheme (`0x01` or `0x03`) satisfies the requirement. Ed25519 (`0x00`) signers in v2 remain subject to `require_mldsa_rekey_signature` and `require_mldsa_transaction_signers`. Multi-signer flows (validator anchor/identity changes, vote account creation, payer != authority, `*Checked` authority handovers, 2-of-2 multisig) work natively in v2 with 2x ML-DSA-44.
 
+### Not yet supported: v2 in blocks (do not activate `enable_tx_v2`)
+
+`Entry` holds `VersionedTransaction`s, which have no typed signatures and refuse to serialize a v2 message. Until entries can carry v2:
+
+- The leader (`banking_stage::consumer`) drops v2 transactions with `UnsupportedVersion`. RPC still accepts, simulates and forwards them, so a sent v2 transaction passes preflight and never lands.
+- `Bank::verify_transaction` and execution accept v2, and replay parses v2 entries, but code that deserializes `Vec<Entry>` (blockstore history reads such as `getBlock` / `getTransaction`) cannot read a block containing one. Only a modified leader could produce such a block.
+
+Also open: `getFeeForMessage` sees only the message, which does not name signature schemes, so it does not include ML-DSA typed signer costs.
+
 ## 4. Owner Decisions Remaining
 
 1. **Custom v1 (`enable_mldsa_accounts`) lifecycle:** Keep both custom v1 and TxV2 permanently, or deprecate/drop custom v1 before public mainnet launch?

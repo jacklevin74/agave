@@ -138,11 +138,12 @@ impl Bank {
         transaction: &impl TransactionWithMeta,
         transaction_configuration: &TransactionConfiguration,
     ) -> u64 {
-        let fee_details = solana_fee::calculate_fee_details_with_compute_unit_limit(
+        let fee_details = solana_fee::calculate_fee_details_with_typed_signers(
             transaction,
             self.fee_structure().lamports_per_signature,
             transaction_configuration.priority_fee_lamports,
             Some(transaction_configuration.compute_unit_limit),
+            super::check_transactions::typed_signers(transaction),
             self.fee_features(),
         );
         let FeeDistribution {

@@ -272,7 +272,7 @@ fn write_transaction<W: io::Write>(
         write_address_table_lookups(w, address_table_lookups, prefix)?;
     }
 
-    if let VersionedMessage::V1(message) = message {
+    if let VersionedMessage::V1(message) | VersionedMessage::V2(message) = message {
         write_transaction_config(w, &message.config, prefix)?;
     }
 

@@ -44,6 +44,7 @@ solana-transaction = { workspace = true }
 solana-transaction-error = { workspace = true }
 solana-vote-program = { workspace = true }
 wincode = { workspace = true }
+x1-mldsa-account = { workspace = true }
 x1-mldsa-program = { workspace = true }
 
 [dev-dependencies]

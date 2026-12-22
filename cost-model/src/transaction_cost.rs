@@ -1,6 +1,10 @@
 use {
+    solana_runtime_transaction::transaction_meta::TransactionMeta,
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_transaction::versioned::TransactionVersion,
+    x1_mldsa_account::tx_v2::{
+        ED25519_TYPED_SIGNATURE_LEN, ML_DSA_44_TYPED_SIGNATURE_LEN, ML_DSA_87_TYPED_SIGNATURE_LEN,
+    },
 };
 
 /// Largest `TransactionConfig` value section of a v1 message: priority fee (8)
@@ -188,13 +192,35 @@ pub struct TrackedCost {
 }
 
 /// Bytes a transaction counts toward the per-block v1 byte budget: its wire
-/// size if it is a v1 transaction, 0 otherwise.
-pub fn block_budget_bytes(message: &impl SVMStaticMessage) -> u64 {
-    if message.version() == TransactionVersion::Number(1) {
-        transaction_wire_size(message)
-    } else {
-        0
+/// size if it is a v1 or v2 transaction, 0 otherwise.
+pub fn block_budget_bytes(transaction: &(impl TransactionMeta + SVMStaticMessage)) -> u64 {
+    match transaction.version() {
+        TransactionVersion::Number(1) => transaction_wire_size(transaction),
+        TransactionVersion::Number(2) => v2_wire_size(transaction),
+        _ => 0,
     }
+}
+
+/// [`transaction_wire_size`] with the typed signatures of a v2 transaction in
+/// place of 64-byte ones.
+fn v2_wire_size(transaction: &(impl TransactionMeta + SVMStaticMessage)) -> u64 {
+    let num_signatures = transaction.num_transaction_signatures();
+    let mldsa = transaction
+        .num_mldsa_account_signatures()
+        .min(num_signatures);
+    let mldsa_87 = transaction.num_mldsa_87_account_signatures().min(mldsa);
+    let bytes = |len: usize, count: u64| (len as u64).saturating_mul(count);
+    transaction_wire_size(transaction)
+        .saturating_sub(bytes(64, num_signatures))
+        .saturating_add(bytes(
+            ED25519_TYPED_SIGNATURE_LEN,
+            num_signatures.saturating_sub(mldsa),
+        ))
+        .saturating_add(bytes(
+            ML_DSA_44_TYPED_SIGNATURE_LEN,
+            mldsa.saturating_sub(mldsa_87),
+        ))
+        .saturating_add(bytes(ML_DSA_87_TYPED_SIGNATURE_LEN, mldsa_87))
 }
 
 #[cfg(test)]
@@ -207,9 +233,7 @@ mod tests {
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::SimpleAddressLoader,
-        solana_runtime_transaction::{
-            runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
-        },
+        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction},
         solana_vote::vote_transaction,
         solana_vote_program::vote_state::TowerSync,

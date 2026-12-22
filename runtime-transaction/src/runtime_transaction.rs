@@ -101,6 +101,9 @@ impl<T> TransactionMeta for RuntimeTransaction<T> {
     fn mldsa_signers_are_typed(&self) -> bool {
         self.meta.mldsa_signers_are_typed
     }
+    fn typed_mldsa_signer_mask(&self) -> u16 {
+        self.meta.typed_mldsa_signer_mask
+    }
     fn mldsa_signing_payload_hash(&self) -> Option<Hash> {
         self.meta.mldsa_signing_payload_hash
     }

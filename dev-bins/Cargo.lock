@@ -6727,6 +6727,7 @@ dependencies = [
  "solana-transaction-error",
  "solana-vote-program",
  "wincode",
+ "x1-mldsa-account",
  "x1-mldsa-program",
 ]
 
@@ -8051,6 +8052,7 @@ dependencies = [
  "tokio",
  "tokio-util 0.7.19",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
