@@ -6848,6 +6848,101 @@ pub mod tests {
         ]
     }
 
+    /// SIMD-0759: replay rejects a block with a v2 transaction while a gate it
+    /// needs is inactive.
+    #[test_case(None, false, None; "all_on")]
+    #[test_case(None, true, None; "all_on_mldsa_87")]
+    #[test_case(
+        Some(agave_feature_set::enable_tx_v2::id()), false,
+        Some(TransactionError::UnsupportedVersion);
+        "tx_v2_off"
+    )]
+    #[test_case(
+        Some(agave_feature_set::enable_x1_tx_v1_fees::id()), false,
+        Some(TransactionError::UnsupportedVersion);
+        "x1_tx_v1_fees_off"
+    )]
+    #[test_case(Some(agave_feature_set::enable_mldsa_87::id()), false, None; "mldsa_87_off_unused")]
+    #[test_case(
+        Some(agave_feature_set::enable_mldsa_87::id()), true,
+        Some(TransactionError::SignatureFailure);
+        "mldsa_87_off"
+    )]
+    fn test_process_entries_tx_v2_feature_gates(
+        disabled: Option<Pubkey>,
+        mldsa_87_signer: bool,
+        expected: Option<TransactionError>,
+    ) {
+        use x1_mldsa_account::tx_v2::builder::{
+            TypedMlDsaKeypair, TypedSigner, build_v2_transaction,
+        };
+
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100 * LAMPORTS_PER_SOL);
+        if let Some(feature) = disabled {
+            solana_runtime::genesis_utils::deactivate_features(&mut genesis_config, &vec![feature]);
+        }
+        let key = if mldsa_87_signer {
+            TypedMlDsaKeypair::from_xi_87(&[1; 32])
+        } else {
+            TypedMlDsaKeypair::from_seed_44(&[1; 32])
+        };
+        let signers = [
+            TypedSigner::Ed25519(&mint_keypair),
+            TypedSigner::ml_dsa(&key).unwrap(),
+        ];
+        let authority = signers[1].address().unwrap();
+        genesis_config.add_account(
+            authority,
+            AccountSharedData::new(
+                10 * LAMPORTS_PER_SOL,
+                0,
+                &solana_system_interface::program::id(),
+            ),
+        );
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+        let destination = solana_pubkey::new_rand();
+        let message = solana_message::v1::Message::try_compile_with_config(
+            &mint_keypair.pubkey(),
+            &[solana_system_interface::instruction::transfer(
+                &authority,
+                &destination,
+                LAMPORTS_PER_SOL,
+            )],
+            bank.last_blockhash(),
+            solana_message::v1::TransactionConfig::empty()
+                .with_compute_unit_limit(10_000)
+                .with_loaded_accounts_data_size_limit(64 * 1024),
+        )
+        .unwrap();
+        let wire = build_v2_transaction(&message, &signers)
+            .unwrap()
+            .serialize();
+        let transaction: solana_transaction::versioned::VersionedTransaction =
+            wincode::deserialize(&wire).unwrap();
+        let entry =
+            solana_entry::entry::next_versioned_entry(&bank.last_blockhash(), 1, vec![transaction]);
+
+        let result = process_entries_for_tests_with_scheduler(&bank, vec![entry]);
+        match expected {
+            None => {
+                result.unwrap();
+                assert_eq!(bank.get_balance(&destination), LAMPORTS_PER_SOL);
+            }
+            Some(expected) => {
+                assert_matches!(
+                    result,
+                    Err(BlockstoreProcessorError::InvalidTransaction(err)) if err == expected
+                );
+                assert_eq!(bank.get_balance(&destination), 0);
+            }
+        }
+    }
+
     #[test]
     fn test_confirm_slot_entries_progress_num_txs_indexes() {
         let GenesisConfigInfo {
