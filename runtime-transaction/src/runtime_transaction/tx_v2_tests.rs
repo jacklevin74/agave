@@ -17,7 +17,7 @@ use {
     solana_keypair::Keypair,
     solana_message::{
         MessageHeader, SanitizedMessage, SimpleAddressLoader, VersionedMessage,
-        compiled_instruction::CompiledInstruction, v1,
+        compiled_instruction::CompiledInstruction, v0::LoadedAddresses, v1,
     },
     solana_pubkey::Pubkey,
     solana_signer::Signer,
@@ -243,7 +243,8 @@ fn assert_same_metadata(bytes: &[u8]) {
     // And through to the resolved `SanitizedTransaction`.
     let sanitized_tx = RuntimeTransaction::<SanitizedTransaction>::try_from(
         sdk_tx,
-        SimpleAddressLoader::Disabled,
+        // v0 needs an enabled loader, even with no lookup tables.
+        SimpleAddressLoader::Enabled(LoadedAddresses::default()),
         &ReservedAccountKeys::empty_key_set(),
     )
     .unwrap();
