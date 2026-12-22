@@ -83,6 +83,7 @@ The leader records v2 transactions into entries, and they are read back from the
 - **Wire format:** wincode writes and reads `0x82 || message || typed signatures` for `VersionedTransaction`, so `Vec<Entry>` and `BlockComponent` round trip byte for byte. Legacy, v0 and v1 encodings are unchanged. `VersionedTransactionV2` converts to and from it.
 - **Fail closed:** a v2 value without its typed signatures (for example one built by hand, or passed through serde) does not sanitize or serialize. So does one whose `signatures` no longer match the typed signatures. `VersionedTransaction::verify_and_hash_message` and `SanitizedTransaction::verify` reject every v2 transaction; typed signatures are verified from transaction views.
 - **Signature metadata:** the view path and the `VersionedTransaction` path both count ML-DSA signers from the typed signatures.
+- **Transactions per entry:** the preallocation bound counts 152 bytes per transaction (`TRANSACTION_PREALLOC_SIZE`), the size of `VersionedTransaction` before v2, so v2 does not change which blocks are accepted.
 - **PoH:** `hash_transactions` and `next_hash` hash the raw signature fields, matching replay.
 - **RPC:** `binary`, `base58` and `base64` return the wire bytes. `json` and `jsonParsed` add `typedSignatures`, a list of `{scheme, signer, signature}` with a base64 signature.
 - **Protobuf storage:** `Message.typed_signature_tail` keeps the typed signatures through bigtable.
