@@ -33,6 +33,8 @@ use {
 
 mod sdk_transactions;
 mod transaction_view;
+#[cfg(test)]
+mod tx_v2_tests;
 
 pub type ReplayTransaction = RuntimeTransaction<ResolvedTransactionView<Bytes>>;
 
@@ -95,6 +97,9 @@ impl<T> TransactionMeta for RuntimeTransaction<T> {
     }
     fn num_mldsa_87_account_signatures(&self) -> u64 {
         self.meta.num_mldsa_87_account_signatures
+    }
+    fn mldsa_signers_are_typed(&self) -> bool {
+        self.meta.mldsa_signers_are_typed
     }
     fn mldsa_signing_payload_hash(&self) -> Option<Hash> {
         self.meta.mldsa_signing_payload_hash

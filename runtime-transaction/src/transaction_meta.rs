@@ -54,6 +54,12 @@ pub trait TransactionMeta {
     fn num_mldsa_87_instruction_signatures(&self) -> u64;
     /// The ML-DSA-87 signers among [`Self::num_mldsa_account_signatures`].
     fn num_mldsa_87_account_signatures(&self) -> u64;
+    /// Whether [`Self::num_mldsa_account_signatures`] counts SIMD-0759 v2
+    /// typed signatures rather than v1 auth instruction entries. Typed
+    /// signatures are priced whether or not `enable_mldsa_accounts` is active.
+    fn mldsa_signers_are_typed(&self) -> bool {
+        false
+    }
     /// For a native ML-DSA account transaction (one with an ML-DSA signer
     /// slot and a well-formed auth instruction): a hash of its signing
     /// payload, i.e. of the message with every auth entry signature zeroed.
@@ -98,6 +104,7 @@ pub(crate) struct CachedTransactionMeta {
     pub(crate) num_mldsa_account_signatures: u64,
     pub(crate) num_mldsa_87_instruction_signatures: u64,
     pub(crate) num_mldsa_87_account_signatures: u64,
+    pub(crate) mldsa_signers_are_typed: bool,
     pub(crate) mldsa_signing_payload_hash: Option<Hash>,
 }
 
@@ -157,7 +164,9 @@ impl VersionedTransactionConfiguration {
         message: &SanitizedMessage,
     ) -> Result<Self, TransactionError> {
         match message {
-            SanitizedMessage::V1(message) => Ok(Self::from_v1_config(&message.message.config)),
+            SanitizedMessage::V1(message) | SanitizedMessage::V2(message) => {
+                Ok(Self::from_v1_config(&message.message.config))
+            }
             SanitizedMessage::Legacy(_) | SanitizedMessage::V0(_) => {
                 Self::try_from_legacy_and_v0_instructions(
                     SVMStaticMessage::program_instructions_iter(message),
@@ -170,7 +179,9 @@ impl VersionedTransactionConfiguration {
         message: &SanitizedVersionedMessage,
     ) -> Result<Self, TransactionError> {
         match &message.message {
-            VersionedMessage::V1(message) => Ok(Self::from_v1_config(&message.config)),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                Ok(Self::from_v1_config(&message.config))
+            }
             VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {
                 Self::try_from_legacy_and_v0_instructions(
                     message

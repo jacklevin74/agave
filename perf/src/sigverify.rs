@@ -31,6 +31,9 @@ pub struct SigverifyFeatures {
     /// X1 `enable_mldsa_account_rekey` (gap 5): auth entries for Ed25519
     /// (re-keyed) signers are verified too.
     pub enable_mldsa_account_rekey: bool,
+    /// SIMD-0759 v2 transactions accepted: X1 `FeatureSnapshot::accepts_tx_v2`
+    /// (`enable_tx_v2` and `enable_x1_tx_v1_fees`).
+    pub enable_tx_v2: bool,
 }
 
 /// `agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE` (perf does not
@@ -44,6 +47,17 @@ impl SigverifyFeatures {
     /// `enable_tx_v1_8k` is active.
     pub fn max_v1_transaction_size(&self) -> Option<usize> {
         self.enable_tx_v1.then_some(if self.enable_tx_v1_8k {
+            TX_V1_8K_MAX_TRANSACTION_SIZE
+        } else {
+            solana_message::v1::MAX_TRANSACTION_SIZE
+        })
+    }
+
+    /// Largest v2 transaction sigverify accepts, or `None` while v2
+    /// transactions are not accepted. The same caps as v1, but independent of
+    /// `enable_tx_v1`.
+    pub fn max_v2_transaction_size(&self) -> Option<usize> {
+        self.enable_tx_v2.then_some(if self.enable_tx_v1_8k {
             TX_V1_8K_MAX_TRANSACTION_SIZE
         } else {
             solana_message::v1::MAX_TRANSACTION_SIZE
@@ -91,6 +105,14 @@ fn verify_packet(
             return false;
         }
 
+        if matches!(view.version(), TransactionVersion::V2)
+            && features
+                .max_v2_transaction_size()
+                .is_none_or(|max_size| data.len() > max_size)
+        {
+            return false;
+        }
+
         // X1 (external audit M3): an Ed25519-only v1 transaction with an auth
         // instruction is verified here without its auth entries while re-key
         // auth is off (and refused by the bank then). Drop it: held across
@@ -130,16 +152,48 @@ fn verify_packet(
 /// both in `mldsa_features`) are verified on the CPU against the auth
 /// instruction in the message. A transaction with an ML-DSA signer slot fails
 /// while a gate it needs is inactive.
+///
+/// SIMD-0759 v2 typed signatures are all verified on the CPU; of
+/// `mldsa_features` only `enable_mldsa_87` applies to them. Whether v2 is
+/// accepted at all is the caller's check.
 pub fn verify_transaction_view_signatures<D: AsRef<[u8]>>(
     view: &SanitizedTransactionView<D>,
     mldsa_features: x1_mldsa_account::AccountFeatures,
 ) -> bool {
+    if matches!(view.version(), TransactionVersion::V2) {
+        return verify_typed_signatures(view, mldsa_features.enable_mldsa_87);
+    }
     x1_mldsa_account::verify_transaction_signatures(
         view.message_data(),
         view.signatures(),
         view.static_account_keys(),
         mldsa_features,
     )
+}
+
+/// Every typed signature of a v2 transaction against its signer account key.
+fn verify_typed_signatures<D: AsRef<[u8]>>(
+    view: &SanitizedTransactionView<D>,
+    enable_mldsa_87: bool,
+) -> bool {
+    let message = view.message_data();
+    // Sanitization guarantees one typed signature per required signer and at
+    // least as many account keys.
+    view.typed_signatures_iter()
+        .zip(view.static_account_keys())
+        .all(|(signature, signer)| {
+            let public_key = signature.public_key();
+            x1_mldsa_account::tx_v2::verify_typed_signature(
+                signature.scheme(),
+                signature.bump(),
+                (!public_key.is_empty()).then_some(public_key),
+                signature.signature_bytes(),
+                message,
+                signer,
+                enable_mldsa_87,
+            )
+            .is_ok()
+        })
 }
 
 pub fn count_packets_in_batches(batches: &[PacketBatch]) -> usize {
@@ -975,6 +1029,7 @@ mod tests {
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
             enable_mldsa_account_rekey: false,
+            enable_tx_v2: false,
         };
         assert!(verify_packet(&mut packet_of(&tx), false, features));
     }
@@ -998,6 +1053,7 @@ mod tests {
             enable_mldsa_accounts: true,
             enable_mldsa_87,
             enable_mldsa_account_rekey: false,
+            enable_tx_v2: false,
         };
         let tx87 = mldsa_87_transfer_tx();
         assert_eq!(wincode::serialize(&tx87).unwrap().len(), 7487);
@@ -1020,6 +1076,7 @@ mod tests {
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
             enable_mldsa_account_rekey: false,
+            enable_tx_v2: false,
         };
         let mut tx = mldsa_87_transfer_tx();
         if let VersionedMessage::V1(message) = &mut tx.message {
@@ -1115,5 +1172,123 @@ mod tests {
             &view,
             AccountFeatures::default()
         ));
+    }
+
+    use x1_mldsa_account::tx_v2::builder::{
+        TypedMlDsaKeypair, TypedSigner, V2Transaction, build_v2_transaction,
+    };
+
+    fn v2_tx(signers: &[TypedSigner]) -> V2Transaction {
+        let mut account_keys: Vec<Pubkey> = signers
+            .iter()
+            .map(|signer| signer.address().unwrap())
+            .collect();
+        account_keys.push(Pubkey::new_unique());
+        let message = solana_message::v1::Message {
+            header: MessageHeader {
+                num_required_signatures: signers.len() as u8,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: solana_message::v1::TransactionConfig::empty(),
+            lifetime_specifier: Hash::new_unique(),
+            instructions: vec![CompiledInstruction {
+                program_id_index: signers.len() as u8,
+                accounts: vec![0],
+                data: vec![1],
+            }],
+            account_keys,
+        };
+        build_v2_transaction(&message, signers).unwrap()
+    }
+
+    fn v2_packet(tx: &V2Transaction) -> BytesPacket {
+        BytesPacket::from_bytes(None, Bytes::from(tx.serialize()))
+    }
+
+    fn v2_features(
+        enable_tx_v2: bool,
+        enable_tx_v1_8k: bool,
+        enable_mldsa_87: bool,
+    ) -> SigverifyFeatures {
+        SigverifyFeatures {
+            enable_tx_v2,
+            enable_tx_v1_8k,
+            enable_mldsa_87,
+            ..SigverifyFeatures::default()
+        }
+    }
+
+    fn v2_verifies(tx: &V2Transaction, features: SigverifyFeatures) -> bool {
+        verify_packet(&mut v2_packet(tx), false, features)
+    }
+
+    #[test]
+    fn test_verify_packet_v2_gate_and_signers() {
+        let payer = Keypair::new();
+        let first = TypedMlDsaKeypair::from_seed_44(&[1; 32]);
+        let second = TypedMlDsaKeypair::from_seed_44(&[2; 32]);
+        let ed25519 = TypedSigner::Ed25519(&payer);
+        let first = TypedSigner::ml_dsa(&first).unwrap();
+        let second = TypedSigner::ml_dsa(&second).unwrap();
+
+        // (signers, needs `enable_tx_v1_8k`)
+        let cases: [(&[TypedSigner], bool); 4] = [
+            (&[ed25519], false),
+            (&[first], false),
+            (&[first, second], true),
+            (&[ed25519, first], false),
+        ];
+        for (signers, needs_8k) in cases {
+            let tx = v2_tx(signers);
+            assert!(!v2_verifies(&tx, v2_features(false, true, true)));
+            assert!(v2_verifies(&tx, v2_features(true, true, false)));
+            assert_eq!(v2_verifies(&tx, v2_features(true, false, false)), !needs_8k);
+            let mut packet = v2_packet(&tx);
+            assert!(!verify_packet(
+                &mut packet,
+                true,
+                v2_features(true, true, true)
+            ));
+            assert!(!packet.meta().is_simple_vote_tx());
+        }
+    }
+
+    #[test]
+    fn test_verify_packet_v2_mldsa_87_gate() {
+        let key = TypedMlDsaKeypair::from_xi_87(&[3; 32]);
+        let tx = v2_tx(&[TypedSigner::ml_dsa(&key).unwrap()]);
+        assert!(v2_verifies(&tx, v2_features(true, true, true)));
+        assert!(!v2_verifies(&tx, v2_features(true, true, false)));
+        assert!(!v2_verifies(&tx, v2_features(true, false, true)));
+    }
+
+    #[test]
+    fn test_verify_packet_v2_invalid_signatures() {
+        let payer = Keypair::new();
+        let key = TypedMlDsaKeypair::from_seed_44(&[4; 32]);
+        let tx = v2_tx(&[
+            TypedSigner::Ed25519(&payer),
+            TypedSigner::ml_dsa(&key).unwrap(),
+        ]);
+        let features = v2_features(true, true, true);
+        assert!(v2_verifies(&tx, features));
+        for index in 0..2 {
+            let mut bad = tx.clone();
+            bad.signatures[index].signature[7] ^= 1;
+            assert!(!v2_verifies(&bad, features));
+        }
+        // Public key and bump must derive the signer address.
+        let mut bad = tx.clone();
+        bad.signatures[1].public_key.as_mut().unwrap()[0] ^= 1;
+        assert!(!v2_verifies(&bad, features));
+        let mut bad = tx.clone();
+        *bad.signatures[1].bump.as_mut().unwrap() ^= 1;
+        assert!(!v2_verifies(&bad, features));
+        // Changed message.
+        let mut bad = tx;
+        let last = bad.message_bytes.len() - 1;
+        bad.message_bytes[last] ^= 1;
+        assert!(!v2_verifies(&bad, features));
     }
 }

@@ -277,6 +277,8 @@ fn sigverify_features(bank: &Bank) -> sigverify::SigverifyFeatures {
         enable_mldsa_accounts: mldsa.enable_mldsa_accounts,
         enable_mldsa_87: mldsa.enable_mldsa_87,
         enable_mldsa_account_rekey: mldsa.enable_rekey_auth,
+        // X1: v2 needs `enable_tx_v2` and `enable_x1_tx_v1_fees`.
+        enable_tx_v2: snapshot.accepts_tx_v2(),
     }
 }
 
@@ -333,6 +335,7 @@ mod tests {
             enable_mldsa_accounts: false,
             enable_mldsa_87: false,
             enable_mldsa_account_rekey: false,
+            enable_tx_v2: false,
         };
         assert_eq!(
             features.max_v1_transaction_size(),
@@ -357,6 +360,7 @@ mod tests {
             agave_feature_set::enable_x1_tx_v1_fees::id(),
             agave_feature_set::enable_mldsa_accounts::id(),
             agave_feature_set::enable_mldsa_87::id(),
+            agave_feature_set::enable_tx_v2::id(),
         ];
         let mut bank = Bank::new_for_tests(&create_genesis_config(1).genesis_config);
         for id in &ids {
@@ -382,6 +386,7 @@ mod tests {
                 enable_mldsa_accounts: true,
                 enable_mldsa_87: true,
                 enable_mldsa_account_rekey: false,
+                enable_tx_v2: true,
             }
         );
     }

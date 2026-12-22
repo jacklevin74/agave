@@ -11537,6 +11537,7 @@ dependencies = [
  "solana-message",
  "solana-sanitize",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-short-vec",
  "solana-signature",
  "solana-signer",

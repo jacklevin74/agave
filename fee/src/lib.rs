@@ -27,6 +27,13 @@ use {
     solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMStaticMessage},
     solana_transaction::versioned::TransactionVersion,
     solana_vote_interface::instruction::VoteInstruction,
+    x1_mldsa_account::{
+        AuthSignatureCount,
+        tx_v2::{
+            ED25519_TYPED_SIGNATURE_LEN, ML_DSA_44_TYPED_SIGNATURE_LEN,
+            ML_DSA_87_TYPED_SIGNATURE_LEN,
+        },
+    },
 };
 
 /// Multiplier applied to compute units to calculate base fee.
@@ -221,17 +228,75 @@ pub fn v1_billable_transaction_size(message: &impl SVMStaticMessage) -> u64 {
         .saturating_add(SIGNATURE.saturating_mul(message.num_transaction_signatures()))
 }
 
+/// Whether `version` is priced as v1: v1 itself, or SIMD-0759 v2, which has
+/// the same message layout and `TransactionConfig` header.
+fn is_v1_or_v2(version: TransactionVersion) -> bool {
+    matches!(version, TransactionVersion::Number(1 | 2))
+}
+
+/// The ML-DSA typed signers to price for `message`: `typed_signers` for a v2
+/// message, none otherwise (v1 signers are priced from the auth instruction).
+fn v2_typed_signers(
+    message: &impl SVMStaticMessage,
+    typed_signers: AuthSignatureCount,
+) -> AuthSignatureCount {
+    if message.version() == TransactionVersion::Number(2) {
+        typed_signers
+    } else {
+        AuthSignatureCount::default()
+    }
+}
+
+/// [`v1_billable_transaction_size`] with the longer ML-DSA typed signatures of
+/// a v2 transaction (and the scheme byte of its Ed25519 ones).
+fn billable_transaction_size(
+    message: &impl SVMStaticMessage,
+    typed_signers: AuthSignatureCount,
+) -> u64 {
+    let size = v1_billable_transaction_size(message);
+    if message.version() != TransactionVersion::Number(2) {
+        return size;
+    }
+    let num_signatures = message.num_transaction_signatures();
+    let mldsa = typed_signers.total.min(num_signatures);
+    let mldsa_87 = typed_signers.mldsa_87.min(mldsa);
+    let typed_len = |len: usize, count: u64| (len as u64).saturating_mul(count);
+    size.saturating_sub(typed_len(64, num_signatures))
+        .saturating_add(typed_len(
+            ED25519_TYPED_SIGNATURE_LEN,
+            num_signatures.saturating_sub(mldsa),
+        ))
+        .saturating_add(typed_len(
+            ML_DSA_44_TYPED_SIGNATURE_LEN,
+            mldsa.saturating_sub(mldsa_87),
+        ))
+        .saturating_add(typed_len(ML_DSA_87_TYPED_SIGNATURE_LEN, mldsa_87))
+}
+
 /// Size surcharge (lamports) for a transaction: zero unless `enable_tx_v1_8k`
-/// is active and the transaction is a v1 transaction whose billable size
+/// is active and the transaction is a v1 or v2 transaction whose billable size
 /// ([`v1_billable_transaction_size`]) exceeds 4096 bytes.
+///
+/// A message does not say which schemes signed it, so this counts every v2
+/// signature as an Ed25519 typed signature;
+/// [`calculate_fee_details_with_typed_signers`] counts the ML-DSA ones at
+/// their wire size.
 pub fn large_transaction_size_fee(
     message: &impl SVMStaticMessage,
     fee_features: FeeFeatures,
 ) -> u64 {
-    if !fee_features.enable_tx_v1_8k || message.version() != TransactionVersion::Number(1) {
+    size_surcharge(message, AuthSignatureCount::default(), fee_features)
+}
+
+fn size_surcharge(
+    message: &impl SVMStaticMessage,
+    typed_signers: AuthSignatureCount,
+    fee_features: FeeFeatures,
+) -> u64 {
+    if !fee_features.enable_tx_v1_8k || !is_v1_or_v2(message.version()) {
         return 0;
     }
-    v1_billable_transaction_size(message)
+    billable_transaction_size(message, typed_signers)
         .saturating_sub(V1_DEFAULT_MAX_TRANSACTION_SIZE as u64)
         .saturating_mul(V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE)
 }
@@ -444,18 +509,23 @@ fn is_set_compute_unit_limit(program_id: &Pubkey, data: &[u8]) -> bool {
 fn get_transaction_cost(
     message: &impl SVMStaticMessage,
     v1_compute_unit_limit: Option<u32>,
+    typed_signers: AuthSignatureCount,
     fee_features: FeeFeatures,
 ) -> u64 {
     // Use all features enabled for compute budget processing
     let feature_set = FeatureSet::all_enabled();
 
-    let mut builtin_costs = 0u64;
+    // SIMD-0759 v2 ML-DSA signers, at the same per-signature price as the v1
+    // ones. They depend on neither `enable_mldsa_accounts` nor the v1 cap on
+    // auth entries.
+    let mut builtin_costs =
+        v2_typed_signers(message, typed_signers).compute_units(fee_features.enable_mldsa_87);
     let mut bpf_costs = 0u64;
     let mut has_custom_compute_limit = false;
-    let is_v1 = message.version() == TransactionVersion::Number(1);
+    let is_v1 = is_v1_or_v2(message.version());
     let price_mldsa = fee_features.price_mldsa_precompile(is_v1);
     // X1 native ML-DSA signers priced so far (capped per transaction).
-    let mut mldsa_account_signers = x1_mldsa_account::AuthSignatureCount::default();
+    let mut mldsa_account_signers = AuthSignatureCount::default();
 
     for (program_id, instruction) in message.program_instructions_iter() {
         if fee_features.enable_mldsa_accounts && x1_mldsa_account::check_id(program_id) {
@@ -588,11 +658,38 @@ pub fn calculate_fee_details(
 
 /// [`calculate_fee_details`] with the transaction's configured compute-unit
 /// limit (see [`calculate_fee_with_compute_unit_limit`]).
+///
+/// Does not price v2 ML-DSA typed signers: for a transaction use
+/// [`calculate_fee_details_with_typed_signers`].
 pub fn calculate_fee_details_with_compute_unit_limit(
     message: &impl SVMStaticMessage,
     lamports_per_signature: u64,
     prioritization_fee: u64,
     compute_unit_limit: Option<u32>,
+    fee_features: FeeFeatures,
+) -> FeeDetails {
+    calculate_fee_details_with_typed_signers(
+        message,
+        lamports_per_signature,
+        prioritization_fee,
+        compute_unit_limit,
+        AuthSignatureCount::default(),
+        fee_features,
+    )
+}
+
+/// [`calculate_fee_details_with_compute_unit_limit`] with the ML-DSA typed
+/// signers of a SIMD-0759 v2 transaction: their verify compute units and the
+/// size of their signatures. A message does not carry them, so the caller
+/// passes the transaction's `num_mldsa_account_signatures` (`total`) and
+/// `num_mldsa_87_account_signatures` (`mldsa_87`). Ignored unless the message
+/// is v2.
+pub fn calculate_fee_details_with_typed_signers(
+    message: &impl SVMStaticMessage,
+    lamports_per_signature: u64,
+    prioritization_fee: u64,
+    compute_unit_limit: Option<u32>,
+    typed_signers: AuthSignatureCount,
     fee_features: FeeFeatures,
 ) -> FeeDetails {
     // A zero fee rate means a fee-less bank. Upstream used to signal this via a
@@ -613,16 +710,17 @@ pub fn calculate_fee_details_with_compute_unit_limit(
     // instruction decoder tolerates trailing bytes) still pays for its bytes.
     // Honest votes are far below 4096 bytes and keep paying 0, and with the
     // gate off the surcharge is 0, so this is a no-op until activation.
-    let size_fee = large_transaction_size_fee(message, fee_features);
+    let size_fee = size_surcharge(message, typed_signers, fee_features);
 
     if is_vote_fee_exempt(message, fee_features) {
         debug!("Vote transaction detected, fee = size surcharge {size_fee}");
         return FeeDetails::new(size_fee, 0);
     }
 
-    let compute_units = get_transaction_cost(message, compute_unit_limit, fee_features);
+    let compute_units =
+        get_transaction_cost(message, compute_unit_limit, typed_signers, fee_features);
     let mut base_fee = compute_units.saturating_mul(BASE_FEE_MULTIPLIER);
-    if fee_features.minimum_base_fee(message.version() == TransactionVersion::Number(1)) {
+    if fee_features.minimum_base_fee(is_v1_or_v2(message.version())) {
         // Apply the minimum base fee so a transaction computing zero compute
         // units is still charged. `enable_mldsa_fee_model` implies it for
         // every message, and the v1 fee rules (`enable_x1_tx_v1_fees` or either
@@ -2577,5 +2675,162 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    use x1_mldsa_account::tx_v2::builder::{TypedMlDsaKeypair, TypedSigner, build_v2_transaction};
+
+    /// The same message as v1 and as v2, signed by `num_signers` accounts.
+    fn v1_and_v2_messages(
+        num_signers: u8,
+        data_len: usize,
+    ) -> (SanitizedMessage, SanitizedMessage) {
+        let mut account_keys: Vec<_> = (0..num_signers).map(|_| Keypair::new().pubkey()).collect();
+        account_keys.push(solana_sdk_ids::system_program::id());
+        let message = solana_message::v1::Message {
+            header: solana_message::MessageHeader {
+                num_required_signatures: num_signers,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: solana_message::v1::TransactionConfig::empty(),
+            lifetime_specifier: Hash::default(),
+            instructions: vec![solana_message::compiled_instruction::CompiledInstruction {
+                program_id_index: num_signers,
+                accounts: vec![0],
+                data: vec![0; data_len],
+            }],
+            account_keys,
+        };
+        let sanitize = |message| {
+            SanitizedMessage::try_new(
+                solana_message::SanitizedVersionedMessage::try_new(message).unwrap(),
+                solana_message::SimpleAddressLoader::Disabled,
+                &ReservedAccountKeys::empty_key_set(),
+            )
+            .unwrap()
+        };
+        (
+            sanitize(solana_message::VersionedMessage::V1(message.clone())),
+            sanitize(solana_message::VersionedMessage::V2(message)),
+        )
+    }
+
+    fn v2_fee_features() -> FeeFeatures {
+        FeeFeatures {
+            enable_x1_tx_v1_fees: true,
+            enable_mldsa_precompile: true,
+            enable_mldsa_87: true,
+            enable_tx_v1_8k: true,
+            ..fee_features(true, false, true)
+        }
+    }
+
+    fn typed_fee(
+        message: &SanitizedMessage,
+        total: u64,
+        mldsa_87: u64,
+        features: FeeFeatures,
+    ) -> FeeDetails {
+        calculate_fee_details_with_typed_signers(
+            message,
+            5000,
+            77,
+            Some(10_000),
+            AuthSignatureCount { total, mldsa_87 },
+            features,
+        )
+    }
+
+    #[test]
+    fn test_v2_fee_matches_v1_rules() {
+        let (v1, v2) = v1_and_v2_messages(2, 4);
+        let features = v2_fee_features();
+        let v1_fee = typed_fee(&v1, 0, 0, features);
+        assert_eq!(typed_fee(&v2, 0, 0, features), v1_fee);
+        assert_eq!(v1_fee.prioritization_fee(), 77);
+        assert_eq!(v1_fee.transaction_fee(), MINIMUM_BASE_FEE);
+        // Typed signers only apply to v2.
+        assert_eq!(typed_fee(&v1, 2, 0, features), v1_fee);
+    }
+
+    #[test_case(1, 0, 14_400; "one_mldsa_44")]
+    #[test_case(2, 0, 2 * 14_400; "two_mldsa_44")]
+    #[test_case(1, 1, 38_400; "one_mldsa_87")]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn test_v2_typed_signer_compute_units(total: u64, mldsa_87: u64, cu: u64) {
+        let (_, v2) = v1_and_v2_messages(2, 4);
+        // Surcharge off, to see the compute units alone; neither
+        // `enable_mldsa_accounts` nor the v1 auth entry cap applies.
+        let features = FeeFeatures {
+            enable_tx_v1_8k: false,
+            ..v2_fee_features()
+        };
+        assert!(!features.enable_mldsa_accounts);
+        assert_eq!(
+            typed_fee(&v2, total, mldsa_87, features).transaction_fee(),
+            (150 + cu) * BASE_FEE_MULTIPLIER
+        );
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn test_v2_size_surcharge_counts_typed_signatures() {
+        let first = TypedMlDsaKeypair::from_seed_44(&[1; 32]);
+        let second = TypedMlDsaKeypair::from_seed_44(&[2; 32]);
+        let signers = [
+            TypedSigner::ml_dsa(&first).unwrap(),
+            TypedSigner::ml_dsa(&second).unwrap(),
+        ];
+        let (_, v2) = v1_and_v2_messages(2, 4);
+        // A transaction of the same shape, for its wire size.
+        let wire_message = solana_message::v1::Message {
+            header: solana_message::MessageHeader {
+                num_required_signatures: 2,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: solana_message::v1::TransactionConfig::empty(),
+            lifetime_specifier: Hash::default(),
+            account_keys: vec![
+                signers[0].address().unwrap(),
+                signers[1].address().unwrap(),
+                solana_sdk_ids::system_program::id(),
+            ],
+            instructions: vec![solana_message::compiled_instruction::CompiledInstruction {
+                program_id_index: 2,
+                accounts: vec![0],
+                data: vec![0; 4],
+            }],
+        };
+        let wire_size = build_v2_transaction(&wire_message, &signers)
+            .unwrap()
+            .serialize()
+            .len() as u64;
+        assert!(wire_size > 4096);
+        let surcharge = (wire_size - 4096) * V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE;
+
+        let features = v2_fee_features();
+        let cu_fee = (150 + 2 * 14_400) * BASE_FEE_MULTIPLIER;
+        assert_eq!(
+            typed_fee(&v2, 2, 0, features).transaction_fee(),
+            cu_fee + surcharge
+        );
+        let off = FeeFeatures {
+            enable_tx_v1_8k: false,
+            ..features
+        };
+        assert_eq!(typed_fee(&v2, 2, 0, off).transaction_fee(), cu_fee);
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn test_v2_large_message_pays_surcharge() {
+        let (v1, v2) = v1_and_v2_messages(1, 7_000);
+        // One scheme byte per Ed25519 typed signature more than v1.
+        assert_eq!(
+            large_transaction_size_fee(&v2, v2_fee_features()),
+            large_transaction_size_fee(&v1, v2_fee_features())
+                + V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE
+        );
     }
 }

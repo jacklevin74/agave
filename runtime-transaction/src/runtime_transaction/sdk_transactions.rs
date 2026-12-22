@@ -34,7 +34,8 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
             &sanitized_versioned_tx,
             serialized_size,
         )?;
-        if let solana_message::VersionedMessage::V1(message) =
+        if let solana_message::VersionedMessage::V1(message)
+        | solana_message::VersionedMessage::V2(message) =
             &sanitized_versioned_tx.get_message().message
         {
             crate::transaction_limits::validate_transaction_config(&message.config)?;
@@ -91,6 +92,9 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
                     .num_mldsa_87_instruction_signatures,
                 num_mldsa_87_account_signatures: precompile_signature_details
                     .num_mldsa_87_account_signatures,
+                // A `VersionedTransaction` cannot carry v2 typed signatures
+                // (sanitization rejects v2 above).
+                mldsa_signers_are_typed: false,
                 // Set once the signatures are available (`try_from` below).
                 mldsa_signing_payload_hash: None,
             },
@@ -227,6 +231,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
                 num_mldsa_87_account_signatures: instruction_meta
                     .precompile_signature_details
                     .num_mldsa_87_account_signatures,
+                mldsa_signers_are_typed: false,
                 mldsa_signing_payload_hash: mldsa_signing_payload_hash(
                     transaction.signatures(),
                     &transaction.to_versioned_transaction().message.serialize(),

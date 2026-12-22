@@ -64,7 +64,9 @@ pub(crate) fn validate_transaction_limits(
         // (`agave_feature_set::max_transaction_size`, 4096 bytes while
         // `enable_tx_v1_8k` is inactive) is enforced per bank by
         // `Bank::verify_transaction` (replay, RPC) and the TPU ingest path.
-        TransactionVersion::Number(1) => (
+        // SIMD-0759 v2 has the v1 message layout and shares its limits; the
+        // serialized size includes the typed signatures.
+        TransactionVersion::Number(1 | 2) => (
             agave_feature_set::max_transaction_size(true, true),
             Some(MAX_V1_SIGNATURES),
             Some(MAX_V1_ACCOUNTS),
@@ -164,6 +166,13 @@ mod tests {
                 instructions,
                 config: v1::TransactionConfig::default(),
             }),
+            TransactionVersion::V2 => VersionedMessage::V2(v1::Message {
+                header,
+                account_keys,
+                lifetime_specifier: Hash::default(),
+                instructions,
+                config: v1::TransactionConfig::default(),
+            }),
         };
         VersionedTransaction {
             signatures: vec![Signature::default()],
@@ -204,7 +213,9 @@ mod tests {
                     message.account_keys[1] = message.account_keys[0]
                 }
                 VersionedMessage::V0(message) => message.account_keys[1] = message.account_keys[0],
-                VersionedMessage::V1(message) => message.account_keys[1] = message.account_keys[0],
+                VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                    message.account_keys[1] = message.account_keys[0]
+                }
             }
 
             let bytes = wincode::serialize(&tx).unwrap();
@@ -326,6 +337,8 @@ mod tests {
                     | TransactionVersion::V1 => {
                         assert_view_constructors(&wincode::serialize(&tx).unwrap(), valid);
                     }
+                    // See `runtime_transaction::tx_v2_tests`.
+                    TransactionVersion::V2 => unreachable!(),
                 }
                 assert_sdk_constructor(tx, valid);
             }

@@ -209,11 +209,16 @@ impl CostModel {
     /// unknown and must cost exactly what it did before the feature existed,
     /// or replay of blocks produced by older leaders would diverge (block
     /// cost limits are a consensus check).
+    ///
+    /// SIMD-0759 v2 typed signers are priced regardless of that gate: v2 does
+    /// not depend on it.
     fn get_mldsa_account_signature_cost(
         transaction: &impl TransactionMeta,
         feature_set: &FeatureSet,
     ) -> u64 {
-        if feature_set.is_active(&agave_feature_set::enable_mldsa_accounts::id()) {
+        if transaction.mldsa_signers_are_typed()
+            || feature_set.is_active(&agave_feature_set::enable_mldsa_accounts::id())
+        {
             let num_mldsa_87 = if Self::mldsa_87_enabled(feature_set) {
                 transaction.num_mldsa_87_account_signatures()
             } else {
@@ -1211,6 +1216,53 @@ mod tests {
             let unknown_cost = CostModel::calculate_cost(&unknown_tx, &feature_set);
             assert_eq!(precompile_cost.signature_cost(), SIGNATURE_COST);
             assert_eq!(precompile_cost.sum(), unknown_cost.sum());
+        }
+    }
+
+    /// SIMD-0759 v2 typed ML-DSA signers are priced whether or not
+    /// `enable_mldsa_accounts` is active.
+    #[test]
+    fn test_cost_model_v2_typed_signers() {
+        use {
+            agave_transaction_view::transaction_view::SanitizedTransactionView,
+            solana_message::v1,
+            solana_transaction::sanitized::MessageHash,
+            x1_mldsa_account::tx_v2::builder::{
+                TypedMlDsaKeypair, TypedSigner, build_v2_transaction,
+            },
+        };
+        let key = TypedMlDsaKeypair::from_seed_44(&[1; 32]);
+        let signer = TypedSigner::ml_dsa(&key).unwrap();
+        let message = v1::Message::try_compile_with_config(
+            &signer.address().unwrap(),
+            &[Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[],
+                vec![],
+            )],
+            Hash::new_unique(),
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let bytes = build_v2_transaction(&message, &[signer])
+            .unwrap()
+            .serialize();
+        let view = SanitizedTransactionView::try_new_sanitized(&bytes[..]).unwrap();
+        let tx = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+            view,
+            MessageHash::Compute,
+            None,
+        )
+        .unwrap();
+
+        let mut gate_off = FeatureSet::all_enabled();
+        gate_off.deactivate(&agave_feature_set::enable_mldsa_accounts::id());
+        for feature_set in [FeatureSet::all_enabled(), gate_off] {
+            assert_eq!(
+                CostModel::get_signature_cost(&tx, &feature_set)
+                    + CostModel::get_mldsa_account_signature_cost(&tx, &feature_set),
+                SIGNATURE_COST + MLDSA_VERIFY_COST
+            );
         }
     }
 }

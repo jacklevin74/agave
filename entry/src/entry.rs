@@ -4,7 +4,9 @@
 //! represents an approximate amount of time since the last Entry was created.
 use {
     crate::poh::Poh,
-    agave_transaction_view::transaction_view::UnsanitizedTransactionView,
+    agave_transaction_view::{
+        transaction_version::TransactionVersion, transaction_view::UnsanitizedTransactionView,
+    },
     crossbeam_channel::{Receiver, Sender},
     log::*,
     rayon::{ThreadPool, prelude::*},
@@ -15,7 +17,9 @@ use {
     solana_merkle_tree::MerkleTree,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_signature::Signature,
-    solana_transaction::{Transaction, versioned::VersionedTransaction},
+    solana_transaction::{
+        Transaction, typed_signature::TypedSignatureRef, versioned::VersionedTransaction,
+    },
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     std::{fmt::Formatter, iter::repeat_with, time::Instant},
     wincode::{SchemaRead, SchemaWrite, containers::Vec as WincodeVec, len::BincodeLen},
@@ -136,7 +140,49 @@ pub struct EntryVerificationData {
     pub num_hashes: u64,
     pub hash: Hash,
     pub num_transactions: usize,
-    pub signatures: Vec<Signature>,
+    /// The Merkle leaves of the entry's transactions.
+    pub signatures: Vec<SignatureLeaf>,
+}
+
+/// One leaf of the Entry Merkle tree: the raw bytes of a signature field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignatureLeaf {
+    /// A 64-byte signature (every version, and Ed25519 typed signatures).
+    Fixed(Signature),
+    /// The signature field of a longer (ML-DSA) typed signature. SIMD-0759:
+    /// its scheme, bump and public key are not hashed.
+    Typed(Box<[u8]>),
+}
+
+impl SignatureLeaf {
+    fn from_raw(bytes: &[u8]) -> Self {
+        Signature::try_from(bytes).map_or_else(|_| Self::Typed(bytes.into()), Self::Fixed)
+    }
+}
+
+impl AsRef<[u8]> for SignatureLeaf {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Fixed(signature) => signature.as_ref(),
+            Self::Typed(bytes) => bytes,
+        }
+    }
+}
+
+/// The typed signatures of a v2 transaction, which follow its message. Also
+/// usable on unsanitized views: parsing the view already checked the encoding.
+fn typed_signatures<D: AsRef<[u8]>>(
+    view: &UnsanitizedTransactionView<D>,
+) -> impl Iterator<Item = TypedSignatureRef<'_>> {
+    let mut bytes = view
+        .data()
+        .get(view.message_data().len()..)
+        .unwrap_or_default();
+    std::iter::from_fn(move || TypedSignatureRef::parse(&mut bytes).ok())
+}
+
+fn is_v2<D: AsRef<[u8]>>(view: &UnsanitizedTransactionView<D>) -> bool {
+    matches!(view.version(), TransactionVersion::V2)
 }
 
 impl From<&Entry> for EntryVerificationData {
@@ -149,6 +195,7 @@ impl From<&Entry> for EntryVerificationData {
                 .transactions
                 .iter()
                 .flat_map(|tx| tx.signatures.iter().copied())
+                .map(SignatureLeaf::Fixed)
                 .collect(),
         }
     }
@@ -156,15 +203,23 @@ impl From<&Entry> for EntryVerificationData {
 
 impl<D: AsRef<[u8]>> From<&EntryView<D>> for EntryVerificationData {
     fn from(entry: &EntryView<D>) -> Self {
+        let mut signatures = Vec::with_capacity(entry.transactions.len());
+        for tx in &entry.transactions {
+            if is_v2(tx) {
+                // `tx.signatures()` holds 64-byte identifiers for v2.
+                signatures.extend(
+                    typed_signatures(tx)
+                        .map(|signature| SignatureLeaf::from_raw(signature.signature)),
+                );
+            } else {
+                signatures.extend(tx.signatures().iter().copied().map(SignatureLeaf::Fixed));
+            }
+        }
         Self {
             num_hashes: entry.num_hashes,
             hash: entry.hash,
             num_transactions: entry.transactions.len(),
-            signatures: entry
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.signatures().iter().copied())
-                .collect(),
+            signatures,
         }
     }
 }
@@ -249,6 +304,10 @@ struct TxVerificationData<D: AsRef<[u8]>> {
     /// auth entry of a re-keyed Ed25519 signer is checked at replay
     /// (SIGAUDIT GD2: it used to take the plain Ed25519 path here).
     has_auth_instruction: bool,
+    /// SIMD-0759 v2: verified from the typed signatures of
+    /// `transaction_view`, never by the v1 paths above (`signatures` holds
+    /// only identifiers).
+    is_v2: bool,
 }
 
 impl<D: AsRef<[u8]>> TxVerificationData<D> {
@@ -258,6 +317,29 @@ impl<D: AsRef<[u8]>> TxVerificationData<D> {
     /// `x1_mldsa_account::check_transaction_signatures`).
     fn uses_mldsa_verifier(&self, mldsa_features: x1_mldsa_account::AccountFeatures) -> bool {
         self.has_mldsa_signers || (mldsa_features.enable_rekey_auth && self.has_auth_instruction)
+    }
+
+    /// SIMD-0759: verify every typed signature of a v2 transaction.
+    fn verify_typed_signers(&self, enable_mldsa_87: bool) -> bool {
+        let message = self.transaction_view.message_data();
+        let mut signers = self.signer_pubkeys.iter();
+        let all_valid = typed_signatures(&self.transaction_view).all(|signature| {
+            let public_key = signature.public_key;
+            signers.next().is_some_and(|signer| {
+                x1_mldsa_account::tx_v2::verify_typed_signature(
+                    signature.scheme as u8,
+                    signature.bump,
+                    (!public_key.is_empty()).then_some(public_key),
+                    signature.signature,
+                    message,
+                    signer,
+                    enable_mldsa_87,
+                )
+                .is_ok()
+            })
+        });
+        // Every signer must have had a signature.
+        all_valid && signers.next().is_none()
     }
 
     /// X1: verify a transaction with native ML-DSA signers (and its Ed25519
@@ -293,11 +375,14 @@ where
     /// `enable_mldsa_87` in the bank being replayed: with the first off, any
     /// transaction with a native ML-DSA signer slot fails, with the second
     /// off any with an ML-DSA-87 signer slot.
+    ///
+    /// SIMD-0759 v2 typed signatures depend only on `enable_mldsa_87` (for
+    /// ML-DSA-87); whether v2 is accepted at all is checked by the bank.
     pub fn verify(&self, mldsa_features: x1_mldsa_account::AccountFeatures) -> Result<()> {
         let ed25519_valid = || {
             self.signatures
                 .par_iter()
-                .filter(|tx| !tx.uses_mldsa_verifier(mldsa_features))
+                .filter(|tx| !tx.is_v2 && !tx.uses_mldsa_verifier(mldsa_features))
                 .flat_map_iter(|tx| {
                     let message = tx.transaction_view.message_data();
                     tx.signatures
@@ -315,7 +400,14 @@ where
                 .all(|tx| tx.verify_mldsa_signers(mldsa_features))
         };
 
-        if ed25519_valid() && mldsa_valid() {
+        let typed_valid = || {
+            self.signatures
+                .par_iter()
+                .filter(|tx| tx.is_v2)
+                .all(|tx| tx.verify_typed_signers(mldsa_features.enable_mldsa_87))
+        };
+
+        if ed25519_valid() && mldsa_valid() && typed_valid() {
             Ok(())
         } else {
             Err(TransactionError::SignatureFailure)
@@ -327,17 +419,21 @@ where
     /// [`Self::verify`].
     pub fn verify_single_loop_for_benches(&self) -> Result<()> {
         self.signatures.par_iter().try_for_each(|tx_signatures| {
-            if tx_signatures
-                .signatures
-                .iter()
-                .zip(tx_signatures.signer_pubkeys.iter())
-                .all(|(signature, pubkey)| {
-                    signature.verify(
-                        pubkey.as_ref(),
-                        tx_signatures.transaction_view.message_data(),
-                    )
-                })
-            {
+            let valid = if tx_signatures.is_v2 {
+                tx_signatures.verify_typed_signers(true)
+            } else {
+                tx_signatures
+                    .signatures
+                    .iter()
+                    .zip(tx_signatures.signer_pubkeys.iter())
+                    .all(|(signature, pubkey)| {
+                        signature.verify(
+                            pubkey.as_ref(),
+                            tx_signatures.transaction_view.message_data(),
+                        )
+                    })
+            };
+            if valid {
                 Ok(())
             } else {
                 Err(TransactionError::SignatureFailure)
@@ -361,6 +457,9 @@ where
         mldsa_features: x1_mldsa_account::AccountFeatures,
     ) -> bool {
         let tx_data = &self.signatures[index];
+        if tx_data.is_v2 {
+            return tx_data.verify_typed_signers(mldsa_features.enable_mldsa_87);
+        }
         if tx_data.uses_mldsa_verifier(mldsa_features) {
             return tx_data.verify_mldsa_signers(mldsa_features);
         }
@@ -455,6 +554,10 @@ pub fn hash_signatures(signatures: &[impl AsRef<[u8]>]) -> Hash {
     }
 }
 
+///
+/// A `VersionedTransaction` cannot carry SIMD-0759 v2 typed signatures, so
+/// this (like [`next_hash`]) covers legacy, v0 and v1 only. v2 entries are
+/// hashed from their [`EntryView`], see [`EntryVerificationData`].
 pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
     // a hash of a slice of transactions only needs to hash the signatures
     let signatures: Vec<_> = transactions
@@ -468,7 +571,7 @@ fn next_hash_with_signatures(
     start_hash: &Hash,
     num_hashes: u64,
     num_transactions: usize,
-    signatures: &[Signature],
+    signatures: &[impl AsRef<[u8]>],
 ) -> Hash {
     if num_hashes == 0 && num_transactions == 0 {
         return *start_hash;
@@ -535,11 +638,14 @@ where
             if static_account_keys.len() < num_signers {
                 return Err(TransactionError::SanitizeFailure);
             }
+            let is_v2 = is_v2(&transaction_view);
+            // v2 signature identifiers are digests, not v1 marker slots.
             let has_mldsa_signers =
-                x1_mldsa_account::has_mldsa_slots(transaction_view.signatures());
+                !is_v2 && x1_mldsa_account::has_mldsa_slots(transaction_view.signatures());
             // A cheap scan of the v1 instructions; decided against the gates
             // at verification time.
-            let has_auth_instruction = !has_mldsa_signers
+            let has_auth_instruction = !is_v2
+                && !has_mldsa_signers
                 && x1_mldsa_account::has_auth_instruction(transaction_view.message_data());
             let signatures = transaction_view.signatures().iter().copied().collect();
             let signer_pubkeys = static_account_keys[..num_signers].iter().copied().collect();
@@ -553,6 +659,7 @@ where
                 signer_pubkeys,
                 has_mldsa_signers,
                 has_auth_instruction,
+                is_v2,
             });
 
             Ok(verified_transaction)
@@ -1594,5 +1701,164 @@ mod tests {
                 "invalid transaction config mask"
             ))
         ));
+    }
+
+    use x1_mldsa_account::tx_v2::builder::{
+        TypedMlDsaKeypair, TypedSigner, V2Transaction, build_v2_transaction,
+    };
+
+    fn v2_tx(signers: &[TypedSigner]) -> V2Transaction {
+        let mut account_keys: Vec<Pubkey> = signers
+            .iter()
+            .map(|signer| signer.address().unwrap())
+            .collect();
+        account_keys.push(Pubkey::new_unique());
+        let message = v1::Message {
+            header: MessageHeader {
+                num_required_signatures: signers.len() as u8,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: v1::TransactionConfig::empty(),
+            lifetime_specifier: Hash::new_unique(),
+            instructions: vec![CompiledInstruction {
+                program_id_index: signers.len() as u8,
+                accounts: vec![0],
+                data: vec![],
+            }],
+            account_keys,
+        };
+        build_v2_transaction(&message, signers).unwrap()
+    }
+
+    /// An entry of one v2 transaction, parsed from block bytes as at replay.
+    /// (`Entry` holds `VersionedTransaction`s, which cannot carry v2.)
+    fn v2_entry_view(tx: &V2Transaction, hash: Hash) -> EntryView<Bytes> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // entries
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // num_hashes
+        bytes.extend_from_slice(hash.as_ref());
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // transactions
+        bytes.extend_from_slice(&tx.serialize());
+        let ParsedBlockComponent::EntryBatch(mut views) =
+            crate::block_component_parser::parse(bytes).unwrap()
+        else {
+            panic!("expected EntryBatch");
+        };
+        views.pop().unwrap()
+    }
+
+    fn expected_hash(start: &Hash, tx: &V2Transaction) -> Hash {
+        let raw: Vec<&[u8]> = tx.signatures.iter().map(|s| &s.signature[..]).collect();
+        solana_sha256_hasher::hashv(&[start.as_ref(), hash_signatures(&raw).as_ref()])
+    }
+
+    #[test]
+    fn test_v2_entry_merkle_hashes_raw_signatures_only() {
+        let start = Hash::new_unique();
+        let payer = Keypair::new();
+        let key44 = TypedMlDsaKeypair::from_seed_44(&[1; 32]);
+        let key87 = TypedMlDsaKeypair::from_xi_87(&[2; 32]);
+        let tx = v2_tx(&[
+            TypedSigner::Ed25519(&payer),
+            TypedSigner::ml_dsa(&key44).unwrap(),
+            TypedSigner::ml_dsa(&key87).unwrap(),
+        ]);
+        let hash = expected_hash(&start, &tx);
+        let verifies = |tx: &V2Transaction| {
+            EntryVerificationData::from(&v2_entry_view(tx, hash)).verify(&start)
+        };
+
+        let data = EntryVerificationData::from(&v2_entry_view(&tx, hash));
+        let bytes = tx.serialize();
+        let view = SanitizedTransactionView::try_new_sanitized(&bytes[..]).unwrap();
+        assert_eq!(
+            data.signatures
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&[u8]>>(),
+            view.raw_signature_bytes_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            data.signatures
+                .iter()
+                .map(|leaf| leaf.as_ref().len())
+                .collect::<Vec<_>>(),
+            [64, 2420, 4627]
+        );
+        assert!(data.verify(&start));
+
+        // Bump and public key are not hashed.
+        for index in [1, 2] {
+            let mut changed = tx.clone();
+            *changed.signatures[index].bump.as_mut().unwrap() ^= 1;
+            changed.signatures[index].public_key.as_mut().unwrap()[0] ^= 1;
+            assert!(verifies(&changed));
+        }
+        // Every signature byte is.
+        for index in 0..3 {
+            let mut changed = tx.clone();
+            let last = changed.signatures[index].signature.len() - 1;
+            changed.signatures[index].signature[last] ^= 1;
+            assert!(!verifies(&changed));
+        }
+    }
+
+    #[test]
+    fn test_v2_entry_signature_verification() {
+        let payer = Keypair::new();
+        let first = TypedMlDsaKeypair::from_seed_44(&[3; 32]);
+        let second = TypedMlDsaKeypair::from_seed_44(&[4; 32]);
+        let key87 = TypedMlDsaKeypair::from_xi_87(&[5; 32]);
+        let first = TypedSigner::ml_dsa(&first).unwrap();
+        let second = TypedSigner::ml_dsa(&second).unwrap();
+        let thread_pool = thread_pool_for_tests();
+
+        let verify_entry = |tx: &V2Transaction, mldsa_87: bool| {
+            let entries = vec![v2_entry_view(tx, Hash::default())];
+            let txs = validate_and_hash_transactions(entries, 1, &thread_pool, |view| {
+                let sanitized = view
+                    .sanitize()
+                    .map_err(|_| TransactionError::SanitizeFailure)?;
+                let statically_loaded =
+                    RuntimeTransaction::<SanitizedTransactionView<Bytes>>::try_new(
+                        sanitized,
+                        MessageHash::Compute,
+                        None,
+                    )?;
+                ReplayTransaction::try_new(
+                    statically_loaded,
+                    None,
+                    &ReservedAccountKeys::empty_key_set(),
+                )
+            })
+            .unwrap();
+            // The v1 account gate does not apply to v2.
+            let features = x1_mldsa_account::AccountFeatures::new(false, mldsa_87);
+            let valid = txs.unverified_signatures.verify(features).is_ok();
+            assert_eq!(
+                txs.unverified_signatures.verify_signatures(0, features),
+                valid
+            );
+            valid
+        };
+
+        for signers in [
+            vec![TypedSigner::Ed25519(&payer)],
+            vec![first],
+            vec![first, second],
+            vec![TypedSigner::Ed25519(&payer), first],
+        ] {
+            let tx = v2_tx(&signers);
+            assert!(verify_entry(&tx, false));
+            for index in 0..signers.len() {
+                let mut bad = tx.clone();
+                bad.signatures[index].signature[9] ^= 1;
+                assert!(!verify_entry(&bad, false));
+            }
+        }
+        let tx = v2_tx(&[TypedSigner::ml_dsa(&key87).unwrap()]);
+        assert!(verify_entry(&tx, true));
+        assert!(!verify_entry(&tx, false));
     }
 }

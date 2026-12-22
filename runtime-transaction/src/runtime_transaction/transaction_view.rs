@@ -28,6 +28,7 @@ use {
     },
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     std::{borrow::Cow, collections::HashSet},
+    x1_mldsa_account::tx_v2::{SCHEME_ML_DSA_44, SCHEME_ML_DSA_87},
 };
 
 fn is_simple_vote_transaction<D: AsRef<[u8]>>(transaction: &SanitizedTransactionView<D>) -> bool {
@@ -111,6 +112,25 @@ where
         transaction.program_instructions_iter(),
     )?;
 
+    // SIMD-0759 v2: ML-DSA signers are the typed signatures. Auth instruction
+    // entries are verified in v1 only, so they are not counted for v2. The
+    // signatures sit outside the message, so `message_hash` is already the
+    // same for every re-signing and no signing payload key is needed.
+    let is_v2 = matches!(transaction.version(), TransactionVersion::V2);
+    let (num_mldsa_account_signatures, num_mldsa_87_account_signatures) = if is_v2 {
+        count_typed_mldsa_signatures(transaction)
+    } else {
+        (
+            precompile_signature_details.num_mldsa_account_signatures,
+            precompile_signature_details.num_mldsa_87_account_signatures,
+        )
+    };
+    let mldsa_signing_payload_hash = if is_v2 {
+        None
+    } else {
+        mldsa_signing_payload_hash(transaction.signatures(), transaction.message_data())
+    };
+
     Ok(CachedTransactionMeta {
         message_hash,
         is_simple_vote_transaction: is_simple_vote_tx,
@@ -119,16 +139,28 @@ where
         instruction_data_len,
         num_mldsa_instruction_signatures: precompile_signature_details
             .num_mldsa_instruction_signatures,
-        num_mldsa_account_signatures: precompile_signature_details.num_mldsa_account_signatures,
+        num_mldsa_account_signatures,
         num_mldsa_87_instruction_signatures: precompile_signature_details
             .num_mldsa_87_instruction_signatures,
-        num_mldsa_87_account_signatures: precompile_signature_details
-            .num_mldsa_87_account_signatures,
-        mldsa_signing_payload_hash: mldsa_signing_payload_hash(
-            transaction.signatures(),
-            transaction.message_data(),
-        ),
+        num_mldsa_87_account_signatures,
+        mldsa_signers_are_typed: is_v2,
+        mldsa_signing_payload_hash,
     })
+}
+
+/// `(all, ML-DSA-87)` ML-DSA typed signatures of a v2 transaction.
+fn count_typed_mldsa_signatures<D: AsRef<[u8]>>(
+    transaction: &SanitizedTransactionView<D>,
+) -> (u64, u64) {
+    transaction
+        .typed_signatures_iter()
+        .fold((0u64, 0u64), |(all, mldsa_87), signature| {
+            match signature.scheme() {
+                SCHEME_ML_DSA_44 => (all.saturating_add(1), mldsa_87),
+                SCHEME_ML_DSA_87 => (all.saturating_add(1), mldsa_87.saturating_add(1)),
+                _ => (all, mldsa_87),
+            }
+        })
 }
 
 impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
@@ -201,21 +233,28 @@ fn to_versioned_transaction<D: AsRef<[u8]>>(
                 })
                 .collect(),
         }),
-        TransactionVersion::V1 => {
-            let config_view = view.transaction_config().expect("V1 must have config_view");
+        version @ (TransactionVersion::V1 | TransactionVersion::V2) => {
+            let config_view = view
+                .transaction_config()
+                .expect("V1 and V2 must have config_view");
             let config = solana_message::v1::TransactionConfig {
                 priority_fee: config_view.priority_fee_lamports(),
                 compute_unit_limit: config_view.compute_unit_limit(),
                 loaded_accounts_data_size_limit: config_view.loaded_accounts_data_size_limit(),
                 heap_size: config_view.requested_heap_size(),
             };
-            VersionedMessage::V1(solana_message::v1::Message {
+            let message = solana_message::v1::Message {
                 header,
                 config,
                 lifetime_specifier: recent_blockhash,
                 account_keys: static_account_keys,
                 instructions,
-            })
+            };
+            if matches!(version, TransactionVersion::V2) {
+                VersionedMessage::V2(message)
+            } else {
+                VersionedMessage::V1(message)
+            }
         }
     };
 
@@ -322,6 +361,10 @@ impl<D: AsRef<[u8]>> TransactionWithMeta for RuntimeTransaction<ResolvedTransact
                 })
             }
             VersionedMessage::V1(message) => SanitizedMessage::V1(v1::CachedMessage {
+                message: Cow::Owned(message),
+                is_writable_account_cache,
+            }),
+            VersionedMessage::V2(message) => SanitizedMessage::V2(v1::CachedMessage {
                 message: Cow::Owned(message),
                 is_writable_account_cache,
             }),
