@@ -52,8 +52,8 @@ pub const MESSAGE_VERSION_PREFIX: u8 = 0x80;
     feature = "stable-abi",
     derive(AbiEnumVisitor, AbiExample, StableAbi, StableAbiSample),
     frozen_abi(
-        digest = "9xQQLkQntX2QKgwxbbpeuNrs5V2WopsBa11su46WWCro",
-        abi_digest = "4F9XrnBYkNKecPExdyPDpQSSpegDoSHpaAmgvpWUmT3g",
+        digest = "FxQJDC6txXKG1nh3L8Un4KrL2wccG3PHyTZvRmsdaxQn",
+        abi_digest = "BfdemNkL9uzhfAUecXgLMR2EbiBuLJNfKxTkdvPHGLgE",
         abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )

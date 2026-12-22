@@ -15,9 +15,7 @@ use {
     },
     alloc::{vec, vec::Vec},
     core::cmp::Ordering,
-    solana_message::{
-        inline_nonce::is_advance_nonce_instruction_data, v2::TypedSignatureTail, VersionedMessage,
-    },
+    solana_message::{inline_nonce::is_advance_nonce_instruction_data, VersionedMessage},
     solana_sanitize::SanitizeError,
     solana_sdk_ids::system_program,
     solana_signature::Signature,
@@ -25,7 +23,7 @@ use {
 #[cfg(feature = "wincode")]
 use {
     core::mem::MaybeUninit,
-    solana_message::{v1::SIGNATURE_SIZE, MESSAGE_VERSION_PREFIX},
+    solana_message::{v1::SIGNATURE_SIZE, v2::TypedSignatureTail, MESSAGE_VERSION_PREFIX},
     solana_short_vec::ShortU16,
     wincode::{
         config::Config,
