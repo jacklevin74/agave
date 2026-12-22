@@ -373,7 +373,8 @@ fn test_v2_message_version() {
         ..solana_message::v1::Message::default()
     };
     let sanitized = SanitizedMessage::try_new(
-        SanitizedVersionedMessage::try_new(VersionedMessage::V2(message)).unwrap(),
+        SanitizedVersionedMessage::try_new(VersionedMessage::V2(message, Default::default()))
+            .unwrap(),
         SimpleAddressLoader::Disabled,
         &HashSet::new(),
     )

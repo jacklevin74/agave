@@ -236,6 +236,7 @@ impl RpcSender for MockSender {
                     version: Some(TransactionVersion::LEGACY),
                     transaction: EncodedTransaction::Json(
                         UiTransaction {
+                            typed_signatures: None,
                             signatures: vec!["3AsdoALgZFuq2oUVWrDYhg2pNeaLJKPLf8hU2mQ6U8qJxeJ6hsrPVpMn9ma39DtfYCrDQSvngWRP8NnTpEhezJpE".to_string()],
                             message: UiMessage::Raw(
                                 UiRawMessage {

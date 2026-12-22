@@ -185,6 +185,25 @@ fn is_v2<D: AsRef<[u8]>>(view: &UnsanitizedTransactionView<D>) -> bool {
     matches!(view.version(), TransactionVersion::V2)
 }
 
+/// The Merkle leaves of a transaction held in an [`Entry`].
+///
+/// A v2 transaction without its typed signatures contributes its identifiers;
+/// it cannot be serialized, so such an entry never reaches the ledger.
+fn transaction_signature_leaves(tx: &VersionedTransaction) -> impl Iterator<Item = SignatureLeaf> {
+    // `signatures` holds 64-byte identifiers for v2.
+    let typed = tx.typed_signature_refs().ok();
+    let fixed = if typed.is_some() {
+        &[]
+    } else {
+        tx.signatures.as_slice()
+    };
+    typed
+        .into_iter()
+        .flatten()
+        .map(|signature| SignatureLeaf::from_raw(signature.signature))
+        .chain(fixed.iter().copied().map(SignatureLeaf::Fixed))
+}
+
 impl From<&Entry> for EntryVerificationData {
     fn from(entry: &Entry) -> Self {
         Self {
@@ -194,8 +213,7 @@ impl From<&Entry> for EntryVerificationData {
             signatures: entry
                 .transactions
                 .iter()
-                .flat_map(|tx| tx.signatures.iter().copied())
-                .map(SignatureLeaf::Fixed)
+                .flat_map(transaction_signature_leaves)
                 .collect(),
         }
     }
@@ -555,14 +573,13 @@ pub fn hash_signatures(signatures: &[impl AsRef<[u8]>]) -> Hash {
 }
 
 ///
-/// A `VersionedTransaction` cannot carry SIMD-0759 v2 typed signatures, so
-/// this (like [`next_hash`]) covers legacy, v0 and v1 only. v2 entries are
-/// hashed from their [`EntryView`], see [`EntryVerificationData`].
+/// SIMD-0759 v2 typed signatures contribute their raw signature fields, as in
+/// [`EntryVerificationData`] built from an [`EntryView`].
 pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
     // a hash of a slice of transactions only needs to hash the signatures
     let signatures: Vec<_> = transactions
         .iter()
-        .flat_map(|tx| tx.signatures.iter())
+        .flat_map(transaction_signature_leaves)
         .collect();
     hash_signatures(&signatures)
 }
@@ -596,7 +613,7 @@ pub fn next_hash(
 ) -> Hash {
     let signatures: Vec<_> = transactions
         .iter()
-        .flat_map(|tx| tx.signatures.iter().copied())
+        .flat_map(transaction_signature_leaves)
         .collect();
     next_hash_with_signatures(start_hash, num_hashes, transactions.len(), &signatures)
 }
@@ -1732,7 +1749,7 @@ mod tests {
     }
 
     /// An entry of one v2 transaction, parsed from block bytes as at replay.
-    /// (`Entry` holds `VersionedTransaction`s, which cannot carry v2.)
+    /// Assembled by hand, so that tampered signatures can be encoded.
     fn v2_entry_view(tx: &V2Transaction, hash: Hash) -> EntryView<Bytes> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&1u64.to_le_bytes()); // entries
@@ -1802,6 +1819,66 @@ mod tests {
             changed.signatures[index].signature[last] ^= 1;
             assert!(!verifies(&changed));
         }
+    }
+
+    fn v2_versioned(signers: &[TypedSigner]) -> VersionedTransaction {
+        wincode::deserialize(&v2_tx(signers).serialize()).unwrap()
+    }
+
+    /// The entries a leader records round trip through block bytes, and the
+    /// PoH hash it computed is the one replay checks.
+    #[test]
+    fn test_v2_entries_round_trip() {
+        let payer = Keypair::new();
+        let first = TypedMlDsaKeypair::from_seed_44(&[6; 32]);
+        let second = TypedMlDsaKeypair::from_seed_44(&[7; 32]);
+        let ed25519 = TypedSigner::Ed25519(&payer);
+        let first = TypedSigner::ml_dsa(&first).unwrap();
+        let second = TypedSigner::ml_dsa(&second).unwrap();
+        let transactions = vec![
+            v2_versioned(&[ed25519]),
+            v2_versioned(&[first]),
+            v2_versioned(&[first, second]),
+        ];
+
+        let start = Hash::new_unique();
+        let num_hashes = 3;
+        let mut poh = Poh::new(start, None);
+        poh.hash(num_hashes - 1);
+        // What the transaction recorder mixes into PoH.
+        let hash = poh.record(hash_transactions(&transactions)).unwrap().hash;
+        assert_eq!(hash, next_hash(&start, num_hashes, &transactions));
+        let entries = vec![Entry {
+            num_hashes,
+            hash,
+            transactions: transactions.clone(),
+        }];
+        assert!(entries[0].verify(&start));
+
+        let component = BlockComponent::new_entry_batch(entries.clone()).unwrap();
+        let bytes = wincode::serialize(&component).unwrap();
+        let entry_bytes = wincode::serialize(&entries).unwrap();
+        assert_eq!(bytes, entry_bytes);
+        assert_eq!(
+            wincode::serialized_size(&component).unwrap(),
+            bytes.len() as u64
+        );
+        let decoded: Vec<Entry> = wincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded, entries);
+        assert_eq!(wincode::serialize(&decoded).unwrap(), bytes);
+
+        let ParsedBlockComponent::EntryBatch(views) =
+            crate::block_component_parser::parse(Bytes::from(bytes)).unwrap()
+        else {
+            panic!("expected EntryBatch");
+        };
+        for (view, transaction) in views[0].transactions.iter().zip(&transactions) {
+            assert_eq!(view.data(), wincode::serialize(transaction).unwrap());
+        }
+        let data = EntryVerificationData::from(&views[0]);
+        assert_eq!(data, EntryVerificationData::from(&decoded[0]));
+        assert_eq!(data.signatures.len(), 4);
+        assert!(data.verify(&start));
     }
 
     #[test]

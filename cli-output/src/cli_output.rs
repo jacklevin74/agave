@@ -39,7 +39,7 @@ use {
     solana_signature::Signature,
     solana_stake_history::StakeHistoryItem,
     solana_stake_interface::state::{Authorized, Lockup},
-    solana_transaction::versioned::VersionedTransaction,
+    solana_transaction::{typed_signature::SignatureScheme, versioned::VersionedTransaction},
     solana_transaction_status::{
         EncodedConfirmedBlock, EncodedTransaction, TransactionConfirmationStatus,
         UiTransactionStatusMeta,
@@ -3059,17 +3059,27 @@ pub enum CliSignatureVerificationStatus {
     None,
     Pass,
     Fail,
+    /// An ML-DSA typed signature, which this tool does not verify.
+    Unchecked,
 }
 
 impl CliSignatureVerificationStatus {
     pub fn verify_transaction(tx: &VersionedTransaction) -> Vec<Self> {
         let message_bytes = tx.message.serialize();
+        // v2: only Ed25519 signatures can be checked here.
+        let typed_signatures = tx.typed_signature_refs().unwrap_or_default();
         tx.message
             .static_account_keys()
             .iter()
             .zip(&tx.signatures)
-            .map(|(key, sig)| {
-                if sig == &Signature::default() {
+            .enumerate()
+            .map(|(index, (key, sig))| {
+                if typed_signatures
+                    .get(index)
+                    .is_some_and(|typed| typed.scheme != SignatureScheme::Ed25519)
+                {
+                    CliSignatureVerificationStatus::Unchecked
+                } else if sig == &Signature::default() {
                     CliSignatureVerificationStatus::None
                 } else if sig.verify(key.as_ref(), &message_bytes) {
                     CliSignatureVerificationStatus::Pass
@@ -3087,6 +3097,7 @@ impl fmt::Display for CliSignatureVerificationStatus {
             Self::None => write!(f, "none"),
             Self::Pass => write!(f, "pass"),
             Self::Fail => write!(f, "fail"),
+            Self::Unchecked => write!(f, "not checked"),
         }
     }
 }

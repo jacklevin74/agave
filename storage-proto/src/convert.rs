@@ -8,7 +8,7 @@ use {
         compiled_instruction::CompiledInstruction,
         legacy::Message as LegacyMessage,
         v0::{self, LoadedAddresses, MessageAddressTableLookup},
-        v1,
+        v1, v2,
     },
     solana_pubkey::Pubkey,
     solana_signature::Signature,
@@ -349,6 +349,7 @@ impl From<LegacyMessage> for generated::Message {
             address_table_lookups: vec![],
             config: None,
             typed_signatures: false,
+            typed_signature_tail: vec![],
         }
     }
 }
@@ -376,6 +377,7 @@ impl From<v0::Message> for generated::Message {
                 .collect(),
             config: None,
             typed_signatures: false,
+            typed_signature_tail: vec![],
         }
     }
 }
@@ -404,6 +406,7 @@ impl From<v1::Message> for generated::Message {
                 heap_size: message.config.heap_size,
             }),
             typed_signatures: false,
+            typed_signature_tail: vec![],
         }
     }
 }
@@ -414,8 +417,9 @@ impl From<VersionedMessage> for generated::Message {
             VersionedMessage::Legacy(message) => Self::from(message),
             VersionedMessage::V0(message) => Self::from(message),
             VersionedMessage::V1(message) => Self::from(message),
-            VersionedMessage::V2(message) => Self {
+            VersionedMessage::V2(message, tail) => Self {
                 typed_signatures: true,
+                typed_signature_tail: tail.as_encoded().unwrap_or_default().to_vec(),
                 ..Self::from(message)
             },
         }
@@ -453,7 +457,8 @@ impl From<generated::Message> for VersionedMessage {
                 instructions,
             };
             return if value.typed_signatures {
-                Self::V2(message)
+                let tail = v2::TypedSignatureTail::from_encoded(value.typed_signature_tail);
+                Self::V2(message, tail)
             } else {
                 Self::V1(message)
             };
@@ -2229,13 +2234,18 @@ mod test {
     /// V2 has the V1 layout; only `typed_signatures` tells them apart.
     #[test]
     fn v2_message_round_trips() {
-        let message = VersionedMessage::V2(v1::Message {
-            header: header(),
-            config: v1::TransactionConfig::empty().with_compute_unit_limit(30_000),
-            lifetime_specifier: Hash::new_unique(),
-            account_keys: account_keys(),
-            instructions: instructions(),
-        });
-        assert_eq!(round_trip(message.clone()), message);
+        for tail in [vec![], vec![7; 65]] {
+            let message = VersionedMessage::V2(
+                v1::Message {
+                    header: header(),
+                    config: v1::TransactionConfig::empty().with_compute_unit_limit(30_000),
+                    lifetime_specifier: Hash::new_unique(),
+                    account_keys: account_keys(),
+                    instructions: instructions(),
+                },
+                v2::TypedSignatureTail::from_encoded(tail),
+            );
+            assert_eq!(round_trip(message.clone()), message);
+        }
     }
 }

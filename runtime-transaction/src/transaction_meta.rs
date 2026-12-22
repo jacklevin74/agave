@@ -170,7 +170,7 @@ impl VersionedTransactionConfiguration {
         message: &SanitizedMessage,
     ) -> Result<Self, TransactionError> {
         match message {
-            SanitizedMessage::V1(message) | SanitizedMessage::V2(message) => {
+            SanitizedMessage::V1(message) | SanitizedMessage::V2(message, _) => {
                 Ok(Self::from_v1_config(&message.message.config))
             }
             SanitizedMessage::Legacy(_) | SanitizedMessage::V0(_) => {
@@ -185,7 +185,7 @@ impl VersionedTransactionConfiguration {
         message: &SanitizedVersionedMessage,
     ) -> Result<Self, TransactionError> {
         match &message.message {
-            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+            VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                 Ok(Self::from_v1_config(&message.config))
             }
             VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {

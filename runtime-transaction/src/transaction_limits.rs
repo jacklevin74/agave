@@ -166,13 +166,16 @@ mod tests {
                 instructions,
                 config: v1::TransactionConfig::default(),
             }),
-            TransactionVersion::V2 => VersionedMessage::V2(v1::Message {
-                header,
-                account_keys,
-                lifetime_specifier: Hash::default(),
-                instructions,
-                config: v1::TransactionConfig::default(),
-            }),
+            TransactionVersion::V2 => VersionedMessage::V2(
+                v1::Message {
+                    header,
+                    account_keys,
+                    lifetime_specifier: Hash::default(),
+                    instructions,
+                    config: v1::TransactionConfig::default(),
+                },
+                solana_message::v2::TypedSignatureTail::default(),
+            ),
         };
         VersionedTransaction {
             signatures: vec![Signature::default()],
@@ -213,7 +216,7 @@ mod tests {
                     message.account_keys[1] = message.account_keys[0]
                 }
                 VersionedMessage::V0(message) => message.account_keys[1] = message.account_keys[0],
-                VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                     message.account_keys[1] = message.account_keys[0]
                 }
             }

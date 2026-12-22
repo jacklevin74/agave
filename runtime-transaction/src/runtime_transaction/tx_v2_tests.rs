@@ -137,9 +137,11 @@ fn test_config_message_hash_and_conversions() {
     assert_eq!(config.updated_heap_bytes, 64 * 1024);
 
     let versioned: VersionedTransaction = tx.to_versioned_transaction();
-    assert!(matches!(versioned.message, VersionedMessage::V2(_)));
+    assert!(matches!(versioned.message, VersionedMessage::V2(..)));
     assert_eq!(versioned.message.serialize(), view.message_data());
     assert_eq!(versioned.signatures, view.signatures());
+    assert_eq!(wincode::serialize(&versioned).unwrap(), bytes);
+    assert_eq!(tx.serialized_size(), bytes.len());
 
     let resolved = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
         tx,
@@ -148,7 +150,12 @@ fn test_config_message_hash_and_conversions() {
     )
     .unwrap();
     let sanitized = resolved.as_sanitized_transaction();
-    assert!(matches!(sanitized.message(), SanitizedMessage::V2(_)));
+    assert!(matches!(sanitized.message(), SanitizedMessage::V2(..)));
+    // What geyser and transaction status receive still encodes.
+    assert_eq!(
+        wincode::serialize(&sanitized.to_versioned_transaction()).unwrap(),
+        bytes
+    );
     assert_eq!(
         crate::transaction_meta::TransactionConfiguration::try_from_sanitized_message(
             sanitized.message(),

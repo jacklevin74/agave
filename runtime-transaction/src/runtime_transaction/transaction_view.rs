@@ -18,6 +18,7 @@ use {
         compiled_instruction::CompiledInstruction,
         v0::{LoadedAddresses, LoadedMessage, MessageAddressTableLookup},
         v1,
+        v2::TypedSignatureTail,
     },
     solana_pubkey::Pubkey,
     solana_svm_transaction::svm_message::SVMMessage,
@@ -267,7 +268,13 @@ fn to_versioned_transaction<D: AsRef<[u8]>>(
                 instructions,
             };
             if matches!(version, TransactionVersion::V2) {
-                VersionedMessage::V2(message)
+                // The sanitized view ends with exactly the typed signatures.
+                let tail = view
+                    .data()
+                    .get(view.message_data().len()..)
+                    .unwrap_or_default()
+                    .to_vec();
+                VersionedMessage::V2(message, TypedSignatureTail::from_encoded(tail))
             } else {
                 VersionedMessage::V1(message)
             }
@@ -380,10 +387,13 @@ impl<D: AsRef<[u8]>> TransactionWithMeta for RuntimeTransaction<ResolvedTransact
                 message: Cow::Owned(message),
                 is_writable_account_cache,
             }),
-            VersionedMessage::V2(message) => SanitizedMessage::V2(v1::CachedMessage {
-                message: Cow::Owned(message),
-                is_writable_account_cache,
-            }),
+            VersionedMessage::V2(message, tail) => SanitizedMessage::V2(
+                v1::CachedMessage {
+                    message: Cow::Owned(message),
+                    is_writable_account_cache,
+                },
+                tail,
+            ),
         };
 
         // SAFETY:

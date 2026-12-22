@@ -26,7 +26,6 @@ use {
         transaction_processing_result::TransactionProcessingResultExtensions,
         transaction_processor::{ExecutionRecordingConfig, TransactionProcessingConfig},
     },
-    solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_vote::vote_parser,
     std::num::Saturating,
@@ -215,20 +214,6 @@ impl Consumer {
                     .execute_and_commit_transactions_locked(bank, &batch, flags),
             };
         }
-
-        // SIMD-0759 v2 transactions cannot be recorded yet: entries hold
-        // `VersionedTransaction`s, which have no typed signatures, and
-        // shredding such an entry panics. Keep them out of this node's blocks
-        // until entries can carry them.
-        let pre_results = pre_results.zip(txs).map(|(result, tx)| {
-            result.and_then(|()| {
-                if tx.version() == TransactionVersion::Number(2) {
-                    Err(TransactionError::UnsupportedVersion)
-                } else {
-                    Ok(())
-                }
-            })
-        });
 
         let (
             (transaction_qos_cost_results, cost_model_throttled_transactions_count),
@@ -804,68 +789,161 @@ mod tests {
         account
     }
 
-    /// Entries cannot carry SIMD-0759 v2 typed signatures yet, so the leader
-    /// records no v2 transaction even on a bank that accepts them.
+    /// The leader records SIMD-0759 v2 transactions, and a second bank
+    /// replays the recorded entry from its block bytes.
     #[test]
-    fn test_v2_transaction_is_not_recorded() {
+    fn test_v2_transaction_is_recorded_and_replayed() {
         use {
             agave_transaction_view::{
                 resolved_transaction_view::ResolvedTransactionView,
                 transaction_view::SanitizedTransactionView,
             },
+            solana_entry::entry::{
+                Entry, EntryVerificationData, entry_views_for_tests, hash_transactions, next_hash,
+            },
+            solana_ledger::blockstore_processor::process_entries_for_tests,
             solana_message::v1,
-            x1_mldsa_account::tx_v2::builder::{TypedSigner, build_v2_transaction},
+            solana_runtime::installed_scheduler_pool::{
+                BankWithScheduler, InstalledSchedulerPool, SchedulingContext,
+            },
+            solana_unified_scheduler_pool::DefaultSchedulerPool,
+            x1_mldsa_account::tx_v2::builder::{
+                TypedMlDsaKeypair, TypedSigner, build_v2_transaction,
+            },
         };
-        let TestFrame {
+        const LAMPORTS: u64 = 1_000_000_000;
+
+        let GenesisConfigInfo {
+            genesis_config,
             mint_keypair,
-            bank,
-            bank_forks: _bank_forks,
-            record_receiver,
-            consumer,
-        } = setup_test(None);
+            ..
+        } = create_genesis_config_with_leader(
+            10 * LAMPORTS,
+            &Pubkey::new_unique(),
+            bootstrap_validator_stake_lamports(),
+        );
+        let keys: Vec<_> = (1..=3)
+            .map(|seed| TypedMlDsaKeypair::from_seed_44(&[seed; 32]))
+            .collect();
+        let signers: Vec<_> = keys
+            .iter()
+            .map(|key| TypedSigner::ml_dsa(key).unwrap())
+            .collect();
+        // The leader's bank and the replaying bank start out the same.
+        let new_bank = || {
+            let (bank, bank_forks) =
+                Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
+            for signer in &signers {
+                bank.transfer(LAMPORTS, &mint_keypair, &signer.address().unwrap())
+                    .unwrap();
+            }
+            (bank, bank_forks)
+        };
+        let (bank, _bank_forks) = new_bank();
+        let (replay_bank, _replay_bank_forks) = new_bank();
         assert!(bank.feature_set.snapshot().accepts_tx_v2());
 
-        let message = v1::Message::try_compile_with_config(
-            &mint_keypair.pubkey(),
-            &[solana_system_interface::instruction::transfer(
-                &mint_keypair.pubkey(),
-                &Pubkey::new_unique(),
-                1,
-            )],
-            bank.confirmed_last_blockhash(),
-            v1::TransactionConfig::empty(),
-        )
-        .unwrap();
-        let wire = build_v2_transaction(&message, &[TypedSigner::Ed25519(&mint_keypair)])
-            .unwrap()
-            .serialize();
-        let view = SanitizedTransactionView::try_new_sanitized(wire.as_slice()).unwrap();
-        let view = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
-            view,
-            MessageHash::Compute,
-            None,
-        )
-        .unwrap();
-        let transaction = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
-            view,
-            None,
-            bank.get_reserved_account_keys(),
-        )
-        .unwrap();
+        let recipient = Pubkey::new_unique();
+        let wire = |signers: &[TypedSigner]| {
+            let instructions: Vec<_> = signers
+                .iter()
+                .map(|signer| {
+                    solana_system_interface::instruction::transfer(
+                        &signer.address().unwrap(),
+                        &recipient,
+                        LAMPORTS / 10,
+                    )
+                })
+                .collect();
+            let message = v1::Message::try_compile_with_config(
+                &signers[0].address().unwrap(),
+                &instructions,
+                bank.confirmed_last_blockhash(),
+                v1::TransactionConfig::empty()
+                    .with_compute_unit_limit(200_000)
+                    .with_loaded_accounts_data_size_limit(1024 * 1024),
+            )
+            .unwrap();
+            build_v2_transaction(&message, signers).unwrap().serialize()
+        };
+        // Ed25519, ML-DSA-44 and 2x ML-DSA-44.
+        let wires = [
+            wire(&[TypedSigner::Ed25519(&mint_keypair)]),
+            wire(&signers[..1]),
+            wire(&signers[1..]),
+        ];
+        let transactions: Vec<_> = wires
+            .iter()
+            .map(|wire| {
+                let view = SanitizedTransactionView::try_new_sanitized(wire.as_slice()).unwrap();
+                let view = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+                    view,
+                    MessageHash::Compute,
+                    None,
+                )
+                .unwrap();
+                RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+                    view,
+                    None,
+                    bank.get_reserved_account_keys(),
+                )
+                .unwrap()
+            })
+            .collect();
 
-        let output = consumer.process_and_record_transactions(&bank, slice::from_ref(&transaction));
+        let (record_sender, mut record_receiver) = record_channels(false);
+        let recorder = TransactionRecorder::new(record_sender);
+        record_receiver.restart(bank.bank_id());
+        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
+        let committer = Committer::new(None, replay_vote_sender, None);
+        let consumer = Consumer::new(committer, recorder, None);
+
+        let output = consumer.process_and_record_transactions(&bank, &transactions);
         let output = output.execute_and_commit_transactions_output;
-        assert_eq!(output.transaction_counts.processed_count, 0);
-        assert!(output.retryable_transaction_indexes.is_empty());
-        assert_matches!(
-            output.commit_transactions_result.unwrap().as_slice(),
-            [CommitTransactionDetails::NotCommitted(
-                TransactionError::UnsupportedVersion
-            )]
-        );
-        while let Ok(record) = record_receiver.try_recv() {
-            assert!(record.transactions.is_empty());
+        assert_eq!(output.transaction_counts.processed_count, 3);
+        for details in output.commit_transactions_result.unwrap() {
+            assert_matches!(
+                details,
+                CommitTransactionDetails::Committed { result: Ok(()), .. }
+            );
         }
+
+        let record = record_receiver.try_recv().unwrap();
+        assert!(record_receiver.try_recv().is_err());
+        assert_eq!(record.transactions.len(), 3);
+        for (transaction, wire) in record.transactions.iter().zip(&wires) {
+            assert_eq!(&wincode::serialize(transaction).unwrap(), wire);
+        }
+        assert_eq!(record.mixin, hash_transactions(&record.transactions));
+
+        let start = replay_bank.last_blockhash();
+        let entry = Entry {
+            num_hashes: 1,
+            hash: next_hash(&start, 1, &record.transactions),
+            transactions: record.transactions,
+        };
+        let views = entry_views_for_tests(vec![entry.clone()]);
+        assert!(EntryVerificationData::from(&views[0]).verify(&start));
+
+        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
+        let scheduler = pool
+            .take_scheduler(SchedulingContext::new(replay_bank.clone()))
+            .unwrap();
+        let replay_bank_with_scheduler =
+            BankWithScheduler::new(replay_bank.clone(), Some(scheduler));
+        process_entries_for_tests(&replay_bank_with_scheduler, vec![entry]).unwrap();
+
+        assert_eq!(replay_bank.get_balance(&recipient), 4 * LAMPORTS / 10);
+        for address in signers.iter().map(|signer| signer.address().unwrap()) {
+            assert_eq!(
+                replay_bank.get_balance(&address),
+                bank.get_balance(&address)
+            );
+        }
+        assert_eq!(
+            replay_bank.get_balance(&mint_keypair.pubkey()),
+            bank.get_balance(&mint_keypair.pubkey())
+        );
     }
 
     #[test]

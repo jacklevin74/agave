@@ -44,7 +44,7 @@ use {
         versioned::{TransactionVersion, VersionedTransaction},
     },
     solana_transaction_error::TransactionError,
-    solana_transaction_status_client_types::UiTransactionConfig,
+    solana_transaction_status_client_types::{UiTransactionConfig, UiTypedSignature},
     std::collections::HashSet,
     thiserror::Error,
 };
@@ -65,10 +65,26 @@ fn serialize_versioned_transaction(transaction: &VersionedTransaction) -> Vec<u8
     wincode::serialize(transaction).expect("serialize versioned transaction")
 }
 
-/// V2 wire bytes carry typed signatures, which [`VersionedTransaction`] does not
-/// retain, so such a transaction cannot be serialized from it.
+/// A v2 transaction can only be encoded if it retains its typed signatures.
 fn has_wire_encoding(transaction: &VersionedTransaction) -> bool {
-    !matches!(transaction.message, VersionedMessage::V2(_))
+    !matches!(transaction.message, VersionedMessage::V2(..))
+        || wincode::serialize(transaction).is_ok()
+}
+
+/// The typed signatures of a v2 transaction, if it retains them.
+fn ui_typed_signatures(transaction: &VersionedTransaction) -> Option<Vec<UiTypedSignature>> {
+    let signatures = transaction.typed_signature_refs().ok()?;
+    Some(
+        signatures
+            .into_iter()
+            .zip(transaction.message.static_account_keys())
+            .map(|(signature, signer)| UiTypedSignature {
+                scheme: signature.scheme as u8,
+                signer: signer.to_string(),
+                signature: BASE64_STANDARD.encode(signature.signature),
+            })
+            .collect(),
+    )
 }
 
 fn is_binary_encoding(encoding: UiTransactionEncoding) -> bool {
@@ -590,7 +606,7 @@ impl VersionedTransactionWithStatusMeta {
                 );
                 parse_v0_message_accounts(&loaded_message)
             }
-            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+            VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                 parse_v1_message_accounts(message)
             }
         };
@@ -677,6 +693,7 @@ impl EncodableWithMeta for VersionedTransaction {
             UiTransactionEncoding::Json => self.json_encode(),
             UiTransactionEncoding::JsonParsed => EncodedTransaction::Json(UiTransaction {
                 signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                typed_signatures: ui_typed_signatures(self),
                 message: match &self.message {
                     VersionedMessage::Legacy(message) => {
                         message.encode(UiTransactionEncoding::JsonParsed)
@@ -684,7 +701,7 @@ impl EncodableWithMeta for VersionedTransaction {
                     VersionedMessage::V0(message) => {
                         message.encode_with_meta(UiTransactionEncoding::JsonParsed, meta)
                     }
-                    VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                    VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                         message.encode(UiTransactionEncoding::JsonParsed)
                     }
                 },
@@ -694,10 +711,11 @@ impl EncodableWithMeta for VersionedTransaction {
     fn json_encode(&self) -> Self::Encoded {
         EncodedTransaction::Json(UiTransaction {
             signatures: self.signatures.iter().map(ToString::to_string).collect(),
+            typed_signatures: ui_typed_signatures(self),
             message: match &self.message {
                 VersionedMessage::Legacy(message) => message.encode(UiTransactionEncoding::Json),
                 VersionedMessage::V0(message) => message.json_encode(),
-                VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                     message.encode(UiTransactionEncoding::Json)
                 }
             },
@@ -728,6 +746,7 @@ impl Encodable for VersionedTransaction {
             UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => {
                 EncodedTransaction::Json(UiTransaction {
                     signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                    typed_signatures: ui_typed_signatures(self),
                     message: match &self.message {
                         VersionedMessage::Legacy(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
@@ -735,7 +754,7 @@ impl Encodable for VersionedTransaction {
                         VersionedMessage::V0(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
-                        VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                        VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
                     },
@@ -763,6 +782,7 @@ impl Encodable for Transaction {
             UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => {
                 EncodedTransaction::Json(UiTransaction {
                     signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                    typed_signatures: None,
                     message: self.message.encode(encoding),
                 })
             }
@@ -977,7 +997,13 @@ pub struct TransactionByAddrInfo {
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use {
+        super::*,
+        solana_transaction::{
+            typed_signature::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, TypedSignature},
+            versioned::VersionedTransactionV2,
+        },
+    };
 
     #[test]
     fn test_ui_transaction_status_meta_ctors_serialization() {
@@ -1149,6 +1175,7 @@ mod test {
         );
     }
 
+    /// A v2 transaction without its typed signatures.
     fn v2_transaction() -> VersionedTransaction {
         let message = solana_message::v1::Message::new(
             solana_message::MessageHeader {
@@ -1170,7 +1197,10 @@ mod test {
         );
         VersionedTransaction {
             signatures: vec![Signature::from([1; 64])],
-            message: VersionedMessage::V2(message),
+            message: VersionedMessage::V2(
+                message,
+                solana_message::v2::TypedSignatureTail::default(),
+            ),
         }
     }
 
@@ -1184,7 +1214,7 @@ mod test {
     #[test]
     fn test_v2_json_encoding() {
         let transaction = v2_transaction();
-        let VersionedMessage::V2(message) = &transaction.message else {
+        let VersionedMessage::V2(message, _) = &transaction.message else {
             unreachable!();
         };
 
@@ -1232,7 +1262,7 @@ mod test {
         let EncodedTransaction::Accounts(accounts) = encoded.transaction else {
             panic!("expected accounts output");
         };
-        let VersionedMessage::V2(message) = v2_transaction().message else {
+        let VersionedMessage::V2(message, _) = v2_transaction().message else {
             unreachable!();
         };
         assert_eq!(accounts.account_keys.len(), message.account_keys.len());
@@ -1271,6 +1301,71 @@ mod test {
             assert_eq!(
                 transaction.encode_with_meta(encoding, &TransactionStatusMeta::default()),
                 transaction.json_encode()
+            );
+        }
+    }
+
+    #[test]
+    fn test_v2_encoding_with_typed_signatures() {
+        let VersionedMessage::V2(message, _) = v2_transaction().message else {
+            unreachable!();
+        };
+        let typed = VersionedTransactionV2 {
+            signatures: vec![TypedSignature::MlDsa44 {
+                bump: 1,
+                public_key: Box::new([2; ML_DSA_44_PUBLIC_KEY_LEN]),
+                signature: Box::new([3; ML_DSA_44_SIGNATURE_LEN]),
+            }],
+            message,
+        };
+        let wire = typed.serialize().unwrap();
+        let transaction = VersionedTransaction::from(typed);
+        let with_meta = || VersionedTransactionWithStatusMeta {
+            transaction: transaction.clone(),
+            meta: TransactionStatusMeta::default(),
+        };
+
+        for encoding in [
+            UiTransactionEncoding::Binary,
+            UiTransactionEncoding::Base58,
+            UiTransactionEncoding::Base64,
+        ] {
+            let encoded = with_meta().encode(encoding, Some(2), false).unwrap();
+            assert_eq!(encoded.version, Some(TransactionVersion::Number(2)));
+            assert_eq!(encoded.transaction, transaction.encode(encoding));
+            assert_eq!(encoded.transaction.decode(), Some(transaction.clone()));
+            let bytes = match encoded.transaction {
+                EncodedTransaction::LegacyBinary(data) => bs58::decode(data).into_vec().unwrap(),
+                EncodedTransaction::Binary(data, TransactionBinaryEncoding::Base58) => {
+                    bs58::decode(data).into_vec().unwrap()
+                }
+                EncodedTransaction::Binary(data, TransactionBinaryEncoding::Base64) => {
+                    BASE64_STANDARD.decode(data).unwrap()
+                }
+                _ => panic!("expected binary output"),
+            };
+            assert_eq!(bytes, wire);
+        }
+
+        for encoding in [
+            UiTransactionEncoding::Json,
+            UiTransactionEncoding::JsonParsed,
+        ] {
+            let EncodedTransaction::Json(ui) = with_meta()
+                .encode(encoding, Some(2), false)
+                .unwrap()
+                .transaction
+            else {
+                panic!("expected JSON output");
+            };
+            assert_eq!(ui.signatures, vec![transaction.signatures[0].to_string()]);
+            assert_eq!(
+                ui.typed_signatures,
+                Some(vec![UiTypedSignature {
+                    scheme: 1,
+                    signer: transaction.message.static_account_keys()[0].to_string(),
+                    signature: BASE64_STANDARD.encode([3; ML_DSA_44_SIGNATURE_LEN]),
+                }])
             );
         }
     }
