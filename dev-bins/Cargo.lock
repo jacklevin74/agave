@@ -526,8 +526,6 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "10.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fa8b40a3761cd849cfe800c59f6413cbb22dcaf506bf3495f6f67acd3a125f"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -7507,8 +7505,6 @@ dependencies = [
 [[package]]
 name = "solana-message"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e850dc12128011de32eaee7628faf59d94d6366ffa25a986714d8449eed65ac5"
 dependencies = [
  "blake3",
  "serde",
@@ -8868,8 +8864,6 @@ dependencies = [
 [[package]]
 name = "solana-svm-transaction"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd7d666492c0930df25d2def2be8e84a5fcd7a65b5ec36f4247f6add6b71ef8b"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -9108,8 +9102,6 @@ dependencies = [
 [[package]]
 name = "solana-transaction"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
 dependencies = [
  "serde",
  "serde_derive",
@@ -9120,6 +9112,7 @@ dependencies = [
  "solana-message",
  "solana-sanitize",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-short-vec",
  "solana-signature",
  "solana-signer",

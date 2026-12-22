@@ -197,7 +197,9 @@ pub fn gossip_decode_to_effects(input: &[u8]) -> GossipEffects {
             | CrdsData::Version(..)
             | CrdsData::NodeInstance(..)
             | CrdsData::RestartLastVotedForkSlots(..)
-            | CrdsData::RestartHeaviestFork(..) => None,
+            | CrdsData::RestartHeaviestFork(..)
+            | CrdsData::MlDsaIdentityBindingChunk(..)
+            | CrdsData::MlDsaCrdsAttestationChunk(..) => None,
         };
         GossipCrdsData { data: converted }
     }
