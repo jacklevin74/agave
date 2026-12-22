@@ -45,11 +45,11 @@ pub(crate) fn new_config(
     // active); the streamer cannot see the feature set, so sigverify / banking
     // enforce the active limit (4096 bytes for v1 until `enable_tx_v1_8k`).
     //
-    // The per-stream receive window stays at upstream's 4096 bytes: an
+    // The per-stream receive window stays at upstream's 4096 bytes: a
     // 12288-byte stream still completes (QUIC extends a stream's credit as the
-    // server reads it, at most one extra flow-control update), while the
-    // memory a peer can make the server buffer across its concurrent streams
-    // is not doubled before `enable_tx_v1_8k` is active.
+    // server reads it, which takes at least two more flow-control updates),
+    // while the memory a peer can make the server buffer across its concurrent
+    // streams is not tripled before `enable_tx_v1_8k` is active.
     let max_stream_data_bytes = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
     let stream_receive_window_size = agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE as u32;
 

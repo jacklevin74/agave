@@ -1270,7 +1270,7 @@ fn main() {
         }
         "all-off" => {
             // Every ML-DSA gate inactive (precompile, syscall, fee model,
-            // accounts, -87, 8 KB); enable_tx_v1 stays on. Native ML-DSA
+            // accounts, -87, 12 KB); enable_tx_v1 stays on. Native ML-DSA
             // signers are refused at both levels, Ed25519 transfers work
             // and cost what they cost without this release (150 CU x 10).
             let tx = e.build(&Who::Ml(&k44[1]), &ed2.pubkey(), 1_000_000, false);

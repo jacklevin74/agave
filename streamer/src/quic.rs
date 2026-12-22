@@ -612,7 +612,7 @@ pub struct QuicStreamerConfig {
 }
 
 /// Default for [`QuicStreamerConfig::max_large_transactions_in_flight_per_connection`]:
-/// 64 transactions of up to 8 KiB each = at most 512 KiB of large-transaction
+/// 64 transactions of up to 12 KiB each = at most 768 KiB of large-transaction
 /// data pinned per connection.
 pub const DEFAULT_MAX_LARGE_TRANSACTIONS_IN_FLIGHT_PER_CONNECTION: usize = 64;
 

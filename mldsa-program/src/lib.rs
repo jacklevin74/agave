@@ -101,7 +101,7 @@
 //!   instruction) is 2861 bytes, ~1.2 KB under the limit.
 //! * JSON-RPC `sendTransaction` / `simulateTransaction` accept v1
 //!   transactions up to 4096 bytes (as do the TPU QUIC endpoints).
-//! * With `enable_tx_v1_8k` v1 transactions may be up to 8192 bytes: a
+//! * With `enable_tx_v1_8k` v1 transactions may be up to 12288 bytes: a
 //!   self-contained ML-DSA-87 instruction (7,219 bytes of key and signature)
 //!   then fits, and so do ML-DSA-65.
 //! * ML-DSA-87 (parameter set 87) is accepted only while `enable_mldsa_87` is

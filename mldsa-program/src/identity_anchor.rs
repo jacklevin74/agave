@@ -597,8 +597,8 @@ pub fn authorization_instruction(
 /// account writable, node identity and authorized withdrawer signers).
 /// `position` is that of the record stored in the account
 /// ([`RecordPosition::of`]). The transaction must be signed by
-/// `node_identity` and `withdrawer`; with ML-DSA-87 it needs a v1 (8 KB)
-/// transaction.
+/// `node_identity` and `withdrawer`; with ML-DSA-87 it needs
+/// `enable_tx_v1_8k` (a v1 transaction over 4096 bytes).
 #[allow(clippy::too_many_arguments)]
 pub fn anchor_instructions(
     genesis_hash: &[u8; 32],

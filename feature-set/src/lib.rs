@@ -2068,7 +2068,7 @@ pub mod require_vote_submission_for_fee_exemption {
 
 pub mod enable_tx_v2 {
     //! SIMD-0759: v2 transaction format with typed signatures (Ed25519 0x00,
-    //! ML-DSA-44 0x01, and X1 ML-DSA-87 0x03 when `enable_mldsa_87` is active).
+    //! ML-DSA-44 0x01, and X1 ML-DSA-87 0x80 when `enable_mldsa_87` is active).
     //!
     //! Accepted only when `enable_x1_tx_v1_fees` is also active
     //! ([`FeatureSnapshot::accepts_tx_v2`]). Size cap follows
