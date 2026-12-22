@@ -22,6 +22,12 @@
 //! encoding, `‖z‖∞ ≥ γ1 − β`, a wrong challenge) is a plain
 //! [`Error::InvalidSignature`].
 //!
+//! The first two of those depend on the signature bytes only. A cheap,
+//! allocation-free pre-check (see the `precheck` module) rejects them before
+//! AWS-LC allocates or computes anything. AWS-LC still verifies everything
+//! that passes, including both conditions, so the pre-check changes the cost
+//! of a rejection, never a verdict.
+//!
 //! # Backend
 //!
 //! AWS-LC (via `aws-lc-sys`, pinned to `=0.47.0` / AWS-LC 5.12.0) is the one
@@ -37,6 +43,7 @@
 //! SIMD paths masked to exercise its portable C code).
 
 mod aws_lc;
+mod precheck;
 
 use aws_lc as backend;
 
@@ -154,7 +161,8 @@ impl std::error::Error for Error {}
 /// Verify a pure ML-DSA signature `signature` by `public_key` over `message`
 /// with context string `context` (FIPS 204 `ML-DSA.Verify(pk, M, sig, ctx)`).
 ///
-/// Length checks happen in this order: public key, signature, context.
+/// Length checks happen in this order: public key, signature, context. Then
+/// the signature encoding is pre-checked, then AWS-LC verifies.
 pub fn verify(
     level: Level,
     public_key: &[u8],
@@ -171,8 +179,12 @@ pub fn verify(
     if context.len() > MAX_CONTEXT_LEN {
         return Err(Error::ContextTooLong);
     }
-    // (The AWS-LC backend runs `init` itself on every call.)
-    if backend::verify(level, public_key, message, context, signature) {
+    // Before the pre-check, so that the first call runs the start-up checks
+    // whatever its signature looks like.
+    backend::init();
+    if precheck::well_formed(level, signature)
+        && backend::verify(level, public_key, message, context, signature)
+    {
         Ok(())
     } else {
         Err(Error::InvalidSignature)

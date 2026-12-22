@@ -11,6 +11,10 @@
 //! (c) NIST ACVP sigVer (external/pure) and Wycheproof verify vectors
 //!     (`tests/data`, see `tests/data/README.md`).
 //!
+//! `verify` includes the structural pre-check, so malformed hints and
+//! out-of-range `z` do not reach AWS-LC here. The unit tests in
+//! `src/precheck/tests.rs` also compare with AWS-LC called directly.
+//!
 //! Run with `--nocapture` to see the counts. `X1_MLDSA_DIFF_ITERS` scales the
 //! number of random keys per parameter set (default 24).
 #![allow(clippy::arithmetic_side_effects)]

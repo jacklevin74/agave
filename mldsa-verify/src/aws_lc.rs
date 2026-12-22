@@ -371,6 +371,9 @@ impl Drop for MdCtx {
 
 /// Verify; see the module docs for the FFI contract. An invalid signature is
 /// `false`; so is an unexpected AWS-LC failure (logged).
+///
+/// This is AWS-LC's own verdict, without `crate::precheck`: `crate::verify`
+/// runs the pre-check first, the tests compare the two.
 pub(crate) fn verify(
     level: Level,
     public_key: &[u8],
@@ -391,6 +394,12 @@ pub(crate) fn verify(
     checked_verify(level, public_key, message, context, signature)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Verifications this thread handed to AWS-LC.
+    pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `verify_inner` with the error queue cleared before (so the classification
 /// only sees what this verification queued) and after (so nothing leaks to
 /// the next call). Lengths must already be checked.
@@ -401,6 +410,8 @@ fn checked_verify(
     context: &[u8],
     signature: &[u8],
 ) -> bool {
+    #[cfg(test)]
+    CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
     clear_error_queue();
     let ok = verify_inner(level, public_key, message, context, signature);
     clear_error_queue();
