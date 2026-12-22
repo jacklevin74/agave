@@ -1064,7 +1064,9 @@ pub mod tests {
                 let instructions = match &mut transaction.message {
                     VersionedMessage::Legacy(message) => &mut message.instructions,
                     VersionedMessage::V0(message) => &mut message.instructions,
-                    VersionedMessage::V1(message) => &mut message.instructions,
+                    VersionedMessage::V1(message) | VersionedMessage::V2(message, _) => {
+                        &mut message.instructions
+                    }
                 };
                 instructions[0].program_id_index = u8::MAX;
             }

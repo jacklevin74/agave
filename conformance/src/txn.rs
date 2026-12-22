@@ -509,6 +509,7 @@ mod tests {
                     .collect(),
             ),
             VersionedMessage::V1(_) => panic!("v1 messages have no fixture representation"),
+            VersionedMessage::V2(..) => panic!("v2 messages have no fixture representation"),
         };
 
         ProtoSanitizedTransaction {
