@@ -15152,7 +15152,8 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
         // Over the 4096-byte v1 limit for -87, and within the
         // enable_tx_v1_8k cap for both.
         assert!(
-            separate <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE && node_pays < separate
+            separate as usize <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+                && node_pays < separate
         );
         if level == 87 {
             assert!(node_pays as usize > v1::MAX_TRANSACTION_SIZE);

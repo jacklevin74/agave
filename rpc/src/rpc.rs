@@ -11638,8 +11638,8 @@ pub mod tests {
     fn test_decode_and_deserialize_v1_sized_payload_passes_size_checks() {
         // V1-prefixed payload at the V1 max size (X1: 12288 bytes, the
         // feature-dependent limit is applied by `verify_transaction_size`).
-        // Random bytes will fail wincode deserialization, but should pass the
-        // size gates.
+        // Filler bytes are not a valid transaction, but should pass the size
+        // gates and fail in parsing or sanitization.
         let mut tx_ser = vec![0xffu8; MAX_V1_RAW_SIZE];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -11652,7 +11652,7 @@ pub mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidParams);
         assert!(
-            err.message.starts_with("failed to deserialize transaction"),
+            err.message.starts_with("invalid transaction: "),
             "unexpected error: {}",
             err.message
         );
