@@ -34,7 +34,7 @@ use {
     solana_signer::Signer,
     solana_stake_interface::{
         instruction as stake_instruction,
-        state::{Authorized, Lockup, StakeAuthorize, StakeStateV2},
+        state::{Authorized, Delegation, Lockup, StakeAuthorize, StakeStateV2},
     },
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_system_interface::instruction as system_instruction,
@@ -50,12 +50,12 @@ use {
     std::sync::{Arc, RwLock},
     test_case::{test_case, test_matrix},
     x1_mldsa_account::{
-        AUTH_HEADER_SIZE,
+        AUTH_HEADER_SIZE, SignerVerifyError,
         builder::{
             MlDsaAccountKeypair, build_v1_rekeyed_transaction, build_v1_transaction,
             new_unsigned_auth_instruction_for_scheme,
         },
-        signature_slot, signing_payload,
+        check_transaction_signatures, signature_slot, signing_payload,
     },
 };
 
@@ -252,6 +252,41 @@ fn build_with_mldsa_authority(
     }
 }
 
+/// `tx` (from `build_with_mldsa_authority`) with the public key and signature
+/// of its auth entry replaced, the marker slot at `index` committing to that
+/// signature and the fee payer's Ed25519 signature redone.
+fn with_authority_entry(
+    tx: &VersionedTransaction,
+    payer: &Keypair,
+    index: usize,
+    key: &MlDsaAccountKeypair,
+    signature: &[u8],
+) -> VersionedTransaction {
+    let mut tx = tx.clone();
+    let VersionedMessage::V1(message) = &mut tx.message else {
+        panic!("v1 transaction");
+    };
+    let data = &mut message.instructions.last_mut().unwrap().data;
+    let start = AUTH_HEADER_SIZE + 2;
+    let public_key_end = start + key.public_key().len();
+    data[start..public_key_end].copy_from_slice(key.public_key());
+    data[public_key_end..].copy_from_slice(signature);
+    tx.signatures[0] = payer.sign_message(&tx.message.serialize());
+    tx.signatures[index] = signature_slot(key.scheme(), signature);
+    tx
+}
+
+/// Why the signature verifier accepts or refuses `tx` (the bank reports every
+/// refusal as `SignatureFailure`).
+fn verifier_result(env: &Env, tx: &VersionedTransaction) -> Result<(), SignerVerifyError> {
+    check_transaction_signatures(
+        &tx.message.serialize(),
+        &tx.signatures,
+        tx.message.static_account_keys(),
+        env.bank.mldsa_account_features(),
+    )
+}
+
 fn instruction_error(index: u8, error: InstructionError) -> Result<(), TransactionError> {
     Err(TransactionError::InstructionError(index, error))
 }
@@ -325,7 +360,8 @@ fn test_offcurve_durable_nonce_authority(parameter_set: u8) {
     assert_ne!(second_hash, first_hash);
     // The same transaction cannot run again.
     env.next_slot();
-    assert!(env.execute(tx).is_err());
+    // The stored nonce has moved on, so it is no longer a usable blockhash.
+    assert_eq!(env.execute(tx), Err(TransactionError::BlockhashNotFound));
     assert_eq!(env.balance(&destination), LAMPORTS);
 
     // Authorize: hand the nonce to a second off-curve address.
@@ -404,22 +440,38 @@ fn test_offcurve_nonce_authority_not_fee_payer(parameter_set: u8) {
         )],
         env.bank.last_blockhash(),
     );
-    // Without the ML-DSA signature the transaction does not verify.
-    let mut tampered = tx.clone();
-    if let VersionedMessage::V1(message) = &mut tampered.message {
-        *message
-            .instructions
-            .last_mut()
-            .unwrap()
-            .data
-            .last_mut()
-            .unwrap() ^= 1;
-    }
-    tampered.signatures[0] = payer.sign_message(&tampered.message.serialize());
+    let index = 1;
+    assert_eq!(tx.message.static_account_keys()[index], authority.address());
+    assert_eq!(verifier_result(&env, &tx), Ok(()));
+    // A forged ML-DSA signature (one bit flipped), with the marker slot and the
+    // fee payer's Ed25519 signature redone to match it: only the ML-DSA
+    // verification itself refuses it.
+    let mut forged_signature = authority
+        .sign(&signing_payload(&tx.message.serialize()).unwrap())
+        .unwrap();
+    forged_signature[0] ^= 1;
+    let forged = with_authority_entry(&tx, &payer, index, &authority, &forged_signature);
     assert_eq!(
-        env.execute(tampered),
+        verifier_result(&env, &forged),
+        Err(SignerVerifyError::MlDsaFailure(1))
+    );
+    assert_eq!(env.execute(forged), Err(TransactionError::SignatureFailure));
+    // A valid signature by another ML-DSA key, in the authority's name.
+    let other = mldsa(parameter_set, 5);
+    let mut swapped = with_authority_entry(&tx, &payer, index, &other, &forged_signature);
+    let other_signature = other
+        .sign(&signing_payload(&swapped.message.serialize()).unwrap())
+        .unwrap();
+    swapped = with_authority_entry(&swapped, &payer, index, &other, &other_signature);
+    assert_eq!(
+        verifier_result(&env, &swapped),
+        Err(SignerVerifyError::AddressMismatch(1))
+    );
+    assert_eq!(
+        env.execute(swapped),
         Err(TransactionError::SignatureFailure)
     );
+    assert_eq!(nonce_authority_and_hash(&env, &nonce.pubkey()).1, before);
     env.execute(tx).unwrap();
     assert_ne!(nonce_authority_and_hash(&env, &nonce.pubkey()).1, before);
 }
@@ -510,6 +562,13 @@ fn stake_authorities(env: &Env, stake: &Pubkey) -> Authorized {
     }
 }
 
+fn delegation(env: &Env, stake: &Pubkey) -> Delegation {
+    match wincode::deserialize(&env.data(stake)).unwrap() {
+        StakeStateV2::Stake(_, stake, _) => stake.delegation,
+        state => panic!("{state:?}"),
+    }
+}
+
 #[test_matrix([44, 87], [false, true])]
 fn test_offcurve_stake_authorities(parameter_set: u8, require_mldsa_stake_authority: bool) {
     let owner = mldsa(parameter_set, 11);
@@ -556,6 +615,8 @@ fn test_offcurve_stake_authorities(parameter_set: u8, require_mldsa_stake_author
         &[],
     )
     .unwrap();
+    assert_eq!(delegation(&env, &stake).voter_pubkey, env.vote);
+    assert_eq!(delegation(&env, &stake).deactivation_epoch, u64::MAX);
     env.send(
         &owner,
         &[stake_instruction::deactivate_stake(
@@ -565,6 +626,7 @@ fn test_offcurve_stake_authorities(parameter_set: u8, require_mldsa_stake_author
         &[],
     )
     .unwrap();
+    assert_ne!(delegation(&env, &stake).deactivation_epoch, u64::MAX);
 
     // Staker, then withdrawer, move to a second off-curve address.
     env.next_slot();
@@ -620,12 +682,15 @@ fn test_offcurve_stake_authorities(parameter_set: u8, require_mldsa_stake_author
         &[],
     )
     .unwrap();
+    assert_eq!(delegation(&env, &stake).voter_pubkey, env.vote);
+    assert_eq!(delegation(&env, &stake).deactivation_epoch, u64::MAX);
     env.send(
         &next,
         &[stake_instruction::deactivate_stake(&stake, &next.address())],
         &[],
     )
     .unwrap();
+    assert_ne!(delegation(&env, &stake).deactivation_epoch, u64::MAX);
     env.next_slot();
     let lamports = env.balance(&stake);
     env.send(
@@ -646,7 +711,8 @@ fn test_offcurve_stake_authorities(parameter_set: u8, require_mldsa_stake_author
 
 /// `AuthorizeChecked` needs the new authority's signature too. Ed25519 to
 /// ML-DSA works (one ML-DSA signer); ML-DSA to a different ML-DSA key needs two
-/// ML-DSA signers, which a transaction cannot carry.
+/// ML-DSA signers, which a transaction cannot carry. Runs without
+/// `require_mldsa_stake_authority`: under it an Ed25519 authority cannot sign.
 #[test_case(44; "mldsa44")]
 #[test_case(87; "mldsa87")]
 fn test_offcurve_stake_authorize_checked(parameter_set: u8) {
@@ -724,8 +790,17 @@ fn test_offcurve_stake_authorize_checked(parameter_set: u8) {
         ],
         message,
     };
-    // ML-DSA-87 twice does not even fit in 8192 bytes.
-    assert!(env.execute(two_signers).is_err());
+    assert_eq!(
+        verifier_result(&env, &two_signers),
+        Err(SignerVerifyError::MalformedAuthData)
+    );
+    // The bank checks the size first: two ML-DSA-87 entries exceed 8192 bytes.
+    let expected = if parameter_set == 44 {
+        TransactionError::SignatureFailure
+    } else {
+        TransactionError::SanitizeFailure
+    };
+    assert_eq!(env.execute(two_signers), Err(expected));
     assert_eq!(
         stake_authorities(&env, &stake.pubkey()),
         Authorized::auto(&owner.address())
@@ -889,6 +964,16 @@ fn test_offcurve_upgrade_authority(parameter_set: u8) {
         env.bank.get_account(&program).unwrap().owner(),
         &bpf_loader_upgradeable::id()
     );
+    // The closed program can no longer be invoked.
+    env.next_slot();
+    assert_eq!(
+        env.send(
+            &next,
+            &[Instruction::new_with_bytes(program, &[], vec![])],
+            &[],
+        ),
+        instruction_error(0, InstructionError::UnsupportedProgramId)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,7 +1097,7 @@ fn test_offcurve_spl_token_and_ata(parameter_set: u8, token_program: Pubkey) {
         &owner,
         &[on(
             tp,
-            token_instruction::approve_checked(&BASE, &ata, &mint.pubkey(), &d, &o, &[], 50, 6)
+            token_instruction::approve_checked(&BASE, &ata, &mint.pubkey(), &d, &o, &[], 80, 6)
                 .unwrap(),
         )],
         &[],
@@ -1030,6 +1115,11 @@ fn test_offcurve_spl_token_and_ata(parameter_set: u8, token_program: Pubkey) {
         &[],
     )
     .unwrap();
+    // 30 were still delegated: the revoked delegate is refused (OwnerMismatch).
+    assert_eq!(
+        env.send(&other, &[transfer(&ata, &other_ata, &d, 2)], &[]),
+        instruction_error(0, InstructionError::Custom(4))
+    );
 
     // Freeze authority.
     let freeze = on(
@@ -1047,6 +1137,9 @@ fn test_offcurve_spl_token_and_ata(parameter_set: u8, token_program: Pubkey) {
         token_instruction::thaw_account(&BASE, &other_ata, &mint.pubkey(), &o, &[]).unwrap(),
     );
     env.send(&owner, &[thaw], &[]).unwrap();
+    env.send(&other, &[transfer(&other_ata, &ata, &d, 10)], &[])
+        .unwrap();
+    assert_eq!(token_amount(&env, &other_ata), 140);
 
     // Burn and close by the off-curve owner.
     env.send(
@@ -1054,7 +1147,7 @@ fn test_offcurve_spl_token_and_ata(parameter_set: u8, token_program: Pubkey) {
         &[
             on(
                 tp,
-                token_instruction::burn(&BASE, &other_ata, &mint.pubkey(), &d, &[], 150).unwrap(),
+                token_instruction::burn(&BASE, &other_ata, &mint.pubkey(), &d, &[], 140).unwrap(),
             ),
             on(
                 tp,
@@ -1085,7 +1178,7 @@ fn test_offcurve_spl_token_and_ata(parameter_set: u8, token_program: Pubkey) {
     )
     .unwrap();
     env.send(&other, &[mint_to(&d, 7)], &[]).unwrap();
-    assert_eq!(token_amount(&env, &ata), 850 + 7);
+    assert_eq!(token_amount(&env, &ata), 860 + 7);
     // The former mint authority is refused (token OwnerMismatch).
     assert_eq!(
         env.send(&owner, &[mint_to(&o, 8)], &[]),

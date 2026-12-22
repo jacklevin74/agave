@@ -361,7 +361,8 @@ they cost:
   `TokenOwnerOffCurveError`.
 * **`*Checked` authority changes between two ML-DSA keys** are impossible (one ML-DSA signer per transaction); use the
   unchecked instruction.
-* **`solana-program-test`'s `BanksClient`** verifies Ed25519 only, so it cannot process native ML-DSA transactions.
+* **`solana-program-test`'s `BanksClient`** verifies Ed25519 only, so it cannot process native ML-DSA transactions
+  (by code reading, not tested).
 * The SDKs sign deterministically only (see above); hedged signing exists only as a test helper
   (`resign_hedged`, behind `dev-context-only-utils`).
 

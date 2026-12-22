@@ -122,7 +122,7 @@ in `runtime/tests/mldsa_offcurve_compat.rs` unless another file is named.
 |---|---|---|---|
 | ML-DSA transfer and fee payer | works | transfer, fee | `bank::tests::test_mldsa_native_account_fee_payer_and_transfer` |
 | durable nonce | works | create + initialize, durable transaction, replay refused, authorize, old authority refused, withdraw; authority that is not the fee payer | `test_offcurve_durable_nonce_authority`, `test_offcurve_nonce_authority_not_fee_payer` |
-| stake (core-BPF 5.1.0), `require_mldsa_stake_authority` off and on | works | seed account of a native base, initialize, delegate, deactivate, authorize staker and withdrawer, old authority refused, withdraw; `AuthorizeChecked` from Ed25519 to ML-DSA | `test_offcurve_stake_authorities`, `test_offcurve_stake_authorize_checked` |
+| stake (core-BPF 5.1.0), `require_mldsa_stake_authority` off and on | works | seed account of a native base, initialize, delegate, deactivate, authorize staker and withdrawer, old authority refused, withdraw; `AuthorizeChecked` from Ed25519 to ML-DSA (gate off only: under it an Ed25519 authority cannot sign) | `test_offcurve_stake_authorities`, `test_offcurve_stake_authorize_checked` |
 | BPF Loader Upgradeable | works | `SetAuthorityChecked` from Ed25519 to ML-DSA, buffer create and write, `Upgrade`, invoke, `SetAuthority`, old authority refused, `Close` | `test_offcurve_upgrade_authority` |
 | SPL Token (`p-token` 1.0.0) and Token-2022 (10.0.0), base instructions | works | token account owner, mint authority, freeze authority, delegate, transfer, burn, close account, `SetAuthority` of the mint | `test_offcurve_spl_token_and_ata` |
 | Associated Token Account (1.1.1) | works; `@solana/spl-token` derivation **needs `allowOwnerOffCurve = true`** | derivation, `Create`, `CreateIdempotent`, use | `test_offcurve_spl_token_and_ata`, `test_offcurve_ata_derivation_vector`, `tools/mldsa-js/test/offcurve.test.js` |
@@ -136,11 +136,13 @@ not a dependency of this repository).
 
 **Constraints.**
 * **One ML-DSA signer per transaction.** An instruction that needs the current **and** the new authority to sign cannot
-  move control from one ML-DSA key to a different one: stake `AuthorizeChecked`, loader `SetAuthorityChecked`, and the
-  other `*Checked` forms. Use the unchecked instruction. Likewise a token multisig cannot collect two ML-DSA members'
-  signatures in one transaction.
-* **Re-keyed signers under the sunset** must list the re-key record among the account keys (§7), for every
-  instruction, for example by adding `prove(A)`. A durable-nonce transaction puts it after `advance_nonce_account`.
+  move control from one ML-DSA key to a different one. This is tested with stake `AuthorizeChecked`
+  (`test_offcurve_stake_authorize_checked`). By the same one-entry rule, not tested separately, it applies to loader
+  `SetAuthorityChecked` and the other `*Checked` forms, and a token multisig cannot collect two ML-DSA members'
+  signatures in one transaction. To hand over control, use the unchecked instruction.
+* **Re-keyed signers under the sunset.** Every transaction such an address signs must list its re-key record among the
+  account keys (§7), for example by adding a `prove(A)` instruction. In a durable-nonce transaction,
+  `advance_nonce_account` stays first and `prove(A)` comes after it.
 * **`solana-program-test`.** By code reading, not tested: `BanksClient` verifies with `SanitizedTransaction::verify`
   (`banks-server/src/banks_server.rs`), which is Ed25519 only, so it cannot process native ML-DSA transactions. Use a
   `Bank` as the tests above do, or a test validator.
