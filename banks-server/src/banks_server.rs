@@ -455,7 +455,7 @@ pub async fn start_local_server(
 mod tests {
     use {
         super::*,
-        solana_message::{MessageHeader, VersionedMessage, v1},
+        solana_message::{MessageHeader, VersionedMessage, v1, v2::TypedSignatureTail},
         solana_runtime::genesis_utils::create_genesis_config,
         tarpc::context,
     };
@@ -485,7 +485,7 @@ mod tests {
                     account_keys: vec![Pubkey::new_unique()],
                     ..v1::Message::default()
                 },
-                Default::default(),
+                TypedSignatureTail::default(),
             ),
         };
 
