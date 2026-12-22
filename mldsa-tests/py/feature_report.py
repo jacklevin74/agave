@@ -196,7 +196,8 @@ def tool(rep, d):
     group("size", "v1 tx of exactly 12,288 bytes accepted (ML-DSA-44 and -87 precompile)",
           [("v0-44", "size-12288"), ("v0-87", "size-12288")],
           lambda rs: (all(r.get("size") == 12288 and r.get("stored_size") == 12288 for r in rs), "stored size 12,288 B"))
-    need = "decoded data too large: 12289 bytes (max: 12288 bytes)"
+    # 12,289 bytes encode to 16,388 base64 characters: over the encoded cap.
+    need = "base64 encoded data too large: 16388 bytes (max: encoded/raw 16384/12288)"
     group("size", "v1 tx of 12,289 bytes refused", [("v0-44", "size-12289"), ("v0-87", "size-12289")],
           lambda rs: (all(r.get("size") == 12289 and r.get("ok") is None and need in (r.get("send_error") or "") for r in rs),
                       f'RPC error "{need}" (skipPreflight), never lands'))
