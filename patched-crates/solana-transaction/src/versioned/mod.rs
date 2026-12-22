@@ -36,6 +36,9 @@ use {
 };
 
 pub mod sanitized;
+pub mod v2;
+
+pub use v2::VersionedTransactionV2;
 
 /// Type that serializes to the string "legacy"
 #[cfg_attr(
@@ -232,6 +235,7 @@ impl VersionedTransaction {
         keypairs: &T,
         recent_blockhash: solana_hash::Hash,
     ) -> Result<(), SignerError> {
+        reject_v2(&self.message)?;
         let num_required_signatures = usize::from(self.message.header().num_required_signatures);
         let required_signers = self
             .message
@@ -274,6 +278,7 @@ impl VersionedTransaction {
         message: VersionedMessage,
         keypairs: &T,
     ) -> Result<Self, SignerError> {
+        reject_v2(&message)?;
         let static_account_keys = message.static_account_keys();
         if static_account_keys.len() < message.header().num_required_signatures as usize {
             return Err(SignerError::InvalidInput("invalid message".to_string()));
@@ -324,6 +329,11 @@ impl VersionedTransaction {
     }
 
     pub(crate) fn sanitize_signatures(&self) -> Result<(), SanitizeError> {
+        // V2 signatures are typed and cannot be carried by this type, see
+        // [`VersionedTransactionV2`].
+        if matches!(self.message, VersionedMessage::V2(_)) {
+            return Err(SanitizeError::InvalidValue);
+        }
         Self::sanitize_signatures_inner(
             usize::from(self.message.header().num_required_signatures),
             self.message.static_account_keys().len(),
@@ -357,6 +367,7 @@ impl VersionedTransaction {
             VersionedMessage::Legacy(_) => TransactionVersion::LEGACY,
             VersionedMessage::V0(_) => TransactionVersion::Number(0),
             VersionedMessage::V1(_) => TransactionVersion::Number(1),
+            VersionedMessage::V2(_) => TransactionVersion::Number(2),
         }
     }
 
@@ -404,6 +415,18 @@ impl VersionedTransaction {
 }
 
 #[cfg(feature = "wincode")]
+const V2_UNSUPPORTED: &str = "v2 transactions require VersionedTransactionV2";
+
+/// Signing through `VersionedTransaction` would yield untyped signatures.
+#[cfg(feature = "wincode")]
+fn reject_v2(message: &VersionedMessage) -> Result<(), SignerError> {
+    match message {
+        VersionedMessage::V2(_) => Err(SignerError::InvalidInput(V2_UNSUPPORTED.to_string())),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(feature = "wincode")]
 unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
     type Src = Self;
 
@@ -424,6 +447,7 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                 <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?
                     + src.signatures.len() * SIGNATURE_SIZE,
             ),
+            VersionedMessage::V2(_) => Err(wincode::WriteError::Custom(V2_UNSUPPORTED)),
         }
     }
 
@@ -446,6 +470,7 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
                         .map_err(wincode::WriteError::Io)
                 }
             }
+            VersionedMessage::V2(_) => Err(wincode::WriteError::Custom(V2_UNSUPPORTED)),
         }
     }
 }
@@ -672,7 +697,9 @@ mod tests {
         match &mut tx.message {
             VersionedMessage::Legacy(message) => message.account_keys.clear(),
             VersionedMessage::V0(message) => message.account_keys.clear(),
-            VersionedMessage::V1(message) => message.account_keys.clear(),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                message.account_keys.clear()
+            }
         }
         assert_eq!(
             tx.try_partial_sign(&[&payer], Hash::default()),

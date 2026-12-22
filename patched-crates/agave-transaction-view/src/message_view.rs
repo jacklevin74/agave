@@ -157,7 +157,7 @@ impl<const SANITIZED: bool, D: AsRef<[u8]>> MessageView<SANITIZED, D> {
         self.message().address_table_lookup_iter()
     }
 
-    /// Return Some(TransactionConfigView) for V1, None for legacy/V0
+    /// Return Some(TransactionConfigView) for V1/V2, None for legacy/V0
     #[inline]
     pub fn transaction_config(&self) -> Option<TransactionConfigView<'_>> {
         self.message().transaction_config()
@@ -380,7 +380,7 @@ impl<'a, const SANITIZED: bool> MessageViewRef<'a, SANITIZED> {
         unsafe { self.message_frame.address_table_lookup_iter(self.data) }
     }
 
-    /// Return Some(TransactionConfigView) for V1, None for legacy/V0
+    /// Return Some(TransactionConfigView) for V1/V2, None for legacy/V0
     #[inline]
     pub(crate) fn transaction_config(&self) -> Option<TransactionConfigView<'a>> {
         let transaction_config_frame = self.message_frame.transaction_config_frame();
@@ -597,7 +597,7 @@ mod tests {
         )))
         .unwrap();
         trailing_bytes.push(0);
-        let unknown_version = [solana_message::MESSAGE_VERSION_PREFIX | 2, 1, 0, 0];
+        let unknown_version = [solana_message::MESSAGE_VERSION_PREFIX | 3, 1, 0, 0];
 
         for bytes in [&[][..], &unknown_version[..], &trailing_bytes[..]] {
             assert_eq!(
@@ -649,6 +649,7 @@ mod tests {
                     instructions,
                     v1::TransactionConfig::empty(),
                 ),
+                TransactionVersion::V2 => unreachable!("v2 has no VersionedTransaction form"),
             }
         }
 

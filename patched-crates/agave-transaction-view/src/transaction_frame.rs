@@ -4,8 +4,10 @@ use {
         message_frame::MessageFrame,
         result::{Result, TransactionViewError},
         signature_frame::SignatureFrame,
+        transaction_version::TransactionVersion,
     },
     solana_signature::Signature,
+    solana_transaction::typed_signature::TypedSignatureRef,
 };
 
 #[derive(Debug, Clone)]
@@ -18,6 +20,11 @@ pub(crate) struct TransactionFrame {
     /// than the length of the buffer the frame was parsed from if trailing
     /// bytes were allowed.
     pub(crate) data_len: u16,
+    /// For v2 only, the 64-byte identifier of each typed signature, which
+    /// stands in for the signatures that other versions carry on the wire.
+    /// `signature` then describes typed signatures and must not be used to
+    /// borrow `Signature`s from the packet.
+    pub(crate) typed_signature_ids: Option<Box<[Signature]>>,
 }
 
 impl TransactionFrame {
@@ -39,7 +46,7 @@ impl TransactionFrame {
         if Self::is_legacy_or_v0(bytes)? {
             Self::try_new_as_legacy_or_v0(bytes)
         } else {
-            Self::try_new_as_v1(bytes)
+            Self::try_new_as_v1_or_v2(bytes)
         }
     }
 
@@ -51,15 +58,25 @@ impl TransactionFrame {
             signature,
             data_len: message.end_offset(),
             message,
+            typed_signature_ids: None,
         })
     }
 
-    fn try_new_as_v1(bytes: &[u8]) -> Result<Self> {
+    fn try_new_as_v1_or_v2(bytes: &[u8]) -> Result<Self> {
         let message = MessageFrame::try_new_as_v1(bytes)?;
         // signatures follow the message, one per required signature
         let num_signatures = message.num_required_signatures();
         let mut offset = usize::from(message.end_offset());
-        advance_offset_for_array::<Signature>(bytes, &mut offset, u16::from(num_signatures))?;
+        let typed_signature_ids = if matches!(message.version(), TransactionVersion::V2) {
+            Some(Self::parse_typed_signatures(
+                bytes,
+                &mut offset,
+                num_signatures,
+            )?)
+        } else {
+            advance_offset_for_array::<Signature>(bytes, &mut offset, u16::from(num_signatures))?;
+            None
+        };
         Ok(Self {
             signature: SignatureFrame {
                 num_signatures,
@@ -67,7 +84,28 @@ impl TransactionFrame {
             },
             message,
             data_len: checked_offset(offset)?,
+            typed_signature_ids,
         })
+    }
+
+    /// Parse `num_signatures` typed signatures starting at `offset`.
+    fn parse_typed_signatures(
+        bytes: &[u8],
+        offset: &mut usize,
+        num_signatures: u8,
+    ) -> Result<Box<[Signature]>> {
+        let mut tail = bytes
+            .get(*offset..)
+            .ok_or(TransactionViewError::ParseError)?;
+        let ids = (0..num_signatures)
+            .map(|_| {
+                TypedSignatureRef::parse(&mut tail)
+                    .map(|signature| signature.id())
+                    .map_err(|_| TransactionViewError::ParseError)
+            })
+            .collect::<Result<_>>()?;
+        *offset = bytes.len().wrapping_sub(tail.len());
+        Ok(ids)
     }
 
     fn is_legacy_or_v0(bytes: &[u8]) -> Result<bool> {
@@ -76,7 +114,7 @@ impl TransactionFrame {
         // In wire format:
         // - Legacy/v0 transactions start with signatures (compact-u16 count).
         //   This parser supports single-byte counts, whose MSB is clear.
-        // - v1 transactions start with a version byte with MSB = 1.
+        // - v1 and v2 transactions start with a version byte with MSB = 1.
         Ok((first_byte & solana_message::MESSAGE_VERSION_PREFIX) == 0)
     }
 }

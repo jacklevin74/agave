@@ -361,3 +361,28 @@ fn test_is_requested_writable() {
     assert!(!SVMStaticMessage::is_requested_writable(&message, 7)); // readonly loaded
     assert!(!SVMStaticMessage::is_requested_writable(&message, 8)); // out of bounds
 }
+
+#[test]
+fn test_v2_message_version() {
+    let message = solana_message::v1::Message {
+        header: MessageHeader {
+            num_required_signatures: 1,
+            ..MessageHeader::default()
+        },
+        account_keys: vec![Pubkey::new_unique()],
+        ..solana_message::v1::Message::default()
+    };
+    let sanitized = SanitizedMessage::try_new(
+        SanitizedVersionedMessage::try_new(VersionedMessage::V2(message)).unwrap(),
+        SimpleAddressLoader::Disabled,
+        &HashSet::new(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        SVMStaticMessage::version(&sanitized),
+        solana_transaction::versioned::TransactionVersion::Number(2)
+    );
+    assert_eq!(SVMStaticMessage::num_transaction_signatures(&sanitized), 1);
+    assert_eq!(SVMStaticMessage::num_lookup_tables(&sanitized), 0);
+}

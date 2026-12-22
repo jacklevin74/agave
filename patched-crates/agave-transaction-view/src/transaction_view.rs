@@ -4,7 +4,7 @@ use {
         instructions_frame::InstructionsIterator, message_frame::MessageFrame,
         message_view::MessageViewRef, result::Result, sanitize::sanitize,
         transaction_config_view::TransactionConfigView, transaction_frame::TransactionFrame,
-        transaction_version::TransactionVersion,
+        transaction_version::TransactionVersion, typed_signature_view::TypedSignatureIterator,
     },
     core::fmt::{Debug, Formatter},
     solana_hash::Hash,
@@ -154,11 +154,18 @@ impl<const SANITIZED: bool, D: AsRef<[u8]>> TransactionView<SANITIZED, D> {
     }
 
     /// Return the slice of signatures in the transaction.
+    ///
+    /// For v2 these are 64-byte identifiers of the typed signatures rather
+    /// than wire bytes: the signature itself for Ed25519, and a digest of the
+    /// signature for other schemes.
     #[inline]
     pub fn signatures(&self) -> &[Signature] {
-        let data = self.data();
-        // SAFETY: `frame` was created from `data`.
-        unsafe { self.frame.signature.signatures(data) }
+        match &self.frame.typed_signature_ids {
+            Some(ids) => ids,
+            // SAFETY: `frame` was created from `data`, and is not v2, so the
+            // signatures are fixed size.
+            None => unsafe { self.frame.signature.signatures(self.data()) },
+        }
     }
 
     /// Return the slice of static account keys in the transaction.
@@ -185,7 +192,7 @@ impl<const SANITIZED: bool, D: AsRef<[u8]>> TransactionView<SANITIZED, D> {
         self.message().address_table_lookup_iter()
     }
 
-    /// Return Some(TransactionConfigView) for V1, None for legacy/V0
+    /// Return Some(TransactionConfigView) for V1/V2, None for legacy/V0
     #[inline]
     pub fn transaction_config(&self) -> Option<TransactionConfigView<'_>> {
         self.message().transaction_config()
@@ -238,6 +245,29 @@ impl<const SANITIZED: bool, D: AsRef<[u8]> + AsMut<[u8]>> TransactionView<SANITI
 
 // Implementation that relies on sanitization checks having been run.
 impl<D: AsRef<[u8]>> TransactionView<true, D> {
+    /// Return an iterator over the typed signatures of a v2 transaction. It is
+    /// empty for other versions.
+    pub fn typed_signatures_iter(&self) -> TypedSignatureIterator<'_> {
+        let typed = match self.frame.typed_signature_ids {
+            Some(_) => &self.data()[usize::from(self.frame.signature.offset)..],
+            None => &[],
+        };
+        TypedSignatureIterator::new(typed)
+    }
+
+    /// Return the raw signature field of every signature, for any version.
+    /// These are the leaves of the Entry Merkle tree (SIMD-0759).
+    pub fn raw_signature_bytes_iter(&self) -> impl Iterator<Item = &[u8]> + Clone {
+        let fixed: &[Signature] = match self.frame.typed_signature_ids {
+            Some(_) => &[],
+            None => self.signatures(),
+        };
+        fixed.iter().map(AsRef::as_ref).chain(
+            self.typed_signatures_iter()
+                .map(|signature| signature.signature_bytes()),
+        )
+    }
+
     /// Return an iterator over the instructions paired with their program ids.
     pub fn program_instructions_iter(
         &self,
