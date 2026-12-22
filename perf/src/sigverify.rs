@@ -949,6 +949,24 @@ mod tests {
         assert!(data.len() > solana_packet::PACKET_DATA_SIZE);
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
         assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
+
+        // Likewise v0.
+        let message = solana_message::v0::Message::try_compile(
+            &payer.pubkey(),
+            &[Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[7u8; 1200],
+                vec![],
+            )],
+            &[],
+            Hash::default(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+        let data = wincode::serialize(&tx).unwrap();
+        assert!(data.len() > solana_packet::PACKET_DATA_SIZE);
+        let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
+        assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
     }
 
     fn mldsa_transfer_tx() -> VersionedTransaction {
@@ -1266,6 +1284,59 @@ mod tests {
         assert!(v2_verifies(&tx, v2_features(true, true, true)));
         assert!(!v2_verifies(&tx, v2_features(true, true, false)));
         assert!(!v2_verifies(&tx, v2_features(true, false, true)));
+        assert!(!v2_verifies(&tx, v2_features(false, true, true)));
+        assert_eq!(tx.signatures[0].scheme, 0x80);
+    }
+
+    /// 0x03 is custom v1's ML-DSA-87 byte; v2 does not know it.
+    #[test]
+    fn test_verify_packet_v2_scheme_0x03_rejected() {
+        let key = TypedMlDsaKeypair::from_xi_87(&[3; 32]);
+        let mut tx = v2_tx(&[TypedSigner::ml_dsa(&key).unwrap()]);
+        tx.signatures[0].scheme = 0x03;
+        assert!(!v2_verifies(&tx, v2_features(true, true, true)));
+    }
+
+    /// An Ed25519-signed v2 transaction of exactly `size` serialized bytes.
+    fn v2_tx_of_size(size: usize) -> V2Transaction {
+        let payer = Keypair::new();
+        let build = |data_len: usize| {
+            let signer = TypedSigner::Ed25519(&payer);
+            let message = solana_message::v1::Message {
+                header: MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                config: solana_message::v1::TransactionConfig::empty(),
+                lifetime_specifier: Hash::default(),
+                instructions: vec![CompiledInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: vec![7; data_len],
+                }],
+                account_keys: vec![signer.address().unwrap(), Pubkey::new_unique()],
+            };
+            build_v2_transaction(&message, &[signer]).unwrap()
+        };
+        let overhead = build(512).serialize().len() - 512;
+        let tx = build(size - overhead);
+        assert_eq!(tx.serialize().len(), size);
+        tx
+    }
+
+    #[test_case(4096, false, true; "4096_gate_off")]
+    #[test_case(4097, false, false; "4097_gate_off")]
+    #[test_case(8193, false, false; "8193_gate_off")]
+    #[test_case(8193, true, true; "8193_gate_on")]
+    #[test_case(12_288, true, true; "12288_gate_on")]
+    #[test_case(12_289, true, false; "12289_gate_on")]
+    fn test_verify_packet_v2_size(size: usize, enable_tx_v1_8k: bool, expected: bool) {
+        let tx = v2_tx_of_size(size);
+        assert_eq!(
+            v2_verifies(&tx, v2_features(true, enable_tx_v1_8k, false)),
+            expected
+        );
     }
 
     #[test]

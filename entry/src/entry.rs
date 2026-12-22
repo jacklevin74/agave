@@ -2036,7 +2036,7 @@ mod tests {
                     let accepted = parse_all(&changed, &format!("scheme {scheme} at {offset}"));
                     // Another known scheme moves the later signatures, which
                     // may still happen to parse; the parsers only must agree.
-                    if ![0x00, 0x01, 0x03].contains(&scheme) {
+                    if ![0x00, 0x01, 0x80].contains(&scheme) {
                         assert!(!accepted);
                     }
                 }

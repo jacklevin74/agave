@@ -63,12 +63,15 @@ fn verify_all(tx: &V2Transaction, signers: &[TypedSigner], enable_mldsa_87: bool
 
 #[test]
 fn layout_constants() {
-    for (scheme, total) in [(0x00, 65), (0x01, 3734), (0x03, 7221)] {
+    for (scheme, total) in [(0x00, 65), (0x01, 3734), (0x80, 7221)] {
         let l = scheme_layout(scheme).unwrap();
         assert_eq!(l.total_len, total);
         assert_eq!(1 + l.bump_len + l.public_key_len + l.signature_len, total);
     }
     assert_eq!(scheme_layout(0x02), None);
+    assert_eq!(scheme_layout(0x03), None);
+    // Custom v1 keeps its own scheme byte.
+    assert_eq!(crate::SCHEME_MLDSA_87, 3);
     assert_eq!(V2_PREFIX, 0x82);
 }
 
@@ -92,7 +95,7 @@ fn address_matches_find_program_address() {
 #[test]
 fn address_rejects_bad_input() {
     let pk = key44(1).public_key().to_vec();
-    for scheme in [0x00, 0x02, 0x04] {
+    for scheme in [0x00, 0x02, 0x03, 0x04] {
         assert_eq!(
             find_typed_signer_address(scheme, &pk),
             Err(TxV2Error::UnsupportedScheme(scheme))

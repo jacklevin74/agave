@@ -120,7 +120,7 @@ fn test_v2_unknown_scheme_rejected() {
     let tx = transaction(vec![ed25519()]);
     let mut bytes = tx.serialize().unwrap();
     let scheme_offset = tx.message_data().len();
-    for scheme in [0x02, 0x04, 0xff] {
+    for scheme in [0x02, 0x03, 0x04, 0xff] {
         bytes[scheme_offset] = scheme;
         assert_eq!(
             UnsanitizedTransactionView::try_new_unsanitized(bytes.as_slice()).err(),

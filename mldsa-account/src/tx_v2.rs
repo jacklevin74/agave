@@ -28,8 +28,9 @@ pub const V2_PREFIX: u8 = 130;
 pub const SCHEME_ED25519: u8 = 0x00;
 /// ML-DSA-44 typed signer scheme.
 pub const SCHEME_ML_DSA_44: u8 = 0x01;
-/// ML-DSA-87 typed signer scheme (X1 extension, needs `enable_mldsa_87`).
-pub const SCHEME_ML_DSA_87: u8 = 0x03;
+/// ML-DSA-87 typed signer scheme (X1 extension, needs `enable_mldsa_87`). It is
+/// in the experimental range; custom v1 keeps its own [`crate::SCHEME_MLDSA_87`].
+pub const SCHEME_ML_DSA_87: u8 = 0x80;
 
 pub const ED25519_BUMP_LEN: usize = 0;
 pub const ED25519_PUBLIC_KEY_LEN: usize = 0;

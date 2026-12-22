@@ -200,7 +200,8 @@ mod tests {
         assert_eq!(SignatureScheme::Ed25519.encoded_len(), 65);
         assert_eq!(SignatureScheme::MlDsa44.encoded_len(), 3734);
         assert_eq!(SignatureScheme::MlDsa87.encoded_len(), 7221);
-        for scheme in [0x02, 0x04, 0x80, 0xff] {
+        assert_eq!(SignatureScheme::try_from(0x80), Ok(SignatureScheme::MlDsa87));
+        for scheme in [0x02, 0x03, 0x04, 0x81, 0xff] {
             assert_eq!(
                 SignatureScheme::try_from(scheme),
                 Err(TypedSignatureError::UnknownScheme(scheme))
@@ -262,7 +263,7 @@ mod tests {
         let tx = transaction(vec![ed25519()]);
         let mut bytes = tx.serialize().unwrap();
         let scheme_offset = tx.message_data().len();
-        for scheme in [0x02, 0x04, 0xff] {
+        for scheme in [0x02, 0x03, 0x04, 0xff] {
             bytes[scheme_offset] = scheme;
             assert_eq!(
                 VersionedTransactionV2::deserialize(&bytes),

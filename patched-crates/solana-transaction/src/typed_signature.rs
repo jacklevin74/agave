@@ -17,8 +17,9 @@ use {
 pub const SCHEME_ED25519: u8 = 0x00;
 /// ML-DSA-44.
 pub const SCHEME_ML_DSA_44: u8 = 0x01;
-/// ML-DSA-87 (X1 extension).
-pub const SCHEME_ML_DSA_87: u8 = 0x03;
+/// ML-DSA-87 (X1 extension), in the experimental range so that it cannot collide
+/// with a scheme a later SIMD assigns.
+pub const SCHEME_ML_DSA_87: u8 = 0x80;
 
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;

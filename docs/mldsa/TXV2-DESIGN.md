@@ -31,13 +31,13 @@ typed_signature = scheme       (1 byte)
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `0x00` | Ed25519 | 0 B | 0 B | 64 B | 65 B | `enable_tx_v2` (SIMD-0759) |
 | `0x01` | ML-DSA-44 | 1 B | 1,312 B | 2,420 B | 3,734 B | `enable_tx_v2` (SIMD-0759) |
-| `0x03` | ML-DSA-87 (X1 extension) | 1 B | 2,592 B | 4,627 B | 7,221 B | `enable_tx_v2` + `enable_mldsa_87` |
+| `0x80` | ML-DSA-87 (X1 extension, experimental range) | 1 B | 2,592 B | 4,627 B | 7,221 B | `enable_tx_v2` + `enable_mldsa_87` |
 
-`0x02` is reserved (ML-DSA-65 / future Solana schemes) and rejected.
+`0x02` is reserved (ML-DSA-65 / future Solana schemes) and rejected. `0x03` is unknown in v2 and rejected like any other unknown scheme; custom v1 keeps its own ML-DSA-87 byte, 3.
 
 ### Typed Signer Address Derivation (SIMD-0759)
 
-For non-Ed25519 schemes (`0x01`, `0x03`):
+For non-Ed25519 schemes (`0x01`, `0x80`):
 
 ```text
 address = sha256(
@@ -77,7 +77,7 @@ In `Entry::hash_transactions` / PoH Merkle tree construction, each typed signatu
 - **Fees & cost model:** v2 transactions use header `TransactionConfig` (CU limit, priority fee, heap, loaded data) and X1's v1 fee model (`enable_x1_tx_v1_fees`, `enable_mldsa_fee_model`, per-byte large transaction surcharge, and ML-DSA-44 / ML-DSA-87 verify CU accounting populated from v2 typed signatures).
 - **Deliberate deviation from SIMD-0759 (fees):** SIMD-0759 charges one signature fee per signature whatever its scheme. X1 additionally prices ML-DSA typed signers: the ML-DSA-44 / ML-DSA-87 verify compute units and the per-byte surcharge on large transactions. A fee computed from the SIMD alone is therefore too low on X1 for a transaction with ML-DSA signers.
 - **Coexistence with custom v1 (`enable_mldsa_accounts`):** Kept intact; existing v1 native ML-DSA accounts and `mldsa-rekey` continue working unchanged.
-- **Re-key and `require_mldsa_transaction_signers`:** Under `require_mldsa_transaction_signers`, any v2 signer using a PQ typed scheme (`0x01` or `0x03`) satisfies the requirement. Ed25519 (`0x00`) signers in v2 remain subject to `require_mldsa_rekey_signature` and `require_mldsa_transaction_signers`. Multi-signer flows (validator anchor/identity changes, vote account creation, payer != authority, `*Checked` authority handovers, 2-of-2 multisig) work natively in v2 with 2x ML-DSA-44.
+- **Re-key and `require_mldsa_transaction_signers`:** Under `require_mldsa_transaction_signers`, any v2 signer using a PQ typed scheme (`0x01` or `0x80`) satisfies the requirement. Ed25519 (`0x00`) signers in v2 remain subject to `require_mldsa_rekey_signature` and `require_mldsa_transaction_signers`. Multi-signer flows (validator anchor/identity changes, vote account creation, payer != authority, `*Checked` authority handovers, 2-of-2 multisig) work natively in v2 with 2x ML-DSA-44.
 
 ### v2 in blocks
 
@@ -106,6 +106,6 @@ Remaining gaps:
 Items marked **Decided** were decided on 2026-12-22.
 
 1. **Custom v1 (`enable_mldsa_accounts`) lifecycle. Decided: keep.** The X1 ML-DSA v1 format stays alongside TxV2. It is neither removed nor deprecated, and its own scheme byte (ML-DSA-87 = 3) is unchanged.
-2. **ML-DSA-87 scheme ID (`0x03`):** Keep X1's `0x03` extension in v2 (gated on `enable_mldsa_87`), move it to an experimental range (e.g. `0x80+`) to avoid any future Solana SIMD scheme-ID collision, or restrict v2 strictly to SIMD-0759's `0x00` + `0x01`?
+2. **ML-DSA-87 scheme ID. Decided: `0x80`** (experimental range, so a later Solana SIMD cannot collide with it), gated on `enable_mldsa_87`. The scheme byte is part of the typed signer address derivation, so an address derived under the earlier `0x03` is a different address.
 3. **Transaction size cap. Decided: 12,288 B** for v1 and v2, by raising the value behind `enable_tx_v1_8k` (same gate and key).
 4. **PR #5 per-byte pricing:** Once PR #5 merges into `fix/audit-pr2-mustfix`, v2 transactions will automatically inherit every-byte pricing via the shared v1/v2 fee path.
