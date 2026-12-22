@@ -22,7 +22,14 @@ use {
     },
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     std::{fmt::Formatter, iter::repeat_with, time::Instant},
-    wincode::{SchemaRead, SchemaWrite, containers::Vec as WincodeVec, len::BincodeLen},
+    wincode::{
+        ReadResult, SchemaRead, SchemaWrite, WriteResult,
+        config::ConfigCore,
+        containers::Vec as WincodeVec,
+        error::PreallocationError,
+        io::{Reader, Writer},
+        len::{BincodeLen, PreallocationLimitOverride, SeqLen},
+    },
 };
 
 pub type EntrySender = Sender<Vec<Entry>>;
@@ -31,6 +38,41 @@ pub type EntryReceiver = Receiver<Vec<Entry>>;
 pub const MAX_DATA_SHREDS_SIZE: usize =
     DEFAULT_MAX_DATA_SHREDS_PER_SLOT as usize * solana_packet::PACKET_DATA_SIZE;
 pub type MaxDataShredsLen = BincodeLen<MAX_DATA_SHREDS_SIZE>;
+
+/// Bytes counted per transaction of an entry against [`MAX_DATA_SHREDS_SIZE`].
+///
+/// This bounds the number of transactions a block may hold in one entry, so it
+/// is consensus behavior and must not follow the in-memory size of
+/// [`VersionedTransaction`]. It is that size as it was before SIMD-0759 added
+/// the v2 message variant.
+pub(crate) const TRANSACTION_PREALLOC_SIZE: usize = 152;
+
+/// [`MaxDataShredsLen`] for the transactions of an [`Entry`], counting
+/// [`TRANSACTION_PREALLOC_SIZE`] bytes for each.
+struct TransactionsLen;
+
+// SAFETY: the encoding is that of `MaxDataShredsLen`; only the size counted by
+// the preallocation check differs, and it is close to the size of the element.
+unsafe impl<C: ConfigCore> SeqLen<C> for TransactionsLen {
+    const PREALLOCATION_SIZE_LIMIT_OVERRIDE: PreallocationLimitOverride =
+        PreallocationLimitOverride::Override(MAX_DATA_SHREDS_SIZE);
+
+    fn prealloc_check<T>(len: usize) -> std::result::Result<(), PreallocationError> {
+        <MaxDataShredsLen as SeqLen<C>>::prealloc_check::<[u8; TRANSACTION_PREALLOC_SIZE]>(len)
+    }
+
+    fn read<'de>(reader: impl Reader<'de>) -> ReadResult<usize> {
+        <MaxDataShredsLen as SeqLen<C>>::read(reader)
+    }
+
+    fn write(writer: impl Writer, len: usize) -> WriteResult<()> {
+        <MaxDataShredsLen as SeqLen<C>>::write(writer, len)
+    }
+
+    fn write_bytes_needed(len: usize) -> WriteResult<usize> {
+        <MaxDataShredsLen as SeqLen<C>>::write_bytes_needed(len)
+    }
+}
 
 /// Each Entry contains three pieces of data. The `num_hashes` field is the number
 /// of hashes performed since the previous entry.  The `hash` field is the result
@@ -57,7 +99,7 @@ pub struct Entry {
     /// An ordered list of transactions that were observed before the Entry ID was
     /// generated. They may have been observed before a previous Entry ID but were
     /// pushed back into this list to ensure deterministic interpretation of the ledger.
-    #[wincode(with = "WincodeVec<VersionedTransaction, MaxDataShredsLen>")]
+    #[wincode(with = "WincodeVec<VersionedTransaction, TransactionsLen>")]
     pub transactions: Vec<VersionedTransaction>,
 }
 

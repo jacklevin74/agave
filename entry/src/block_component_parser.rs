@@ -1,14 +1,13 @@
 use {
     crate::{
         block_component::{BlockComponent, ParsedBlockComponent, VersionedBlockMarker},
-        entry::{Entry, EntryView, MAX_DATA_SHREDS_SIZE},
+        entry::{Entry, EntryView, MAX_DATA_SHREDS_SIZE, TRANSACTION_PREALLOC_SIZE},
     },
     agave_transaction_view::{
         result::TransactionViewError, transaction_view::UnsanitizedTransactionView,
     },
     bytes::Bytes,
     solana_hash::Hash,
-    solana_transaction::versioned::VersionedTransaction,
     std::mem::size_of,
     wincode::{SchemaRead, config::DefaultConfig, io::Reader},
 };
@@ -90,9 +89,9 @@ pub fn parse<B: Into<Bytes>>(bytes: B) -> Result<ParsedBlockComponent, ParseErro
                 count: tx_count,
             })?;
         // Since the bytes are wincode serialization of [`BlockComponent::EntryBatch`] whose
-        // entries contain regular [`VersionedTransaction`]s, bound by VersionedTransaction's
-        // size to match wincode's prealloc check behavior for deserialization.
-        check_prealloc_limit::<VersionedTransaction>(tx_count).map_err(|needed| {
+        // entries contain regular [`VersionedTransaction`]s, apply the same bound as their
+        // deserialization does.
+        check_prealloc_limit::<[u8; TRANSACTION_PREALLOC_SIZE]>(tx_count).map_err(|needed| {
             ParseError::TransactionCountPreallocLimit {
                 entry_index,
                 count: tx_count,
@@ -479,7 +478,7 @@ mod tests {
         let component = BlockComponent::new_entry_batch(vec![Entry::default()]).unwrap();
         let mut bytes = wincode::serialize(&component).unwrap();
 
-        let tx_count = MAX_DATA_SHREDS_SIZE / size_of::<VersionedTransaction>() + 1;
+        let tx_count = MAX_DATA_SHREDS_SIZE / TRANSACTION_PREALLOC_SIZE + 1;
         let tx_count_offset = bytes.len() - size_of::<u64>();
         bytes[tx_count_offset..].copy_from_slice(&(tx_count as u64).to_le_bytes());
 
@@ -504,7 +503,7 @@ mod tests {
         let component = BlockComponent::new_entry_batch(vec![Entry::default()]).unwrap();
         let mut bytes = wincode::serialize(&component).unwrap();
 
-        let tx_count = MAX_DATA_SHREDS_SIZE / size_of::<VersionedTransaction>();
+        let tx_count = MAX_DATA_SHREDS_SIZE / TRANSACTION_PREALLOC_SIZE;
         let tx_count_offset = bytes.len() - size_of::<u64>();
         bytes[tx_count_offset..].copy_from_slice(&(tx_count as u64).to_le_bytes());
 
@@ -519,6 +518,14 @@ mod tests {
             view_result,
             Err(ParseError::TransactionCountPreallocLimit { .. })
         ));
+    }
+
+    /// The per-entry transaction count bound is consensus behavior: it stays
+    /// what it was before `VersionedTransaction` grew for v2.
+    #[test]
+    fn transaction_count_prealloc_limit_is_pinned() {
+        assert_eq!(TRANSACTION_PREALLOC_SIZE, 152);
+        assert_eq!(MAX_DATA_SHREDS_SIZE / TRANSACTION_PREALLOC_SIZE, 265_593);
     }
 
     const ENTRY_PREALLOC_LIMIT: usize = MAX_DATA_SHREDS_SIZE / size_of::<Entry>();
