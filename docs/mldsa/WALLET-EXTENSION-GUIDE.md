@@ -310,6 +310,11 @@ async function gateActive(rpc: Rpc, gate: string, currentSlot: bigint): Promise<
 
 Sending XNT **to** an ML-DSA address is an ordinary system transfer to a 32-byte address. The sender can be Ed25519 or ML-DSA, and nothing about the receiver's key is checked. If the account does not exist yet, the transfer creates it. The full public key stays hidden until the owner spends. It works like Bitcoin pay-to-hash.
 
+**SPL tokens.** An ML-DSA address can own token accounts. Because it is off-curve, pass `allowOwnerOffCurve = true` to
+`getAssociatedTokenAddress[Sync]` of `@solana/spl-token`, both for the wallet's own accounts and when sending tokens to
+an ML-DSA recipient; the default throws `TokenOwnerOffCurveError`. See
+[`05-user-transactions.md`](../x1-pq/05-user-transactions.md) §6.
+
 ### 7.2 Display (📝 PROPOSED)
 
 - Label the account type in the UI: "Post-quantum (ML-DSA-87)" or "Post-quantum (ML-DSA-44)". The address alone does **not** say which scheme it uses. The wallet knows the level only for its own keys, or after it has seen a spend (marker tag 1 or 3).

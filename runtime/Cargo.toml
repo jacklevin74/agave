@@ -208,6 +208,8 @@ solana-stake-interface = { workspace = true, features = ["wincode"] }
 solana-svm = { path = "../svm", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-transaction-context = { path = "../transaction-context", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-vote-program = { path = "../programs/vote", default-features = false, features = ["agave-unstable-api", "dev-context-only-utils"] }
+spl-associated-token-account-interface = { workspace = true }
+spl-token-interface = { workspace = true }
 static_assertions = { workspace = true }
 test-case = { workspace = true }
 x1-mldsa-account = { workspace = true, features = ["builder", "dev-context-only-utils"] }
