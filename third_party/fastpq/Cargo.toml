@@ -1,0 +1,16 @@
+[package]
+name = "x1-fastpq"
+version = "4.5.0"
+description = "ML-DSA-44/87 verification from the vendored fastpq library (off by default; feature `fastpq` of x1-mldsa-verify)"
+license = "MIT OR CC0-1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+links = "x1_fastpq"
+
+[features]
+# Build the portable C only, without assembly, on every architecture.
+portable = []
+
+[build-dependencies]
+cc = "1.2"

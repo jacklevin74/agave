@@ -1,0 +1,2 @@
+# Byte-for-byte copies (upstream.sha256): no newline conversion or whitespace checks.
+upstream/** -text -whitespace linguist-vendored
