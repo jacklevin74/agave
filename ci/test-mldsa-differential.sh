@@ -15,6 +15,10 @@
 # X1 validators are x86_64 only (docs/mldsa/rollout.md): the x86_64 runs
 # (CI, dispatched and portable paths) are the required ones. The aarch64 run
 # under qemu-user is an optional extra check, not a release requirement.
+#
+# The optional fastpq backend (feature `fastpq`, off by default, see
+# third_party/fastpq/README.md) runs the same tests plus fastpq against AWS-LC,
+# once with its assembly and once with its portable C.
 
 set -eo pipefail
 cd "$(dirname "$0")/.."
@@ -34,6 +38,11 @@ if [[ $(uname -m) == x86_64 ]]; then
     _ cargo test --locked --release -p x1-mldsa-verify --tests -- --nocapture
 fi
 
+export X1_MLDSA_FASTPQ_ITERS="${X1_MLDSA_FASTPQ_ITERS:-1024}"
+for feature in fastpq fastpq-portable; do
+  _ cargo test --locked --release -p x1-mldsa-verify --features "$feature" --lib --tests -- --nocapture
+done
+
 if [[ ${1:-} == --aarch64-qemu || ${X1_MLDSA_DIFF_AARCH64_QEMU:-} == 1 ]]; then
   for tool in aarch64-linux-gnu-gcc qemu-aarch64; do
     command -v "$tool" >/dev/null || { echo "--aarch64-qemu needs $tool" >&2; exit 1; }
@@ -43,4 +52,6 @@ if [[ ${1:-} == --aarch64-qemu || ${X1_MLDSA_DIFF_AARCH64_QEMU:-} == 1 ]]; then
   export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
   export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
   _ cargo test --locked --release --target aarch64-unknown-linux-gnu -p x1-mldsa-verify --lib --tests -- --nocapture
+  X1_MLDSA_FASTPQ_ITERS=64 \
+    _ cargo test --locked --release --target aarch64-unknown-linux-gnu -p x1-mldsa-verify --features fastpq --lib --tests -- --nocapture
 fi

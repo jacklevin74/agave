@@ -195,6 +195,11 @@ below**. These changes take effect as soon as a validator runs the binary (revie
   and let it repair the duplicate-confirmed block from the cluster; if the line repeats on a healthy host, keep
   the node out of the leader schedule and report the step and code with the transaction (possible AWS-LC
   regression). With every ML-DSA gate inactive no consensus path calls the verifier.
+- The cargo feature `fastpq` (off by default) builds an experimental validator that verifies ML-DSA-44 and ML-DSA-87
+  with the vendored fastpq instead. **Do not enable it on a live network until differential testing and a coordinated
+  rollout are agreed**: a signature on which the two libraries disagreed would fork the validators. The boot log line
+  `ML-DSA verify backend: …` tells which build is running. See
+  [`third_party/fastpq/README.md`](../../third_party/fastpq/README.md).
 - Ed25519 signature checks run through `x1_mldsa_account::check_transaction_signatures`; for transactions without
   an ML-DSA marker slot it performs the same per-signer verification as before.
 - RPC `sendTransaction` / `simulateTransaction` sanitize a transaction before verifying its signatures.
