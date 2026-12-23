@@ -54,9 +54,6 @@ pub const FEATURE_ID_MLDSA_87: Pubkey =
 /// ML-DSA-87 native transaction is larger than 4096 bytes).
 pub const FEATURE_ID_TX_V1_8K: Pubkey =
     solana_pubkey::pubkey!("AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf");
-/// `enable_tx_v1_12k` feature id (v1 transactions up to 12288 bytes).
-pub const FEATURE_ID_TX_V1_12K: Pubkey =
-    solana_pubkey::pubkey!("H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG");
 /// FIPS 204 context string of native-account signatures.
 pub const SIGNING_CONTEXT: &[u8] = b"x1-mldsa-account-v1";
 /// Scheme tag of an ML-DSA-44 signer.

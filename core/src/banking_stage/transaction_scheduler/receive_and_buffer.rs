@@ -907,10 +907,10 @@ mod tests {
         data
     }
 
-    /// X1 `enable_tx_v1_8k`: the banking stage accepts v1 transactions up to
-    /// 4096 bytes, or 12288 bytes once the gate is active on the bank used for
-    /// translation; legacy transactions keep `PACKET_DATA_SIZE`
-    /// (transaction-view sanitization).
+    /// The banking stage accepts v1 transactions up to 4096 bytes, 8192 bytes
+    /// with `enable_tx_v1_8k` or 12288 bytes with `enable_tx_v1_12k` active on
+    /// the bank used for translation; legacy transactions keep
+    /// `PACKET_DATA_SIZE` (transaction-view sanitization).
     // (enable_tx_v1_8k, enable_tx_v1_12k, size, expected_ok)
     #[test_case(false, false, 4096, true; "no_large_gate_4096")]
     #[test_case(false, false, 4097, false; "no_large_gate_4097")]

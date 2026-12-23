@@ -18232,6 +18232,7 @@ mod tx_v2 {
             feature_set::enable_x1_tx_v1_fees::id(),
             feature_set::enable_tx_v2::id(),
             feature_set::enable_tx_v1_8k::id(),
+            feature_set::enable_tx_v1_12k::id(),
             feature_set::enable_mldsa_87::id(),
         ] {
             bank.activate_feature(&id);

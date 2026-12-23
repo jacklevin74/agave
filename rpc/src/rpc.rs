@@ -11518,7 +11518,7 @@ pub mod tests {
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
         // Base64 is sized for the largest supported transaction version (v1,
-        // X1: 12288 bytes with `enable_tx_v1_8k`).
+        // X1: 12288 bytes with `enable_tx_v1_12k`).
         let ff_tx64_input = vec![0xffu8; MAX_V1_RAW_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
         assert_eq!(tx64.len(), MAX_BASE64_SIZE);
@@ -11689,8 +11689,9 @@ pub mod tests {
         x1_mldsa_account::builder::transfer(&key, &Pubkey::new_unique(), 5, blockhash).unwrap()
     }
 
-    /// X1 `enable_tx_v1_8k`: `decode_wire` admits v1 payloads up to 12288
-    /// bytes; the bank's feature set decides between 4096 and 12288.
+    /// `decode_wire` admits v1 payloads up to 12288 bytes; the bank's feature
+    /// set decides the limit: 12288 with `enable_tx_v1_12k`, else 8192 with
+    /// `enable_tx_v1_8k`, else 4096.
     #[test_case(false, false, 4096; "no_large_gate")]
     #[test_case(true, false, 8192; "tx_v1_8k_only")]
     #[test_case(false, true, 12_288; "tx_v1_12k_only")]
@@ -11835,7 +11836,7 @@ pub mod tests {
 
     /// SIMD-0759: `decode_wire` admits v2 payloads up to the v1 12288 bytes;
     /// the bank's feature set decides whether v2 is accepted and whether the
-    /// limit is 4096 or 12288.
+    /// limit is 4096, 8192 (`enable_tx_v1_8k`) or 12288 (`enable_tx_v1_12k`).
     #[test]
     fn test_tx_v2_decode_wire_and_verify_transaction_size() {
         use base64::{Engine, prelude::BASE64_STANDARD};

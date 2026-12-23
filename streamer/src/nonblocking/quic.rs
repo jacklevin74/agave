@@ -2879,9 +2879,10 @@ pub mod test {
         assert_eq!(limiter.in_flight(), 0);
     }
 
-    /// The 1233..=4096-byte v1 class (the only large class while
-    /// `enable_tx_v1_8k` is off) goes through the same in-flight limit as 12 KiB
-    /// transactions, with a 4096-byte stream limit as well as with 8192 or 12,288.
+    /// The 1233..=4096-byte v1 class (the only large class while both
+    /// `enable_tx_v1_8k` and `enable_tx_v1_12k` are off) goes through the same
+    /// in-flight limit as 12 KiB transactions, with a 4096-byte stream limit as
+    /// well as with 8192 or 12,288.
     #[test]
     fn test_large_transaction_limit_covers_1233_to_4096_bytes_max_stream_4096() {
         run_large_transaction_limit_covers_1233_to_4096_bytes(4096);

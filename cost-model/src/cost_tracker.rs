@@ -35,7 +35,9 @@ pub enum CostTrackerError {
     /// would exceed account data total limit
     WouldExceedAccountDataTotalLimit,
 
-    /// would exceed the per-block transaction byte budget (`enable_tx_v1_8k`)
+    /// would exceed the per-block transaction byte budget (applied with
+    /// `enable_tx_v1`, `enable_tx_v1_8k` or `enable_tx_v1_12k` active, or v2
+    /// transactions accepted)
     WouldExceedBlockTxBytesLimit,
 }
 

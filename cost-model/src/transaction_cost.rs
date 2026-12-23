@@ -21,8 +21,10 @@ fn short_vec_len(len: usize) -> u64 {
 }
 
 /// Serialized (wire) size in bytes of the transaction carrying `message`,
-/// signatures included, as used by the `enable_tx_v1_8k` per-block byte
-/// budget ([`crate::block_cost_limits::MAX_BLOCK_TX_BYTES`]).
+/// signatures included, as used by the per-block byte budget
+/// ([`crate::block_cost_limits::MAX_BLOCK_TX_BYTES`]), which applies with
+/// `enable_tx_v1`, `enable_tx_v1_8k` or `enable_tx_v1_12k` active, or v2
+/// transactions accepted.
 ///
 /// Exact for legacy and v0 transactions. For v1 transactions the
 /// `TransactionConfig` values are not exposed by [`SVMStaticMessage`], so the

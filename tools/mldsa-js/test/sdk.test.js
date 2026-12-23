@@ -223,7 +223,7 @@ test('S18: hybrid-send refuses a transaction message (legacy, v0, v1), as the Ru
   }
 });
 
-test('oversize hybrid is rejected (12288-byte cap; > 4096 needs enable_tx_v1_8k)', async () => {
+test('oversize hybrid is rejected (12288-byte cap with enable_tx_v1_12k; > 4096 needs a large-transaction gate)', async () => {
   const { needsTxV1_8k } = await import('../src/index.js');
   const kp = new MlDsaKeypair(44, SEED);
   const tx = buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: new Uint8Array(64), recentBlockhash: BLOCKHASH });
