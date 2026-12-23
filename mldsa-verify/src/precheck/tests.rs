@@ -22,7 +22,7 @@ use {
 // ---------------------------------------------------------------- helpers
 
 /// SplitMix64: deterministic, so failures reproduce.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -32,15 +32,15 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
+    pub(crate) fn bytes(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| self.next() as u8).collect()
     }
 }
 
-fn beta(level: Level) -> u32 {
+pub(crate) fn beta(level: Level) -> u32 {
     match level {
         Level::MlDsa44 => 78,
         Level::MlDsa65 => 196,
@@ -48,7 +48,7 @@ fn beta(level: Level) -> u32 {
     }
 }
 
-fn gamma1(level: Level) -> u32 {
+pub(crate) fn gamma1(level: Level) -> u32 {
     match level {
         Level::MlDsa44 => 1 << 17,
         Level::MlDsa65 | Level::MlDsa87 => 1 << 19,
@@ -61,7 +61,7 @@ fn hint_offset(level: Level) -> usize {
 
 /// Pack `u` as coefficient `i` of `z` (counted over all polynomials), one bit
 /// at a time as in FIPS 204 `BitPack`.
-fn set_u(level: Level, sig: &mut [u8], i: usize, u: u32) {
+pub(crate) fn set_u(level: Level, sig: &mut [u8], i: usize, u: u32) {
     let p = params(level);
     for bit in 0..p.z_bits {
         let at = i * p.z_bits + bit;
@@ -72,7 +72,7 @@ fn set_u(level: Level, sig: &mut [u8], i: usize, u: u32) {
 }
 
 /// `z = 0`, no hints and `c~ = 0`: the simplest well-formed encoding.
-fn minimal(level: Level) -> Vec<u8> {
+pub(crate) fn minimal(level: Level) -> Vec<u8> {
     let mut sig = vec![0; level.signature_size()];
     for i in 0..params(level).l * 256 {
         set_u(level, &mut sig, i, gamma1(level));
@@ -81,7 +81,7 @@ fn minimal(level: Level) -> Vec<u8> {
 }
 
 /// Write the hint section for the given index lists (one per polynomial).
-fn set_hints(level: Level, sig: &mut [u8], rows: &[Vec<u8>]) {
+pub(crate) fn set_hints(level: Level, sig: &mut [u8], rows: &[Vec<u8>]) {
     let p = params(level);
     assert_eq!(rows.len(), p.k);
     let hints = &mut sig[hint_offset(level)..];
@@ -95,7 +95,7 @@ fn set_hints(level: Level, sig: &mut [u8], rows: &[Vec<u8>]) {
 }
 
 /// Random strictly increasing index lists with `weight` hints in total.
-fn random_rows(rng: &mut Rng, level: Level, weight: usize) -> Vec<Vec<u8>> {
+pub(crate) fn random_rows(rng: &mut Rng, level: Level, weight: usize) -> Vec<Vec<u8>> {
     let mut rows = vec![std::collections::BTreeSet::new(); params(level).k];
     let mut n = 0;
     while n < weight {
@@ -144,7 +144,7 @@ fn sign_as<P: MlDsaParams>(seed: [u8; 32], msg: &[u8], ctx: &[u8]) -> (Vec<u8>, 
     (pk, sig.encode().to_vec())
 }
 
-fn sign(level: Level, rng: &mut Rng, msg: &[u8], ctx: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn sign(level: Level, rng: &mut Rng, msg: &[u8], ctx: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let seed = rng.bytes(32).try_into().unwrap();
     match level {
         Level::MlDsa44 => sign_as::<MlDsa44>(seed, msg, ctx),
@@ -166,7 +166,7 @@ fn expect(what: &str, level: Level, sig: &[u8], expected: bool) {
 }
 
 /// Pre-checked `verify`, AWS-LC without the pre-check, and RustCrypto agree,
-/// and AWS-LC runs in `verify` iff the encoding is well-formed. Returns
+/// and the backend runs in `verify` iff the encoding is well-formed. Returns
 /// `(well-formed, verdict)`.
 #[track_caller]
 fn compare(
@@ -177,11 +177,16 @@ fn compare(
     ctx: &[u8],
     sig: &[u8],
 ) -> (bool, bool) {
-    crate::init(); // Its self-check calls AWS-LC too.
-    let calls = || aws_lc::CALLS.with(|calls| calls.get());
+    crate::init(); // Its self-check calls the backend too.
+    let calls = || {
+        let calls = aws_lc::CALLS.get();
+        #[cfg(feature = "fastpq")]
+        let calls = calls + crate::fastpq::CALLS.get();
+        calls
+    };
     let before = calls();
     let verdict = verify(level, pk, msg, ctx, sig);
-    let reached_aws_lc = calls() != before;
+    let reached_backend = calls() != before;
     let sized = pk.len() == level.public_key_size()
         && sig.len() == level.signature_size()
         && ctx.len() <= crate::MAX_CONTEXT_LEN;
@@ -203,7 +208,7 @@ fn compare(
         "RustCrypto decoder disagrees, ML-DSA-{name}: {what}"
     );
     assert_eq!(
-        reached_aws_lc,
+        reached_backend,
         sized && well_formed,
         "ML-DSA-{name}: {what}"
     );

@@ -26,16 +26,24 @@
 //! allocation-free pre-check (see the `precheck` module) rejects them before
 //! AWS-LC allocates or computes anything. AWS-LC still verifies everything
 //! that passes, including both conditions, so the pre-check changes the cost
-//! of a rejection, never a verdict.
+//! of a rejection, never a verdict. (The same holds for fastpq, below.)
 //!
 //! # Backend
 //!
 //! AWS-LC (via `aws-lc-sys`, pinned to `=0.47.0` / AWS-LC 5.12.0) is the one
 //! consensus backend, on every architecture (x86_64, aarch64, ...). There is
-//! no feature or target switch: every validator binary verifies with the same
-//! library, so verdicts cannot depend on the CPU architecture or on cargo
-//! feature unification. Each process runs a known-answer self-check at
-//! start-up (see the `aws_lc` module) and aborts if it fails.
+//! no target switch and no runtime switch: every default build verifies with
+//! the same library, so verdicts cannot depend on the CPU architecture. Each
+//! process runs a known-answer self-check at start-up (see the `aws_lc`
+//! module) and aborts if it fails.
+//!
+//! The cargo feature `fastpq`, OFF by default, builds an experimental binary
+//! that verifies ML-DSA-44 and ML-DSA-87 with the vendored fastpq instead (see
+//! the `fastpq` module and `third_party/fastpq/README.md`). **It must not be
+//! enabled on a live network until differential testing and a coordinated
+//! rollout are agreed**: a signature on which the two libraries disagreed
+//! would fork the validators that have it from those that do not. [`BACKEND`]
+//! says which build this is, and the validator logs it at boot.
 //!
 //! RustCrypto `ml-dsa` is only a dev-dependency: the differential tests in
 //! `tests/` compare AWS-LC against it on random, tampered, ACVP and
@@ -43,11 +51,16 @@
 //! SIMD paths masked to exercise its portable C code).
 
 mod aws_lc;
+#[cfg(feature = "fastpq")]
+mod fastpq;
 mod precheck;
 
+#[cfg(not(feature = "fastpq"))]
 use aws_lc as backend;
+#[cfg(feature = "fastpq")]
+use fastpq as backend;
 
-/// The backend compiled in: always `"aws-lc"`.
+/// The backend compiled in: `"aws-lc"`, unless the `fastpq` feature is on.
 pub const BACKEND: &str = backend::NAME;
 
 /// Run the backend's start-up checks now and return [`BACKEND`].
@@ -56,7 +69,8 @@ pub const BACKEND: &str = backend::NAME;
 /// self-check (see the `aws_lc` module), each aborting the process on
 /// failure. The validator calls this at boot, so a mismatched or miscompiled
 /// AWS-LC stops the node before it replays or votes on anything, not at the
-/// first ML-DSA transaction mid-replay. Idempotent and cheap after the first
+/// first ML-DSA transaction mid-replay. With the `fastpq` feature the same
+/// known-answer check also runs on fastpq. Idempotent and cheap after the first
 /// call; [`verify`] also calls it (a safety net for every other binary).
 pub fn init() -> &'static str {
     backend::init();
@@ -72,7 +86,8 @@ pub fn init() -> &'static str {
 /// the validator reports it as `mldsa_unexpected_failures_total` in its
 /// sigverify-stage datapoints.
 pub fn unexpected_failure_count() -> u64 {
-    backend::unexpected_failure_count()
+    // fastpq has none: it allocates nothing and returns only a verdict.
+    aws_lc::unexpected_failure_count()
 }
 
 /// Maximum context string length (FIPS 204: `|ctx| ≤ 255`).
@@ -162,7 +177,7 @@ impl std::error::Error for Error {}
 /// with context string `context` (FIPS 204 `ML-DSA.Verify(pk, M, sig, ctx)`).
 ///
 /// Length checks happen in this order: public key, signature, context. Then
-/// the signature encoding is pre-checked, then AWS-LC verifies.
+/// the signature encoding is pre-checked, then the backend verifies.
 pub fn verify(
     level: Level,
     public_key: &[u8],
@@ -195,6 +210,8 @@ pub fn verify(
 mod tests {
     use super::*;
 
+    /// A default build uses AWS-LC and nothing else.
+    #[cfg(not(feature = "fastpq"))]
     #[test]
     fn backend_is_aws_lc_on_every_arch() {
         assert_eq!(BACKEND, "aws-lc");

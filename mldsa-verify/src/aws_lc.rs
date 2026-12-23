@@ -124,6 +124,7 @@ use {
     },
 };
 
+#[cfg(not(feature = "fastpq"))]
 pub(crate) const NAME: &str = "aws-lc";
 
 /// `EVP_R_INVALID_SIGNATURE` from AWS-LC's `include/openssl/evp_errors.h`
@@ -218,8 +219,8 @@ fn check_linked_version() {
 /// `src/selfcheck/mldsa{44,65,87}.bin`, laid out as
 /// `msg_valid (11) | msg_hints (32) | msg_norm (47) | pk_a | sig_valid |
 /// sig_hints | pk_b | sig_norm` (all with an empty context).
-struct SelfCheck {
-    level: Level,
+pub(crate) struct SelfCheck {
+    pub(crate) level: Level,
     bytes: &'static [u8],
 }
 
@@ -227,7 +228,7 @@ const SELF_CHECK_MSG_LENS: [usize; 3] = [11, 32, 47];
 const SELF_CHECK_MSGS_LEN: usize =
     SELF_CHECK_MSG_LENS[0] + SELF_CHECK_MSG_LENS[1] + SELF_CHECK_MSG_LENS[2];
 
-const SELF_CHECKS: [SelfCheck; 3] = [
+pub(crate) const SELF_CHECKS: [SelfCheck; 3] = [
     SelfCheck {
         level: Level::MlDsa44,
         bytes: include_bytes!("selfcheck/mldsa44.bin"),
@@ -257,7 +258,7 @@ const _: () = {
 };
 
 /// `(what, public key, message, signature, expected verdict)`; empty context.
-type SelfCheckCase = (
+pub(crate) type SelfCheckCase = (
     &'static str,
     &'static [u8],
     &'static [u8],
@@ -266,7 +267,7 @@ type SelfCheckCase = (
 );
 
 impl SelfCheck {
-    fn cases(&self) -> [SelfCheckCase; 3] {
+    pub(crate) fn cases(&self) -> [SelfCheckCase; 3] {
         let (pk_len, sig_len) = (self.level.public_key_size(), self.level.signature_size());
         let (msg_valid, rest) = self.bytes.split_at(SELF_CHECK_MSG_LENS[0]);
         let (msg_hints, rest) = rest.split_at(SELF_CHECK_MSG_LENS[1]);

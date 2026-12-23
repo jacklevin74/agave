@@ -13792,6 +13792,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "x1-fastpq"
+version = "4.5.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "x1-mldsa-account"
 version = "4.5.0"
 dependencies = [
@@ -13921,6 +13928,7 @@ dependencies = [
  "log",
  "ml-dsa",
  "serde_json",
+ "x1-fastpq",
 ]
 
 [[package]]

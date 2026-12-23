@@ -187,4 +187,4 @@ fn out_of_range<const BITS: usize, const BETA: u64>(pair: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

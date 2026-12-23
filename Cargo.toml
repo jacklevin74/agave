@@ -144,6 +144,8 @@ exclude = [
     "mldsa-tests/localnet-tool",
     "programs/sbf",
     "svm/tests/example-programs",
+    # Built only with the `fastpq` feature of x1-mldsa-verify (off by default).
+    "third_party/fastpq",
 ]
 
 resolver = "2"

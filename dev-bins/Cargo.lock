@@ -11141,6 +11141,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "x1-fastpq"
+version = "4.5.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "x1-mldsa-account"
 version = "4.5.0"
 dependencies = [
@@ -11210,6 +11217,7 @@ version = "4.5.0"
 dependencies = [
  "aws-lc-sys",
  "log",
+ "x1-fastpq",
 ]
 
 [[package]]
