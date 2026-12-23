@@ -832,7 +832,8 @@ impl Validator {
         // X1: run the ML-DSA backend's start-up checks (AWS-LC: linked version
         // + known-answer self-check, aborting on failure) now, at boot, rather
         // than at the first ML-DSA verify mid-replay. AWS-LC is the only
-        // backend, on every architecture.
+        // backend, on every architecture, unless the binary was built with the
+        // experimental `fastpq` feature (off by default).
         init_mldsa_backend(x1_mldsa_verify::init);
 
         let ValidatorTpuConfig {

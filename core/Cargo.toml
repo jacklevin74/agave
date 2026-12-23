@@ -17,6 +17,9 @@ rustdoc-args = ["--cfg=docsrs"]
 
 [features]
 agave-unstable-api = []
+# ML-DSA-44/87 verification with fastpq instead of AWS-LC. Off by default; not
+# for a live network (third_party/fastpq/README.md).
+fastpq = ["x1-mldsa-verify/fastpq"]
 dev-context-only-utils = [
     "agave-banking-stage-ingress-types/dev-context-only-utils",
     "agave-bls-sigverify/dev-context-only-utils",

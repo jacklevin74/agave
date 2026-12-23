@@ -17,6 +17,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 agave-unstable-api = []
 dev-context-only-utils = []
 dummy-for-ci-check = []
+# ML-DSA-44/87 verification with fastpq instead of AWS-LC. Off by default; not
+# for a live network (third_party/fastpq/README.md).
+fastpq = ["solana-core/fastpq"]
 stable-abi = []
 
 [dependencies]

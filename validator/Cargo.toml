@@ -22,6 +22,9 @@ agave-unstable-api = []
 # MF-2 attacker hooks for local test clusters only (`x1_mldsa_pq::test_hooks`,
 # docs/x1-pq/08-quic-tls.md). Off by default; never in a production build.
 x1-test-hooks = ["x1-mldsa-pq/x1-test-hooks"]
+# ML-DSA-44/87 verification with fastpq instead of AWS-LC. Off by default; not
+# for a live network (third_party/fastpq/README.md).
+fastpq = ["solana-core/fastpq"]
 
 [dependencies]
 agave-cpu-utils = { workspace = true }
