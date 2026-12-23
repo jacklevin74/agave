@@ -48,7 +48,7 @@ introspection of a `MLDSASigVerify1111…` instruction in the same transaction) 
 
 | crate (path) | role |
 |---|---|
-| `x1-mldsa-verify` (`mldsa-verify/`) | the verifier: AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0, vendored, version-checked and self-tested at start-up) is the only consensus backend, on every architecture. RustCrypto `ml-dsa =0.1.2` is a dev/test dependency only: test signing and the differential oracle (`tests/differential.rs`: random, tampered, ACVP, Wycheproof; run in CI by `ci/test-mldsa-differential.sh` with the portable AWS-LC code path forced on x86_64) |
+| `x1-mldsa-verify` (`mldsa-verify/`) | the verifier: AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0, vendored, version-checked and self-tested at start-up) is the only consensus backend of a default build, on every architecture (the cargo feature `fastpq`, off by default and not for a live network, verifies -44 and -87 with the vendored [fastpq](../../third_party/fastpq/README.md) instead). RustCrypto `ml-dsa =0.1.2` is a dev/test dependency only: test signing and the differential oracle (`tests/differential.rs`: random, tampered, ACVP, Wycheproof; run in CI by `ci/test-mldsa-differential.sh` with the portable AWS-LC code path forced on x86_64) |
 | `x1-mldsa-program` (`mldsa-program/`) | precompile id and instruction layout (`MlDsaSignatureOffsets`), builders, the one place for prices (`MLDSA_VERIFY_COMPUTE_UNITS`, `MLDSA_87_VERIFY_COMPUTE_UNITS`, `verify_compute_units`), `MAX_SIGNATURES_PER_INSTRUCTION` (8), `RESERVED_CONTEXTS`, the syscall ABI (`syscall.rs`: params, cost, return codes, registered-key layout) |
 | `mldsa-program/verify-example` (stand-alone) | example SBF program using `sol_mldsa_verify` with a registered key (Register / Verify / Consume); `.so` builds for SBPF v0 and v3 are checked in |
 | `agave-precompiles` (`precompiles/`) | `mldsa.rs` (precompile verify: parse all records, then verify; reserved context refused), `mldsa_account.rs` (auth precompile: structure only) |
@@ -301,7 +301,9 @@ Worked fees (localnet, all gates on; equal to `getFeeForMessage` and the simulat
 | auth precompile | `precompiles/src/mldsa_account.rs` (structure only, 0 CU; level 87 rejected while gated) | program id does not exist |
 
 The verifier runs all structural and hash checks for every slot first, then Ed25519, then ML-DSA (the
-expensive step). AWS-LC is the only verify backend, on every architecture. The process aborts at start-up
+expensive step). AWS-LC is the only verify backend of a default build, on every architecture; the experimental
+cargo feature `fastpq` (off by default, not for a live network, see
+[`third_party/fastpq/README.md`](../../third_party/fastpq/README.md)) replaces it for -44 and -87. The process aborts at start-up
 (`x1_mldsa_verify::init`, `core/src/validator.rs:729`) if the AWS-LC version or its known-answer self-check is
 wrong; that is the only abort. An unexpected AWS-LC (EVP) error after start-up rejects the signature and is
 logged.
@@ -911,7 +913,7 @@ Run `on`, `on-v0-87:syscall-only`, slot 710, v1, 4,875 bytes, fee 1,007,710, CU 
 validator computes the same bank hashes, fees and block costs as one without this release. Some non-consensus
 behaviour changes as soon as the binary runs: TPU and TPU-forward QUIC streams accept up to 8,192 bytes (oversized
 packets are dropped later, by gate, in sigverify) with a per-connection limit on transactions over 1,232 bytes;
-ML-DSA verification uses AWS-LC on every architecture, and `x1_mldsa_verify::init` aborts start-up if the linked
+ML-DSA verification uses AWS-LC on every architecture (default build), and `x1_mldsa_verify::init` aborts start-up if the linked
 AWS-LC version or its self-check is wrong (an unexpected AWS-LC error after start-up rejects the signature and
 is logged, rate-limited and counted, it never aborts; [`rollout.md`](rollout.md) says what that log line means
 and how to recover); Ed25519 signature checks go through `x1_mldsa_account::check_transaction_signatures`,

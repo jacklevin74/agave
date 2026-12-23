@@ -27,7 +27,7 @@ They rest on two transport changes: **v1 transactions** (SIMD-0385) accepted thr
 **4,096 bytes** with a per-block byte budget, and up to **8,192 bytes** behind `enable_tx_v1_8k` with a
 per-byte surcharge above 4,096. v1 messages are priced under the X1 **v1 fee rules**
 (`enable_x1_tx_v1_fees`, §6). All signature verification in the validator goes through one crate,
-`x1-mldsa-verify`, backed by **AWS-LC** on every architecture (the pure-Rust RustCrypto `ml-dsa` crate is
+`x1-mldsa-verify`, backed by **AWS-LC** on every architecture in a default build (the pure-Rust RustCrypto `ml-dsa` crate is
 not on the consensus path; it signs in the SDKs and tests and is the differential test oracle).
 
 The same release starts moving **validator identity keys** to ML-DSA (§8): each validator's ML-DSA key is
@@ -67,7 +67,7 @@ feature nobody has to use); the cost of being late is unbounded.
 ### 4.1 Verification backend
 
 `x1-mldsa-verify` is the only ML-DSA verifier the validator calls (precompile, syscall, native-account
-signers in sigverify, replay, bank and RPC preflight). On every architecture it links **AWS-LC**
+signers in sigverify, replay, bank and RPC preflight). On every architecture a default build links **AWS-LC**
 (5.12.0) through `aws-lc-sys =0.47.0`, always built from the vendored source (`.cargo/config.toml` forbids
 linking a system AWS-LC) and checked at start-up by a known-answer self-test and a version check
 (`x1_mldsa_verify::init`, the only place that aborts the validator). After start-up, an unexpected AWS-LC

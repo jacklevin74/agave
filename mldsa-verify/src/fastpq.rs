@@ -27,7 +27,11 @@
 //!
 //! fastpq allocates nothing and returns only a verdict, so it has no node-local
 //! failure to report: `crate::unexpected_failure_count` counts AWS-LC only.
-//! A call uses up to about 50 KiB of stack.
+//!
+//! A verification uses up to 49 KiB of stack, the largest depth upstream
+//! measured for ML-DSA-87 over all targets (gcc 13, `-O2`;
+//! `upstream/README.md`, "Memory"). Upstream's advice to allow 150 KiB for
+//! ML-DSA (`upstream/include/fastpq.h`) covers signing, which is not used.
 
 use {
     crate::{Level, aws_lc},

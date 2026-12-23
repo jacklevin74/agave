@@ -4,6 +4,11 @@
 //! Only stateless verification is bound. The library also contains ML-KEM,
 //! SHA-3, key generation and signing; nothing here exposes them.
 //!
+//! A call leaves the floating-point exception flags changed: all six set in
+//! MXCSR on x86-64, FPSR cleared on AArch64. Rounding and the other modes are
+//! restored. Rust code does not read these flags; C code in the same thread
+//! that does must clear them itself.
+//!
 //! This crate is compiled only with the `fastpq` feature of `x1-mldsa-verify`,
 //! which is its only intended user.
 #![no_std]

@@ -107,9 +107,8 @@
 //! These run on the first [`crate::init`] or [`crate::verify`] call, whichever
 //! comes first. The validator calls `crate::init` at boot
 //! (`solana_core::validator::Validator::new`, unconditionally, whatever the
-//! log level) and logs the result as `ML-DSA verify backend: aws-lc`. This
-//! crate has no `log` dependency; the backend is also exposed as
-//! [`crate::BACKEND`].
+//! log level) and logs the result as `ML-DSA verify backend: aws-lc`. The
+//! backend is also exposed as [`crate::BACKEND`].
 
 use {
     crate::{Level, MAX_CONTEXT_LEN},

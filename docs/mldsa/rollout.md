@@ -178,7 +178,7 @@ below**. These changes take effect as soon as a validator runs the binary (revie
 - TPU and TPU-forward QUIC streams accept up to 8,192 bytes (oversized transactions are dropped later in
   sigverify according to the gates), with a per-connection limit on transactions larger than 1,232 bytes in
   flight (`--tpu-max-large-transactions-in-flight-per-connection`, default 64).
-- ML-DSA verification uses AWS-LC on every architecture. `x1_mldsa_verify::init` aborts start-up if the linked
+- ML-DSA verification uses AWS-LC on every architecture (default build). `x1_mldsa_verify::init` aborts start-up if the linked
   AWS-LC version or its known-answer self-check is wrong (fail-fast for a mis-built binary); an unexpected AWS-LC
   error after start-up rejects the signature and is logged, it never aborts the validator.
 
@@ -197,8 +197,10 @@ below**. These changes take effect as soon as a validator runs the binary (revie
   regression). With every ML-DSA gate inactive no consensus path calls the verifier.
 - The cargo feature `fastpq` (off by default) builds an experimental validator that verifies ML-DSA-44 and ML-DSA-87
   with the vendored fastpq instead. **Do not enable it on a live network until differential testing and a coordinated
-  rollout are agreed**: a signature on which the two libraries disagreed would fork the validators. The boot log line
-  `ML-DSA verify backend: …` tells which build is running. See
+  rollout are agreed**: a signature on which the two libraries disagreed would fork the validators. The log line
+  `ML-DSA verify backend: …` (validator at boot, `agave-ledger-tool` on every run) tells which build is running, and
+  `agave-validator --version` and `agave-ledger-tool --version` of such a build end in
+  `[ML-DSA verify backend: fastpq …]`; a default build's version output has no such suffix. See
   [`third_party/fastpq/README.md`](../../third_party/fastpq/README.md).
 - Ed25519 signature checks run through `x1_mldsa_account::check_transaction_signatures`; for transactions without
   an ML-DSA marker slot it performs the same per-signer verification as before.

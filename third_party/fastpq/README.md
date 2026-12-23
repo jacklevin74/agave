@@ -17,6 +17,13 @@ The validator then logs at boot:
     ML-DSA verify backend: fastpq (ML-DSA-44/87), aws-lc (ML-DSA-65)
 
 (a default build logs `ML-DSA verify backend: aws-lc`), plus a warning that names the detected fastpq target.
+`agave-ledger-tool` logs the same backend line on every run.
+
+`--version` of `agave-validator`, `agave-ledger-tool` and `solana-test-validator` built with the feature ends in
+
+    [ML-DSA verify backend: fastpq (ML-DSA-44/87), aws-lc (ML-DSA-65)]
+
+The version output of a default build is unchanged: no suffix means AWS-LC.
 
 | package | feature | effect |
 |---|---|---|
@@ -33,7 +40,7 @@ Cargo unifies features over everything built by one command, so all binaries bui
 `scripts/cargo-install-all.sh` has no option for it, so release builds made with that script use AWS-LC.
 
 There is deliberately no command line flag, environment variable or configuration entry: which library verifies is a
-property of the binary, and it is logged.
+property of the binary, and it is logged and part of `--version`.
 
 ## Consensus
 
@@ -54,7 +61,9 @@ Differential tests (fastpq against AWS-LC, on every fastpq target the processor 
 
     X1_MLDSA_FASTPQ_ITERS=4096 cargo test --release -p x1-mldsa-verify --features fastpq --lib -- --nocapture fastpq
 
-`ci/test-mldsa-differential.sh` runs them too, together with the RustCrypto comparison.
+`ci/test-mldsa-differential.sh` runs them too, together with the RustCrypto comparison. It prints how many inputs each
+target verified and fails unless all targets a validator can select on x86_64 (portable, avx2, avx512y, avx512, zen)
+were exercised; its header says which processors can do that, and what to do on others.
 
 ## Source
 
@@ -75,11 +84,27 @@ tests, code generators, proofs and Rust crate are not copied. To check the files
 key generation and signing, which nothing calls.
 
 To update: replace `upstream/` from a new commit, regenerate `upstream.sha256`, record the commit here, compare the
-flags in upstream's `Makefile` with `build.rs`, and repeat the differential tests.
+flags in upstream's `Makefile` (not copied here, read it at that commit) with `build.rs`, and repeat the differential tests.
 
 ## Build
 
 No network access. It needs gcc or clang and, for the x86_64 assembly build, `awk`. The compiler is `CC`,
 `CC_<target>` or the usual cross prefix. The flags are fixed (`-O2` wins over `CFLAGS`), the sources are compiled and
 archived in sorted order, and there is no debug information, so the same compiler gives the same library in any
-directory. With gcc 14.2 on x86_64 the objects are byte-identical to those of upstream's `make`.
+directory. With gcc 14.2 on x86_64 the objects are byte-identical to those of upstream's `make`; to
+repeat that comparison, check out upstream at the commit above, since its `Makefile` is not copied here.
+
+Cross builds: a gcc cross compiler (`aarch64-linux-gnu-gcc`) works as is. clang needs its target in the flags, because
+`build.rs` turns off the default flags of the `cc` crate and `--target` is one of them; without it clang compiles for
+the host (for aarch64 the build then stops at the unsupported option `-ffixed-x18`). For example:
+
+    CC_aarch64_unknown_linux_gnu=clang CFLAGS_aarch64_unknown_linux_gnu=--target=aarch64-linux-gnu
+
+`CFLAGS` is passed on, and the fixed flags follow it. The archiver must accept `rcsD` (GNU or LLVM `ar`).
+
+## At run time
+
+- Stack: 49 KiB for a verification, upstream's largest measured depth (ML-DSA-87, all targets, gcc 13 at `-O2`). The
+  150 KiB that `fastpq.h` advises for ML-DSA is for signing, which is not used.
+- Floating-point state: a call leaves the exception flags changed (all six set in MXCSR on x86-64, FPSR cleared on
+  AArch64) and restores the rest. Rust code does not read these flags.

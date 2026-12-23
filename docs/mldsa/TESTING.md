@@ -328,7 +328,12 @@ order, AWS-LC unexpected-failure handling and its counter.
   keys and messages, tampered inputs, ACVP and Wycheproof vectors, at every parameter set. The Buildkite PR
   pipeline runs `ci/test-mldsa-differential.sh` (x86_64: dispatched path, then portable path with every SIMD
   extension masked). `--aarch64-qemu` cross-builds the same tests and runs them under qemu-user: an optional
-  extra check (X1 validators are x86_64 only), run once for this release.
+  extra check (X1 validators are x86_64 only), run once for this release. The script also tests the optional
+  [fastpq](../../third_party/fastpq/README.md) backend (feature `fastpq`, off by default), added after the results in the
+  summary table: the same tests with fastpq behind `verify`, and fastpq against AWS-LC for -44 and -87 on every fastpq
+  target, with its assembly and with its portable C (`fastpq-portable`). It prints the inputs verified per target and
+  fails if one of portable, avx2, avx512y, avx512 or zen was not exercised, so on x86_64 it needs a processor with
+  AVX-512 VBMI2 and VNNI (or an emulator).
 * **clippy** `-D warnings` with the repository's lint flags (`default_trait_access`, `arithmetic_side_effects`,
   `manual_let_else`, `uninlined-format-args`, `used_underscore_binding`) on `--lib --bins --tests --examples` of
   the touched crates, and on the stand-alone localnet tool: clean.
@@ -359,7 +364,7 @@ mldsa-tests/run.sh js
 mldsa-tests/run.sh build       # release validator and drivers for the e2e
 mldsa-tests/run.sh e2e         # all fifteen runs (one validator at a time), then the analysis
 mldsa-tests/run.sh e2e on none # selected runs only
-ci/test-mldsa-differential.sh  # differential tests (add --aarch64-qemu for the optional qemu run)
+ci/test-mldsa-differential.sh  # differential tests (AWS-LC and fastpq; add --aarch64-qemu for the optional qemu run)
 ```
 
 Every command exits non-zero if anything it ran failed. Results go to `mldsa-tests/out/` (no ledgers, no keys):

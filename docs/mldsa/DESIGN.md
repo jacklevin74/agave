@@ -6,7 +6,7 @@
 | Program id | `MLDSASigVerify11111111111111111111111111111` |
 | Feature gates | `enable_mldsa_precompile` = `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP`; parameter set 87 also `enable_mldsa_87` = `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` |
 | Algorithm | Pure ML-DSA (`ML-DSA.Verify`, FIPS 204 Algorithm 3), ML-DSA-44 / 65 / 87, context 0..=255 bytes |
-| Verifier | `x1-mldsa-verify`: AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0) on every architecture; RustCrypto `ml-dsa =0.1.2` only as the test oracle |
+| Verifier | `x1-mldsa-verify`: AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0) on every architecture in a default build; RustCrypto `ml-dsa =0.1.2` only as the test oracle |
 | SDK crate | `x1-mldsa-program` (`mldsa-program/`) |
 | Code | `precompiles/src/mldsa.rs`, `mldsa-program/src/lib.rs`, `mldsa-verify/`, `fee/src/lib.rs`, `cost-model/src/cost_model.rs`, `runtime-transaction/src/signature_details.rs`, `reserved-account-keys/src/lib.rs`, `feature-set/src/lib.rs` |
 
@@ -121,7 +121,7 @@ The total length must fit in u16 (`DataTooLarge` otherwise). Example: ML-DSA-44,
    * each of signature, public key, message and context resolved with `get_data_slice`. An instruction index out of range, or `offset + size` past the end of that instruction's data, gives `InvalidDataOffsets`.
 
 **Pass 2: verify (expensive).** For each request, in order: a reserved context (§7.1) is `InvalidSignature`
-without verifying; otherwise `x1_mldsa_verify::verify(level, pk, msg, ctx, sig)` (AWS-LC on every architecture;
+without verifying; otherwise `x1_mldsa_verify::verify(level, pk, msg, ctx, sig)` (AWS-LC on every architecture in a default build;
 the same crate serves the syscall and native accounts). Lengths were fixed in pass 1. A malformed signature
 encoding (hints, out-of-range `z`) or a failed verification is `InvalidSignature`; an unexpected AWS-LC error
 after start-up is also `InvalidSignature` and is logged. Every byte string of the right length is a valid public
@@ -201,7 +201,7 @@ The SDK builders have their own client-side errors (`MlDsaInstructionError`): `I
    Checking the offsets' *instruction indexes* matters: the record can point at bytes in any instruction. This is the same class of pitfall as with ed25519 introspection.
 2. **Replay.** ML-DSA signatures are not bound to a transaction. The signed message must include a nonce or sequence number kept by the program, or a recent blockhash/slot, plus the account address and the program id. The program has to enforce it.
 3. **Signature malleability.** For a given key and message, several valid ML-DSA signatures can exist (hedged signing). Never use the signature bytes as a unique identifier or a replay key.
-4. **Strictness.** Malformed hints and out-of-range `z` are rejected, by a cheap pre-check in `x1_mldsa_verify::verify` before AWS-LC is called (AWS-LC applies the same FIPS 204 rules to everything that passes, so the verdict is the same). Public keys need no validation. Behaviour is pinned by `aws-lc-sys =0.47.0` (AWS-LC 5.12.0, version-checked and self-tested at start-up by `x1_mldsa_verify::init`, which aborts start-up on a mismatch), the only verify backend on every architecture. A differential test against RustCrypto `ml-dsa =0.1.2` and NIST ACVP and Wycheproof vectors, with the portable AWS-LC code path forced on x86_64, runs in CI (`ci/test-mldsa-differential.sh`, `mldsa-verify/tests`). Changing the AWS-LC version is a consensus change that must be gated. An unexpected AWS-LC error after start-up rejects the signature and is logged; it never aborts the validator.
+4. **Strictness.** Malformed hints and out-of-range `z` are rejected, by a cheap pre-check in `x1_mldsa_verify::verify` before AWS-LC is called (AWS-LC applies the same FIPS 204 rules to everything that passes, so the verdict is the same). Public keys need no validation. Behaviour is pinned by `aws-lc-sys =0.47.0` (AWS-LC 5.12.0, version-checked and self-tested at start-up by `x1_mldsa_verify::init`, which aborts start-up on a mismatch), the only verify backend of a default build on every architecture. (The experimental cargo feature `fastpq`, off by default, verifies -44 and -87 with another library and must not be enabled on a live network, see [`third_party/fastpq/README.md`](../../third_party/fastpq/README.md).) A differential test against RustCrypto `ml-dsa =0.1.2` and NIST ACVP and Wycheproof vectors, with the portable AWS-LC code path forced on x86_64, runs in CI (`ci/test-mldsa-differential.sh`, `mldsa-verify/tests`). Changing the AWS-LC version is a consensus change that must be gated. An unexpected AWS-LC error after start-up rejects the signature and is logged; it never aborts the validator.
 5. **Determinism.** The verifier has no randomness and no floating point. Rejection of malformed input does not depend on the order in which validators verify (pass 1 checks everything first).
 6. **Side channels.** Verification uses only public data. The RustSec advisory RUSTSEC-2025-0144 for `ml-dsa` concerns *signing* timing; `ml-dsa` is not on the verify path.
 7. **DoS.** Up to 8 signatures per instruction. Each declared signature costs 14,400 CU (38,400 for parameter set 87 with `enable_mldsa_87`) in the fee and in block cost; a 0-signature instruction is charged as 1, and at most 8 are counted per instruction.

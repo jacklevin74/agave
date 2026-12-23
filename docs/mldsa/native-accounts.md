@@ -143,8 +143,9 @@ signatures, and only then the ML-DSA signatures (the expensive step).
 ## Costs and fees
 
 Verifying the account signer (ML-DSA-44 over a ~3.8 KB message with the
-context) takes ~26 us with AWS-LC, the only verify backend on every architecture
-(`x1-mldsa-verify`; ML-DSA-87 ~65-70 us, a 2.41-2.65x ratio). The price was set
+context) takes ~26 us with AWS-LC, the only verify backend of a default build on every architecture
+(`x1-mldsa-verify`; the off-by-default cargo feature `fastpq` is
+[experimental](../../third_party/fastpq/README.md) and not for a live network; ML-DSA-87 ~65-70 us, a 2.41-2.65x ratio). The price was set
 when the RustCrypto verifier took ~96-132 us and is kept as a conservative
 anchor (ML-DSA-87 = 8/3 of it, see [mldsa-87.md](mldsa-87.md)). The
 cost model charges the same `MLDSA_VERIFY_COST` (480 x 30 = 14,400 CU) as
@@ -212,7 +213,7 @@ switched on by `enable_x1_tx_v1_fees` (or either ML-DSA fee gate), not by
   ML-DSA verifier run on every packet that carries the magic. Both are
   bounds-checked and fuzzable, but they are new attack surface. The verifier
   is AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0, version-checked and
-  self-tested at start-up) on every architecture, differentially tested in CI
+  self-tested at start-up) on every architecture in a default build, differentially tested in CI
   against RustCrypto `ml-dsa =0.1.2` and the ACVP / Wycheproof vectors. An
   unexpected AWS-LC error after start-up rejects the signature and is logged.
 * **DoS.** An account-signer verify costs ~26 us (ML-DSA-44) or ~65-70 us
