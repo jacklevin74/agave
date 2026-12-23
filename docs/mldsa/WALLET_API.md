@@ -182,7 +182,7 @@ export interface X1MldsaHybridOutput {
   `sol_mldsa_verify` (`ReservedContext`, 6) refuse that context anyway, but a wallet must refuse it before signing.
 * Sign deterministically (§2.4).
 * Show the context and the decoded action, and warn when a dApp asks to sign under a context that belongs to a program it is not interacting with.
-* `signAndSendHybridTransaction` fills in the ML-DSA signature, re-checks that the precompile instruction's public key, message and context match `mldsa`, then signs with Ed25519, so both halves cover the same intent. It also rejects transactions larger than the cluster's v1 limit (4,096 bytes, or 12,288 with `enable_tx_v1_8k`).
+* `signAndSendHybridTransaction` fills in the ML-DSA signature, re-checks that the precompile instruction's public key, message and context match `mldsa`, then signs with Ed25519, so both halves cover the same intent. It also rejects transactions larger than the cluster's v1 limit (4,096 bytes, 8,192 with `enable_tx_v1_8k`, or 12,288 with `enable_tx_v1_12k`).
 
 **Errors** (📝 PROPOSED, wallet-standard style `{ code, message }`):
 

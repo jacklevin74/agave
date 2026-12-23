@@ -228,7 +228,7 @@ lamports, with no surcharge (4,000 bytes).
 
 `enable_tx_v1_12k` raises the cap further, to 12,288 bytes.
 
-With `enable_tx_v1_8k` off, every ML-DSA-87 transaction above is rejected as
+With both `enable_tx_v1_8k` and `enable_tx_v1_12k` off, every ML-DSA-87 transaction above is rejected as
 too large (`SanitizeFailure` at the bank, dropped at sigverify, RPC "too
 large"). ML-DSA-44 at up to 4,096 bytes is unaffected.
 
