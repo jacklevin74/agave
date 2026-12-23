@@ -38,8 +38,8 @@ native-account driver (`mldsa-account/examples/mldsa_e2e_full.rs`) and the local
 validator. Every step carries the outcome expected for the run's gates; "pass" means the outcome matched,
 including expected rejections. The active gates of every run were read back from the on-chain feature accounts.
 
-The recorded runs below were made with the `enable_tx_v1_8k` cap at 8,192 bytes. The cap is now 12,288 bytes; the
-e2e harness uses the new boundary (12,288 / 12,289) and has not been rerun since.
+The recorded runs below were made with `enable_tx_v1_8k` (8,192 bytes) as the only large-transaction gate. The e2e
+harness now uses the `enable_tx_v1_12k` boundary (12,288 / 12,289) and has not been rerun since.
 
 | # | run | deactivated gates | accounts rows | tool rows | checks | total | what it proves |
 |---|---|---|---:|---:|---:|---:|---|
@@ -103,7 +103,7 @@ also runs with an ML-DSA-44 next key (`--mldsa-identity-next`) and rotates to it
 
 Harness fix found by this test: `ValidatorTpuConfig::new_for_tests` used the QUIC default of 1,232 bytes per
 stream, so every local-cluster transaction over 1,232 bytes (any ML-DSA transaction) was dropped silently; the
-test TPU now takes `enable_tx_v1_8k::MAX_TRANSACTION_SIZE` (12,288). Test-only code. A freshly started cluster
+test TPU now takes `enable_tx_v1_12k::MAX_TRANSACTION_SIZE` (12,288). Test-only code. A freshly started cluster
 sometimes never confirms a slot, with or without the gate (seen on `v4.1` code paths: 2 of 3 gate-off control
 starts in this sandbox); the test restarts the cluster up to 6 times (60 s each) before failing.
 
@@ -218,9 +218,9 @@ signature to the block"), tests added or changed:
   per-set branch is exercised by the three-node local cluster (gate on); an inverted flag would fail the two
   `trusted_mixed_set` cases.
 * R9b: the runtime test also builds the -44 change + set with the new identity as the withdrawer: 8,166 B, under
-  the 12,288 cap (asserted; 15,140 B at -87, over).
+  the 12,288 cap of `enable_tx_v1_12k` (asserted; 15,140 B at -87, over).
 * `solana-runtime` `test_mldsa_identity_anchor_set_rotate_and_rejections`: also builds (does not send) an identity
-  change plus the new identity's set in one transaction and asserts the -44 form (8,262 B) fits the 12,288 cap
+  change plus the new identity's set in one transaction and asserts the -44 form (8,262 B) fits the 12,288 cap of `enable_tx_v1_12k`
   and the -87 form (15,236 B) does not.
 * local cluster: a set whose instruction omits the withdrawer's account is refused as well (simulated, both
   variants).

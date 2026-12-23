@@ -19,7 +19,7 @@ own verify through the precompile (instruction introspection) or the
 | Gates | `enable_mldsa_accounts`; ML-DSA-87 also `enable_mldsa_87` and `enable_tx_v1_8k`; v1 transactions `enable_tx_v1`, priced under the v1 fee rules (`enable_x1_tx_v1_fees`). Ids: [rollout.md](rollout.md) |
 | Address | v2, off-curve: first `sha256("x1-mldsa-account-v2" \|\| level \|\| public_key \|\| [bump])` (level = 44 or 87) for bump 255, 254, ... that is **not** a valid Ed25519 point |
 | Algorithm | ML-DSA-87 (FIPS 204, the default level of the SDKs and CLI, behind `enable_mldsa_87`, see [mldsa-87.md](mldsa-87.md)) or ML-DSA-44 (explicit option), pure, context `"x1-mldsa-account-v1"` for both (unchanged; only the address domain moved to `-v2`). The context is reserved: the precompile and `sol_mldsa_verify` refuse it |
-| Transaction | v1 (SIMD-0385) only, 4,096 bytes (12,288 with `enable_tx_v1_8k`); layout unchanged |
+| Transaction | v1 (SIMD-0385) only, 4,096 bytes (8,192 with `enable_tx_v1_8k`, 12,288 with `enable_tx_v1_12k`); layout unchanged |
 | Scheme tag | in the signer's 64-byte signature slot (`commitment(sig) \|\| tag \|\| "x1mldsa"`) |
 | Key + signature | one auth instruction to `MLDSAAccountAuth111111111111111111111111111` |
 | Signed bytes | serialized v1 message with the auth signature bytes zeroed |

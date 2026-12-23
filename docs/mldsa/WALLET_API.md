@@ -192,8 +192,8 @@ export interface X1MldsaHybridOutput {
 | 4100 | `Unauthorized` | the account is not connected |
 | 4200 | `UnsupportedParameterSet` | not in `supportedParameterSets` |
 | 4201 | `ContextTooLong` | context > 255 bytes |
-| 4202 | `TransactionTooLarge` | over the cluster's v1 limit (4,096 / 12,288 bytes) |
-| 4203 | `ClusterFeatureInactive` | a gate the transaction needs (`enable_tx_v1`, `enable_mldsa_precompile`, `enable_mldsa_accounts`, `enable_tx_v1_8k`, `enable_mldsa_87`) is not active |
+| 4202 | `TransactionTooLarge` | over the cluster's v1 limit (4,096 / 8,192 / 12,288 bytes) |
+| 4203 | `ClusterFeatureInactive` | a gate the transaction needs (`enable_tx_v1`, `enable_mldsa_precompile`, `enable_mldsa_accounts`, `enable_tx_v1_8k`, `enable_tx_v1_12k`, `enable_mldsa_87`) is not active |
 | 4204 | `ReservedContext` | `signMldsa` asked for a reserved context (`x1-mldsa-account-v1`) |
 
 Gate ids and the full list (including `enable_x1_tx_v1_fees`, the X1 v1 fee rules, and `enable_mldsa_fee_model`,
@@ -223,7 +223,7 @@ A failing precompile fails the transaction with `TransactionError::InstructionEr
 | `UnsupportedVersion` | `enable_tx_v1` is not active, or a legacy / v0 transaction calls the ML-DSA precompile while `enable_mldsa_precompile` is active (the precompile is v1-only; no fee is charged) |
 | `SignatureFailure` | a native ML-DSA signature is invalid, or `enable_mldsa_accounts` (or, for ML-DSA-87, `enable_mldsa_87`) is not active; no fee is charged |
 | RPC `transaction has a native ML-DSA signer but feature enable_mldsa_accounts (…) is not active` | the cluster does not accept native ML-DSA signers yet (also returned with `skipPreflight`) |
-| RPC `decoded … too large: N bytes (max: M bytes)` | over the cluster's size limit: 1,232 without `enable_tx_v1`, 4,096 with it, 12,288 with `enable_tx_v1_8k` |
+| RPC `decoded … too large: N bytes (max: M bytes)` | over the cluster's size limit: 1,232 without `enable_tx_v1`, 4,096 with it, 8,192 with `enable_tx_v1_8k`, 12,288 with `enable_tx_v1_12k` |
 | `AlreadyProcessed` | the transaction, or a re-signed copy of the same native ML-DSA signing payload, is already in the status cache (§2.4) |
 | syscall program `Custom(n)` | `sol_mldsa_verify` return code: 1 InvalidParameterSet (also level 87 while `enable_mldsa_87` is inactive), 2 signature length, 3 key length, 4 context too long, 5 InvalidSignature, 6 ReservedContext |
 

@@ -10,7 +10,9 @@ The single gate table (checked against `feature-set/src/lib.rs`: ids, `FEATURE_N
 |---|---|---|---|---|
 | `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` (the X1 v4.1 id; the upstream id `txv1aq4pp281…` is not used) | v1 (SIMD-0385) transactions, up to 4,096 bytes, **accepted only while `enable_x1_tx_v1_fees` is active as well** (X1); the per-block budget `MAX_BLOCK_TX_BYTES` (16 MiB) on the wire size of the v1 transactions in a block | `enable_x1_tx_v1_fees` (enforced in code: v1 is accepted only while both are active) | 1 |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the **v1 fee rules** (below) for every v1 message; v1 transactions are rejected (`UnsupportedVersion`) unless it is active together with `enable_tx_v1` | `enable_tx_v1` (on its own it accepts nothing) | 1 |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 transactions up to 12,288 bytes, 10 lamports per byte above 4,096 | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the size applies to v1 and v2) | 4 |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 and v2 transactions up to 8,192 bytes, 10 lamports per byte above 4,096 | `enable_tx_v1` + `enable_x1_tx_v1_fees` (the size applies to v1 and v2) | 4 |
+| `enable_tx_v1_12k` | `H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG` | v1 and v2 transactions up to 12,288 bytes, same surcharge | `enable_tx_v1_8k` (checked by the genesis and activation tools, not by the runtime) | 9 |
+| `enable_tx_v2` | `5E5aQuFrE6RbbZhdyxVHnGpw4QeteEmeKhs5JGajk677` | v2 (SIMD-0759) transactions with typed signatures, accepted only while `enable_x1_tx_v1_fees` is active; the per-block byte budget then applies to v2 as well. ML-DSA-87 signers also need `enable_mldsa_87` ([TXV2-DESIGN.md](TXV2-DESIGN.md)) | `enable_x1_tx_v1_fees` (enforced in code: v2 is accepted only while both are active) | 10 |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the ML-DSA precompile (`MLDSASigVerify1111…`) verifies signatures, in v1 transactions only (a legacy / v0 transaction with an instruction to it is rejected, `UnsupportedVersion`, no fee); block cost and the v1 fee charge 14,400 CU per ML-DSA signature (at most 8 counted per instruction); the reserved context `x1-mldsa-account-v1` is refused | v1 accepted (`enable_tx_v1` + `enable_x1_tx_v1_fees`): the precompile runs in v1 only | 2 |
 | `enable_mldsa_fee_model` | `DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8` | the per-signature price and the 1,500-lamport minimum fee for every message, the v1 fee rules, and the vote fee exemption for legacy messages only | – | 1 |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | the `sol_mldsa_verify` syscall (public key read from account data); refuses the reserved context (`ReservedContext`, 6) | – in code; in practice v1, since a signature carried in the transaction (2,420 / 4,627 B) does not fit a 1,232-byte legacy one | 2 or 3 (with the precompile or later) |
@@ -30,6 +32,7 @@ Every ML-DSA gate changed behavior between earlier heads of PR #71 and this one,
 |---|---|---|
 | `enable_x1_tx_v1_fees` | (new gate) | the v1 fee rules used to be switched on by `enable_tx_v1`, changing an existing gate's meaning in place |
 | `enable_tx_v1_8k` | `CE7PWv…` | the block byte budget moved to `enable_tx_v1` and counts v1 bytes only |
+| `enable_tx_v1_12k` | (new gate) | the 12,288-byte cap; `enable_tx_v1_8k` keeps its 8,192-byte meaning |
 | `enable_mldsa_precompile` | `7SRDB3…` | v1 only; at most 8 signatures counted per instruction; reserved context |
 | `enable_mldsa_fee_model` | `AEWwXh…` | at most 8 signatures counted per instruction |
 | `enable_mldsa_verify_syscall` | `5co3FD…` | reserved context; level-87 gate checked before the length checks |
@@ -49,15 +52,32 @@ The v1 fee rules apply to every v1 message while `enable_x1_tx_v1_fees` is activ
 
 Legacy and v0 pricing is unchanged by `enable_tx_v1`, `enable_x1_tx_v1_fees` and `enable_mldsa_precompile`. Only `enable_mldsa_fee_model` changes it. ML-DSA precompile instructions never run in legacy / v0 messages (rejected while the precompile is active), so the precompile needs no builtin-cost entry for them.
 
-## Upgrading to the 12,288-byte cap and v2 scheme 0x80
+## Upgrade notes for transaction v2 and the 12,288-byte cap
 
-* **Cap.** The cap behind `enable_tx_v1_8k` changed from 8,192 to 12,288 bytes under the same gate and key. Where the
-  gate is already active, the new binary changes what replay accepts (v1 and v2 transactions of 8,193 to 12,288
-  bytes). Upgrade every validator before any such transaction is sent; an older node rejects a block that holds one.
-* **v2 ML-DSA-87 scheme.** The scheme byte is now `0x80` (it was `0x03`, which v2 now rejects). The byte is part of
-  the typed signer address derivation, so an address derived under `0x03` differs from the one derived under `0x80`.
-  There is no migration code: anything funded at an old address cannot be signed for with a v2 transaction. Custom v1
-  addresses are not affected. Upgrade every validator together if `enable_tx_v2` is already active.
+* **Cap.** 12,288 bytes is behind `enable_tx_v1_12k`. Installing this binary does not change what replay accepts:
+  with only `enable_tx_v1_8k` active, v1 and v2 transactions over 8,192 bytes are still rejected. Activate
+  `enable_tx_v1_12k` after every validator runs this release.
+* **v2 ML-DSA-87 scheme.** The scheme byte is `0x80` (earlier builds of this branch used `0x03`, which v2 now
+  rejects). The byte is part of the typed signer address derivation, so an address derived under `0x03` differs from
+  the one derived under `0x80`. There is no migration code: anything funded at an old address cannot be signed for
+  with a v2 transaction. Custom v1 addresses are not affected. On a test cluster where an earlier build already has
+  `enable_tx_v2` active, upgrade every node together or reset the cluster.
+* **Geyser plugins must be rebuilt** against this release before the validator loads them, even with every gate off.
+  `VersionedMessage` and `SanitizedMessage` gained a `V2` variant, which changes the layout of types that the plugin
+  interface passes by reference. The host checks no ABI version: a plugin built against the upstream crates can read
+  wrong memory. Build it with the same `[patch.crates-io]` entries as this repository.
+
+### Before the first v2 transaction lands
+
+* Software built on the upstream `solana-transaction` / `solana-message` crates (indexers, explorers, bridges,
+  Bigtable readers) cannot decode a block that holds a v2 transaction. Update it first.
+* The RPC signature ID of an ML-DSA typed signer is a hash of the signature. Signing is deterministic in the X1 tools,
+  so resending or re-signing gives the same ID. A client that uses hedged signing gets a new ID on every re-sign:
+  only one copy lands, and the other IDs never confirm.
+* `getFeeForMessage` sees only the message, so it under-quotes a v2 transaction with ML-DSA signers (144,000 lamports
+  or more per ML-DSA-44 signer). There is no API change; add the cost on the client.
+* The external scheduler bridge (`--enable-scheduler-bindings`) carries at most 4,096 bytes and drops larger
+  transactions.
 
 ## Activation order
 
@@ -75,6 +95,8 @@ Recommended order:
 6. `enable_mldsa_identity_binding`, independent of steps 1-5. It changes gossip only, not bank hashes. It still waits for the release rule: a v4.1 node cannot decode a binding chunk and drops each packet that holds one (one chunk per packet, so nothing else is lost). Operators first add `--mldsa-identity <KEYFILE>` (from `mldsa-cli identity-keygen`).
 7. `enable_mldsa_identity_anchor`, after steps 2, 4 and 5 (the anchor transaction is an ML-DSA precompile transaction over 4,096 bytes). A vote-program change: it changes bank hashes once used. Validators then run with `--mldsa-identity` and anchor their key (`mldsa-cli identity-anchor`, signed by the node identity and the vote account's withdrawer), early: an anchored validator cannot be locked out by an Ed25519 forger in replay (for the identity-keyed side see [KNOWN-LIMITS.md](KNOWN-LIMITS.md), "Moving stake moves the pin"), an unanchored one can until `require_mldsa_identity_anchor` (gap 4, [docs/x1-pq/04-mandatory-anchoring.md](../x1-pq/04-mandatory-anchoring.md)) is active (under that gate the withdrawer is an ML-DSA account, which a forger of Ed25519 cannot sign for). Anchor the vote account that holds the validator's stake, each one if there are several (artifact T1/T2). A test cluster on which an older build activated this gate must be reset first (the record and message layouts changed under the same id). Operators back up the anchored key: changing the vote account's node identity or closing it needs it from then on (`mldsa-cli identity-change`, `vote-close`), and a lost key cannot be replaced on that vote account. Key files must be mode 0600 (refused otherwise).
 8. `enable_mldsa_slot_signatures`, after step 7 and once the validators that anchored run with their key (an anchored leader that does not sign loses its slots). A block-format change: a node without this release marks every signed slot dead. Once it is active, an anchor set or rotated later is enforced from the next block on the same fork ([IDENTITY-KEYS.md](IDENTITY-KEYS.md) §6a): operators load the key before anchoring it, and both keys (`--mldsa-identity` + `--mldsa-identity-next`) before rotating. The trailing signature set costs 77,792 B per slot, about 194 KB/s per node (decided 2026-12-08: kept as is). Votes stay Ed25519 by decision (wait for a post-quantum Alpenglow certificate, [IDENTITY-KEYS.md](IDENTITY-KEYS.md) §8).
+9. `enable_tx_v1_12k`, after `enable_tx_v1_8k` (step 4), if transactions over 8,192 bytes are wanted.
+10. `enable_tx_v2`, after `enable_x1_tx_v1_fees` (step 1). Activate `enable_mldsa_fee_model` (step 1) first as well.
 
 ### Activation checklist
 

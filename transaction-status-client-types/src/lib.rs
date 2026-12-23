@@ -132,7 +132,7 @@ pub struct UiTransaction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiTypedSignature {
-    /// `0` Ed25519, `1` ML-DSA-44, `3` ML-DSA-87.
+    /// `0` Ed25519, `1` ML-DSA-44, `128` (`0x80`) ML-DSA-87.
     pub scheme: u8,
     /// The signer's address.
     pub signer: String,

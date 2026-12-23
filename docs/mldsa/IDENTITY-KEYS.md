@@ -351,11 +351,11 @@ authorize a signer, not a message. The vote program itself never runs ML-DSA.
 through the program: it invokes the vote program by CPI with the PDA as a signer. That reaches the anchor instruction,
 `UpdateValidatorIdentity` and `Withdraw` alike, and the vote program still finds the ML-DSA precompile instruction,
 because it scans the transaction's **top-level** instructions (the precompile cannot run as an inner instruction).
-Not tested. The limit is size: everything goes into one transaction of at most 12,288 bytes, and the ML-DSA part alone
+Not tested. The limit is size: everything goes into one transaction of at most 12,288 bytes (`enable_tx_v1_12k`; 8,192 with `enable_tx_v1_8k` alone), and the ML-DSA part alone
 is about 7.3 KB at ML-DSA-87 (a 7,804-byte set leaves about 4.5 KB for the multisig program's accounts, data and
 approvals), about 3.8 KB at ML-DSA-44. With ML-DSA-87, a multisig whose approvals are collected in earlier
 transactions (a proposal account that the final transaction only executes) fits; one that verifies several
-ML-DSA-87 signatures in the executing transaction will not. ML-DSA-44 leaves about 8 KB.
+ML-DSA-87 signatures in the executing transaction will not. ML-DSA-44 leaves about 7.9 KB (at 8,192: about 0.4 KB and 3.8 KB).
 
 **Replay protection**: the message includes the sequence, which every change increments, and the anchored slot of
 the stored record. A signed rotation, identity change or close is valid for exactly one change of one life of one
@@ -478,7 +478,7 @@ anchored key. Three things are unprotected for a while afterwards:
   identity and withdrawer signing): **15,236 B at ML-DSA-87 and 8,262 B at ML-DSA-44**, both over the then 8,192-byte
   transaction limit (at -44 by 70 bytes). With the new identity also the vote account's withdrawer (one signer
   fewer, 96 bytes less) it is **8,166 B at ML-DSA-44, which fits**, and 15,140 B at ML-DSA-87 (built, R9b; sizes
-  only: no test sends the combined transaction). Under the current 12,288-byte cap both -44 sizes fit and the
+  only: no test sends the combined transaction). Under `enable_tx_v1_12k` both -44 sizes fit and the
   -87 sizes do not. Closing the gap in one instruction would need a new instruction
   that carries the new commitment (its own design and gate); **decided (R9b): not built**, the gap stays
   documented; a CLI helper that sends the set right after the change is optional future work.
@@ -1023,7 +1023,7 @@ cases).
   instruction, or another key in its place (R8, `MissingRequiredSignature`), tampered ML-DSA signature, a signature
   by another key, no ML-DSA instruction; set (signed by node identity and withdrawer; prints the transaction sizes:
   7,804 / 7,900 B at -87, 4,317 / 4,413 B at -44, node identity paying / separate payer; and, built only, an
-  identity change plus the new identity's set in one transaction: 15,236 B at -87, 8,262 B at -44, both over the then cap of 8,192 (now 12,288: the -44 forms fit)
+  identity change plus the new identity's set in one transaction: 15,236 B at -87, 8,262 B at -44, both over the then cap of 8,192 (under `enable_tx_v1_12k`, 12,288, the -44 forms fit)
   with a separate withdrawer; with the new identity also the withdrawer 15,140 B at -87 and 8,166 B at -44, which
   fits (R9b)); replayed set; a "rotation"
   signed by the new key itself; a rotation with a stale sequence or another anchored slot; a rotation without the
@@ -1149,7 +1149,7 @@ cases).
   starts, with `enable_mldsa_slot_signatures` off and no ML-DSA key on any node as well), so the test restarts a
   cluster that has not rooted slot 8 within 60 s (at most six attempts). Writing this test also found that
   `ValidatorTpuConfig::new_for_tests` (local clusters) accepted TPU streams of at most 1,232 bytes, so every larger
-  v1 transaction was silently dropped; it now accepts the same size as the validator binary (12,288 bytes).
+  v1 transaction was silently dropped; it now accepts the same size as the validator binary (up to 12,288 bytes).
 * **e2e** (`mldsa-tests/e2e.sh`, single validator, then `agave-ledger-tool verify` over the whole ledger, which is the
   start-up replay path, every shred's proof walked), 18 rows, all pass (R9 run):
   * `anchor-on` (two keys, both gates on): A7, a set signed by the node identity and the ML-DSA key with another key
@@ -1206,7 +1206,7 @@ Formerly open for the owner, all **decided 2026-12-08 8:43 PM (R9b)**:
 
 11. **Identity-change gap: stays documented.** No combined change-and-set instruction (section 5, "Identity change:
     the gap"): at the 8,192-byte cap of the time, one transaction was over at ML-DSA-87, and at ML-DSA-44 it fit only when the
-    new identity was also the withdrawer (8,166 B; 8,262 B with a separate withdrawer). Under 12,288 both -44 forms
+    new identity was also the withdrawer (8,166 B; 8,262 B with a separate withdrawer). Under `enable_tx_v1_12k` both -44 forms
     fit; -87 does not. A back-to-back CLI helper is optional future
     work.
 12. **A reused first set stays accepted.** No message version 4 (section 5, "Exception: a first set").

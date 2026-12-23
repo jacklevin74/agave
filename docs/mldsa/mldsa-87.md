@@ -214,17 +214,19 @@ test `test_native_transfer_fee_per_level` and the bank test
 The ML-DSA-44 native transfer is unchanged: (150 + 14,400) × 10 = 145,500
 lamports, with no surcharge (4,000 bytes).
 
-## Sizes (4,096 / 12,288)
+## Sizes (4,096 / 8,192)
 
-| transaction | bytes | `enable_tx_v1` (4,096) | `enable_tx_v1_8k` (12,288) |
+| transaction | bytes | `enable_tx_v1` (4,096) | `enable_tx_v1_8k` (8,192) |
 |---|---|---|---|
 | native ML-DSA-44 transfer | 4,000 | fits | fits |
 | native ML-DSA-44 + Ed25519 co-signer (hybrid; size depends on the instructions: 4,096 with one Ed25519 → new-account transfer, 4,114 in the `mldsa-account` test, 4,146 with two transfers) | 4,096–4,146 | too large | fits |
 | ML-DSA-44 precompile verify + send | 3,970 | fits | fits |
-| native ML-DSA-87 transfer | 7,487 | too large | fits (4,801 bytes headroom) |
+| native ML-DSA-87 transfer | 7,487 | too large | fits (705 bytes headroom) |
 | native ML-DSA-87 + Ed25519 co-signer (hybrid; 7,583 in the e2e run, 7,601 in the `mldsa-account` test) | 7,583–7,601 | too large | fits |
 | ML-DSA-87 precompile verify (7,275 B instruction data, one Ed25519 payer) | 7,457 | too large | fits |
 | `sol_mldsa_verify` level 87 (signature + 32-byte message, key in account) | 4,875 | too large | fits |
+
+`enable_tx_v1_12k` raises the cap further, to 12,288 bytes.
 
 With `enable_tx_v1_8k` off, every ML-DSA-87 transaction above is rejected as
 too large (`SanitizeFailure` at the bank, dropped at sigverify, RPC "too
@@ -238,7 +240,7 @@ These boundaries are tested:
 ## Block byte cap
 
 `MAX_BLOCK_TX_BYTES` (16 MiB) bounds the v1 bytes per block. It applies from
-`enable_tx_v1` (and therefore also with `enable_tx_v1_8k`) and counts only the
+`enable_tx_v1` (and therefore also with a cap gate or with v2 accepted) and counts only the
 wire size of v1 transactions; legacy and v0 transactions count 0, so replay of
 blocks that were valid before is unaffected.
 `cost_tracker::test_block_tx_bytes_limit_mldsa_87_block`

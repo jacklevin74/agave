@@ -16,7 +16,7 @@ transactions on chain · 16 Upgrade and activation · 17 Known limits · 18 Rela
 
 ```
             wallet / CLI / JS SDK (mldsa-cli, x1-mldsa-sdk)
-                         | v1 transaction (<= 4,096 B, <= 12,288 B with enable_tx_v1_8k)
+                         | v1 transaction (<= 4,096 B; 8,192 B with the 8k gate; 12,288 B with 12k)
           +--------------+---------------+
           | RPC sendTransaction /        |  TPU QUIC (streams up to 12,288 B,
           | simulateTransaction          |  per-connection large-tx limiter)
@@ -54,7 +54,7 @@ introspection of a `MLDSASigVerify1111…` instruction in the same transaction) 
 | `agave-precompiles` (`precompiles/`) | `mldsa.rs` (precompile verify: parse all records, then verify; reserved context refused), `mldsa_account.rs` (auth precompile: structure only) |
 | `solana-syscalls` (`syscalls/`) | `sol_mldsa_verify` (`syscalls/src/lib.rs:983`), registered under `enable_mldsa_verify_syscall` |
 | `x1-mldsa-account` (`mldsa-account/`) | native accounts: address derivation, signature-slot layout, auth-data parser, signing payload, signature checks used by every path, `AuthSignatureCount` pricing, builder (feature `builder`; `MlDsaAccountKeypair::from_seed_87` / `from_seed_44`, level always explicit, `DEFAULT_PARAMETER_SET` = 87; `resign_hedged` test helper under `dev-context-only-utils`), examples `mldsa_account_smoke`, `mldsa_e2e_full` |
-| `agave-feature-set`, `solana-svm-feature-set` | the eight gates, `max_transaction_size(is_v1, enable_tx_v1_8k)` |
+| `agave-feature-set`, `solana-svm-feature-set` | the gates, `max_transaction_size(is_v1, enable_tx_v1_8k, enable_tx_v1_12k)` |
 | `solana-fee` (`fee/`) | v1 fee rules, ML-DSA per-signature pricing, v1 size surcharge |
 | `solana-cost-model` (`cost-model/`) | block cost per ML-DSA signature, `MAX_BLOCK_TX_BYTES` |
 | `solana-runtime-transaction` | signature counters (`num_mldsa_*_signatures`, `num_mldsa_87_*`; at most 8 per precompile instruction) |
@@ -82,7 +82,8 @@ take on the current behaviour.
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | `MLDSASigVerify1111…` (levels 44, 65) in v1 transactions only (legacy / v0 with an instruction to it → `UnsupportedVersion`, no fee); ML-DSA block cost; per-signature fee (at most 8 counted per instruction); the v1 fee rules; reserved context refused | `enable_tx_v1` (to fit) |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` (levels 44, 65); reserved context refused (`ReservedContext`, 6) | – |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA-44 signers, `MLDSAAccountAuth111…`, their fee and block cost; signing-payload status-cache key | `enable_tx_v1` |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 12,288 B, 10 lamports/byte above 4,096 (the block byte budget also applies) | `enable_tx_v1` |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, 10 lamports/byte above 4,096 (the block byte budget also applies) | `enable_tx_v1` |
+| `enable_tx_v1_12k` | `H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG` | v1 and v2 ≤ 12,288 B, same surcharge | `enable_tx_v1_8k` |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 in the precompile, the syscall and native accounts (tag 3), priced at 38,400 CU per signature | `enable_tx_v1_8k` for every ML-DSA-87 transaction that carries a signature (4,627 bytes): native, precompile, syscall verify |
 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | ML-DSA validator identity bindings in gossip (`MlDsaIdentityBindingChunk`, [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md)); gossip only, no bank-hash effect | – |
 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | vote-program instruction: ML-DSA identity key commitment in the last 128 bytes of the vote account, set / rotated with the Ed25519 signatures of the node identity and the vote account's withdrawer and an ML-DSA precompile signature ([`IDENTITY-KEYS.md`](IDENTITY-KEYS.md) §5) | `enable_mldsa_precompile`, `enable_tx_v1_8k` |
@@ -118,7 +119,7 @@ message = header (3) | config mask (4) | lifetime (32) | num_instructions (1) | 
 No address lookup tables. `TransactionConfig.compute_unit_limit` and `loaded_accounts_data_size_limit`
 default to **0** when unset, so every v1 client must set them. Compute-budget instructions inside a v1
 message are ignored (execution and, under the v1 fee rules, fee). Size limit: `max_transaction_size(is_v1,
-enable_tx_v1_8k)` = 1,232 (legacy/v0), 4,096 (v1), 12,288 (v1 + `enable_tx_v1_8k`). v1 payloads must deserialize
+enable_tx_v1_8k, enable_tx_v1_12k)` = 1,232 (legacy/v0), 4,096 (v1), 8,192 (v1 + `enable_tx_v1_8k`), 12,288 (v1 + `enable_tx_v1_12k`). v1 payloads must deserialize
 exactly (no trailing bytes). Clients serialize v1 with `wincode` (the message precedes the signatures;
 `rpc-client` overrides `serialize_to_wire` for `VersionedTransaction`, `rpc-client/src/rpc_client.rs:119`).
 
@@ -259,9 +260,9 @@ Constants live in **`x1-mldsa-program`** (`mldsa-program/src/lib.rs:152,168`) an
 | ML-DSA-44/65 verify | 14,400 CU (`MLDSA_VERIFY_COMPUTE_UNITS`, = 30 × 480) | precompile per declared signature (0 declared counts as 1, more than 8 as 8), native signer, block cost, syscall base |
 | ML-DSA-87 verify (`enable_mldsa_87`) | 38,400 CU = 14,400 × 8/3 (`MLDSA_87_VERIFY_COMPUTE_UNITS`); +24,000 extra | precompile record, native signer, block cost, syscall |
 | syscall variable cost | ⌊(message + context) / 2⌋ CU | `syscall.rs:115` |
-| v1 size surcharge (`enable_tx_v1_8k`) | 10 lamports × (billable size − 4,096); max 81,920 | `fee/src/lib.rs:166,205` |
+| v1 size surcharge (`enable_tx_v1_8k` or `enable_tx_v1_12k`) | 10 lamports × (billable size − 4,096); max 81,920 | `fee/src/lib.rs:166,205` |
 | billable size | wire size minus `TransactionConfig` values (≤ 20 B) | `v1_billable_transaction_size`, `fee/src/lib.rs:179` |
-| block byte budget (`enable_tx_v1`, also with `enable_tx_v1_8k`) | `MAX_BLOCK_TX_BYTES` = 16 MiB of v1 wire bytes (legacy / v0 count 0) | `block_cost_limits.rs:81`, `cost_tracker.rs` |
+| block byte budget (`enable_tx_v1`, also with a cap gate or with v2 accepted) | `MAX_BLOCK_TX_BYTES` = 16 MiB of v1 / v2 wire bytes (legacy / v0 count 0) | `block_cost_limits.rs:81`, `cost_tracker.rs` |
 
 **v1 fee rules** (`FeeFeatures::v1_fee_rules = enable_x1_tx_v1_fees || enable_mldsa_fee_model ||
 enable_mldsa_precompile`; `enable_tx_v1` does not select them): the configured CU limit prices non-builtin
@@ -309,7 +310,7 @@ logged.
 ## 9. RPC
 
 * **Size caps before decoding** (`rpc/src/rpc.rs:4417`): raw limit 1,232 without `enable_tx_v1`, 4,096 with
-  it, 12,288 with `enable_tx_v1_8k`; encoded caps 1,683 base58 characters (base58 is
+  it, 8,192 with `enable_tx_v1_8k`, 12,288 with `enable_tx_v1_12k`; encoded caps 1,683 base58 characters (base58 is
   limited to 1,232 raw bytes) and `⌈n/3⌉·4` base64 (16,384 characters at 12,288). Errors: `"base58 encoded {T} too large: {len} bytes (max: encoded/raw {enc}/{raw})"`,
   `"decoded {T} too large: {n} bytes (max: {m} bytes)"`.
 * **Gate errors** (`check_mldsa_accounts_gate`, `rpc.rs:4588`), on `sendTransaction` and `simulateTransaction`
@@ -326,7 +327,7 @@ logged.
 ## 10. QUIC / TPU
 
 * TPU and TPU-forward streams accept up to 12,288 bytes (`validator/src/commands/run/execute.rs:1103,1131`);
-  the streamer does not see the feature set, so sigverify / banking / bank / RPC enforce 4,096 vs 12,288 by gate.
+  the streamer does not see the feature set, so sigverify / banking / bank / RPC enforce 4,096, 8,192 or 12,288 by gate.
 * Streams over 1,232 bytes take a slot in a per-connection `LargeTransactionLimiter`
   (`streamer/src/nonblocking/quic.rs:135-176`); new flag `--tpu-max-large-transactions-in-flight-per-connection`
   (default 64, i.e. ≤ 768 KiB pinned per connection). Over the limit the stream gets `STOP_SENDING` code 6;
@@ -904,7 +905,9 @@ Run `on`, `on-v0-87:syscall-only`, slot 710, v1, 4,875 bytes, fee 1,007,710, CU 
    2. `enable_mldsa_precompile`, and `enable_mldsa_verify_syscall` with it or later;
    3. `enable_mldsa_accounts` and `enable_tx_v1_8k`;
    4. `enable_mldsa_87`, with or after `enable_mldsa_accounts` and `enable_tx_v1_8k` (before `enable_tx_v1_8k` a
-      native ML-DSA-87 transaction is simply too large).
+      native ML-DSA-87 transaction is simply too large);
+   5. if wanted, `enable_tx_v1_12k` (after `enable_tx_v1_8k`; 12,288-byte cap) and `enable_tx_v2` (after
+      `enable_x1_tx_v1_fees`).
 4. **Feature keys** are dev-team keys held off-repo; rotate them before any public cluster.
 
 **What changes with the binary, not with a gate.** Every consensus change is gated: with all gates inactive a

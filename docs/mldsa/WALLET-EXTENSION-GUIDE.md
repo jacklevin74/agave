@@ -19,7 +19,7 @@ All code snippets use the real exports of `x1-mldsa-sdk` (`tools/mldsa-js/src/in
 | Public key | 32 B | 2,592 B (ML-DSA-87, default) or 1,312 B (ML-DSA-44) |
 | Signature | 64 B | 4,627 B (-87) or 2,420 B (-44) |
 | Address | the public key itself | 32-byte **off-curve hash** of the level and the public key |
-| Transaction format | legacy / v0 (1,232 B) | **v1 only** (4,096 B, or 12,288 B with `enable_tx_v1_8k`) |
+| Transaction format | legacy / v0 (1,232 B) | **v1 only** (4,096 B, 8,192 B with `enable_tx_v1_8k`, 12,288 B with `enable_tx_v1_12k`) |
 | Where the signature sits | signature slot | a 64-byte **marker** in the slot; the real signature sits in an auth instruction |
 | Simple transfer size | about 200 B | 7,487 B (-87) / 4,000 B (-44) |
 | Simple transfer fee | 1 signature × 5,000 lamports base | 419,330 (-87) / 145,500 (-44) |
@@ -175,7 +175,7 @@ message = header (3) | config mask (4) | lifetime (32) | num_instructions (1) | 
 - There are **no address lookup tables** in v1, and legacy and v0 transactions (1,232 B) cannot carry an ML-DSA signature.
 - In the v1 config, `compute_unit_limit` and `loaded_accounts_data_size_limit` **default to 0** when unset, so every v1 client must set them. Compute-budget instructions inside a v1 message are ignored.
 - The SDK's `NATIVE_DEFAULT_CONFIG` is `{ computeUnitLimit: 1_000, loadedAccountsDataSizeLimit: 65_536 }`. The e2e native -44 transfer ran with `computeUnitLimit: 1000` and `loadedAccountsDataSizeLimit: 65536` and used 150 CU.
-- Size limit: 1,232 B for legacy/v0, 4,096 B for v1, and 12,288 B for v1 with `enable_tx_v1_8k`.
+- Size limit: 1,232 B for legacy/v0, 4,096 B for v1, 8,192 B for v1 with `enable_tx_v1_8k`, and 12,288 B with `enable_tx_v1_12k`.
 
 ### 4.2 Signature-slot marker (`TECH-DESIGN-GUIDE.md` §4.4)
 
@@ -254,7 +254,7 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 | native -87 + Ed25519 co-signer | 7,583 | 420,290 | `enable_tx_v1_8k` only |
 
 - The verify price is **14,400 CU per ML-DSA-44 signature** and **38,400 CU per ML-DSA-87 signature** (14,400 × 8/3). The fee is 10 lamports per CU. The price constants live in `x1-mldsa-program` (`MLDSA_VERIFY_COMPUTE_UNITS`, `MLDSA_87_VERIFY_COMPUTE_UNITS`).
-- **v1 size surcharge** (`enable_tx_v1_8k`): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the `TransactionConfig` values.
+- **v1 size surcharge** (`enable_tx_v1_8k` or `enable_tx_v1_12k`): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the `TransactionConfig` values.
 - Compute-unit budget: the auth instruction is a builtin priced at 14,400 / 38,400 CU for **fees**, but a native transfer **consumed 150 CU** in the e2e run. Keep the SDK default `computeUnitLimit: 1_000` for plain transfers, and raise it when the transaction calls programs.
 - **Always show the fee from `getFeeForMessage`** (or from `simulateTransaction` with `sigVerify: false`, which accepts an unsigned ML-DSA transaction with an all-zero slot). Both equal the charged fee.
 
@@ -265,7 +265,8 @@ For dApp-built transactions, the extension must insert the auth instruction and 
 | `enable_tx_v1` | `4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv` | any v1 transaction (≤ 4,096 B) |
 | `enable_x1_tx_v1_fees` | `8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ` | the X1 v1 fee rules (configured CU limit, 1,500-lamport minimum, ML-DSA per-signature price); affects the fee, not whether a transaction is accepted |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA signers and the auth program |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 up to 12,288 B (every -87 transaction) |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 up to 8,192 B (every -87 transaction) |
+| `enable_tx_v1_12k` | `H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG` | v1 and v2 up to 12,288 B |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 anywhere (native tag 3, precompile, syscall) |
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | precompile verifications (v1 transactions only) |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` |
@@ -301,7 +302,7 @@ async function gateActive(rpc: Rpc, gate: string, currentSlot: bigint): Promise<
   - `SignatureFailure`: invalid ML-DSA signature, or the accounts gate (or -87 gate) is inactive. No fee is charged.
   - `UnsupportedVersion`: `enable_tx_v1` is inactive (or a legacy / v0 transaction calls the ML-DSA precompile, which is v1-only).
   - `AlreadyProcessed`: the transaction, or a re-signed copy of it, already landed (section 4.4).
-  - RPC `decoded … too large: N bytes (max: M bytes)`: over the size limit (1,232 / 4,096 / 12,288).
+  - RPC `decoded … too large: N bytes (max: M bytes)`: over the size limit (1,232 / 4,096 / 8,192 / 12,288).
   - `ProgramAccountNotFound`: the auth program's gate is inactive.
 
 ## 7. Receiving, display and account discovery
@@ -377,6 +378,7 @@ interface X1SignTransactionOutput {
 ### 9.3 signMessage
 
 - The native context `"x1-mldsa-account-v1"` is **reserved for transactions**, and `"x1-mldsa-rekey-v1"` for re-key records: a signature over chosen bytes under it is a valid re-key `replace`, which moves the address's re-key record to another key for good. The validator identity contexts (`x1-mldsa-identity-*`, `x1-mldsa-pq-*`, `x1-mldsa-slot-root-v1`, `x1-mldsa-fec-root-v1`, `x1-mldsa-repair-ping-v1`, `x1-mldsa-repair-pong-v1`) are reserved too. Never let a dApp get a signature under any of them on arbitrary bytes. `signMldsa` and any message-signing method **must refuse reserved contexts** (`RESERVED_SIGNING_CONTEXTS`, `isReservedSigningContext(ctx)`); `keypair.sign` already throws for them. The precompile (`InvalidSignature`) and `sol_mldsa_verify` (`ReservedContext`, 6) refuse the native context, so such a signature is never accepted as an app signature; they do **not** refuse the re-key or identity contexts (adding them there changes precompile results and needs a gate), so the wallet's refusal is what protects the re-key record.
+- **v2 typed addresses.** A SIMD-0759 v2 ML-DSA signature is pure ML-DSA over the message bytes (first byte `0x82`) with the 32-byte typed signer address as the context. **Never sign arbitrary application messages with `ctx` = the wallet's own typed signer address**: a signature over bytes that are a v2 message is a valid transaction from that address. Refuse such a `signMldsa` request. The precompile and `sol_mldsa_verify` do not refuse that context, and a landed v2 signature is public, so **programs that verify ML-DSA signatures must pin the context to their own application string and check the message format** (a domain prefix, a nonce and the state it acts on); never treat "this key signed these bytes" alone as authorization.
 - 📝 PROPOSED: for off-chain messages, sign with a distinct wallet context such as `"x1-wallet-signmessage-v1"`, and prefix the message with a domain string, as Solana's off-chain message format does. The context is at most 255 bytes.
 - Show the context and a decoded view to the user.
 
@@ -404,7 +406,7 @@ Proposed error codes: 4001 UserRejected, 4100 Unauthorized, 4200 UnsupportedPara
 
 ## 10. RPC and explorer considerations
 
-- `sendTransaction` and `simulateTransaction` accept v1. The RPC rejects oversize payloads before decoding: 1,232 B without `enable_tx_v1`, 4,096 B with it, 12,288 B with `enable_tx_v1_8k` (`TECH-DESIGN-GUIDE.md` §9). Use **base64** encoding for large transactions.
+- `sendTransaction` and `simulateTransaction` accept v1. The RPC rejects oversize payloads before decoding: 1,232 B without `enable_tx_v1`, 4,096 B with it, 8,192 B with `enable_tx_v1_8k`, 12,288 B with `enable_tx_v1_12k` (`TECH-DESIGN-GUIDE.md` §9). Use **base64** encoding for large transactions.
 - `getTransaction` returns `"version": 1`. For native ML-DSA transactions:
   - `transaction.signatures[0]` is the **marker**, base58, decoding to 64 bytes ending in `0378316d6c647361` (-87) or `0178316d6c647361` (-44).
   - the account keys include `MLDSAAccountAuth111111111111111111111111111`;

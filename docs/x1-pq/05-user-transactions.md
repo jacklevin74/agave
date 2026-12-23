@@ -24,8 +24,8 @@ Gates:
 | transaction | bytes | limit |
 |---|---|---|
 | legacy / v0, one Ed25519 signer | ≥ 64 B signature + message | 1,232 B (packet) |
-| v1, one ML-DSA-44 signer | auth entry 3,734 B + message | 4,096 B (v1), 12,288 B with `enable_tx_v1_8k` |
-| v1, one ML-DSA-87 signer | auth entry 7,221 B + message | 12,288 B (`enable_tx_v1_8k`) |
+| v1, one ML-DSA-44 signer | auth entry 3,734 B + message | 4,096 B (v1), 8,192 B with `enable_tx_v1_8k`, 12,288 B with `enable_tx_v1_12k` |
+| v1, one ML-DSA-87 signer | auth entry 7,221 B + message | 8,192 B (`enable_tx_v1_8k`), 12,288 B (`enable_tx_v1_12k`) |
 
 * Limits: one ML-DSA signer per transaction (`MAX_AUTH_ENTRIES = 1`), v1 only, no address lookup tables.
 * TPU QUIC streams already carry 12,288-byte transactions. Gossip and the UDP packet path do not, and do not need to.

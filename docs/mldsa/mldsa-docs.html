@@ -25,7 +25,7 @@ h1{font-size:26px}h2{font-size:21px;margin-top:28px}h3{font-size:17px}
 .gen{color:var(--muted);font-size:12px}
 @media (max-width:800px){.wrap{display:block}nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--border)}main{padding:16px}}
 </style></head>
-<body><div class="wrap"><nav><a class="doc" href="#readme">Overview and index</a><a class="sec" href="#readme-status-the-alpenglow-port-agave-v4-5">Status: the Alpenglow port (Agave v4.5)</a><a class="sec" href="#readme-status-one-pr-71-v4-1">Status: one PR (#71, v4.1)</a><a class="sec" href="#readme-documents">Documents</a><a class="sec" href="#readme-components">Components</a><a class="sec" href="#readme-feature-gates">Feature gates</a><a class="sec" href="#readme-fees-compute-units-and-bytes">Fees, compute units and bytes</a><a class="sec" href="#readme-cli-sdk-and-wallets">CLI, SDK and wallets</a><a class="sec" href="#readme-tests">Tests</a><a class="sec" href="#readme-known-limits">Known limits</a><a class="sec" href="#readme-regenerating-the-html">Regenerating the HTML</a><a class="doc" href="#alpenglow-port">Port to Agave v4.5 (Alpenglow)</a><a class="sec" href="#alpenglow-port-1-base-version-and-evidence">1. Base version and evidence</a><a class="sec" href="#alpenglow-port-2-what-moved">2. What moved</a><a class="sec" href="#alpenglow-port-3-what-changed-the-identity-and-vote-model-under-votor">3. What changed: the identity and vote model under Votor</a><a class="sec" href="#alpenglow-port-4-x1-commits-on-origin-v4-1-that-are-not-upstream-agave-and-not-in-71">4. X1 commits on origin/v4.1 that are not upstream Agave and not in #71</a><a class="sec" href="#alpenglow-port-5-open-questions-for-the-owner">5. Open questions for the owner</a><a class="sec" href="#alpenglow-port-6-test-results">6. Test results</a><a class="doc" href="#whitepaper">White paper</a><a class="sec" href="#whitepaper-ml-dsa-fips-204-in-the-x1-validator-precompile-syscall-native-accounts">ML-DSA (FIPS 204) in the X1 validator: precompile, syscall, native accounts</a><a class="sec" href="#whitepaper-1-summary">1. Summary</a><a class="sec" href="#whitepaper-2-the-problem">2. The problem</a><a class="sec" href="#whitepaper-3-design-goals">3. Design goals</a><a class="sec" href="#whitepaper-4-what-ships">4. What ships</a><a class="sec" href="#whitepaper-5-sizes">5. Sizes</a><a class="sec" href="#whitepaper-6-fees-and-costs">6. Fees and costs</a><a class="sec" href="#whitepaper-7-threat-model">7. Threat model</a><a class="sec" href="#whitepaper-8-validator-identity-keys">8. Validator identity keys</a><a class="sec" href="#whitepaper-9-why-this-is-quantum-safe-and-how-to-migrate">9. Why this is quantum-safe, and how to migrate</a><a class="sec" href="#whitepaper-10-activation-and-the-release-rule">10. Activation and the release rule</a><a class="sec" href="#whitepaper-11-known-limits">11. Known limits</a><a class="sec" href="#whitepaper-12-how-it-was-tested">12. How it was tested</a><a class="sec" href="#whitepaper-13-how-this-compares-to-other-chains">13. How this compares to other chains</a><a class="doc" href="#tech-design-guide">Technical design guide</a><a class="sec" href="#tech-design-guide-1-architecture">1. Architecture</a><a class="sec" href="#tech-design-guide-2-crate-map">2. Crate map</a><a class="sec" href="#tech-design-guide-3-feature-gates">3. Feature gates</a><a class="sec" href="#tech-design-guide-4-transaction-formats-and-byte-layouts">4. Transaction formats and byte layouts</a><a class="sec" href="#tech-design-guide-5-addresses">5. Addresses</a><a class="sec" href="#tech-design-guide-6-signing-payloads-and-context-strings">6. Signing payloads and context strings</a><a class="sec" href="#tech-design-guide-7-fees-and-costs">7. Fees and costs</a><a class="sec" href="#tech-design-guide-8-verification-paths">8. Verification paths</a><a class="sec" href="#tech-design-guide-9-rpc">9. RPC</a><a class="sec" href="#tech-design-guide-10-quic-tpu">10. QUIC / TPU</a><a class="sec" href="#tech-design-guide-11-holding-funds-and-verifying-ml-dsa-in-programs">11. Holding funds and verifying ML-DSA in programs</a><a class="sec" href="#tech-design-guide-12-cli-and-js-sdk">12. CLI and JS SDK</a><a class="sec" href="#tech-design-guide-13-test-suite">13. Test suite</a><a class="sec" href="#tech-design-guide-14-test-results">14. Test results</a><a class="sec" href="#tech-design-guide-15-identifying-ml-dsa-transactions-on-chain">15. Identifying ML-DSA transactions on chain</a><a class="sec" href="#tech-design-guide-16-upgrade-and-activation-plan">16. Upgrade and activation plan</a><a class="sec" href="#tech-design-guide-17-known-limits">17. Known limits</a><a class="sec" href="#tech-design-guide-18-related-documents">18. Related documents</a><a class="doc" href="#design">Precompile specification</a><a class="sec" href="#design-1-scope">1. Scope</a><a class="sec" href="#design-2-program-id-and-registration">2. Program id and registration</a><a class="sec" href="#design-3-feature-gates">3. Feature gates</a><a class="sec" href="#design-4-instruction-layout">4. Instruction layout</a><a class="sec" href="#design-5-verification-semantics">5. Verification semantics</a><a class="sec" href="#design-6-parameter-sets">6. Parameter sets</a><a class="sec" href="#design-7-context-strings">7. Context strings</a><a class="sec" href="#design-8-fee-and-block-cost">8. Fee and block cost</a><a class="sec" href="#design-9-errors">9. Errors</a><a class="sec" href="#design-10-security-considerations">10. Security considerations</a><a class="sec" href="#design-11-testing">11. Testing</a><a class="doc" href="#native-accounts">Native accounts</a><a class="sec" href="#native-accounts-summary">Summary</a><a class="sec" href="#native-accounts-address-v2-off-curve">Address (v2, off-curve)</a><a class="sec" href="#native-accounts-wire-format">Wire format</a><a class="sec" href="#native-accounts-where-it-is-enforced">Where it is enforced</a><a class="sec" href="#native-accounts-costs-and-fees">Costs and fees</a><a class="sec" href="#native-accounts-what-mainnet-would-still-need">What mainnet would still need</a><a class="sec" href="#native-accounts-risks">Risks</a><a class="doc" href="#mldsa-87">ML-DSA-87</a><a class="sec" href="#mldsa-87-design-decisions">Design decisions</a><a class="sec" href="#mldsa-87-gate-behaviour">Gate behaviour</a><a class="sec" href="#mldsa-87-price-per-level">Price per level</a><a class="sec" href="#mldsa-87-sizes-4-096-12-288">Sizes (4,096 / 12,288)</a><a class="sec" href="#mldsa-87-block-byte-cap">Block byte cap</a><a class="sec" href="#mldsa-87-known-limits">Known limits</a><a class="doc" href="#identity-keys">Validator identity keys</a><a class="sec" href="#identity-keys-status">Status</a><a class="sec" href="#identity-keys-1-what-the-identity-key-signs-today">1. What the identity key signs today</a><a class="sec" href="#identity-keys-2-sizes-and-measured-costs">2. Sizes and measured costs</a><a class="sec" href="#identity-keys-3-the-identity-key-built">3. The identity key (BUILT)</a><a class="sec" href="#identity-keys-4-binding-the-ml-dsa-key-to-the-node-identity-built">4. Binding the ML-DSA key to the node identity (BUILT)</a><a class="sec" href="#identity-keys-5-durable-anchor-in-the-vote-account-built-enable-mldsa-identity-anchor">5. Durable anchor in the vote account (BUILT, enable_mldsa_identity_anchor)</a><a class="sec" href="#identity-keys-6-shreds-one-ml-dsa-signature-per-slot-built-enable-mldsa-slot-signatures">6. Shreds: one ML-DSA signature per slot (BUILT, enable_mldsa_slot_signatures)</a><a class="sec" href="#identity-keys-6a-anchor-activation-one-block-after-the-change-on-the-same-fork-built-decided-2026-12-08">6a. Anchor activation: one block after the change, on the same fork (BUILT, decided 2026-12-08)</a><a class="sec" href="#identity-keys-7-gossip-signing-phased">7. Gossip signing (PHASED)</a><a class="sec" href="#identity-keys-8-votes-decided-wait-for-a-post-quantum-alpenglow-certificate">8. Votes (DECIDED: wait for a post-quantum Alpenglow certificate)</a><a class="sec" href="#identity-keys-9-rollout-phases-and-gates">9. Rollout phases and gates</a><a class="sec" href="#identity-keys-10-mixed-cluster-safety-per-phase">10. Mixed-cluster safety per phase</a><a class="sec" href="#identity-keys-11-threat-model">11. Threat model</a><a class="sec" href="#identity-keys-12-performance-budget-ml-dsa-87-n-1-000">12. Performance budget (ML-DSA-87, N = 1,000)</a><a class="sec" href="#identity-keys-13-tests-anchor-and-slot-signatures">13. Tests (anchor and slot signatures)</a><a class="sec" href="#identity-keys-decisions-owner-dec-8">Decisions (owner, Dec 8)</a><a class="doc" href="#rollout">Rollout</a><a class="sec" href="#rollout-gates-and-keys">Gates and keys</a><a class="sec" href="#rollout-v1-fee-rules">v1 fee rules</a><a class="sec" href="#rollout-upgrading-to-the-12-288-byte-cap-and-v2-scheme-0x80">Upgrading to the 12,288-byte cap and v2 scheme 0x80</a><a class="sec" href="#rollout-activation-order">Activation order</a><a class="sec" href="#rollout-target-cluster-and-release-plan-owner-decisions-2026-12-17">Target cluster and release plan (owner decisions, 2026-12-17)</a><a class="sec" href="#rollout-alpenglow-vote-fees-during-and-after-the-migration">Alpenglow: vote fees during and after the migration</a><a class="sec" href="#rollout-release-rule-fork-risk">Release rule (fork risk)</a><a class="sec" href="#rollout-not-gated-what-changes-with-the-binary">Not gated: what changes with the binary</a><a class="doc" href="#wallet-api">Wallet integration</a><a class="sec" href="#wallet-api-1-what-a-wallet-does">1. What a wallet does</a><a class="sec" href="#wallet-api-2-key-generation-and-storage">2. Key generation and storage</a><a class="sec" href="#wallet-api-3-native-account-signing-details">3. Native-account signing details</a><a class="sec" href="#wallet-api-4-rust-sdk">4. Rust SDK</a><a class="sec" href="#wallet-api-5-wallet-standard-extension-proposal">5. Wallet-standard extension (📝 PROPOSAL)</a><a class="sec" href="#wallet-api-6-error-codes">6. Error codes</a><a class="doc" href="#wallet-extension-guide">Wallet extension guide</a><a class="sec" href="#wallet-extension-guide-1-what-changes-for-a-wallet">1. What changes for a wallet</a><a class="sec" href="#wallet-extension-guide-2-account-model-and-address-derivation-in-pr-71">2. Account model and address derivation (In PR #71)</a><a class="sec" href="#wallet-extension-guide-3-key-generation-storage-and-backup-in-the-extension">3. Key generation, storage and backup in the extension</a><a class="sec" href="#wallet-extension-guide-4-building-and-signing-native-ml-dsa-transactions-in-pr-71">4. Building and signing native ML-DSA transactions (In PR #71)</a><a class="sec" href="#wallet-extension-guide-5-size-limits-fees-and-cu-budget-in-pr-71">5. Size limits, fees and CU budget (In PR #71)</a><a class="sec" href="#wallet-extension-guide-6-feature-gate-detection-and-fallback-in-pr-71-gates-and-errors-proposed-the-wallet-logic">6. Feature-gate detection and fallback (In PR #71: gates and errors; 📝 PROPOSED: the wallet logic)</a><a class="sec" href="#wallet-extension-guide-7-receiving-display-and-account-discovery">7. Receiving, display and account discovery</a><a class="sec" href="#wallet-extension-guide-8-token-spl-transfers-from-native-accounts">8. Token (SPL) transfers from native accounts</a><a class="sec" href="#wallet-extension-guide-9-dapp-provider-api-proposed-unless-noted">9. dApp provider API (📝 PROPOSED unless noted)</a><a class="sec" href="#wallet-extension-guide-10-rpc-and-explorer-considerations">10. RPC and explorer considerations</a><a class="sec" href="#wallet-extension-guide-11-performance-in-the-browser">11. Performance in the browser</a><a class="sec" href="#wallet-extension-guide-12-security-checklist">12. Security checklist</a><a class="sec" href="#wallet-extension-guide-13-step-by-step-implementation-plan-proposed-order">13. Step-by-step implementation plan (📝 PROPOSED order)</a><a class="sec" href="#wallet-extension-guide-14-test-plan">14. Test plan</a><a class="sec" href="#wallet-extension-guide-15-open-items">15. Open items</a><a class="sec" href="#wallet-extension-guide-16-references-in-pr-71">16. References in PR #71</a><a class="doc" href="#testing">Testing</a><a class="sec" href="#testing-summary">Summary</a><a class="sec" href="#testing-e2e-gate-matrix">e2e gate matrix</a><a class="sec" href="#testing-three-node-local-cluster">Three-node local cluster</a><a class="sec" href="#testing-rust-unit-tests">Rust unit tests</a><a class="sec" href="#testing-other-checks">Other checks</a><a class="sec" href="#testing-since-the-e2e-run">Since the e2e run</a><a class="sec" href="#testing-how-to-rerun">How to rerun</a><a class="doc" href="#reviews">Review history</a><a class="sec" href="#reviews-round-1-internal-review-of-the-first-combined-head-a011041233-approve">Round 1: internal review of the first combined head (a011041233, APPROVE)</a><a class="sec" href="#reviews-external-review-five-consensus-risks-and-three-compatibility-concerns">External review: five consensus risks and three compatibility concerns</a><a class="sec" href="#reviews-round-2-internal-review-of-the-revised-head-952a650d97-needs-changes">Round 2: internal review of the revised head (952a650d97, NEEDS-CHANGES)</a><a class="sec" href="#reviews-re-review-of-the-round-2-fixes-f117f67148-approve">Re-review of the round-2 fixes (f117f67148, APPROVE)</a><a class="doc" href="#review-answers">Answers to the external review</a><a class="sec" href="#review-answers-summary">Summary</a><a class="sec" href="#review-answers-1-anza-s-design-and-the-key-registry">1. Anza&#x27;s design and the key registry</a><a class="sec" href="#review-answers-2-precompile-syscall-native-accounts-and-vault-at-once">2. Precompile, syscall, native accounts and vault at once</a><a class="sec" href="#review-answers-3-ml-dsa-87-as-the-default">3. ML-DSA-87 as the default</a><a class="sec" href="#review-answers-4-agility-if-lattices-weaken">4. Agility if lattices weaken</a><a class="sec" href="#review-answers-5-a-single-verification-backend">5. A single verification backend</a><a class="sec" href="#review-answers-6-unexpected-aws-lc-errors">6. Unexpected AWS-LC errors</a><a class="sec" href="#review-answers-7-re-sign-double-execution">7. Re-sign double execution</a><a class="sec" href="#review-answers-8-pricing-the-precompile-in-every-message-version">8. Pricing the precompile in every message version</a><a class="sec" href="#review-answers-9-byte-budget-from-enable-tx-v1">9. Byte budget from enable_tx_v1</a><a class="sec" href="#review-answers-10-own-fee-gate-and-new-feature-ids">10. Own fee gate and new feature ids</a><a class="sec" href="#review-answers-11-ci">11. CI</a><a class="sec" href="#review-answers-12-8-kb-transactions-and-the-16-mib-budget">12. 8 KB transactions and the 16 MiB budget</a><a class="sec" href="#review-answers-13-reserved-signing-contexts">13. Reserved signing contexts</a><a class="sec" href="#review-answers-14-vault-details">14. Vault details</a><a class="sec" href="#review-answers-15-consensus-keys">15. Consensus keys</a><a class="sec" href="#review-answers-16-splitting-71-and-cleaning-it-up">16. Splitting #71 and cleaning it up</a><a class="doc" href="#decisions">Decisions log</a><a class="doc" href="#known-limits">Known limits</a><a class="sec" href="#known-limits-before-any-activation">Before any activation</a><a class="sec" href="#known-limits-protocol-limits-by-design-for-now">Protocol limits (by design, for now)</a><a class="sec" href="#known-limits-validator-identity-keys">Validator identity keys</a><a class="sec" href="#known-limits-pq-finality-checkpoints-simd-0772">PQ finality checkpoints (SIMD-0772)</a><a class="sec" href="#known-limits-economic-follow-ups">Economic follow-ups</a><a class="sec" href="#known-limits-wallets-and-clients">Wallets and clients</a><a class="sec" href="#known-limits-testing-gaps">Testing gaps</a><a class="sec" href="#known-limits-ci">CI</a><a class="doc" href="#pr-map">Old PRs to PR #71</a><a class="sec" href="#pr-map-map">Map</a><a class="sec" href="#pr-map-coverage-check">Coverage check</a></nav><main>
+<body><div class="wrap"><nav><a class="doc" href="#readme">Overview and index</a><a class="sec" href="#readme-status-the-alpenglow-port-agave-v4-5">Status: the Alpenglow port (Agave v4.5)</a><a class="sec" href="#readme-status-one-pr-71-v4-1">Status: one PR (#71, v4.1)</a><a class="sec" href="#readme-documents">Documents</a><a class="sec" href="#readme-components">Components</a><a class="sec" href="#readme-feature-gates">Feature gates</a><a class="sec" href="#readme-fees-compute-units-and-bytes">Fees, compute units and bytes</a><a class="sec" href="#readme-cli-sdk-and-wallets">CLI, SDK and wallets</a><a class="sec" href="#readme-tests">Tests</a><a class="sec" href="#readme-known-limits">Known limits</a><a class="sec" href="#readme-regenerating-the-html">Regenerating the HTML</a><a class="doc" href="#alpenglow-port">Port to Agave v4.5 (Alpenglow)</a><a class="sec" href="#alpenglow-port-1-base-version-and-evidence">1. Base version and evidence</a><a class="sec" href="#alpenglow-port-2-what-moved">2. What moved</a><a class="sec" href="#alpenglow-port-3-what-changed-the-identity-and-vote-model-under-votor">3. What changed: the identity and vote model under Votor</a><a class="sec" href="#alpenglow-port-4-x1-commits-on-origin-v4-1-that-are-not-upstream-agave-and-not-in-71">4. X1 commits on origin/v4.1 that are not upstream Agave and not in #71</a><a class="sec" href="#alpenglow-port-5-open-questions-for-the-owner">5. Open questions for the owner</a><a class="sec" href="#alpenglow-port-6-test-results">6. Test results</a><a class="doc" href="#whitepaper">White paper</a><a class="sec" href="#whitepaper-ml-dsa-fips-204-in-the-x1-validator-precompile-syscall-native-accounts">ML-DSA (FIPS 204) in the X1 validator: precompile, syscall, native accounts</a><a class="sec" href="#whitepaper-1-summary">1. Summary</a><a class="sec" href="#whitepaper-2-the-problem">2. The problem</a><a class="sec" href="#whitepaper-3-design-goals">3. Design goals</a><a class="sec" href="#whitepaper-4-what-ships">4. What ships</a><a class="sec" href="#whitepaper-5-sizes">5. Sizes</a><a class="sec" href="#whitepaper-6-fees-and-costs">6. Fees and costs</a><a class="sec" href="#whitepaper-7-threat-model">7. Threat model</a><a class="sec" href="#whitepaper-8-validator-identity-keys">8. Validator identity keys</a><a class="sec" href="#whitepaper-9-why-this-is-quantum-safe-and-how-to-migrate">9. Why this is quantum-safe, and how to migrate</a><a class="sec" href="#whitepaper-10-activation-and-the-release-rule">10. Activation and the release rule</a><a class="sec" href="#whitepaper-11-known-limits">11. Known limits</a><a class="sec" href="#whitepaper-12-how-it-was-tested">12. How it was tested</a><a class="sec" href="#whitepaper-13-how-this-compares-to-other-chains">13. How this compares to other chains</a><a class="doc" href="#tech-design-guide">Technical design guide</a><a class="sec" href="#tech-design-guide-1-architecture">1. Architecture</a><a class="sec" href="#tech-design-guide-2-crate-map">2. Crate map</a><a class="sec" href="#tech-design-guide-3-feature-gates">3. Feature gates</a><a class="sec" href="#tech-design-guide-4-transaction-formats-and-byte-layouts">4. Transaction formats and byte layouts</a><a class="sec" href="#tech-design-guide-5-addresses">5. Addresses</a><a class="sec" href="#tech-design-guide-6-signing-payloads-and-context-strings">6. Signing payloads and context strings</a><a class="sec" href="#tech-design-guide-7-fees-and-costs">7. Fees and costs</a><a class="sec" href="#tech-design-guide-8-verification-paths">8. Verification paths</a><a class="sec" href="#tech-design-guide-9-rpc">9. RPC</a><a class="sec" href="#tech-design-guide-10-quic-tpu">10. QUIC / TPU</a><a class="sec" href="#tech-design-guide-11-holding-funds-and-verifying-ml-dsa-in-programs">11. Holding funds and verifying ML-DSA in programs</a><a class="sec" href="#tech-design-guide-12-cli-and-js-sdk">12. CLI and JS SDK</a><a class="sec" href="#tech-design-guide-13-test-suite">13. Test suite</a><a class="sec" href="#tech-design-guide-14-test-results">14. Test results</a><a class="sec" href="#tech-design-guide-15-identifying-ml-dsa-transactions-on-chain">15. Identifying ML-DSA transactions on chain</a><a class="sec" href="#tech-design-guide-16-upgrade-and-activation-plan">16. Upgrade and activation plan</a><a class="sec" href="#tech-design-guide-17-known-limits">17. Known limits</a><a class="sec" href="#tech-design-guide-18-related-documents">18. Related documents</a><a class="doc" href="#design">Precompile specification</a><a class="sec" href="#design-1-scope">1. Scope</a><a class="sec" href="#design-2-program-id-and-registration">2. Program id and registration</a><a class="sec" href="#design-3-feature-gates">3. Feature gates</a><a class="sec" href="#design-4-instruction-layout">4. Instruction layout</a><a class="sec" href="#design-5-verification-semantics">5. Verification semantics</a><a class="sec" href="#design-6-parameter-sets">6. Parameter sets</a><a class="sec" href="#design-7-context-strings">7. Context strings</a><a class="sec" href="#design-8-fee-and-block-cost">8. Fee and block cost</a><a class="sec" href="#design-9-errors">9. Errors</a><a class="sec" href="#design-10-security-considerations">10. Security considerations</a><a class="sec" href="#design-11-testing">11. Testing</a><a class="doc" href="#native-accounts">Native accounts</a><a class="sec" href="#native-accounts-summary">Summary</a><a class="sec" href="#native-accounts-address-v2-off-curve">Address (v2, off-curve)</a><a class="sec" href="#native-accounts-wire-format">Wire format</a><a class="sec" href="#native-accounts-where-it-is-enforced">Where it is enforced</a><a class="sec" href="#native-accounts-costs-and-fees">Costs and fees</a><a class="sec" href="#native-accounts-what-mainnet-would-still-need">What mainnet would still need</a><a class="sec" href="#native-accounts-risks">Risks</a><a class="doc" href="#mldsa-87">ML-DSA-87</a><a class="sec" href="#mldsa-87-design-decisions">Design decisions</a><a class="sec" href="#mldsa-87-gate-behaviour">Gate behaviour</a><a class="sec" href="#mldsa-87-price-per-level">Price per level</a><a class="sec" href="#mldsa-87-sizes-4-096-8-192">Sizes (4,096 / 8,192)</a><a class="sec" href="#mldsa-87-block-byte-cap">Block byte cap</a><a class="sec" href="#mldsa-87-known-limits">Known limits</a><a class="doc" href="#identity-keys">Validator identity keys</a><a class="sec" href="#identity-keys-status">Status</a><a class="sec" href="#identity-keys-1-what-the-identity-key-signs-today">1. What the identity key signs today</a><a class="sec" href="#identity-keys-2-sizes-and-measured-costs">2. Sizes and measured costs</a><a class="sec" href="#identity-keys-3-the-identity-key-built">3. The identity key (BUILT)</a><a class="sec" href="#identity-keys-4-binding-the-ml-dsa-key-to-the-node-identity-built">4. Binding the ML-DSA key to the node identity (BUILT)</a><a class="sec" href="#identity-keys-5-durable-anchor-in-the-vote-account-built-enable-mldsa-identity-anchor">5. Durable anchor in the vote account (BUILT, enable_mldsa_identity_anchor)</a><a class="sec" href="#identity-keys-6-shreds-one-ml-dsa-signature-per-slot-built-enable-mldsa-slot-signatures">6. Shreds: one ML-DSA signature per slot (BUILT, enable_mldsa_slot_signatures)</a><a class="sec" href="#identity-keys-6a-anchor-activation-one-block-after-the-change-on-the-same-fork-built-decided-2026-12-08">6a. Anchor activation: one block after the change, on the same fork (BUILT, decided 2026-12-08)</a><a class="sec" href="#identity-keys-7-gossip-signing-phased">7. Gossip signing (PHASED)</a><a class="sec" href="#identity-keys-8-votes-decided-wait-for-a-post-quantum-alpenglow-certificate">8. Votes (DECIDED: wait for a post-quantum Alpenglow certificate)</a><a class="sec" href="#identity-keys-9-rollout-phases-and-gates">9. Rollout phases and gates</a><a class="sec" href="#identity-keys-10-mixed-cluster-safety-per-phase">10. Mixed-cluster safety per phase</a><a class="sec" href="#identity-keys-11-threat-model">11. Threat model</a><a class="sec" href="#identity-keys-12-performance-budget-ml-dsa-87-n-1-000">12. Performance budget (ML-DSA-87, N = 1,000)</a><a class="sec" href="#identity-keys-13-tests-anchor-and-slot-signatures">13. Tests (anchor and slot signatures)</a><a class="sec" href="#identity-keys-decisions-owner-dec-8">Decisions (owner, Dec 8)</a><a class="doc" href="#rollout">Rollout</a><a class="sec" href="#rollout-gates-and-keys">Gates and keys</a><a class="sec" href="#rollout-v1-fee-rules">v1 fee rules</a><a class="sec" href="#rollout-upgrade-notes-for-transaction-v2-and-the-12-288-byte-cap">Upgrade notes for transaction v2 and the 12,288-byte cap</a><a class="sec" href="#rollout-activation-order">Activation order</a><a class="sec" href="#rollout-target-cluster-and-release-plan-owner-decisions-2026-12-17">Target cluster and release plan (owner decisions, 2026-12-17)</a><a class="sec" href="#rollout-alpenglow-vote-fees-during-and-after-the-migration">Alpenglow: vote fees during and after the migration</a><a class="sec" href="#rollout-release-rule-fork-risk">Release rule (fork risk)</a><a class="sec" href="#rollout-not-gated-what-changes-with-the-binary">Not gated: what changes with the binary</a><a class="doc" href="#wallet-api">Wallet integration</a><a class="sec" href="#wallet-api-1-what-a-wallet-does">1. What a wallet does</a><a class="sec" href="#wallet-api-2-key-generation-and-storage">2. Key generation and storage</a><a class="sec" href="#wallet-api-3-native-account-signing-details">3. Native-account signing details</a><a class="sec" href="#wallet-api-4-rust-sdk">4. Rust SDK</a><a class="sec" href="#wallet-api-5-wallet-standard-extension-proposal">5. Wallet-standard extension (📝 PROPOSAL)</a><a class="sec" href="#wallet-api-6-error-codes">6. Error codes</a><a class="doc" href="#wallet-extension-guide">Wallet extension guide</a><a class="sec" href="#wallet-extension-guide-1-what-changes-for-a-wallet">1. What changes for a wallet</a><a class="sec" href="#wallet-extension-guide-2-account-model-and-address-derivation-in-pr-71">2. Account model and address derivation (In PR #71)</a><a class="sec" href="#wallet-extension-guide-3-key-generation-storage-and-backup-in-the-extension">3. Key generation, storage and backup in the extension</a><a class="sec" href="#wallet-extension-guide-4-building-and-signing-native-ml-dsa-transactions-in-pr-71">4. Building and signing native ML-DSA transactions (In PR #71)</a><a class="sec" href="#wallet-extension-guide-5-size-limits-fees-and-cu-budget-in-pr-71">5. Size limits, fees and CU budget (In PR #71)</a><a class="sec" href="#wallet-extension-guide-6-feature-gate-detection-and-fallback-in-pr-71-gates-and-errors-proposed-the-wallet-logic">6. Feature-gate detection and fallback (In PR #71: gates and errors; 📝 PROPOSED: the wallet logic)</a><a class="sec" href="#wallet-extension-guide-7-receiving-display-and-account-discovery">7. Receiving, display and account discovery</a><a class="sec" href="#wallet-extension-guide-8-token-spl-transfers-from-native-accounts">8. Token (SPL) transfers from native accounts</a><a class="sec" href="#wallet-extension-guide-9-dapp-provider-api-proposed-unless-noted">9. dApp provider API (📝 PROPOSED unless noted)</a><a class="sec" href="#wallet-extension-guide-10-rpc-and-explorer-considerations">10. RPC and explorer considerations</a><a class="sec" href="#wallet-extension-guide-11-performance-in-the-browser">11. Performance in the browser</a><a class="sec" href="#wallet-extension-guide-12-security-checklist">12. Security checklist</a><a class="sec" href="#wallet-extension-guide-13-step-by-step-implementation-plan-proposed-order">13. Step-by-step implementation plan (📝 PROPOSED order)</a><a class="sec" href="#wallet-extension-guide-14-test-plan">14. Test plan</a><a class="sec" href="#wallet-extension-guide-15-open-items">15. Open items</a><a class="sec" href="#wallet-extension-guide-16-references-in-pr-71">16. References in PR #71</a><a class="doc" href="#testing">Testing</a><a class="sec" href="#testing-summary">Summary</a><a class="sec" href="#testing-e2e-gate-matrix">e2e gate matrix</a><a class="sec" href="#testing-three-node-local-cluster">Three-node local cluster</a><a class="sec" href="#testing-rust-unit-tests">Rust unit tests</a><a class="sec" href="#testing-other-checks">Other checks</a><a class="sec" href="#testing-since-the-e2e-run">Since the e2e run</a><a class="sec" href="#testing-how-to-rerun">How to rerun</a><a class="doc" href="#reviews">Review history</a><a class="sec" href="#reviews-round-1-internal-review-of-the-first-combined-head-a011041233-approve">Round 1: internal review of the first combined head (a011041233, APPROVE)</a><a class="sec" href="#reviews-external-review-five-consensus-risks-and-three-compatibility-concerns">External review: five consensus risks and three compatibility concerns</a><a class="sec" href="#reviews-round-2-internal-review-of-the-revised-head-952a650d97-needs-changes">Round 2: internal review of the revised head (952a650d97, NEEDS-CHANGES)</a><a class="sec" href="#reviews-re-review-of-the-round-2-fixes-f117f67148-approve">Re-review of the round-2 fixes (f117f67148, APPROVE)</a><a class="doc" href="#review-answers">Answers to the external review</a><a class="sec" href="#review-answers-summary">Summary</a><a class="sec" href="#review-answers-1-anza-s-design-and-the-key-registry">1. Anza&#x27;s design and the key registry</a><a class="sec" href="#review-answers-2-precompile-syscall-native-accounts-and-vault-at-once">2. Precompile, syscall, native accounts and vault at once</a><a class="sec" href="#review-answers-3-ml-dsa-87-as-the-default">3. ML-DSA-87 as the default</a><a class="sec" href="#review-answers-4-agility-if-lattices-weaken">4. Agility if lattices weaken</a><a class="sec" href="#review-answers-5-a-single-verification-backend">5. A single verification backend</a><a class="sec" href="#review-answers-6-unexpected-aws-lc-errors">6. Unexpected AWS-LC errors</a><a class="sec" href="#review-answers-7-re-sign-double-execution">7. Re-sign double execution</a><a class="sec" href="#review-answers-8-pricing-the-precompile-in-every-message-version">8. Pricing the precompile in every message version</a><a class="sec" href="#review-answers-9-byte-budget-from-enable-tx-v1">9. Byte budget from enable_tx_v1</a><a class="sec" href="#review-answers-10-own-fee-gate-and-new-feature-ids">10. Own fee gate and new feature ids</a><a class="sec" href="#review-answers-11-ci">11. CI</a><a class="sec" href="#review-answers-12-8-kb-transactions-and-the-16-mib-budget">12. 8 KB transactions and the 16 MiB budget</a><a class="sec" href="#review-answers-13-reserved-signing-contexts">13. Reserved signing contexts</a><a class="sec" href="#review-answers-14-vault-details">14. Vault details</a><a class="sec" href="#review-answers-15-consensus-keys">15. Consensus keys</a><a class="sec" href="#review-answers-16-splitting-71-and-cleaning-it-up">16. Splitting #71 and cleaning it up</a><a class="doc" href="#decisions">Decisions log</a><a class="doc" href="#known-limits">Known limits</a><a class="sec" href="#known-limits-before-any-activation">Before any activation</a><a class="sec" href="#known-limits-protocol-limits-by-design-for-now">Protocol limits (by design, for now)</a><a class="sec" href="#known-limits-validator-identity-keys">Validator identity keys</a><a class="sec" href="#known-limits-pq-finality-checkpoints-simd-0772">PQ finality checkpoints (SIMD-0772)</a><a class="sec" href="#known-limits-economic-follow-ups">Economic follow-ups</a><a class="sec" href="#known-limits-wallets-and-clients">Wallets and clients</a><a class="sec" href="#known-limits-testing-gaps">Testing gaps</a><a class="sec" href="#known-limits-ci">CI</a><a class="doc" href="#pr-map">Old PRs to PR #71</a><a class="sec" href="#pr-map-map">Map</a><a class="sec" href="#pr-map-coverage-check">Coverage check</a></nav><main>
 <p class="gen">Generated from the Markdown files in docs/mldsa by build-docs.py. Do not edit by hand.</p>
 <article id="readme"><p class="gen">README.md</p><h1 id="readme-x1-ml-dsa-documentation-index">X1 ML-DSA: documentation index</h1>
 <p>This directory is the complete record of X1's ML-DSA (FIPS 204, post-quantum signatures) work: what was built,
@@ -167,7 +167,7 @@ commands).</p>
 <tr>
 <td>tx v1 / 12 KB</td>
 <td><code>feature-set</code>, <code>perf</code>, <code>core</code> sigverify, <code>runtime</code>, <code>rpc</code></td>
-<td>v1 (SIMD-0385) transactions up to 4,096 bytes (<code>enable_tx_v1</code> + <code>enable_x1_tx_v1_fees</code>), 12,288 with <code>enable_tx_v1_8k</code></td>
+<td>v1 (SIMD-0385) transactions up to 4,096 bytes (<code>enable_tx_v1</code> + <code>enable_x1_tx_v1_fees</code>), 8,192 with <code>enable_tx_v1_8k</code>, 12,288 with <code>enable_tx_v1_12k</code></td>
 <td>guide §4.1</td>
 </tr>
 <tr>
@@ -277,8 +277,15 @@ cluster.</p>
 <td>4</td>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 ≤ 12,288 B, 10 lamports per byte above 4,096</td>
+<td>v1 ≤ 8,192 B, 10 lamports per byte above 4,096</td>
 <td>v1 accepted</td>
+</tr>
+<tr>
+<td>9</td>
+<td><code>enable_tx_v1_12k</code></td>
+<td><code>H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG</code></td>
+<td>v1 and v2 ≤ 12,288 B</td>
+<td><code>enable_tx_v1_8k</code></td>
 </tr>
 <tr>
 <td>5</td>
@@ -367,11 +374,11 @@ reasons: <a href="#rollout"><code>rollout.md</code></a>.</p>
 </tr>
 <tr>
 <td>v1 size cap</td>
-<td>4,096 bytes; 12,288 with <code>enable_tx_v1_8k</code> (legacy / v0 stay 1,232)</td>
-<td><code>V1_DEFAULT_MAX_TRANSACTION_SIZE</code>, <code>enable_tx_v1_8k::MAX_TRANSACTION_SIZE</code></td>
+<td>4,096 bytes; 8,192 with <code>enable_tx_v1_8k</code>; 12,288 with <code>enable_tx_v1_12k</code> (legacy / v0 stay 1,232)</td>
+<td><code>V1_DEFAULT_MAX_TRANSACTION_SIZE</code>, <code>enable_tx_v1_8k::MAX_TRANSACTION_SIZE</code>, <code>enable_tx_v1_12k::MAX_TRANSACTION_SIZE</code></td>
 </tr>
 <tr>
-<td>v1 size surcharge (<code>enable_tx_v1_8k</code>)</td>
+<td>v1 size surcharge (<code>enable_tx_v1_8k</code> or <code>enable_tx_v1_12k</code>)</td>
 <td>10 lamports × (billable size − 4,096), at most 81,920; billable = wire size minus the <code>TransactionConfig</code> values (≤ 20 B)</td>
 <td><code>V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE</code>, <code>v1_billable_transaction_size</code></td>
 </tr>
@@ -586,7 +593,7 @@ either). One commit per area on <code>feat/mldsa-alpenglow-v4.5</code>:</p>
 <td><code>enable_tx_v1</code> check restored (5, Q1)</td>
 </tr>
 <tr>
-<td>Large v1 transactions (8 KB at the port; the cap is now 12,288 B), native ML-DSA signers on the transaction path</td>
+<td>Large v1 transactions (8 KB at the port; now 8 KB with <code>enable_tx_v1_8k</code> and 12 KB with <code>enable_tx_v1_12k</code>), native ML-DSA signers on the transaction path</td>
 <td><code>transaction-view</code>, <code>perf</code>, <code>entry</code>, <code>streamer</code>, <code>core</code> sigverify / banking, <code>rpc</code>, <code>rpc-client</code>, <code>validator</code>, <code>scheduling-utils</code></td>
 <td>same, except <code>transaction-view</code>, the banking buffer sizing and <code>scheduling-utils</code></td>
 <td><code>agave-transaction-view</code> is an external crate in 4.5 (10.1.0) that bounds legacy / v0 only; perf sigverify, banking (<code>receive_and_buffer</code>) and RPC bound v1 with the bank's limit. 4.5 banking keeps transactions as zero-copy <code>Bytes</code> (no per-slot buffer sizing to port) and has no external-scheduler bridge file</td>
@@ -884,7 +891,7 @@ replay rule. The cost (one more slice per block) is the same as under Turbine.</
 <li><strong>Q6 the slot-signature gate across the migration.</strong> #71 switched slot signatures off once <code>alpenglow</code> was active.
   The port signs both kinds of block. Keep one gate for both, or give the Alpenglow rule its own gate?</li>
 <li><strong>Q7 large-v1 activation timing in banking.</strong> Sigverify reads the working bank, banking's pre-check the root bank: between
-  <code>enable_tx_v1_8k</code> activation and its rooting, 4,097-12,288 byte v1 transactions pass sigverify and are dropped by the
+  a cap gate's activation and its rooting, newly allowed large v1 transactions pass sigverify and are dropped by the
   pre-check (they are accepted once the activation is rooted). Acceptable, or should the pre-check use the working bank?</li>
 <li><strong>Q8 RPC encodings and skipPreflight.</strong> Base58 stays capped at 1,232 bytes (deprecated upstream; #71 allowed v1 base58
   up to 8,192, its cap then), and the v1 size and ML-DSA gate checks run under <code>skipPreflight</code> too (TPU sigverify would drop the
@@ -1074,7 +1081,7 @@ validator, opt-in and behind feature gates, in three forms that build on each ot
 </tbody>
 </table>
 <p>They rest on two transport changes: <strong>v1 transactions</strong> (SIMD-0385) accepted through RPC and QUIC at up to
-<strong>4,096 bytes</strong> with a per-block byte budget, and up to <strong>12,288 bytes</strong> behind <code>enable_tx_v1_8k</code> with a
+<strong>4,096 bytes</strong> with a per-block byte budget, and up to <strong>8,192 bytes</strong> behind <code>enable_tx_v1_8k</code> and <strong>12,288</strong> behind <code>enable_tx_v1_12k</code>, with a
 per-byte surcharge above 4,096. v1 messages are priced under the X1 <strong>v1 fee rules</strong>
 (<code>enable_x1_tx_v1_fees</code>, §6). All signature verification in the validator goes through one crate,
 <code>x1-mldsa-verify</code>, backed by <strong>AWS-LC</strong> on every architecture (the pure-Rust RustCrypto <code>ml-dsa</code> crate is
@@ -1197,7 +1204,7 @@ fees, with no Ed25519 key involved:</p>
   this gate on, a per-block budget <code>MAX_BLOCK_TX_BYTES</code> = 16 MiB applies to the wire size of the v1
   transactions in a block (legacy and v0 count 0, so no block that was valid before changes).</li>
 <li><code>enable_x1_tx_v1_fees</code>: prices v1 messages under the v1 fee rules (§6).</li>
-<li><code>enable_tx_v1_8k</code>: v1 up to <strong>12,288 bytes</strong> and a surcharge of <strong>10 lamports per byte above 4,096</strong>.
+<li><code>enable_tx_v1_8k</code>: v1 up to <strong>8,192 bytes</strong> (<strong>12,288</strong> with <code>enable_tx_v1_12k</code>) and a surcharge of <strong>10 lamports per byte above 4,096</strong>.
   Legacy and v0 stay at 1,232 bytes.</li>
 </ul>
 <h2 id="whitepaper-5-sizes">5. Sizes</h2>
@@ -1323,7 +1330,7 @@ it is over-priced by the same margin, never under-priced.</p>
 limit pays less: ~15,000 CU (-44) or ~39,000 CU (-87) suffices for one verification.</p>
 <p><strong>Block limits.</strong> ML-DSA signatures count toward block cost at the same per-signature price, only while the
 matching gate is active (at most 8 per precompile instruction). The per-block byte budget (16 MiB, from
-<code>enable_tx_v1</code>, v1 wire bytes only) is, with 12 KB transactions, not the binding
+<code>enable_tx_v1</code>, v1 and v2 wire bytes) is, with 8 or 12 KB transactions, not the binding
 constraint: a block of ML-DSA-87 transfers is limited by compute first (1,410 transfers, ~10.6 MB), the byte
 budget alone would allow 2,237.</p>
 <h2 id="whitepaper-7-threat-model">7. Threat model</h2>
@@ -1462,14 +1469,14 @@ validator runs this release (§10).</p>
 <li><strong>Identity-change gap.</strong> After a node identity change, the old identity's remaining leader slots (current and
   next epoch; without <code>require_mldsa_identity_anchor</code>, under which the changed account's retired record still anchors
   them) and the new identity's slots until its own set lands need no signature. Change and set do not fit
-  one transaction with a separate withdrawer: 15,236 bytes at -87 (over the 12,288 cap) and 8,262 bytes at -44 (within it; both were over the earlier 8,192 cap; at -44
+  one transaction with a separate withdrawer: 15,236 bytes at -87 (over the 12,288 cap of <code>enable_tx_v1_12k</code>) and 8,262 bytes at -44 (over 8,192 and within 12,288, so it needs <code>enable_tx_v1_12k</code>; at -44
   with the new identity also the withdrawer it is 8,166 bytes and fits). Send the set right after the change and
   keep the old keys two epochs. Decided: the gap stays documented; no combined instruction.</li>
 <li><strong>Delay, not forgery.</strong> The blockstore keeps the first version of a FEC set that arrives, so an Ed25519 forger
   who gets one shred of another version to a node first can delay that node's replay of an anchored leader's
   genuine slot until duplicate handling resolves it. Votes are still Ed25519, so such a forger has stronger means
   against liveness anyway.</li>
-<li><strong>12 KB transactions.</strong> An ML-DSA-87 set leaves about 4.5 KB, room that multisig or program withdrawers
+<li><strong>12 KB transactions</strong> (<code>enable_tx_v1_12k</code>). An ML-DSA-87 set leaves about 4.5 KB, room that multisig or program withdrawers
   (through CPI) can use; at -44 about 7.9 KB.</li>
 <li><strong>Alpenglow.</strong> Slot signatures are produced and checked on TowerBFT blocks only. The signature covers the last
   entry FEC set's root, not the block id (the trailing set's root); a port to Alpenglow, which certifies block
@@ -1549,7 +1556,12 @@ or the <code>sol_mldsa_verify</code> syscall.</p>
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 ≤ 12,288 B, per-byte surcharge</td>
+<td>v1 ≤ 8,192 B, per-byte surcharge</td>
+</tr>
+<tr>
+<td><code>enable_tx_v1_12k</code></td>
+<td><code>H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG</code></td>
+<td>v1 and v2 ≤ 12,288 B</td>
 </tr>
 <tr>
 <td><code>enable_mldsa_87</code></td>
@@ -1595,12 +1607,13 @@ are accepted only once both are active, so they are never priced from compute-bu
 <code>enable_mldsa_precompile</code> and <code>enable_mldsa_verify_syscall</code> → <code>enable_mldsa_accounts</code> and <code>enable_tx_v1_8k</code>
 → <code>enable_mldsa_87</code>. The identity gates follow: <code>enable_mldsa_identity_binding</code> at any point (gossip only),
 <code>enable_mldsa_identity_anchor</code> once the precompile, v1 and <code>enable_tx_v1_8k</code> are active, then
-<code>enable_mldsa_slot_signatures</code> after validators have had time to anchor (§8). Details: <a href="#rollout"><code>rollout.md</code></a>.</p>
+<code>enable_mldsa_slot_signatures</code> after validators have had time to anchor (§8). <code>enable_tx_v1_12k</code> (12,288-byte cap,
+after <code>enable_tx_v1_8k</code>) and <code>enable_tx_v2</code> (after <code>enable_x1_tx_v1_fees</code>) are optional later steps. Details: <a href="#rollout"><code>rollout.md</code></a>.</p>
 <h2 id="whitepaper-11-known-limits">11. Known limits</h2>
 <ul>
 <li>One native ML-DSA signer per transaction; ML-DSA multisig is a program design (precompile or syscall).</li>
 <li>ML-DSA-65 is verify-only (precompile, syscall); there are no ML-DSA-65 native accounts.</li>
-<li>ML-DSA-87 native accounts (the default level of the tooling) need <code>enable_tx_v1_8k</code> (12 KB transactions).</li>
+<li>ML-DSA-87 native accounts (the default level of the tooling) need <code>enable_tx_v1_8k</code> (8 KB transactions are enough).</li>
 <li>Legacy and v0 transactions stay at 1,232 bytes; ML-DSA always uses v1.</li>
 <li>Votes and gossip values are still signed as Ed25519. ML-DSA slot signatures are enforced for anchored leaders
   on TowerBFT blocks only; the validator identity limits (identity-change gap, lockouts, transaction size,
@@ -1658,7 +1671,7 @@ transactions on chain · 16 Upgrade and activation · 17 Known limits · 18 Rela
 <hr />
 <h2 id="tech-design-guide-1-architecture">1. Architecture</h2>
 <pre><code>            wallet / CLI / JS SDK (mldsa-cli, x1-mldsa-sdk)
-                         | v1 transaction (&lt;= 4,096 B, &lt;= 12,288 B with enable_tx_v1_8k)
+                         | v1 transaction (&lt;= 4,096 B; 8,192 B with the 8k gate; 12,288 B with 12k)
           +--------------+---------------+
           | RPC sendTransaction /        |  TPU QUIC (streams up to 12,288 B,
           | simulateTransaction          |  per-connection large-tx limiter)
@@ -1719,7 +1732,7 @@ introspection of a <code>MLDSASigVerify1111…</code> instruction in the same tr
 </tr>
 <tr>
 <td><code>agave-feature-set</code>, <code>solana-svm-feature-set</code></td>
-<td>the eight gates, <code>max_transaction_size(is_v1, enable_tx_v1_8k)</code></td>
+<td>the gates, <code>max_transaction_size(is_v1, enable_tx_v1_8k, enable_tx_v1_12k)</code></td>
 </tr>
 <tr>
 <td><code>solana-fee</code> (<code>fee/</code>)</td>
@@ -1821,8 +1834,14 @@ take on the current behaviour.</p>
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 ≤ 12,288 B, 10 lamports/byte above 4,096 (the block byte budget also applies)</td>
+<td>v1 ≤ 8,192 B, 10 lamports/byte above 4,096 (the block byte budget also applies)</td>
 <td><code>enable_tx_v1</code></td>
+</tr>
+<tr>
+<td><code>enable_tx_v1_12k</code></td>
+<td><code>H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG</code></td>
+<td>v1 and v2 ≤ 12,288 B, same surcharge</td>
+<td><code>enable_tx_v1_8k</code></td>
 </tr>
 <tr>
 <td><code>enable_mldsa_87</code></td>
@@ -1873,7 +1892,7 @@ message = header (3) | config mask (4) | lifetime (32) | num_instructions (1) | 
 <p>No address lookup tables. <code>TransactionConfig.compute_unit_limit</code> and <code>loaded_accounts_data_size_limit</code>
 default to <strong>0</strong> when unset, so every v1 client must set them. Compute-budget instructions inside a v1
 message are ignored (execution and, under the v1 fee rules, fee). Size limit: <code>max_transaction_size(is_v1,
-enable_tx_v1_8k)</code> = 1,232 (legacy/v0), 4,096 (v1), 12,288 (v1 + <code>enable_tx_v1_8k</code>). v1 payloads must deserialize
+enable_tx_v1_8k, enable_tx_v1_12k)</code> = 1,232 (legacy/v0), 4,096 (v1), 8,192 (v1 + <code>enable_tx_v1_8k</code>), 12,288 (v1 + <code>enable_tx_v1_12k</code>). v1 payloads must deserialize
 exactly (no trailing bytes). Clients serialize v1 with <code>wincode</code> (the message precedes the signatures;
 <code>rpc-client</code> overrides <code>serialize_to_wire</code> for <code>VersionedTransaction</code>, <code>rpc-client/src/rpc_client.rs:119</code>).</p>
 <h3 id="tech-design-guide-4-2-precompile-instruction-mldsasigverify11111111111111111111111111111">4.2 Precompile instruction (<code>MLDSASigVerify11111111111111111111111111111</code>)</h3>
@@ -2058,7 +2077,7 @@ too.</p>
 <td><code>syscall.rs:115</code></td>
 </tr>
 <tr>
-<td>v1 size surcharge (<code>enable_tx_v1_8k</code>)</td>
+<td>v1 size surcharge (<code>enable_tx_v1_8k</code> or <code>enable_tx_v1_12k</code>)</td>
 <td>10 lamports × (billable size − 4,096); max 81,920</td>
 <td><code>fee/src/lib.rs:166,205</code></td>
 </tr>
@@ -2068,8 +2087,8 @@ too.</p>
 <td><code>v1_billable_transaction_size</code>, <code>fee/src/lib.rs:179</code></td>
 </tr>
 <tr>
-<td>block byte budget (<code>enable_tx_v1</code>, also with <code>enable_tx_v1_8k</code>)</td>
-<td><code>MAX_BLOCK_TX_BYTES</code> = 16 MiB of v1 wire bytes (legacy / v0 count 0)</td>
+<td>block byte budget (<code>enable_tx_v1</code>, also with a cap gate or with v2 accepted)</td>
+<td><code>MAX_BLOCK_TX_BYTES</code> = 16 MiB of v1 / v2 wire bytes (legacy / v0 count 0)</td>
 <td><code>block_cost_limits.rs:81</code>, <code>cost_tracker.rs</code></td>
 </tr>
 </tbody>
@@ -2197,7 +2216,7 @@ logged.</p>
 <h2 id="tech-design-guide-9-rpc">9. RPC</h2>
 <ul>
 <li><strong>Size caps before decoding</strong> (<code>rpc/src/rpc.rs:4417</code>): raw limit 1,232 without <code>enable_tx_v1</code>, 4,096 with
-  it, 12,288 with <code>enable_tx_v1_8k</code>; encoded caps 1,683 base58 characters (base58 is
+  it, 8,192 with <code>enable_tx_v1_8k</code>, 12,288 with <code>enable_tx_v1_12k</code>; encoded caps 1,683 base58 characters (base58 is
   limited to 1,232 raw bytes) and <code>⌈n/3⌉·4</code> base64 (16,384 characters at 12,288). Errors: <code>"base58 encoded {T} too large: {len} bytes (max: encoded/raw {enc}/{raw})"</code>,
   <code>"decoded {T} too large: {n} bytes (max: {m} bytes)"</code>.</li>
 <li><strong>Gate errors</strong> (<code>check_mldsa_accounts_gate</code>, <code>rpc.rs:4588</code>), on <code>sendTransaction</code> and <code>simulateTransaction</code>
@@ -2214,7 +2233,7 @@ logged.</p>
 <h2 id="tech-design-guide-10-quic-tpu">10. QUIC / TPU</h2>
 <ul>
 <li>TPU and TPU-forward streams accept up to 12,288 bytes (<code>validator/src/commands/run/execute.rs:1103,1131</code>);
-  the streamer does not see the feature set, so sigverify / banking / bank / RPC enforce 4,096 vs 12,288 by gate.</li>
+  the streamer does not see the feature set, so sigverify / banking / bank / RPC enforce 4,096, 8,192 or 12,288 by gate.</li>
 <li>Streams over 1,232 bytes take a slot in a per-connection <code>LargeTransactionLimiter</code>
   (<code>streamer/src/nonblocking/quic.rs:135-176</code>); new flag <code>--tpu-max-large-transactions-in-flight-per-connection</code>
   (default 64, i.e. ≤ 768 KiB pinned per connection). Over the limit the stream gets <code>STOP_SENDING</code> code 6;
@@ -2875,7 +2894,9 @@ well-known program ids are shortened; long values are truncated.</p>
 <li><code>enable_mldsa_precompile</code>, and <code>enable_mldsa_verify_syscall</code> with it or later;</li>
 <li><code>enable_mldsa_accounts</code> and <code>enable_tx_v1_8k</code>;</li>
 <li><code>enable_mldsa_87</code>, with or after <code>enable_mldsa_accounts</code> and <code>enable_tx_v1_8k</code> (before <code>enable_tx_v1_8k</code> a
-      native ML-DSA-87 transaction is simply too large).</li>
+      native ML-DSA-87 transaction is simply too large);</li>
+<li>if wanted, <code>enable_tx_v1_12k</code> (after <code>enable_tx_v1_8k</code>; 12,288-byte cap) and <code>enable_tx_v2</code> (after
+      <code>enable_x1_tx_v1_fees</code>).</li>
 <li><strong>Feature keys</strong> are dev-team keys held off-repo; rotate them before any public cluster.</li>
 </ol>
 <p><strong>What changes with the binary, not with a gate.</strong> Every consensus change is gated: with all gates inactive a
@@ -3240,7 +3261,7 @@ key, so <code>InvalidPublicKey</code> is unreachable in practice.</p>
 <td style="text-align: right;">3309</td>
 <td style="text-align: right;">5261</td>
 <td style="text-align: right;">5,317</td>
-<td>v1 with <code>enable_tx_v1_8k</code> (up to 12,288 B)</td>
+<td>v1 with <code>enable_tx_v1_8k</code> (up to 8,192 B)</td>
 </tr>
 <tr>
 <td>ML-DSA-87</td>
@@ -3379,7 +3400,7 @@ own verify through the precompile (instruction introspection) or the
 </tr>
 <tr>
 <td>Transaction</td>
-<td>v1 (SIMD-0385) only, 4,096 bytes (12,288 with <code>enable_tx_v1_8k</code>); layout unchanged</td>
+<td>v1 (SIMD-0385) only, 4,096 bytes (8,192 with <code>enable_tx_v1_8k</code>, 12,288 with <code>enable_tx_v1_12k</code>); layout unchanged</td>
 </tr>
 <tr>
 <td>Scheme tag</td>
@@ -3957,14 +3978,14 @@ test <code>test_native_transfer_fee_per_level</code> and the bank test
 <code>get_fee_for_message</code>, the simulation fee and the balance change.</p>
 <p>The ML-DSA-44 native transfer is unchanged: (150 + 14,400) × 10 = 145,500
 lamports, with no surcharge (4,000 bytes).</p>
-<h2 id="mldsa-87-sizes-4-096-12-288">Sizes (4,096 / 12,288)</h2>
+<h2 id="mldsa-87-sizes-4-096-8-192">Sizes (4,096 / 8,192)</h2>
 <table>
 <thead>
 <tr>
 <th>transaction</th>
 <th>bytes</th>
 <th><code>enable_tx_v1</code> (4,096)</th>
-<th><code>enable_tx_v1_8k</code> (12,288)</th>
+<th><code>enable_tx_v1_8k</code> (8,192)</th>
 </tr>
 </thead>
 <tbody>
@@ -3990,7 +4011,7 @@ lamports, with no surcharge (4,000 bytes).</p>
 <td>native ML-DSA-87 transfer</td>
 <td>7,487</td>
 <td>too large</td>
-<td>fits (4,801 bytes headroom)</td>
+<td>fits (705 bytes headroom)</td>
 </tr>
 <tr>
 <td>native ML-DSA-87 + Ed25519 co-signer (hybrid; 7,583 in the e2e run, 7,601 in the <code>mldsa-account</code> test)</td>
@@ -4012,6 +4033,7 @@ lamports, with no surcharge (4,000 bytes).</p>
 </tr>
 </tbody>
 </table>
+<p><code>enable_tx_v1_12k</code> raises the cap further, to 12,288 bytes.</p>
 <p>With <code>enable_tx_v1_8k</code> off, every ML-DSA-87 transaction above is rejected as
 too large (<code>SanitizeFailure</code> at the bank, dropped at sigverify, RPC "too
 large"). ML-DSA-44 at up to 4,096 bytes is unaffected.</p>
@@ -4022,7 +4044,7 @@ large"). ML-DSA-44 at up to 4,096 bytes is unaffected.</p>
 </ul>
 <h2 id="mldsa-87-block-byte-cap">Block byte cap</h2>
 <p><code>MAX_BLOCK_TX_BYTES</code> (16 MiB) bounds the v1 bytes per block. It applies from
-<code>enable_tx_v1</code> (and therefore also with <code>enable_tx_v1_8k</code>) and counts only the
+<code>enable_tx_v1</code> (and therefore also with a cap gate or with v2 accepted) and counts only the
 wire size of v1 transactions; legacy and v0 transactions count 0, so replay of
 blocks that were valid before is unaffected.
 <code>cost_tracker::test_block_tx_bytes_limit_mldsa_87_block</code>
@@ -4557,11 +4579,11 @@ authorize a signer, not a message. The vote program itself never runs ML-DSA.</p
 through the program: it invokes the vote program by CPI with the PDA as a signer. That reaches the anchor instruction,
 <code>UpdateValidatorIdentity</code> and <code>Withdraw</code> alike, and the vote program still finds the ML-DSA precompile instruction,
 because it scans the transaction's <strong>top-level</strong> instructions (the precompile cannot run as an inner instruction).
-Not tested. The limit is size: everything goes into one transaction of at most 12,288 bytes, and the ML-DSA part alone
+Not tested. The limit is size: everything goes into one transaction of at most 12,288 bytes (<code>enable_tx_v1_12k</code>; 8,192 with <code>enable_tx_v1_8k</code> alone), and the ML-DSA part alone
 is about 7.3 KB at ML-DSA-87 (a 7,804-byte set leaves about 4.5 KB for the multisig program's accounts, data and
 approvals), about 3.8 KB at ML-DSA-44. With ML-DSA-87, a multisig whose approvals are collected in earlier
 transactions (a proposal account that the final transaction only executes) fits; one that verifies several
-ML-DSA-87 signatures in the executing transaction will not. ML-DSA-44 leaves about 8 KB.</p>
+ML-DSA-87 signatures in the executing transaction will not. ML-DSA-44 leaves about 7.9 KB (at 8,192: about 0.4 KB and 3.8 KB).</p>
 <p><strong>Replay protection</strong>: the message includes the sequence, which every change increments, and the anchored slot of
 the stored record. A signed rotation, identity change or close is valid for exactly one change of one life of one
 vote account by one node identity on one cluster; a signed first set is valid for one vote account and node identity
@@ -4697,7 +4719,7 @@ anchored key. Three things are unprotected for a while afterwards:</p>
   identity and withdrawer signing): <strong>15,236 B at ML-DSA-87 and 8,262 B at ML-DSA-44</strong>, both over the then 8,192-byte
   transaction limit (at -44 by 70 bytes). With the new identity also the vote account's withdrawer (one signer
   fewer, 96 bytes less) it is <strong>8,166 B at ML-DSA-44, which fits</strong>, and 15,140 B at ML-DSA-87 (built, R9b; sizes
-  only: no test sends the combined transaction). Under the current 12,288-byte cap both -44 sizes fit and the
+  only: no test sends the combined transaction). Under <code>enable_tx_v1_12k</code> both -44 sizes fit and the
   -87 sizes do not. Closing the gap in one instruction would need a new instruction
   that carries the new commitment (its own design and gate); <strong>decided (R9b): not built</strong>, the gap stays
   documented; a CLI helper that sends the set right after the change is optional future work.</li>
@@ -5400,7 +5422,7 @@ cases).</p>
   instruction, or another key in its place (R8, <code>MissingRequiredSignature</code>), tampered ML-DSA signature, a signature
   by another key, no ML-DSA instruction; set (signed by node identity and withdrawer; prints the transaction sizes:
   7,804 / 7,900 B at -87, 4,317 / 4,413 B at -44, node identity paying / separate payer; and, built only, an
-  identity change plus the new identity's set in one transaction: 15,236 B at -87, 8,262 B at -44, both over the then cap of 8,192 (now 12,288: the -44 forms fit)
+  identity change plus the new identity's set in one transaction: 15,236 B at -87, 8,262 B at -44, both over the then cap of 8,192 (under <code>enable_tx_v1_12k</code>, 12,288, the -44 forms fit)
   with a separate withdrawer; with the new identity also the withdrawer 15,140 B at -87 and 8,166 B at -44, which
   fits (R9b)); replayed set; a "rotation"
   signed by the new key itself; a rotation with a stale sequence or another anchored slot; a rotation without the
@@ -5526,7 +5548,7 @@ cases).</p>
   starts, with <code>enable_mldsa_slot_signatures</code> off and no ML-DSA key on any node as well), so the test restarts a
   cluster that has not rooted slot 8 within 60 s (at most six attempts). Writing this test also found that
   <code>ValidatorTpuConfig::new_for_tests</code> (local clusters) accepted TPU streams of at most 1,232 bytes, so every larger
-  v1 transaction was silently dropped; it now accepts the same size as the validator binary (12,288 bytes).
+  v1 transaction was silently dropped; it now accepts the same size as the validator binary (up to 12,288 bytes).
 * <strong>e2e</strong> (<code>mldsa-tests/e2e.sh</code>, single validator, then <code>agave-ledger-tool verify</code> over the whole ledger, which is the
   start-up replay path, every shred's proof walked), 18 rows, all pass (R9 run):
   * <code>anchor-on</code> (two keys, both gates on): A7, a set signed by the node identity and the ML-DSA key with another key
@@ -5585,7 +5607,7 @@ cases).</p>
 <ol start="11">
 <li><strong>Identity-change gap: stays documented.</strong> No combined change-and-set instruction (section 5, "Identity change:
     the gap"): at the 8,192-byte cap of the time, one transaction was over at ML-DSA-87, and at ML-DSA-44 it fit only when the
-    new identity was also the withdrawer (8,166 B; 8,262 B with a separate withdrawer). Under 12,288 both -44 forms
+    new identity was also the withdrawer (8,166 B; 8,262 B with a separate withdrawer). Under <code>enable_tx_v1_12k</code> both -44 forms
     fit; -87 does not. A back-to-back CLI helper is optional future
     work.</li>
 <li><strong>A reused first set stays accepted.</strong> No message version 4 (section 5, "Exception: a first set").</li>
@@ -5625,9 +5647,23 @@ cases).</p>
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 transactions up to 12,288 bytes, 10 lamports per byte above 4,096</td>
+<td>v1 and v2 transactions up to 8,192 bytes, 10 lamports per byte above 4,096</td>
 <td><code>enable_tx_v1</code> + <code>enable_x1_tx_v1_fees</code> (the size applies to v1 and v2)</td>
 <td>4</td>
+</tr>
+<tr>
+<td><code>enable_tx_v1_12k</code></td>
+<td><code>H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG</code></td>
+<td>v1 and v2 transactions up to 12,288 bytes, same surcharge</td>
+<td><code>enable_tx_v1_8k</code> (checked by the genesis and activation tools, not by the runtime)</td>
+<td>9</td>
+</tr>
+<tr>
+<td><code>enable_tx_v2</code></td>
+<td><code>5E5aQuFrE6RbbZhdyxVHnGpw4QeteEmeKhs5JGajk677</code></td>
+<td>v2 (SIMD-0759) transactions with typed signatures, accepted only while <code>enable_x1_tx_v1_fees</code> is active; the per-block byte budget then applies to v2 as well. ML-DSA-87 signers also need <code>enable_mldsa_87</code> (<a href="TXV2-DESIGN.md">TXV2-DESIGN.md</a>)</td>
+<td><code>enable_x1_tx_v1_fees</code> (enforced in code: v2 is accepted only while both are active)</td>
+<td>10</td>
 </tr>
 <tr>
 <td><code>enable_mldsa_precompile</code></td>
@@ -5710,6 +5746,11 @@ cases).</p>
 <td>the block byte budget moved to <code>enable_tx_v1</code> and counts v1 bytes only</td>
 </tr>
 <tr>
+<td><code>enable_tx_v1_12k</code></td>
+<td>(new gate)</td>
+<td>the 12,288-byte cap; <code>enable_tx_v1_8k</code> keeps its 8,192-byte meaning</td>
+</tr>
+<tr>
 <td><code>enable_mldsa_precompile</code></td>
 <td><code>7SRDB3…</code></td>
 <td>v1 only; at most 8 signatures counted per instruction; reserved context</td>
@@ -5746,15 +5787,32 @@ cases).</p>
 <li>Once <code>enable_mldsa_precompile</code> is active, each ML-DSA precompile signature costs 14,400 CU (144,000 lamports; ML-DSA-87 38,400 CU with <code>enable_mldsa_87</code>). A 0-signature instruction is charged as 1, an instruction declaring more than 8 as 8 (the precompile rejects both).</li>
 </ul>
 <p>Legacy and v0 pricing is unchanged by <code>enable_tx_v1</code>, <code>enable_x1_tx_v1_fees</code> and <code>enable_mldsa_precompile</code>. Only <code>enable_mldsa_fee_model</code> changes it. ML-DSA precompile instructions never run in legacy / v0 messages (rejected while the precompile is active), so the precompile needs no builtin-cost entry for them.</p>
-<h2 id="rollout-upgrading-to-the-12-288-byte-cap-and-v2-scheme-0x80">Upgrading to the 12,288-byte cap and v2 scheme 0x80</h2>
+<h2 id="rollout-upgrade-notes-for-transaction-v2-and-the-12-288-byte-cap">Upgrade notes for transaction v2 and the 12,288-byte cap</h2>
 <ul>
-<li><strong>Cap.</strong> The cap behind <code>enable_tx_v1_8k</code> changed from 8,192 to 12,288 bytes under the same gate and key. Where the
-  gate is already active, the new binary changes what replay accepts (v1 and v2 transactions of 8,193 to 12,288
-  bytes). Upgrade every validator before any such transaction is sent; an older node rejects a block that holds one.</li>
-<li><strong>v2 ML-DSA-87 scheme.</strong> The scheme byte is now <code>0x80</code> (it was <code>0x03</code>, which v2 now rejects). The byte is part of
-  the typed signer address derivation, so an address derived under <code>0x03</code> differs from the one derived under <code>0x80</code>.
-  There is no migration code: anything funded at an old address cannot be signed for with a v2 transaction. Custom v1
-  addresses are not affected. Upgrade every validator together if <code>enable_tx_v2</code> is already active.</li>
+<li><strong>Cap.</strong> 12,288 bytes is behind <code>enable_tx_v1_12k</code>. Installing this binary does not change what replay accepts:
+  with only <code>enable_tx_v1_8k</code> active, v1 and v2 transactions over 8,192 bytes are still rejected. Activate
+  <code>enable_tx_v1_12k</code> after every validator runs this release.</li>
+<li><strong>v2 ML-DSA-87 scheme.</strong> The scheme byte is <code>0x80</code> (earlier builds of this branch used <code>0x03</code>, which v2 now
+  rejects). The byte is part of the typed signer address derivation, so an address derived under <code>0x03</code> differs from
+  the one derived under <code>0x80</code>. There is no migration code: anything funded at an old address cannot be signed for
+  with a v2 transaction. Custom v1 addresses are not affected. On a test cluster where an earlier build already has
+  <code>enable_tx_v2</code> active, upgrade every node together or reset the cluster.</li>
+<li><strong>Geyser plugins must be rebuilt</strong> against this release before the validator loads them, even with every gate off.
+  <code>VersionedMessage</code> and <code>SanitizedMessage</code> gained a <code>V2</code> variant, which changes the layout of types that the plugin
+  interface passes by reference. The host checks no ABI version: a plugin built against the upstream crates can read
+  wrong memory. Build it with the same <code>[patch.crates-io]</code> entries as this repository.</li>
+</ul>
+<h3 id="rollout-before-the-first-v2-transaction-lands">Before the first v2 transaction lands</h3>
+<ul>
+<li>Software built on the upstream <code>solana-transaction</code> / <code>solana-message</code> crates (indexers, explorers, bridges,
+  Bigtable readers) cannot decode a block that holds a v2 transaction. Update it first.</li>
+<li>The RPC signature ID of an ML-DSA typed signer is a hash of the signature. Signing is deterministic in the X1 tools,
+  so resending or re-signing gives the same ID. A client that uses hedged signing gets a new ID on every re-sign:
+  only one copy lands, and the other IDs never confirm.</li>
+<li><code>getFeeForMessage</code> sees only the message, so it under-quotes a v2 transaction with ML-DSA signers (144,000 lamports
+  or more per ML-DSA-44 signer). There is no API change; add the cost on the client.</li>
+<li>The external scheduler bridge (<code>--enable-scheduler-bindings</code>) carries at most 4,096 bytes and drops larger
+  transactions.</li>
 </ul>
 <h2 id="rollout-activation-order">Activation order</h2>
 <ul>
@@ -5772,6 +5830,8 @@ cases).</p>
 <li><code>enable_mldsa_identity_binding</code>, independent of steps 1-5. It changes gossip only, not bank hashes. It still waits for the release rule: a v4.1 node cannot decode a binding chunk and drops each packet that holds one (one chunk per packet, so nothing else is lost). Operators first add <code>--mldsa-identity &lt;KEYFILE&gt;</code> (from <code>mldsa-cli identity-keygen</code>).</li>
 <li><code>enable_mldsa_identity_anchor</code>, after steps 2, 4 and 5 (the anchor transaction is an ML-DSA precompile transaction over 4,096 bytes). A vote-program change: it changes bank hashes once used. Validators then run with <code>--mldsa-identity</code> and anchor their key (<code>mldsa-cli identity-anchor</code>, signed by the node identity and the vote account's withdrawer), early: an anchored validator cannot be locked out by an Ed25519 forger in replay (for the identity-keyed side see <a href="#known-limits">KNOWN-LIMITS.md</a>, "Moving stake moves the pin"), an unanchored one can until <code>require_mldsa_identity_anchor</code> (gap 4, <a href="../x1-pq/04-mandatory-anchoring.md">docs/x1-pq/04-mandatory-anchoring.md</a>) is active (under that gate the withdrawer is an ML-DSA account, which a forger of Ed25519 cannot sign for). Anchor the vote account that holds the validator's stake, each one if there are several (artifact T1/T2). A test cluster on which an older build activated this gate must be reset first (the record and message layouts changed under the same id). Operators back up the anchored key: changing the vote account's node identity or closing it needs it from then on (<code>mldsa-cli identity-change</code>, <code>vote-close</code>), and a lost key cannot be replaced on that vote account. Key files must be mode 0600 (refused otherwise).</li>
 <li><code>enable_mldsa_slot_signatures</code>, after step 7 and once the validators that anchored run with their key (an anchored leader that does not sign loses its slots). A block-format change: a node without this release marks every signed slot dead. Once it is active, an anchor set or rotated later is enforced from the next block on the same fork (<a href="#identity-keys">IDENTITY-KEYS.md</a> §6a): operators load the key before anchoring it, and both keys (<code>--mldsa-identity</code> + <code>--mldsa-identity-next</code>) before rotating. The trailing signature set costs 77,792 B per slot, about 194 KB/s per node (decided 2026-12-08: kept as is). Votes stay Ed25519 by decision (wait for a post-quantum Alpenglow certificate, <a href="#identity-keys">IDENTITY-KEYS.md</a> §8).</li>
+<li><code>enable_tx_v1_12k</code>, after <code>enable_tx_v1_8k</code> (step 4), if transactions over 8,192 bytes are wanted.</li>
+<li><code>enable_tx_v2</code>, after <code>enable_x1_tx_v1_fees</code> (step 1). Activate <code>enable_mldsa_fee_model</code> (step 1) first as well.</li>
 </ol>
 <h3 id="rollout-activation-checklist">Activation checklist</h3>
 <p>Before the first gate is activated on any public cluster:</p>
@@ -6169,12 +6229,12 @@ export interface X1MldsaHybridOutput {
 <tr>
 <td style="text-align: right;">4202</td>
 <td><code>TransactionTooLarge</code></td>
-<td>over the cluster's v1 limit (4,096 / 12,288 bytes)</td>
+<td>over the cluster's v1 limit (4,096 / 8,192 / 12,288 bytes)</td>
 </tr>
 <tr>
 <td style="text-align: right;">4203</td>
 <td><code>ClusterFeatureInactive</code></td>
-<td>a gate the transaction needs (<code>enable_tx_v1</code>, <code>enable_mldsa_precompile</code>, <code>enable_mldsa_accounts</code>, <code>enable_tx_v1_8k</code>, <code>enable_mldsa_87</code>) is not active</td>
+<td>a gate the transaction needs (<code>enable_tx_v1</code>, <code>enable_mldsa_precompile</code>, <code>enable_mldsa_accounts</code>, <code>enable_tx_v1_8k</code>, <code>enable_tx_v1_12k</code>, <code>enable_mldsa_87</code>) is not active</td>
 </tr>
 <tr>
 <td style="text-align: right;">4204</td>
@@ -6258,7 +6318,7 @@ which a transaction does not need but which change its fee) are in <a href="#rol
 </tr>
 <tr>
 <td>RPC <code>decoded … too large: N bytes (max: M bytes)</code></td>
-<td>over the cluster's size limit: 1,232 without <code>enable_tx_v1</code>, 4,096 with it, 12,288 with <code>enable_tx_v1_8k</code></td>
+<td>over the cluster's size limit: 1,232 without <code>enable_tx_v1</code>, 4,096 with it, 8,192 with <code>enable_tx_v1_8k</code>, 12,288 with <code>enable_tx_v1_12k</code></td>
 </tr>
 <tr>
 <td><code>AlreadyProcessed</code></td>
@@ -6342,7 +6402,7 @@ which a transaction does not need but which change its fee) are in <a href="#rol
 <tr>
 <td>Transaction format</td>
 <td>legacy / v0 (1,232 B)</td>
-<td><strong>v1 only</strong> (4,096 B, or 12,288 B with <code>enable_tx_v1_8k</code>)</td>
+<td><strong>v1 only</strong> (4,096 B, 8,192 B with <code>enable_tx_v1_8k</code>, 12,288 B with <code>enable_tx_v1_12k</code>)</td>
 </tr>
 <tr>
 <td>Where the signature sits</td>
@@ -6582,7 +6642,7 @@ message = header (3) | config mask (4) | lifetime (32) | num_instructions (1) | 
 <li>There are <strong>no address lookup tables</strong> in v1, and legacy and v0 transactions (1,232 B) cannot carry an ML-DSA signature.</li>
 <li>In the v1 config, <code>compute_unit_limit</code> and <code>loaded_accounts_data_size_limit</code> <strong>default to 0</strong> when unset, so every v1 client must set them. Compute-budget instructions inside a v1 message are ignored.</li>
 <li>The SDK's <code>NATIVE_DEFAULT_CONFIG</code> is <code>{ computeUnitLimit: 1_000, loadedAccountsDataSizeLimit: 65_536 }</code>. The e2e native -44 transfer ran with <code>computeUnitLimit: 1000</code> and <code>loadedAccountsDataSizeLimit: 65536</code> and used 150 CU.</li>
-<li>Size limit: 1,232 B for legacy/v0, 4,096 B for v1, and 12,288 B for v1 with <code>enable_tx_v1_8k</code>.</li>
+<li>Size limit: 1,232 B for legacy/v0, 4,096 B for v1, 8,192 B for v1 with <code>enable_tx_v1_8k</code>, and 12,288 B with <code>enable_tx_v1_12k</code>.</li>
 </ul>
 <h3 id="wallet-extension-guide-4-2-signature-slot-marker-tech-design-guide-md-4-4">4.2 Signature-slot marker (<code>TECH-DESIGN-GUIDE.md</code> §4.4)</h3>
 <p>The ML-DSA signer's 64-byte slot (where an Ed25519 signature would be) is a <strong>marker</strong>:</p>
@@ -6737,7 +6797,7 @@ await rpc.confirm(sig);
 </table>
 <ul>
 <li>The verify price is <strong>14,400 CU per ML-DSA-44 signature</strong> and <strong>38,400 CU per ML-DSA-87 signature</strong> (14,400 × 8/3). The fee is 10 lamports per CU. The price constants live in <code>x1-mldsa-program</code> (<code>MLDSA_VERIFY_COMPUTE_UNITS</code>, <code>MLDSA_87_VERIFY_COMPUTE_UNITS</code>).</li>
-<li><strong>v1 size surcharge</strong> (<code>enable_tx_v1_8k</code>): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the <code>TransactionConfig</code> values.</li>
+<li><strong>v1 size surcharge</strong> (<code>enable_tx_v1_8k</code> or <code>enable_tx_v1_12k</code>): 10 lamports × (billable size − 4,096). The billable size is the wire size minus the <code>TransactionConfig</code> values.</li>
 <li>Compute-unit budget: the auth instruction is a builtin priced at 14,400 / 38,400 CU for <strong>fees</strong>, but a native transfer <strong>consumed 150 CU</strong> in the e2e run. Keep the SDK default <code>computeUnitLimit: 1_000</code> for plain transfers, and raise it when the transaction calls programs.</li>
 <li><strong>Always show the fee from <code>getFeeForMessage</code></strong> (or from <code>simulateTransaction</code> with <code>sigVerify: false</code>, which accepts an unsigned ML-DSA transaction with an all-zero slot). Both equal the charged fee.</li>
 </ul>
@@ -6769,7 +6829,12 @@ await rpc.confirm(sig);
 <tr>
 <td><code>enable_tx_v1_8k</code></td>
 <td><code>AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf</code></td>
-<td>v1 up to 12,288 B (every -87 transaction)</td>
+<td>v1 up to 8,192 B (every -87 transaction)</td>
+</tr>
+<tr>
+<td><code>enable_tx_v1_12k</code></td>
+<td><code>H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG</code></td>
+<td>v1 and v2 up to 12,288 B</td>
 </tr>
 <tr>
 <td><code>enable_mldsa_87</code></td>
@@ -6819,7 +6884,7 @@ await rpc.confirm(sig);
 <li><code>SignatureFailure</code>: invalid ML-DSA signature, or the accounts gate (or -87 gate) is inactive. No fee is charged.</li>
 <li><code>UnsupportedVersion</code>: <code>enable_tx_v1</code> is inactive (or a legacy / v0 transaction calls the ML-DSA precompile, which is v1-only).</li>
 <li><code>AlreadyProcessed</code>: the transaction, or a re-signed copy of it, already landed (section 4.4).</li>
-<li>RPC <code>decoded … too large: N bytes (max: M bytes)</code>: over the size limit (1,232 / 4,096 / 12,288).</li>
+<li>RPC <code>decoded … too large: N bytes (max: M bytes)</code>: over the size limit (1,232 / 4,096 / 8,192 / 12,288).</li>
 <li><code>ProgramAccountNotFound</code>: the auth program's gate is inactive.</li>
 </ul>
 <h2 id="wallet-extension-guide-7-receiving-display-and-account-discovery">7. Receiving, display and account discovery</h2>
@@ -6879,6 +6944,7 @@ interface X1SignTransactionOutput {
 <h3 id="wallet-extension-guide-9-3-signmessage">9.3 signMessage</h3>
 <ul>
 <li>The native context <code>"x1-mldsa-account-v1"</code> is <strong>reserved for transactions</strong>, and <code>"x1-mldsa-rekey-v1"</code> for re-key records: a signature over chosen bytes under it is a valid re-key <code>replace</code>, which moves the address's re-key record to another key for good. The validator identity contexts (<code>x1-mldsa-identity-*</code>, <code>x1-mldsa-pq-*</code>, <code>x1-mldsa-slot-root-v1</code>, <code>x1-mldsa-fec-root-v1</code>, <code>x1-mldsa-repair-ping-v1</code>, <code>x1-mldsa-repair-pong-v1</code>) are reserved too. Never let a dApp get a signature under any of them on arbitrary bytes. <code>signMldsa</code> and any message-signing method <strong>must refuse reserved contexts</strong> (<code>RESERVED_SIGNING_CONTEXTS</code>, <code>isReservedSigningContext(ctx)</code>); <code>keypair.sign</code> already throws for them. The precompile (<code>InvalidSignature</code>) and <code>sol_mldsa_verify</code> (<code>ReservedContext</code>, 6) refuse the native context, so such a signature is never accepted as an app signature; they do <strong>not</strong> refuse the re-key or identity contexts (adding them there changes precompile results and needs a gate), so the wallet's refusal is what protects the re-key record.</li>
+<li><strong>v2 typed addresses.</strong> A SIMD-0759 v2 ML-DSA signature is pure ML-DSA over the message bytes (first byte <code>0x82</code>) with the 32-byte typed signer address as the context. <strong>Never sign arbitrary application messages with <code>ctx</code> = the wallet's own typed signer address</strong>: a signature over bytes that are a v2 message is a valid transaction from that address. Refuse such a <code>signMldsa</code> request. The precompile and <code>sol_mldsa_verify</code> do not refuse that context, and a landed v2 signature is public, so <strong>programs that verify ML-DSA signatures must pin the context to their own application string and check the message format</strong> (a domain prefix, a nonce and the state it acts on); never treat "this key signed these bytes" alone as authorization.</li>
 <li>📝 PROPOSED: for off-chain messages, sign with a distinct wallet context such as <code>"x1-wallet-signmessage-v1"</code>, and prefix the message with a domain string, as Solana's off-chain message format does. The context is at most 255 bytes.</li>
 <li>Show the context and a decoded view to the user.</li>
 </ul>
@@ -6901,7 +6967,7 @@ export type X1MldsaFeature = {
 <p>Proposed error codes: 4001 UserRejected, 4100 Unauthorized, 4200 UnsupportedParameterSet, 4201 ContextTooLong (&gt; 255), 4202 TransactionTooLarge, 4203 ClusterFeatureInactive, 4204 ReservedContext.</p>
 <h2 id="wallet-extension-guide-10-rpc-and-explorer-considerations">10. RPC and explorer considerations</h2>
 <ul>
-<li><code>sendTransaction</code> and <code>simulateTransaction</code> accept v1. The RPC rejects oversize payloads before decoding: 1,232 B without <code>enable_tx_v1</code>, 4,096 B with it, 12,288 B with <code>enable_tx_v1_8k</code> (<code>TECH-DESIGN-GUIDE.md</code> §9). Use <strong>base64</strong> encoding for large transactions.</li>
+<li><code>sendTransaction</code> and <code>simulateTransaction</code> accept v1. The RPC rejects oversize payloads before decoding: 1,232 B without <code>enable_tx_v1</code>, 4,096 B with it, 8,192 B with <code>enable_tx_v1_8k</code>, 12,288 B with <code>enable_tx_v1_12k</code> (<code>TECH-DESIGN-GUIDE.md</code> §9). Use <strong>base64</strong> encoding for large transactions.</li>
 <li><code>getTransaction</code> returns <code>"version": 1</code>. For native ML-DSA transactions:</li>
 <li><code>transaction.signatures[0]</code> is the <strong>marker</strong>, base58, decoding to 64 bytes ending in <code>0378316d6c647361</code> (-87) or <code>0178316d6c647361</code> (-44).</li>
 <li>the account keys include <code>MLDSAAccountAuth111111111111111111111111111</code>;</li>
@@ -7076,8 +7142,8 @@ native-account driver (<code>mldsa-account/examples/mldsa_e2e_full.rs</code>) an
 (<code>mldsa-tests/localnet-tool</code>: precompile, syscall, register, hybrid), plus scripted checks, and stops the
 validator. Every step carries the outcome expected for the run's gates; "pass" means the outcome matched,
 including expected rejections. The active gates of every run were read back from the on-chain feature accounts.</p>
-<p>The recorded runs below were made with the <code>enable_tx_v1_8k</code> cap at 8,192 bytes. The cap is now 12,288 bytes; the
-e2e harness uses the new boundary (12,288 / 12,289) and has not been rerun since.</p>
+<p>The recorded runs below were made with <code>enable_tx_v1_8k</code> (8,192 bytes) as the only large-transaction gate. The e2e
+harness now uses the <code>enable_tx_v1_12k</code> boundary (12,288 / 12,289) and has not been rerun since.</p>
 <table>
 <thead>
 <tr>
@@ -7295,7 +7361,7 @@ also runs with an ML-DSA-44 next key (<code>--mldsa-identity-next</code>) and ro
 </ul>
 <p>Harness fix found by this test: <code>ValidatorTpuConfig::new_for_tests</code> used the QUIC default of 1,232 bytes per
 stream, so every local-cluster transaction over 1,232 bytes (any ML-DSA transaction) was dropped silently; the
-test TPU now takes <code>enable_tx_v1_8k::MAX_TRANSACTION_SIZE</code> (12,288). Test-only code. A freshly started cluster
+test TPU now takes <code>enable_tx_v1_12k::MAX_TRANSACTION_SIZE</code> (12,288). Test-only code. A freshly started cluster
 sometimes never confirms a slot, with or without the gate (seen on <code>v4.1</code> code paths: 2 of 3 gate-off control
 starts in this sandbox); the test restarts the cluster up to 6 times (60 s each) before failing.</p>
 <p>The landed transactions were captured with <code>getTransaction</code> (json, jsonParsed, base64) and decoded; the
@@ -7581,9 +7647,9 @@ signature to the block"), tests added or changed:</p>
   per-set branch is exercised by the three-node local cluster (gate on); an inverted flag would fail the two
   <code>trusted_mixed_set</code> cases.</li>
 <li>R9b: the runtime test also builds the -44 change + set with the new identity as the withdrawer: 8,166 B, under
-  the 12,288 cap (asserted; 15,140 B at -87, over).</li>
+  the 12,288 cap of <code>enable_tx_v1_12k</code> (asserted; 15,140 B at -87, over).</li>
 <li><code>solana-runtime</code> <code>test_mldsa_identity_anchor_set_rotate_and_rejections</code>: also builds (does not send) an identity
-  change plus the new identity's set in one transaction and asserts the -44 form (8,262 B) fits the 12,288 cap
+  change plus the new identity's set in one transaction and asserts the -44 form (8,262 B) fits the 12,288 cap of <code>enable_tx_v1_12k</code>
   and the -87 form (15,236 B) does not.</li>
 <li>local cluster: a set whose instruction omits the withdrawer's account is refused as well (simulated, both
   variants).</li>
@@ -8346,6 +8412,13 @@ implemented in code the commit is given (branch <code>feat/mldsa-v41-combined</c
 <tbody>
 <tr>
 <td>2026-12-22</td>
+<td><strong>12,288-byte cap moved to its own gate <code>enable_tx_v1_12k</code></strong>; <code>enable_tx_v1_8k</code> is 8,192 bytes again. This replaces the "same gate and key" part of the row below.</td>
+<td>owner</td>
+<td>installing a new binary must not change what replay accepts</td>
+<td><code>feature-set/src/lib.rs</code></td>
+</tr>
+<tr>
+<td>2026-12-22</td>
 <td><strong>Transaction size cap 12,288 bytes</strong> (v1 and v2) behind <code>enable_tx_v1_8k</code>; the gate keeps its name and key. Custom v1 is kept. The ML-DSA-87 scheme ID in v2 moves to 0x80.</td>
 <td>owner</td>
 <td>replaces the 8,192-byte cap of 2026-12-06; the per-byte fee rule is unchanged (at most 81,920 lamports)</td>
@@ -8838,9 +8911,9 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
 <li><strong>Identity change gap.</strong> After a node identity change (with the anchored key): the old identity's remaining leader
   slots (current and next epoch) are unprotected, since no vote account names it any more (without
   <code>require_mldsa_identity_anchor</code>; under it the changed account's retired record still anchors them); the new identity
-  is unanchored until its own set lands; and change + set do not fit in one 12 KB transaction at ML-DSA-87 (two self-contained
+  is unanchored until its own set lands; and change + set do not fit in one 12 KB transaction (<code>enable_tx_v1_12k</code>) at ML-DSA-87 (two self-contained
   precompile signatures, about 7.4 KB each at ML-DSA-87; built and measured: 15,236 B at -87, 8,262 B at -44 with a
-  separate withdrawer; under the 12,288-byte cap both -44 forms fit and the -87 ones do not). Send
+  separate withdrawer; under <code>enable_tx_v1_12k</code> both -44 forms fit and the -87 ones do not). Send
   the set right after the change; keep the old keys two epochs. <strong>Owner decision (R9b): stays documented</strong>, no combined
   instruction; a back-to-back CLI helper is optional future work (<a href="#identity-keys"><code>IDENTITY-KEYS.md</code></a> section 5).</li>
 <li><strong>Anchor messages bind one life of the vote account</strong> (message version 3: the stored record's anchored slot), so a
@@ -8850,8 +8923,8 @@ lost-key and anchor-first lockouts are kept as they are (decided).</p>
   account; it needs the node identity's and the withdrawer's signatures again, so its impact is the anchor-first
   lockout above. <strong>Owner decision (R9b): stays accepted, no message version 4.</strong></li>
 <li><strong>Multisig or program withdrawers</strong> reach the anchor, identity change and close through CPI (the precompile
-  instruction is found at the top level; not tested), but at ML-DSA-87 the ML-DSA part is about 7.3 KB of the 12 KB
-  transaction, leaving about 4.5 KB for the multisig program; ML-DSA-44 leaves about 8 KB.</li>
+  instruction is found at the top level; not tested), but at ML-DSA-87 the ML-DSA part is about 7.3 KB of a 12 KB (<code>enable_tx_v1_12k</code>)
+  transaction, leaving about 4.5 KB for the multisig program; ML-DSA-44 leaves about 7.9 KB. Under <code>enable_tx_v1_8k</code> (8 KB) the figures are about 0.4 KB and 3.8 KB.</li>
 <li><strong>Test clusters that activated <code>enable_mldsa_identity_anchor</code> on an older build must be reset</strong>: record version 2
   and message versions 2 and 3 replaced earlier layouts under the same gate id.</li>
 <li><strong>The vote-state size guard is not behind the gate.</strong> <code>set_vote_account_state</code> refuses a state that would reach the
@@ -9049,7 +9122,7 @@ page maps each old PR to where its work lives now and records the coverage check
 <p><strong>Status of the old PRs.</strong> Superseded by #71. #68 and #69 were merged into the #67 and #63 branches before #71
 existed. #62-#67 and #70 are still open drafts with their branches untouched; closing them is left to the
 repository owner (not done by the authors of #71). Merging #71 is not being pursued for now.</p>
-<p>Sizes below are those of the port. The <code>enable_tx_v1_8k</code> cap has since been raised from 8,192 to 12,288 bytes (see
+<p>Sizes below are those of the port. A second gate, <code>enable_tx_v1_12k</code>, has since added a 12,288-byte cap (see
 <a href="TXV2-DESIGN.md">TXV2-DESIGN.md</a>).</p>
 <h2 id="pr-map-map">Map</h2>
 <table>

@@ -49,7 +49,7 @@ genesis leaves it off.
 5. **New vote accounts.** A vote account is created and anchored in **two** transactions. With the ML-DSA
    withdrawer `OP_SET` needs, `InitializeAccount` plus `OP_SET` carry two ML-DSA-44 signatures (the anchor key's
    precompile instruction and the withdrawer's auth entry, about 3.7 KB each): over 8,192
-   bytes, and within the current 12,288-byte cap, but a single combined transaction is not processed by any test.
+   bytes, and within the 12,288-byte cap of `enable_tx_v1_12k`, but a single combined transaction is not processed by any test.
    A new account is created and initialized in one transaction and anchored in the next; in between rules 3 and 4
    make it inert (no weight, no authority change), so nothing depends on the two being atomic.
 

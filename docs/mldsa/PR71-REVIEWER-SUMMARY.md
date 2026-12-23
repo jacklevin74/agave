@@ -32,6 +32,8 @@
 | 7 | `enable_mldsa_identity_anchor` | `HpAdT1iX…pZj` | the on-chain anchor, and the identity-change / close rule |
 | 8 | `enable_mldsa_slot_signatures` | `36uSbzAU…m5u` | slot signatures, the replay check and the pin lookup |
 
+(Later work on a separate branch adds `enable_tx_v1_12k`, a 12,288-byte cap, and `enable_tx_v2`; see [rollout.md](rollout.md). The sizes on this page are those of `enable_tx_v1_8k`.)
+
 **Release rule.** No gate is activated on mainnet, testnet or any long-lived devnet until every validator runs this release. Gates are then activated in step order, one epoch or more apart. **New ids:** every ML-DSA gate changed behaviour across earlier heads of this PR, so all got new ids.
 
 **Gate-off behaviour.** With the anchor gate off, the anchor instruction is rejected exactly as an unknown vote instruction, and the bank hash is unchanged (tested). With the slot-signature gate off, shreds are byte-identical and no signature set is produced or required. With the gossip gate off, gossip bytes are identical to a node without this code.

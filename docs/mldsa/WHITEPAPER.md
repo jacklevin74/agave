@@ -24,7 +24,7 @@ validator, opt-in and behind feature gates, in three forms that build on each ot
 | **Native ML-DSA accounts** | an address controlled by an ML-DSA key that signs and pays fees itself; no Ed25519 key anywhere in the transaction | 44, 87 |
 
 They rest on two transport changes: **v1 transactions** (SIMD-0385) accepted through RPC and QUIC at up to
-**4,096 bytes** with a per-block byte budget, and up to **12,288 bytes** behind `enable_tx_v1_8k` with a
+**4,096 bytes** with a per-block byte budget, and up to **8,192 bytes** behind `enable_tx_v1_8k` and **12,288** behind `enable_tx_v1_12k`, with a
 per-byte surcharge above 4,096. v1 messages are priced under the X1 **v1 fee rules**
 (`enable_x1_tx_v1_fees`, §6). All signature verification in the validator goes through one crate,
 `x1-mldsa-verify`, backed by **AWS-LC** on every architecture (the pure-Rust RustCrypto `ml-dsa` crate is
@@ -140,7 +140,7 @@ Gate: `enable_mldsa_accounts`; ML-DSA-87 signers also `enable_mldsa_87` and, bec
   this gate on, a per-block budget `MAX_BLOCK_TX_BYTES` = 16 MiB applies to the wire size of the v1
   transactions in a block (legacy and v0 count 0, so no block that was valid before changes).
 * `enable_x1_tx_v1_fees`: prices v1 messages under the v1 fee rules (§6).
-* `enable_tx_v1_8k`: v1 up to **12,288 bytes** and a surcharge of **10 lamports per byte above 4,096**.
+* `enable_tx_v1_8k`: v1 up to **8,192 bytes** (**12,288** with `enable_tx_v1_12k`) and a surcharge of **10 lamports per byte above 4,096**.
   Legacy and v0 stay at 1,232 bytes.
 
 ## 5. Sizes
@@ -190,7 +190,7 @@ limit pays less: ~15,000 CU (-44) or ~39,000 CU (-87) suffices for one verificat
 
 **Block limits.** ML-DSA signatures count toward block cost at the same per-signature price, only while the
 matching gate is active (at most 8 per precompile instruction). The per-block byte budget (16 MiB, from
-`enable_tx_v1`, v1 wire bytes only) is, with 12 KB transactions, not the binding
+`enable_tx_v1`, v1 and v2 wire bytes) is, with 8 or 12 KB transactions, not the binding
 constraint: a block of ML-DSA-87 transfers is limited by compute first (1,410 transfers, ~10.6 MB), the byte
 budget alone would allow 2,237.
 
@@ -322,14 +322,14 @@ validator runs this release (§10).
 * **Identity-change gap.** After a node identity change, the old identity's remaining leader slots (current and
   next epoch; without `require_mldsa_identity_anchor`, under which the changed account's retired record still anchors
   them) and the new identity's slots until its own set lands need no signature. Change and set do not fit
-  one transaction with a separate withdrawer: 15,236 bytes at -87 (over the 12,288 cap) and 8,262 bytes at -44 (within it; both were over the earlier 8,192 cap; at -44
+  one transaction with a separate withdrawer: 15,236 bytes at -87 (over the 12,288 cap of `enable_tx_v1_12k`) and 8,262 bytes at -44 (over 8,192 and within 12,288, so it needs `enable_tx_v1_12k`; at -44
   with the new identity also the withdrawer it is 8,166 bytes and fits). Send the set right after the change and
   keep the old keys two epochs. Decided: the gap stays documented; no combined instruction.
 * **Delay, not forgery.** The blockstore keeps the first version of a FEC set that arrives, so an Ed25519 forger
   who gets one shred of another version to a node first can delay that node's replay of an anchored leader's
   genuine slot until duplicate handling resolves it. Votes are still Ed25519, so such a forger has stronger means
   against liveness anyway.
-* **12 KB transactions.** An ML-DSA-87 set leaves about 4.5 KB, room that multisig or program withdrawers
+* **12 KB transactions** (`enable_tx_v1_12k`). An ML-DSA-87 set leaves about 4.5 KB, room that multisig or program withdrawers
   (through CPI) can use; at -44 about 7.9 KB.
 * **Alpenglow.** Slot signatures are produced and checked on TowerBFT blocks only. The signature covers the last
   entry FEC set's root, not the block id (the trailing set's root); a port to Alpenglow, which certifies block
@@ -379,7 +379,8 @@ or the `sol_mldsa_verify` syscall.
 | `enable_mldsa_precompile` | `5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP` | the precompile (levels 44, 65; v1 only) and its block cost, and the v1 fee rules |
 | `enable_mldsa_verify_syscall` | `AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9` | `sol_mldsa_verify` (levels 44, 65) |
 | `enable_mldsa_accounts` | `J8YeiSAMewRp3RNK6wZhct8TrXZZFaRdMTEDsjdSJBUh` | native ML-DSA-44 accounts, signing-payload status-cache key |
-| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 12,288 B, per-byte surcharge |
+| `enable_tx_v1_8k` | `AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf` | v1 ≤ 8,192 B, per-byte surcharge |
+| `enable_tx_v1_12k` | `H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG` | v1 and v2 ≤ 12,288 B |
 | `enable_mldsa_87` | `GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB` | level 87 in the precompile, the syscall and native accounts, at 38,400 CU |
 | `enable_mldsa_identity_binding` | `D1MQRyXT4hVcR5JVRU5cuGQMrY4t9XQ1TNySEH8QJpdz` | ML-DSA validator identity bindings in gossip (gossip only; [`IDENTITY-KEYS.md`](IDENTITY-KEYS.md)) |
 | `enable_mldsa_identity_anchor` | `HpAdT1iXhao5v6XRhDAbFbTcAETmNzw7Mx64552rFpZj` | ML-DSA identity key commitment in the vote account, set / rotated with the node identity's, the withdrawer's and the ML-DSA key's signatures |
@@ -408,13 +409,14 @@ are accepted only once both are active, so they are never priced from compute-bu
 `enable_mldsa_precompile` and `enable_mldsa_verify_syscall` → `enable_mldsa_accounts` and `enable_tx_v1_8k`
 → `enable_mldsa_87`. The identity gates follow: `enable_mldsa_identity_binding` at any point (gossip only),
 `enable_mldsa_identity_anchor` once the precompile, v1 and `enable_tx_v1_8k` are active, then
-`enable_mldsa_slot_signatures` after validators have had time to anchor (§8). Details: [`rollout.md`](rollout.md).
+`enable_mldsa_slot_signatures` after validators have had time to anchor (§8). `enable_tx_v1_12k` (12,288-byte cap,
+after `enable_tx_v1_8k`) and `enable_tx_v2` (after `enable_x1_tx_v1_fees`) are optional later steps. Details: [`rollout.md`](rollout.md).
 
 ## 11. Known limits
 
 * One native ML-DSA signer per transaction; ML-DSA multisig is a program design (precompile or syscall).
 * ML-DSA-65 is verify-only (precompile, syscall); there are no ML-DSA-65 native accounts.
-* ML-DSA-87 native accounts (the default level of the tooling) need `enable_tx_v1_8k` (12 KB transactions).
+* ML-DSA-87 native accounts (the default level of the tooling) need `enable_tx_v1_8k` (8 KB transactions are enough).
 * Legacy and v0 transactions stay at 1,232 bytes; ML-DSA always uses v1.
 * Votes and gossip values are still signed as Ed25519. ML-DSA slot signatures are enforced for anchored leaders
   on TowerBFT blocks only; the validator identity limits (identity-change gap, lockouts, transaction size,

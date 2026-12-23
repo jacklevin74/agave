@@ -138,7 +138,7 @@ All signatures must verify. The first failure aborts. Because pass 1 completes b
 | Set | Byte | NIST category | Public key | Signature | pk + sig | canonical ix data (32-byte msg) | fits |
 |---|---:|---:|---:|---:|---:|---:|---|
 | ML-DSA-44 | `44` | 2 | 1312 | 2420 | 3732 | 3,788 | 4 KB v1 (3,970-byte tx) |
-| ML-DSA-65 | `65` | 3 | 1952 | 3309 | 5261 | 5,317 | v1 with `enable_tx_v1_8k` (up to 12,288 B) |
+| ML-DSA-65 | `65` | 3 | 1952 | 3309 | 5261 | 5,317 | v1 with `enable_tx_v1_8k` (up to 8,192 B) |
 | ML-DSA-87 | `87` | 5 | 2592 | 4627 | 7219 | 7,275 | v1 with `enable_tx_v1_8k` (7,457-byte tx) |
 
 The sizes are constants in `x1-mldsa-program`; `test_sizes_match_crate` checks them against `ml-dsa`.

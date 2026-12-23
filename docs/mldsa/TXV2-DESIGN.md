@@ -5,8 +5,8 @@
 - **SIMD-0759 (Typed Transaction Signers):**
   `https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0759-typed-transaction-signers.md`
 - **SIMD-0385 (Transaction V1):** Base message format extended by SIMD-0759 (identical message layout, differing only in `VersionByte` and `TypedSignatures`).
-- **SIMD-0742 (8,192 B Transaction Size Cap):** X1 used this cap for `enable_tx_v1_8k` until 2026-12-22.
-- **SIMD-0784 (12 KB Transaction Size Cap, proposed):** X1's `enable_tx_v1_8k` cap is now 12,288 B.
+- **SIMD-0742 (8,192 B Transaction Size Cap):** X1 `enable_tx_v1_8k`.
+- **SIMD-0784 (12 KB Transaction Size Cap, proposed):** X1 `enable_tx_v1_12k`, 12,288 B.
 - **@solana/kit experimental/tx-v2 reference:**
   `https://raw.githubusercontent.com/anza-xyz/kit/experimental/tx-v2/examples/v2-transactions/src/example.ts`
 
@@ -69,11 +69,12 @@ In `Entry::hash_transactions` / PoH Merkle tree construction, each typed signatu
 ## 3. X1 Integration & Coexistence
 
 - **Feature gate:** `enable_tx_v2` in `agave-feature-set`, gated alongside `enable_x1_tx_v1_fees` so v2 transactions are always priced under v1/v2 fee rules.
-- **Size limits:** legacy / v0 1,232 B; v1 and v2 4,096 B by default and **12,288 B** when `enable_tx_v1_8k` is active. Static limits match v1 (12 signatures, 96 accounts). 12,288 B fits 3x ML-DSA-44 (11,202 B of typed signatures) or 1x ML-DSA-87 (7,221 B) plus a message, but not 2x ML-DSA-87 (14,442 B).
-- **Gate name:** the cap reuses the `enable_tx_v1_8k` gate and its key, so the gate, `TX_V1_8K_MAX_TRANSACTION_SIZE`, `MAX_V1_TX_SIZE_8K` and `needsTxV1_8k` still say "8k" while the value is 12,288. Changing the value changes consensus for a cluster that already has the gate active: all its validators must switch binaries together.
-- **Transport and buffers:** TPU and TPU-forward QUIC streams take 12,288 B (the per-stream receive window stays 4,096 B, so a full-size stream needs more round trips); at 64 large transactions in flight, one connection holds at most 768 KiB. RPC accepts 16,384 base64 characters; base58 stays capped at 1,232 raw bytes. The greedy scheduler's entry target (about 4.6 KB) is below one full-size transaction, which is then sent on its own.
+- **Size limits:** legacy / v0 1,232 B; v1 and v2 4,096 B by default, 8,192 B with `enable_tx_v1_8k` and **12,288 B** with `enable_tx_v1_12k`. Static limits match v1 (12 signatures, 96 accounts). 12,288 B fits 3x ML-DSA-44 (11,202 B of typed signatures) or 1x ML-DSA-87 (7,221 B) plus a message, but not 2x ML-DSA-87 (14,442 B).
+- **Two cap gates:** the 12,288 B cap has its own gate, `enable_tx_v1_12k` (`H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG`), so it changes only when that gate activates, never because a node was upgraded. `enable_tx_v1_8k` keeps its 8,192 B meaning. The new gate lists `enable_tx_v1_8k` as its prerequisite (`X1_GATE_PREREQUISITES`: checked by the genesis and activation tools, not by the runtime). If it is active alone, the cap is 12,288 B and the size surcharge applies.
+- **Limits that are not gated (accepted):** the QUIC stream limit (12,288 B, up to 768 KiB of large-transaction data per connection), the RPC base64 input limit (16,384 characters) and the static size ceiling (12,288 B) apply as soon as the binary runs, with every gate off, because those layers cannot see the feature set. The bank and sigverify enforce the gated cap, so consensus is unaffected; the extra cost of junk traffic is accepted.
+- **Transport and buffers:** TPU and TPU-forward QUIC streams take 12,288 B whatever the gates (the per-stream receive window stays 4,096 B, so a full-size stream needs more round trips); at 64 large transactions in flight, one connection holds at most 768 KiB. RPC accepts 16,384 base64 characters; base58 stays capped at 1,232 raw bytes. The greedy scheduler's entry target (about 4.6 KB) is below one full-size transaction, which is then sent on its own.
 - **Cannot carry 12,288 B:** the external scheduler bridge (`--enable-scheduler-bindings`) is limited to 4,096 B by its shared-memory allocator and drops larger packets (`tpu_to_pack` `dropped_oversize`).
-- **Numbers at 12,288 B (fee and cost rules unchanged):** the size surcharge is at most (12,288 - 4,096) x 10 = 81,920 lamports; the 16 MiB per-block v1 byte budget holds 1,365 full-size transactions (2,048 at 8,192 B); the instruction-data cost (bytes / 4) is at most about 3,072 CU.
+- **Numbers at 12,288 B (fee and cost rules unchanged):** the size surcharge is at most (12,288 - 4,096) x 10 = 81,920 lamports; the 16 MiB per-block v1 / v2 byte budget (set while `enable_tx_v1`, a cap gate, or v2 acceptance is on) holds 1,365 full-size transactions (2,048 at 8,192 B); the instruction-data cost (bytes / 4) is at most about 3,072 CU.
 - **Fees & cost model:** v2 transactions use header `TransactionConfig` (CU limit, priority fee, heap, loaded data) and X1's v1 fee model (`enable_x1_tx_v1_fees`, `enable_mldsa_fee_model`, per-byte large transaction surcharge, and ML-DSA-44 / ML-DSA-87 verify CU accounting populated from v2 typed signatures).
 - **Deliberate deviation from SIMD-0759 (fees):** SIMD-0759 charges one signature fee per signature whatever its scheme. X1 additionally prices ML-DSA typed signers: the ML-DSA-44 / ML-DSA-87 verify compute units and the per-byte surcharge on large transactions. A fee computed from the SIMD alone is therefore too low on X1 for a transaction with ML-DSA signers.
 - **Coexistence with custom v1 (`enable_mldsa_accounts`):** Kept intact; existing v1 native ML-DSA accounts and `mldsa-rekey` continue working unchanged.
@@ -89,16 +90,16 @@ The leader records v2 transactions into entries, and they are read back from the
 - **Signature metadata:** the view path and the `VersionedTransaction` path both count ML-DSA signers from the typed signatures.
 - **Transactions per entry:** the preallocation bound counts 152 bytes per transaction (`TRANSACTION_PREALLOC_SIZE`), the size of `VersionedTransaction` before v2, so v2 does not change which blocks are accepted.
 - **PoH:** `hash_transactions` and `next_hash` hash the raw signature fields, matching replay.
-- **RPC:** `binary`, `base58` and `base64` return the wire bytes. `json` and `jsonParsed` add `typedSignatures`, a list of `{scheme, signer, signature}` with a base64 signature.
+- **RPC:** `binary`, `base58` and `base64` return the wire bytes. `json` and `jsonParsed` add `typedSignatures`, a list of `{scheme, signer, signature}` with a base64 signature. `scheme` is a decimal number: 0 (Ed25519), 1 (ML-DSA-44) or 128 (ML-DSA-87, `0x80`).
 - **Protobuf storage:** `Message.typed_signature_tail` keeps the typed signatures through bigtable.
 
 Remaining gaps:
 
-- `getFeeForMessage` sees only the message, which does not name signature schemes, so it does not include ML-DSA typed signer costs.
+- `getFeeForMessage` sees only the message, which does not name signature schemes, so it does not include ML-DSA typed signer costs or the size of their typed signatures. It under-quotes such a transaction, by 144,000 lamports or more per ML-DSA-44 signer. There is no API for the schemes; wallets must add the cost themselves.
 - The `accounts` transaction detail level lists identifiers only, not typed signatures.
 - `solana-cli` and `ledger-tool` display output shows identifiers only.
 - Signing through `VersionedTransaction` (`try_new`, `try_partial_sign`) rejects v2.
-- `banks-server` (and so `banks-client` / `program-test`) can simulate a v2 transaction but not process one, including an Ed25519-only one: it verifies with `SanitizedTransaction::verify`.
+- `banks-server` (and so `banks-client` / `program-test`) does not verify v2 signatures. Its commitment path (`process_transaction_with_commitment_and_context`) refuses every v2 transaction, including an Ed25519-only one, because it calls `SanitizedTransaction::verify`. Its metadata path (`process_transaction_with_metadata_and_context`) executes a well-formed v2 transaction without verifying its signatures, as it does for every other version. It is an in-process test server.
 - Software built on the unpatched upstream `solana-transaction` crate cannot decode a block that holds a v2 transaction.
 
 ## 4. Owner Decisions
@@ -107,5 +108,5 @@ Items marked **Decided** were decided on 2026-12-22.
 
 1. **Custom v1 (`enable_mldsa_accounts`) lifecycle. Decided: keep.** The X1 ML-DSA v1 format stays alongside TxV2. It is neither removed nor deprecated, and its own scheme byte (ML-DSA-87 = 3) is unchanged.
 2. **ML-DSA-87 scheme ID. Decided: `0x80`** (experimental range, so a later Solana SIMD cannot collide with it), gated on `enable_mldsa_87`. The scheme byte is part of the typed signer address derivation, so an address derived under the earlier `0x03` is a different address.
-3. **Transaction size cap. Decided: 12,288 B** for v1 and v2, by raising the value behind `enable_tx_v1_8k` (same gate and key).
+3. **Transaction size cap. Decided: 12,288 B** for v1 and v2, behind a gate of its own, `enable_tx_v1_12k`. `enable_tx_v1_8k` stays at 8,192 B.
 4. **PR #5 per-byte pricing:** Once PR #5 merges into `fix/audit-pr2-mustfix`, v2 transactions will automatically inherit every-byte pricing via the shared v1/v2 fee path.

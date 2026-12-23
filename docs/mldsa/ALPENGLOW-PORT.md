@@ -52,7 +52,7 @@ either). One commit per area on `feat/mldsa-alpenglow-v4.5`:
 | precompile, syscall, reserved keys | `precompiles`, `syscalls`, `reserved-account-keys` | same | syscall in the 4.5 `BuiltinFunctionDefinition` form; precompile bench on criterion |
 | X1 fee model (prerequisite) | (tachyon `a3f375957`, `984718f6d`) | `fee`, `runtime` | section 4 |
 | fee / cost / runtime rules, native accounts | `fee`, `cost-model`, `runtime`, `runtime-transaction`, `unified-scheduler-pool`, `core` banking | same | `enable_tx_v1` check restored (5, Q1) |
-| Large v1 transactions (8 KB at the port; the cap is now 12,288 B), native ML-DSA signers on the transaction path | `transaction-view`, `perf`, `entry`, `streamer`, `core` sigverify / banking, `rpc`, `rpc-client`, `validator`, `scheduling-utils` | same, except `transaction-view`, the banking buffer sizing and `scheduling-utils` | `agave-transaction-view` is an external crate in 4.5 (10.1.0) that bounds legacy / v0 only; perf sigverify, banking (`receive_and_buffer`) and RPC bound v1 with the bank's limit. 4.5 banking keeps transactions as zero-copy `Bytes` (no per-slot buffer sizing to port) and has no external-scheduler bridge file |
+| Large v1 transactions (8 KB at the port; now 8 KB with `enable_tx_v1_8k` and 12 KB with `enable_tx_v1_12k`), native ML-DSA signers on the transaction path | `transaction-view`, `perf`, `entry`, `streamer`, `core` sigverify / banking, `rpc`, `rpc-client`, `validator`, `scheduling-utils` | same, except `transaction-view`, the banking buffer sizing and `scheduling-utils` | `agave-transaction-view` is an external crate in 4.5 (10.1.0) that bounds legacy / v0 only; perf sigverify, banking (`receive_and_buffer`) and RPC bound v1 with the bank's limit. 4.5 banking keeps transactions as zero-copy `Bytes` (no per-slot buffer sizing to port) and has no external-scheduler bridge file |
 | gossip identity binding | `gossip`, `core/src/mldsa_identity_service.rs`, `validator` | same | |
 | identity anchor | `programs/vote`, `runtime` (vote rewards) | same | the Alpenglow vote-reward writer was rewritten upstream; the record-preserving hook is re-done (3a) |
 | slot signatures | `ledger`, `turbine`, `core` replay | same | component-based replay; Alpenglow root (3e) |
@@ -220,7 +220,7 @@ replay rule. The cost (one more slice per block) is the same as under Turbine.
 * **Q6 the slot-signature gate across the migration.** #71 switched slot signatures off once `alpenglow` was active.
   The port signs both kinds of block. Keep one gate for both, or give the Alpenglow rule its own gate?
 * **Q7 large-v1 activation timing in banking.** Sigverify reads the working bank, banking's pre-check the root bank: between
-  `enable_tx_v1_8k` activation and its rooting, 4,097-12,288 byte v1 transactions pass sigverify and are dropped by the
+  a cap gate's activation and its rooting, newly allowed large v1 transactions pass sigverify and are dropped by the
   pre-check (they are accepted once the activation is rooted). Acceptable, or should the pre-check use the working bank?
 * **Q8 RPC encodings and skipPreflight.** Base58 stays capped at 1,232 bytes (deprecated upstream; #71 allowed v1 base58
   up to 8,192, its cap then), and the v1 size and ML-DSA gate checks run under `skipPreflight` too (TPU sigverify would drop the
