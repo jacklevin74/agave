@@ -82,6 +82,7 @@ name = "agave-bls-sigverify"
 version = "4.5.0"
 dependencies = [
  "agave-bls-cert-verify",
+ "agave-feature-set",
  "agave-math-utils",
  "agave-votor-messages",
  "agave-votor-transport",
@@ -107,6 +108,7 @@ dependencies = [
  "solana-streamer",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -266,6 +268,9 @@ dependencies = [
  "solana-secp256k1-program",
  "solana-secp256r1-program",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
 ]
 
 [[package]]
@@ -282,6 +287,8 @@ dependencies = [
  "agave-feature-set",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -359,8 +366,6 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "10.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fa8b40a3761cd849cfe800c59f6413cbb22dcaf506bf3495f6f67acd3a125f"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -379,6 +384,7 @@ version = "4.5.0"
 dependencies = [
  "agave-cpu-utils",
  "agave-event-system",
+ "agave-feature-set",
  "agave-fs",
  "agave-logger",
  "agave-snapshots",
@@ -410,6 +416,7 @@ dependencies = [
  "serde_yaml",
  "solana-account",
  "solana-accounts-db",
+ "solana-bls-signatures",
  "solana-clap-utils",
  "solana-cli-config",
  "solana-cli-output",
@@ -446,6 +453,7 @@ dependencies = [
  "solana-streamer",
  "solana-system-interface",
  "solana-test-validator",
+ "solana-time-utils",
  "solana-turbine",
  "solana-unified-scheduler-pool",
  "solana-validator-exit",
@@ -454,6 +462,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -461,6 +472,7 @@ name = "agave-votor"
 version = "4.5.0"
 dependencies = [
  "agave-bls-sigverify",
+ "agave-feature-set",
  "agave-logger",
  "agave-math-utils",
  "agave-votor-messages",
@@ -487,6 +499,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-rpc",
  "solana-runtime",
+ "solana-sha256-hasher",
  "solana-signature",
  "solana-signer",
  "solana-signer-store",
@@ -498,6 +511,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -538,6 +553,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -1028,6 +1044,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-lc-sys"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+]
+
+[[package]]
 name = "aya"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1251,6 +1280,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1588,6 +1618,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1850,9 +1889,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.6"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe3e9d21d39e6f39ff46e03d5b621424f88ee23d8a1672c6bfc9ccc7f2da4f6a"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2079,6 +2118,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -2118,6 +2158,12 @@ name = "downcast"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "eager"
@@ -2473,6 +2519,12 @@ name = "fragile"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2141d6d6c8512188a7891b4b01590a45f6dac67afb4f255c4124dbb86d4eaa"
+
+[[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "funty"
@@ -2950,6 +3002,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -3947,6 +4000,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
 name = "mockall"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3991,6 +4060,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -6206,6 +6287,7 @@ dependencies = [
  "solana-vote-program",
  "solana-zk-elgamal-proof-program",
  "solana-zk-token-proof-program",
+ "x1-mldsa-rekey-program",
 ]
 
 [[package]]
@@ -6614,6 +6696,10 @@ dependencies = [
  "tokio-util 0.7.19",
  "trees",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
 ]
 
 [[package]]
@@ -6630,9 +6716,12 @@ dependencies = [
  "solana-sdk-ids",
  "solana-svm-transaction",
  "solana-system-interface",
+ "solana-transaction",
  "solana-transaction-error",
  "solana-vote-program",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -6765,6 +6854,7 @@ dependencies = [
  "solana-transaction-error",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
@@ -6894,8 +6984,23 @@ dependencies = [
 name = "solana-fee"
 version = "4.5.0"
 dependencies = [
+ "agave-feature-set",
+ "log",
+ "solana-borsh",
+ "solana-builtins-default-costs",
+ "solana-compute-budget",
+ "solana-compute-budget-instruction",
+ "solana-compute-budget-interface",
  "solana-fee-structure",
+ "solana-packet",
+ "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
  "solana-svm-transaction",
+ "solana-transaction",
+ "solana-vote-interface",
+ "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -7069,6 +7174,8 @@ dependencies = [
  "static_assertions",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -7371,6 +7478,10 @@ dependencies = [
  "tokio-stream",
  "trees",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -7428,8 +7539,6 @@ dependencies = [
 [[package]]
 name = "solana-message"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e850dc12128011de32eaee7628faf59d94d6366ffa25a986714d8449eed65ac5"
 dependencies = [
  "blake3",
  "serde",
@@ -7597,6 +7706,7 @@ dependencies = [
  "solana-vote",
  "solana-vote-program",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
@@ -8081,6 +8191,7 @@ dependencies = [
  "tokio",
  "tokio-util 0.7.19",
  "wincode",
+ "x1-mldsa-account",
 ]
 
 [[package]]
@@ -8311,6 +8422,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
+ "x1-mldsa-rekey-program",
 ]
 
 [[package]]
@@ -8331,12 +8445,15 @@ dependencies = [
  "solana-program-entrypoint",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-signature",
  "solana-svm-transaction",
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
  "wincode",
+ "x1-mldsa-account",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -9521,6 +9638,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -9613,8 +9731,6 @@ dependencies = [
 [[package]]
 name = "solana-svm-transaction"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd7d666492c0930df25d2def2be8e84a5fcd7a65b5ec36f4247f6add6b71ef8b"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -9671,6 +9787,8 @@ dependencies = [
  "solana-transaction-context",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
 ]
 
 [[package]]
@@ -9838,6 +9956,7 @@ name = "solana-tls-utils"
 version = "4.5.0"
 dependencies = [
  "anza-quinn",
+ "aws-lc-sys",
  "rustls",
  "rustls-webpki",
  "solana-keypair",
@@ -9902,13 +10021,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util 0.7.19",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
 name = "solana-transaction"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
 dependencies = [
  "serde",
  "serde_derive",
@@ -9919,6 +10037,7 @@ dependencies = [
  "solana-message",
  "solana-sanitize",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-short-vec",
  "solana-signature",
  "solana-signer",
@@ -10064,6 +10183,8 @@ dependencies = [
  "solana-transaction-error",
  "thiserror 2.0.21",
  "wincode",
+ "x1-mldsa-identity",
+ "x1-mldsa-pq",
 ]
 
 [[package]]
@@ -10210,6 +10331,7 @@ dependencies = [
  "solana-transaction-context",
  "solana-vote-interface",
  "wincode",
+ "x1-mldsa-program",
 ]
 
 [[package]]
@@ -10533,6 +10655,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "stable_deref_trait"
@@ -12018,6 +12143,78 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
 dependencies = [
  "tap",
+]
+
+[[package]]
+name = "x1-mldsa-account"
+version = "4.5.0"
+dependencies = [
+ "solana-pubkey 4.4.0",
+ "solana-sha256-hasher",
+ "solana-signature",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
+]
+
+[[package]]
+name = "x1-mldsa-identity"
+version = "4.5.0"
+dependencies = [
+ "hex",
+ "ml-dsa",
+ "serde_json",
+ "solana-instruction 4.0.0",
+ "solana-pubkey 4.4.0",
+ "solana-sha256-hasher",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
+ "zeroize",
+]
+
+[[package]]
+name = "x1-mldsa-pq"
+version = "4.5.0"
+dependencies = [
+ "anza-quinn",
+ "solana-pubkey 4.4.0",
+ "solana-sha256-hasher",
+ "tokio",
+ "x1-mldsa-identity",
+ "x1-mldsa-program",
+ "x1-mldsa-verify",
+]
+
+[[package]]
+name = "x1-mldsa-program"
+version = "4.5.0"
+dependencies = [
+ "solana-define-syscall 5.3.0",
+ "solana-instruction 4.0.0",
+ "solana-pubkey 4.4.0",
+ "solana-sha256-hasher",
+]
+
+[[package]]
+name = "x1-mldsa-rekey-program"
+version = "4.5.0"
+dependencies = [
+ "solana-instruction 4.0.0",
+ "solana-instruction-error 3.1.0",
+ "solana-program-runtime",
+ "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
+ "solana-system-interface",
+ "x1-mldsa-account",
+ "x1-mldsa-pq",
+ "x1-mldsa-verify",
+]
+
+[[package]]
+name = "x1-mldsa-verify"
+version = "4.5.0"
+dependencies = [
+ "aws-lc-sys",
+ "log",
 ]
 
 [[package]]
