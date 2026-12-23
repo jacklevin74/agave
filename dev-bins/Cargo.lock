@@ -370,6 +370,7 @@ dependencies = [
  "tokio",
  "wincode",
  "x1-mldsa-program",
+ "x1-mldsa-verify",
 ]
 
 [[package]]

@@ -43,7 +43,9 @@
 //! enabled on a live network until differential testing and a coordinated
 //! rollout are agreed**: a signature on which the two libraries disagreed
 //! would fork the validators that have it from those that do not. [`BACKEND`]
-//! says which build this is, and the validator logs it at boot.
+//! says which build this is. The validator logs it at boot and
+//! `agave-ledger-tool` on every run, and a build with the feature also shows it
+//! in `--version` ([`version_with_backend`]).
 //!
 //! RustCrypto `ml-dsa` is only a dev-dependency: the differential tests in
 //! `tests/` compare AWS-LC against it on random, tampered, ACVP and
@@ -62,6 +64,17 @@ use fastpq as backend;
 
 /// The backend compiled in: `"aws-lc"`, unless the `fastpq` feature is on.
 pub const BACKEND: &str = backend::NAME;
+
+/// `version` for `--version` output: unchanged in a default build; any other
+/// backend is appended, so that such a binary can be recognized without
+/// running it as a validator.
+pub fn version_with_backend(version: &str) -> String {
+    if cfg!(feature = "fastpq") {
+        format!("{version} [ML-DSA verify backend: {BACKEND}]")
+    } else {
+        version.to_string()
+    }
+}
 
 /// Run the backend's start-up checks now and return [`BACKEND`].
 ///
@@ -215,6 +228,16 @@ mod tests {
     #[test]
     fn backend_is_aws_lc_on_every_arch() {
         assert_eq!(BACKEND, "aws-lc");
+        assert_eq!(version_with_backend("4.5.0 (src)"), "4.5.0 (src)");
+    }
+
+    #[cfg(feature = "fastpq")]
+    #[test]
+    fn version_names_the_fastpq_backend() {
+        assert_eq!(
+            version_with_backend("4.5.0 (src)"),
+            "4.5.0 (src) [ML-DSA verify backend: fastpq (ML-DSA-44/87), aws-lc (ML-DSA-65)]"
+        );
     }
 
     #[test]

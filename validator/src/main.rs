@@ -14,8 +14,8 @@ static GLOBAL: Jemalloc = Jemalloc;
 
 pub fn main() {
     let default_args = DefaultArgs::new();
-    let solana_version = solana_version::version!();
-    let cli_app = app(solana_version, &default_args);
+    let version = x1_mldsa_verify::version_with_backend(solana_version::version!());
+    let cli_app = app(&version, &default_args);
     let matches = cli_app.get_matches();
 
     let ledger_path = PathBuf::from(matches.value_of("ledger_path").unwrap());
@@ -73,7 +73,7 @@ pub fn main() {
     match (subcommand, maybe_subcommand_matches) {
         ("init", _) => commands::run::execute(
             &matches,
-            solana_version,
+            &version,
             commands::run::execute::Operation::Initialize,
             run_config,
         )
@@ -81,7 +81,7 @@ pub fn main() {
         .map_err(commands::Error::Dynamic),
         ("", _) | ("run", _) => commands::run::execute(
             &matches,
-            solana_version,
+            &version,
             commands::run::execute::Operation::Run,
             run_config,
         )

@@ -63,8 +63,8 @@ fn main() {
     }
 
     let default_args = cli::DefaultTestArgs::new();
-    let version = solana_version::version!();
-    let matches = cli::test_app(version, &default_args).get_matches();
+    let version = x1_mldsa_verify::version_with_backend(solana_version::version!());
+    let matches = cli::test_app(&version, &default_args).get_matches();
 
     let output = if matches.is_present("quiet") {
         Output::None

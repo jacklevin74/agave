@@ -109,6 +109,7 @@ tokio = { workspace = true }
 x1-mldsa-identity = { workspace = true }
 x1-mldsa-pq = { workspace = true }
 x1-mldsa-program = { workspace = true }
+x1-mldsa-verify = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = { workspace = true }

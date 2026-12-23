@@ -1599,9 +1599,10 @@ fn main() {
 
     let mut measure_total_execution_time = Measure::start("ledger tool");
 
+    let version = x1_mldsa_verify::version_with_backend(solana_version::version!());
     let matches = App::new(crate_name!())
         .about(crate_description!())
-        .version(solana_version::version!())
+        .version(version.as_str())
         .global_setting(AppSettings::ColoredHelp)
         .global_setting(AppSettings::InferSubcommands)
         .global_setting(AppSettings::UnifiedHelpMessage)
@@ -2311,6 +2312,9 @@ fn main() {
     agave_logger::initialize_logging(logfile);
 
     info!("{} {}", crate_name!(), solana_version::version!());
+    // The same line as the validator's at boot. The start-up checks run with
+    // the first ML-DSA verification.
+    info!("ML-DSA verify backend: {}", x1_mldsa_verify::BACKEND);
 
     let ledger_path = PathBuf::from(value_t_or_exit!(matches, "ledger_path", String));
 

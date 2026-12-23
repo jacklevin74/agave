@@ -97,6 +97,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 wincode = { workspace = true }
 x1-mldsa-program = { workspace = true }
+x1-mldsa-verify = { workspace = true }
 
 [target.'cfg(not(any(target_env = "msvc", target_os = "freebsd")))'.dependencies]
 jemallocator = { workspace = true }

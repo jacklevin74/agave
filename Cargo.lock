@@ -569,6 +569,7 @@ dependencies = [
  "x1-mldsa-identity",
  "x1-mldsa-pq",
  "x1-mldsa-program",
+ "x1-mldsa-verify",
 ]
 
 [[package]]
