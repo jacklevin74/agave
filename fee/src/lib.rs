@@ -482,8 +482,13 @@ fn is_vote_transaction(
 /// banking stage's vote path) admits only legacy messages, so honest votes are
 /// unchanged; a vote-shaped v0 or v1 transaction (no lookup tables, one
 /// vote-program instruction) pays the normal fee instead of landing for free.
+///
+/// A SIMD-0759 v2 message is never exempt, whatever the gates: no honest vote
+/// is v2, and its ML-DSA typed signers are verified by every validator, so they
+/// must be paid for.
 pub fn is_vote_fee_exempt(message: &impl SVMStaticMessage, fee_features: FeeFeatures) -> bool {
     !(fee_features.alpenglow && fee_features.alpenglow_genesis_reached)
+        && message.version() != TransactionVersion::Number(2)
         && !(fee_features.enable_mldsa_fee_model
             && !matches!(message.version(), TransactionVersion::Legacy(_)))
         && is_vote_transaction(
@@ -2764,6 +2769,69 @@ mod tests {
             AuthSignatureCount { total, mldsa_87 },
             features,
         )
+    }
+
+    /// A vote-shaped v2 transaction is never fee exempt, so its ML-DSA typed
+    /// signers are paid for, under every gate state (here: fee model off,
+    /// before the Alpenglow genesis). Honest legacy votes stay free.
+    #[test_case(false; "vote")]
+    #[test_case(true; "tower_sync")]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn test_vote_shaped_v2_pays_for_typed_signers(tower_sync: bool) {
+        let vote_account = Keypair::new();
+        let voter = Keypair::new();
+        let ix = if tower_sync {
+            vote_instruction::tower_sync(
+                &vote_account.pubkey(),
+                &voter.pubkey(),
+                solana_vote_interface::state::TowerSync::default(),
+            )
+        } else {
+            vote_instruction::vote(
+                &vote_account.pubkey(),
+                &voter.pubkey(),
+                Vote::new(vec![1, 2, 3], Hash::default()),
+            )
+        };
+        let message = solana_message::v1::Message::try_compile_with_config(
+            &voter.pubkey(),
+            &[ix],
+            Hash::default(),
+            solana_message::v1::TransactionConfig::default(),
+        )
+        .unwrap();
+        let v2 = SanitizedMessage::try_new(
+            solana_message::SanitizedVersionedMessage::try_new(
+                solana_message::VersionedMessage::V2(
+                    message,
+                    solana_message::v2::TypedSignatureTail::default(),
+                ),
+            )
+            .unwrap(),
+            solana_message::SimpleAddressLoader::Disabled,
+            &ReservedAccountKeys::empty_key_set(),
+        )
+        .unwrap();
+
+        for enable_mldsa_fee_model in [false, true] {
+            let features = FeeFeatures {
+                enable_mldsa_fee_model,
+                ..v2_fee_features()
+            };
+            assert!(!is_vote_fee_exempt(&v2, features));
+            let without = typed_fee(&v2, 0, 0, features);
+            let with = typed_fee(&v2, 1, 0, features);
+            assert!(without.transaction_fee() > 0);
+            assert!(with.transaction_fee() >= 14_400 * BASE_FEE_MULTIPLIER);
+            assert!(with.transaction_fee() > without.transaction_fee());
+        }
+
+        let features = FeeFeatures {
+            enable_mldsa_fee_model: false,
+            ..v2_fee_features()
+        };
+        let (_, legacy) = &vote_messages(tower_sync)[0];
+        assert!(is_vote_fee_exempt(legacy, features));
     }
 
     #[test]
