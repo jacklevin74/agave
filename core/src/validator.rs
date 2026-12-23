@@ -672,7 +672,8 @@ impl ValidatorTpuConfig {
         // validator binary configures them
         // (`validator/src/commands/run/args/tpu_config.rs`); sigverify and
         // the bank enforce the active limit.
-        let max_stream_data_bytes = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+        let max_stream_data_bytes =
+            agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE as u32;
         let stream_receive_window_size = agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE as u32;
         let tpu_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
@@ -3553,19 +3554,20 @@ const SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE: usize = rts_alloc::MAX_ALLOC_SIZE
 
 /// The startup warning for `--enable-scheduler-bindings`, if this binary can
 /// accept transactions the bridge cannot carry: v1 transactions of up to
-/// 12,288 bytes once `enable_tx_v1_8k` is active. The bridge drops each such
+/// 8,192 bytes with `enable_tx_v1_8k` and 12,288 with `enable_tx_v1_12k`. The bridge drops each such
 /// packet (`tpu_to_pack` `dropped_oversize`), so they never land in blocks
 /// produced by this leader.
 fn scheduler_bindings_transaction_size_warning() -> Option<String> {
-    let max_transaction_size = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
+    let max_transaction_size = agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE;
     (max_transaction_size > SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE).then(|| {
         format!(
             "WARNING: --enable-scheduler-bindings is set, but the external scheduler bridge can \
              only carry transactions of up to {SCHEDULER_BINDINGS_MAX_TRANSACTION_SIZE} bytes \
              while this validator accepts v1 transactions of up to {max_transaction_size} bytes \
-             once enable_tx_v1_8k is active. Larger transactions (for example ML-DSA-87 \
-             transfers) are dropped on this node's leader slots (tpu_to_pack dropped_oversize). \
-             Run without --enable-scheduler-bindings to include them."
+             once enable_tx_v1_12k is active (8192 with enable_tx_v1_8k). Larger transactions \
+             (for example ML-DSA-87 transfers) are dropped on this node's leader slots \
+             (tpu_to_pack dropped_oversize). Run without --enable-scheduler-bindings to include \
+             them."
         )
     })
 }

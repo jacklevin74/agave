@@ -7,7 +7,7 @@ use {
     solana_signer::Signer,
 };
 
-/// X1 transaction size cap with `enable_tx_v1_8k`.
+/// X1 transaction size cap with `enable_tx_v1_12k`.
 const MAX_SIZE: usize = 12_288;
 
 fn key44(n: u8) -> TypedMlDsaKeypair {

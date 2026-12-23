@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import {
   MlDsaKeypair, DEFAULT_PARAMETER_SET, readKeyFile, writeKeyFile, readSolanaKeypair, fromHex, bs58decode,
-  buildVerifyTx, buildHybridTx, buildNativeTransferTx, Rpc, toBase64, needsTxV1_8k, MAX_V1_TX_SIZE, MAX_V1_TX_SIZE_8K,
+  buildVerifyTx, buildHybridTx, buildNativeTransferTx, Rpc, toBase64, needsTxV1_8k, needsTxV1_12k, MAX_V1_TX_SIZE, MAX_V1_TX_SIZE_8K, MAX_V1_TX_SIZE_12K,
 } from '../src/index.js';
 
 const NATIVE_PARAMETER_SETS = [44, 87];
@@ -33,7 +33,8 @@ async function send(build) {
   const recentBlockhash = args.blockhash ?? (await rpc.latestBlockhash());
   const tx = build(recentBlockhash);
   if (needsTxV1_8k(tx.size)) {
-    console.error(`note: ${tx.size} bytes is over the ${MAX_V1_TX_SIZE}-byte v1 limit; the cluster needs enable_tx_v1_8k (v1 up to ${MAX_V1_TX_SIZE_8K} bytes)`);
+    const [gate, cap] = needsTxV1_12k(tx.size) ? ['enable_tx_v1_12k', MAX_V1_TX_SIZE_12K] : ['enable_tx_v1_8k', MAX_V1_TX_SIZE_8K];
+    console.error(`note: ${tx.size} bytes is over the ${MAX_V1_TX_SIZE}-byte v1 limit; the cluster needs ${gate} (v1 up to ${cap} bytes)`);
   }
   if (args['dry-run']) {
     console.log(JSON.stringify({ signature: tx.signature, size: tx.size, base64: toBase64(tx.wire) }));

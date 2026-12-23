@@ -28,7 +28,7 @@ kp.nativeAddress();  // v2: first bump 255..0 with sha256("x1-mldsa-account-v2" 
                      // (p = 44 or 87: native accounts take ML-DSA-44 and ML-DSA-87 keys; 65 throws)
 kp.sign(msg, ctx);   // pure ML-DSA, always deterministic; ctx 'x1-mldsa-account-v1' is reserved and throws
 
-// v1 transactions (SIMD-0385; 4096 bytes, or up to 12288 with enable_tx_v1_8k)
+// v1 transactions (SIMD-0385; 4096 bytes, 8192 with enable_tx_v1_8k, 12288 with enable_tx_v1_12k)
 const rpc = new Rpc('http://127.0.0.1:18899');
 const transfer = buildNativeTransferTx({ keypair: kp, to, lamports: 1000n, recentBlockhash: await rpc.latestBlockhash() });
 const payer = await readSolanaKeypair('payer.json');   // Ed25519 fee payer (throwaway)
@@ -50,8 +50,9 @@ the same wire bytes; never re-sign. The context `x1-mldsa-account-v1` (`NATIVE_S
 native-account transaction payloads: `kp.sign`, `signedMldsaInstruction`, `buildVerifyTx` and `buildHybridTx` refuse
 it (see `RESERVED_SIGNING_CONTEXTS` and `isReservedSigningContext(ctx)`); only `buildNativeTx` signs with it.
 
-Size limits: `MAX_V1_TX_SIZE` (4096) is the v1 limit without `enable_tx_v1_8k`, and `MAX_V1_TX_SIZE_8K` (12288) is the
-limit with it. The builders (`checkSize`) refuse anything over 12288 bytes and accept 4097..=12288.
+Size limits: `MAX_V1_TX_SIZE` (4096) is the v1 limit without a large-transaction gate, `MAX_V1_TX_SIZE_8K` (8192)
+the limit with `enable_tx_v1_8k` and `MAX_V1_TX_SIZE_12K` (12288) with `enable_tx_v1_12k`. The builders (`checkSize`)
+refuse anything over 12288 bytes. `needsTxV1_12k(size)` is true above 8192 bytes.
 `needsTxV1_8k(size)` tells you whether the cluster must have `enable_tx_v1_8k`
 (`ENABLE_TX_V1_8K_FEATURE`), and the JS CLI prints a note on stderr when it does.
 

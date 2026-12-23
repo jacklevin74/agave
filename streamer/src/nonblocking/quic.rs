@@ -71,7 +71,7 @@ const CONNECTION_CLOSE_REASON_INVALID_STREAM: &[u8] = b"invalid_stream";
 /// transactions in flight. The connection itself stays open.
 ///
 /// The limit applies to every stream larger than `PACKET_DATA_SIZE` (1232
-/// bytes), whatever its size class and independently of `enable_tx_v1_8k`: it
+/// bytes), whatever its size class and independently of the large-transaction gates: it
 /// also covers the 1233..=4096-byte v1 transactions accepted since
 /// `enable_tx_v1`. The transaction in a stopped stream is dropped, not queued.
 /// A client sees the stop as a stream write error carrying code 6 (quinn
@@ -2880,7 +2880,7 @@ pub mod test {
     }
 
     /// The 1233..=4096-byte v1 class (the only large class while
-    /// `enable_tx_v1_8k` is off) goes through the same in-flight limit as 8 KiB
+    /// `enable_tx_v1_8k` is off) goes through the same in-flight limit as 12 KiB
     /// transactions, with a 4096-byte stream limit as well as with 8192 or 12,288.
     #[test]
     fn test_large_transaction_limit_covers_1233_to_4096_bytes_max_stream_4096() {

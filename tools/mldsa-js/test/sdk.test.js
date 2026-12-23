@@ -231,7 +231,7 @@ test('oversize hybrid is rejected (12288-byte cap; > 4096 needs enable_tx_v1_8k)
   assert.ok(needsTxV1_8k(tx.size));
   assert.throws(
     () => buildHybridTx({ payer, keypair: kp, ed25519Signer: edSigner, message: new Uint8Array(8296), recentBlockhash: BLOCKHASH }),
-    /over the 12288-byte v1 limit \(enable_tx_v1_8k\) by 94$/,
+    /over the 12288-byte v1 limit \(enable_tx_v1_12k\) by 94$/,
   );
 });
 
@@ -477,7 +477,8 @@ test('native scheme tags, auth data and slot (ML-DSA-87 = tag 3, 65 reserved)', 
   assert.throws(() => sdk.nativeSignatureSlot(new Uint8Array(3309)), /pass it explicitly/);
   assert.equal(sdk.ENABLE_MLDSA_87_FEATURE, 'GzxqSKRLMNGVr9CL3ZezfJBoskgeQrmoQLEMx4Na8yVB');
   assert.equal(sdk.ENABLE_TX_V1_8K_FEATURE, 'AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf');
-  assert.deepEqual([sdk.MAX_V1_TX_SIZE, sdk.MAX_V1_TX_SIZE_8K], [4096, 12288]);
+  assert.equal(sdk.ENABLE_TX_V1_12K_FEATURE, 'H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG');
+  assert.deepEqual([sdk.MAX_V1_TX_SIZE, sdk.MAX_V1_TX_SIZE_8K, sdk.MAX_V1_TX_SIZE_12K], [4096, 8192, 12288]);
 });
 
 test('native ML-DSA-44 and -87 transfer + hybrid: sizes, zeroed payload, local verification', async () => {
@@ -580,7 +581,7 @@ test('v1 size boundary: 12288 bytes accepted, 12289 rejected (native -87 and pla
   const base = native(0).size;
   assert.equal(native(12288 - base).size, 12288);
   sdk.verifyNativeTx(native(12288 - base).wire);
-  assert.throws(() => native(12289 - base), /12289 bytes, over the 12288-byte v1 limit \(enable_tx_v1_8k\) by 1$/);
+  assert.throws(() => native(12289 - base), /12289 bytes, over the 12288-byte v1 limit \(enable_tx_v1_12k\) by 1$/);
   // Plain Ed25519-signed v1 tx.
   const { ed25519 } = await import('@noble/curves/ed25519.js');
   const plain = (n) => {
@@ -592,6 +593,7 @@ test('v1 size boundary: 12288 bytes accepted, 12289 rejected (native -87 and pla
   assert.throws(() => sdk.checkSize(plain(12289 - pbase)), /by 1$/);
   assert.equal(sdk.checkSize(plain(4097 - pbase)).size, 4097);
   assert.ok(sdk.needsTxV1_8k(4097) && !sdk.needsTxV1_8k(4096));
+  assert.ok(sdk.needsTxV1_12k(8193) && !sdk.needsTxV1_12k(8192));
 });
 
 test('Rpc.feeForMessage sends the v1 message bytes (no signatures) to getFeeForMessage', async () => {

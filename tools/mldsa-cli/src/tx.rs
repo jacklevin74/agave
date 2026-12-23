@@ -3,8 +3,9 @@
 //!
 //! ML-DSA-44 public key + signature is 3732 bytes, so these transactions
 //! only fit the v1 format (`enable_tx_v1`, 4096 bytes). ML-DSA-87 (7219
-//! bytes) and anything else over 4096 bytes needs the 12 KiB v1 cap of
-//! `enable_tx_v1_8k` (12288 bytes); [`check_size`] allows up to 12288. RPC
+//! bytes) and anything else over 4096 bytes needs `enable_tx_v1_8k` (8192
+//! bytes) or, above that, `enable_tx_v1_12k` (12288 bytes); [`check_size`]
+//! allows up to 12288. RPC
 //! `sendTransaction` accepts v1 transactions on branches that carry tachyon
 //! PR #63.
 
@@ -34,8 +35,10 @@ pub const SYSTEM_PROGRAM_ID: Pubkey = solana_pubkey::pubkey!("111111111111111111
 
 /// Maximum serialized v1 transaction size without `enable_tx_v1_8k` (4096).
 pub const MAX_V1_TX_SIZE: usize = v1::MAX_TRANSACTION_SIZE;
-/// Maximum serialized v1 transaction size with `enable_tx_v1_8k` (12288).
-pub const MAX_V1_TX_SIZE_8K: usize = 12 * 1024;
+/// Maximum serialized v1 transaction size with `enable_tx_v1_8k` (8192).
+pub const MAX_V1_TX_SIZE_8K: usize = 8 * 1024;
+/// Maximum serialized v1 transaction size with `enable_tx_v1_12k` (12288).
+pub const MAX_V1_TX_SIZE_12K: usize = 12 * 1024;
 
 /// v1 transaction-config knobs. v1 transactions default to a zero
 /// compute-unit and loaded-accounts-data budget, so both are set by default.
@@ -278,8 +281,9 @@ pub fn wire_bytes(tx: &VersionedTransaction) -> Result<Vec<u8>> {
 }
 
 /// Fail early, with the byte count, if `tx` is too large for v1 even with
-/// `enable_tx_v1_8k` (12288 bytes). A size over 4096 is accepted here but
-/// needs `enable_tx_v1_8k` on the cluster (see [`needs_tx_v1_8k`]).
+/// `enable_tx_v1_12k` (12288 bytes). A size over 4096 is accepted here but
+/// needs `enable_tx_v1_8k` or `enable_tx_v1_12k` on the cluster (see
+/// [`needs_tx_v1_8k`] and [`needs_tx_v1_12k`]).
 pub fn check_size(tx: &VersionedTransaction) -> Result<usize> {
     let size = wire_bytes(tx)?.len();
     check_wire_size(size)?;
@@ -288,21 +292,27 @@ pub fn check_size(tx: &VersionedTransaction) -> Result<usize> {
 
 /// The size rule of [`check_size`] on a byte count.
 pub fn check_wire_size(size: usize) -> Result<()> {
-    if size > MAX_V1_TX_SIZE_8K {
+    if size > MAX_V1_TX_SIZE_12K {
         bail!(
-            "transaction is {size} bytes, over the {MAX_V1_TX_SIZE_8K}-byte v1 limit \
-             (enable_tx_v1_8k) by {} bytes (shorten the message or the instruction data; the v1 \
+            "transaction is {size} bytes, over the {MAX_V1_TX_SIZE_12K}-byte v1 limit \
+             (enable_tx_v1_12k) by {} bytes (shorten the message or the instruction data; the v1 \
              config fields cost only 4-8 bytes each and are needed for a non-zero budget)",
-            size - MAX_V1_TX_SIZE_8K
+            size - MAX_V1_TX_SIZE_12K
         );
     }
     Ok(())
 }
 
 /// True if a transaction of `size` bytes exceeds the 4096-byte v1 limit and
-/// so lands only where `enable_tx_v1_8k` is active.
+/// so lands only where `enable_tx_v1_8k` (or `enable_tx_v1_12k`) is active.
 pub fn needs_tx_v1_8k(size: usize) -> bool {
     size > MAX_V1_TX_SIZE
+}
+
+/// True if a transaction of `size` bytes is over 8192 bytes and so lands only
+/// where `enable_tx_v1_12k` is active.
+pub fn needs_tx_v1_12k(size: usize) -> bool {
+    size > MAX_V1_TX_SIZE_8K
 }
 
 /// Outcome of a sent transaction, as recorded in RESULTS.md / results.json.
@@ -587,7 +597,7 @@ mod tests {
         // Over 12288 bytes: refused with the count.
         let err = check_size(&build(8396)).unwrap_err().to_string();
         assert!(
-            err.contains("over the 12288-byte v1 limit (enable_tx_v1_8k) by 46 bytes"),
+            err.contains("over the 12288-byte v1 limit (enable_tx_v1_12k) by 46 bytes"),
             "{err}"
         );
     }
@@ -613,8 +623,12 @@ mod tests {
         let err = check_size(&at(12_289)).unwrap_err().to_string();
         assert!(err.contains("by 1 bytes"), "{err}");
         assert_eq!(check_size(&at(4097)).unwrap(), 4097);
-        assert!(check_wire_size(MAX_V1_TX_SIZE_8K).is_ok());
-        assert!(check_wire_size(MAX_V1_TX_SIZE_8K + 1).is_err());
-        assert_eq!((MAX_V1_TX_SIZE, MAX_V1_TX_SIZE_8K), (4096, 12_288));
+        assert!(check_wire_size(MAX_V1_TX_SIZE_12K).is_ok());
+        assert!(check_wire_size(MAX_V1_TX_SIZE_12K + 1).is_err());
+        assert_eq!(
+            (MAX_V1_TX_SIZE, MAX_V1_TX_SIZE_8K, MAX_V1_TX_SIZE_12K),
+            (4096, 8192, 12_288)
+        );
+        assert!(!needs_tx_v1_12k(8192) && needs_tx_v1_12k(8193));
     }
 }

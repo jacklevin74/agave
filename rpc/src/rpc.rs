@@ -5063,12 +5063,12 @@ fn rpc_perf_sample_from_perf_sample(slot: u64, sample: PerfSample) -> RpcPerfSam
 // Base58 encoding is deprecated, not increased for v1 transactions
 const MAX_BASE58_SIZE: usize = 1683; // Golden, bump if PACKET_DATA_SIZE changes
 // Cap base64 based on the largest supported transaction version,
-// which is v1 (and SIMD-0759 v2): X1 12288 bytes with `enable_tx_v1_8k` (the
+// which is v1 (and SIMD-0759 v2): X1 12288 bytes with `enable_tx_v1_12k` (the
 // bank's feature set, checked by `verify_transaction_size` once the bank is
-// known, decides between 4096 and 12288).
+// known, decides between 4096, 8192 and 12288).
 const MAX_BASE64_SIZE: usize = 16384; // ceil(12288 / 3) * 4
 // X1: the largest v1 payload any feature set accepts.
-const MAX_V1_RAW_SIZE: usize = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE;
+const MAX_V1_RAW_SIZE: usize = agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE;
 // Legacy/v0 transactions are still capped at PACKET_DATA_SIZE (1232 bytes).
 const MAX_BASE64_LEGACY_SIZE: usize = 1644; // ceil(1232 / 3) * 4
 
@@ -5133,8 +5133,8 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
 
 /// X1: reject a decoded transaction or message that is larger than `bank`'s
 /// feature set allows: v1 and v2 payloads over 4096 bytes need
-/// `enable_tx_v1_8k` (`decode_wire` admits up to 12288 before the bank is
-/// known). Legacy / v0 keep `PACKET_DATA_SIZE` (already enforced by
+/// `enable_tx_v1_8k`, over 8192 bytes `enable_tx_v1_12k` (`decode_wire` admits
+/// up to 12288 before the bank is known). Legacy / v0 keep `PACKET_DATA_SIZE` (already enforced by
 /// `decode_wire` and sanitization). v2 is also refused while the bank does not
 /// accept it (`accepts_tx_v2`), since TPU sigverify would drop it silently.
 fn verify_transaction_size(version: TransactionVersion, size: usize, bank: &Bank) -> Result<()> {
@@ -5144,10 +5144,10 @@ fn verify_transaction_size(version: TransactionVersion, size: usize, bank: &Bank
             TransactionError::UnsupportedVersion
         )));
     }
-    let max_size = agave_feature_set::max_transaction_size(
-        matches!(version, TransactionVersion::V1 | TransactionVersion::V2),
-        bank.feature_set.snapshot().enable_tx_v1_8k,
-    );
+    let max_size = bank.feature_set.snapshot().max_transaction_size(matches!(
+        version,
+        TransactionVersion::V1 | TransactionVersion::V2
+    ));
     if size > max_size {
         return Err(Error::invalid_params(format!(
             "decoded data too large: {size} bytes (max: {max_size} bytes)"
@@ -11691,15 +11691,22 @@ pub mod tests {
 
     /// X1 `enable_tx_v1_8k`: `decode_wire` admits v1 payloads up to 12288
     /// bytes; the bank's feature set decides between 4096 and 12288.
-    #[test_case(false; "tx_v1_8k_off")]
-    #[test_case(true; "tx_v1_8k_on")]
-    fn test_verify_transaction_size_tx_v1_8k_gate(enable_tx_v1_8k: bool) {
+    #[test_case(false, false, 4096; "no_large_gate")]
+    #[test_case(true, false, 8192; "tx_v1_8k_only")]
+    #[test_case(false, true, 12_288; "tx_v1_12k_only")]
+    #[test_case(true, true, 12_288; "tx_v1_8k_and_12k")]
+    fn test_verify_transaction_size_large_gates(large_8k: bool, large_12k: bool, cap: usize) {
         let genesis = create_genesis_config(100);
         let mut bank = Bank::new_for_tests(&genesis.genesis_config);
-        if enable_tx_v1_8k {
-            bank.activate_feature(&agave_feature_set::enable_tx_v1_8k::id());
-        } else {
-            bank.deactivate_feature(&agave_feature_set::enable_tx_v1_8k::id());
+        for (on, id) in [
+            (large_8k, agave_feature_set::enable_tx_v1_8k::id()),
+            (large_12k, agave_feature_set::enable_tx_v1_12k::id()),
+        ] {
+            if on {
+                bank.activate_feature(&id);
+            } else {
+                bank.deactivate_feature(&id);
+            }
         }
         let payer = Keypair::new();
         let check = |wire: &[u8]| {
@@ -11709,7 +11716,7 @@ pub mod tests {
 
         // v1 at the old cap is always fine.
         assert!(check(&v1_transaction_of_size(&payer, 4096, Hash::default())).is_ok());
-        // 4097..=12288 only with the gate.
+        // 4097..=12288 only with a large-transaction gate.
         for size in [4097, 8192, 8193, 12_288] {
             let wire = v1_transaction_of_size(&payer, size, Hash::default());
             // decode itself accepts it either way ...
@@ -11720,13 +11727,13 @@ pub mod tests {
             .unwrap();
             assert_eq!(decoded, wire);
             // ... the bank's feature set decides.
-            if enable_tx_v1_8k {
+            if size <= cap {
                 assert!(check(&wire).is_ok());
             } else {
                 assert_eq!(
                     check(&wire).unwrap_err(),
                     Error::invalid_params(format!(
-                        "decoded data too large: {size} bytes (max: 4096 bytes)"
+                        "decoded data too large: {size} bytes (max: {cap} bytes)"
                     ))
                 );
             }
@@ -11856,17 +11863,25 @@ pub mod tests {
             let version = agave_transaction_view::transaction_version::TransactionVersion::V2;
             verify_transaction_size(version, size, bank)
         };
-        for enable_tx_v1_8k in [false, true] {
-            if enable_tx_v1_8k {
-                bank.activate_feature(&agave_feature_set::enable_tx_v1_8k::id());
-            } else {
-                bank.deactivate_feature(&agave_feature_set::enable_tx_v1_8k::id());
+        for (large_8k, large_12k, cap) in [
+            (false, false, 4096),
+            (true, false, 8192),
+            (false, true, 12_288),
+            (true, true, 12_288),
+        ] {
+            for (on, id) in [
+                (large_8k, agave_feature_set::enable_tx_v1_8k::id()),
+                (large_12k, agave_feature_set::enable_tx_v1_12k::id()),
+            ] {
+                if on {
+                    bank.activate_feature(&id);
+                } else {
+                    bank.deactivate_feature(&id);
+                }
             }
-            assert!(check(4096, &bank).is_ok());
-            assert_eq!(check(4097, &bank).is_ok(), enable_tx_v1_8k);
-            assert_eq!(check(8193, &bank).is_ok(), enable_tx_v1_8k);
-            assert_eq!(check(12_288, &bank).is_ok(), enable_tx_v1_8k);
-            assert!(check(12_289, &bank).is_err());
+            for size in [4096, 4097, 8192, 8193, 12_288, 12_289] {
+                assert_eq!(check(size, &bank).is_ok(), size <= cap, "{size}");
+            }
         }
 
         for feature in [
@@ -11979,6 +11994,7 @@ pub mod tests {
                 &mut genesis_config_info.genesis_config,
                 &vec![
                     agave_feature_set::enable_tx_v1_8k::id(),
+                    agave_feature_set::enable_tx_v1_12k::id(),
                     agave_feature_set::enable_mldsa_accounts::id(),
                 ],
             );

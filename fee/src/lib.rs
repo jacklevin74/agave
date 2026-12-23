@@ -4,7 +4,7 @@ use {
     agave_feature_set::{
         FeatureSet, V1_DEFAULT_MAX_TRANSACTION_SIZE, alpenglow, enable_mldsa_87,
         enable_mldsa_accounts, enable_mldsa_fee_model, enable_mldsa_precompile,
-        enable_secp256r1_precompile, enable_tx_v1_8k, enable_x1_tx_v1_fees,
+        enable_secp256r1_precompile, enable_tx_v1_8k, enable_tx_v1_12k, enable_x1_tx_v1_fees,
         enforce_minimum_transaction_fee, require_vote_submission_for_fee_exemption,
         validate_fee_vote_transaction_instructions,
     },
@@ -94,10 +94,13 @@ pub struct FeeFeatures {
     /// `x1_mldsa_program::MLDSA_87_VERIFY_COMPUTE_UNITS` instead of
     /// [`MLDSA_VERIFY_COMPUTE_UNITS`] (see `x1_mldsa_program::verify_compute_units`).
     pub enable_mldsa_87: bool,
-    /// X1 `enable_tx_v1_8k`: when active, v1 transactions may be up to 12288
+    /// X1 `enable_tx_v1_8k`: when active, v1 transactions may be up to 8192
     /// bytes and every v1 byte above 4096 is charged
     /// [`V1_LARGE_TRANSACTION_LAMPORTS_PER_BYTE`].
     pub enable_tx_v1_8k: bool,
+    /// X1 `enable_tx_v1_12k`: when active, v1 transactions may be up to 12288
+    /// bytes, charged the same way.
+    pub enable_tx_v1_12k: bool,
     /// X1 `enable_x1_tx_v1_fees`: while active, v1 (SIMD-0385) messages are
     /// priced under the [v1 fee rules](FeeFeatures::v1_fee_rules). The fee
     /// code reads only this gate, not `enable_tx_v1`; the node accepts v1
@@ -174,6 +177,7 @@ impl From<&FeatureSet> for FeeFeatures {
             enable_mldsa_precompile: feature_set.is_active(&enable_mldsa_precompile::ID),
             enable_mldsa_87: feature_set.is_active(&enable_mldsa_87::ID),
             enable_tx_v1_8k: feature_set.is_active(&enable_tx_v1_8k::ID),
+            enable_tx_v1_12k: feature_set.is_active(&enable_tx_v1_12k::ID),
             enable_x1_tx_v1_fees: feature_set.is_active(&enable_x1_tx_v1_fees::ID),
             alpenglow: feature_set.is_active(&alpenglow::ID),
             alpenglow_genesis_reached: false,
@@ -182,7 +186,8 @@ impl From<&FeatureSet> for FeeFeatures {
 }
 
 /// Lamports charged per v1 transaction byte above
-/// [`V1_DEFAULT_MAX_TRANSACTION_SIZE`] (4096) once `enable_tx_v1_8k` is active.
+/// [`V1_DEFAULT_MAX_TRANSACTION_SIZE`] (4096) once `enable_tx_v1_8k` or
+/// `enable_tx_v1_12k` is active.
 ///
 /// 10 lamports/byte is one compute unit per byte at [`BASE_FEE_MULTIPLIER`],
 /// so a maximal 12288-byte v1 transaction pays at most
@@ -290,7 +295,9 @@ fn size_surcharge(
     typed_signers: AuthSignatureCount,
     fee_features: FeeFeatures,
 ) -> u64 {
-    if !fee_features.enable_tx_v1_8k || !is_v1_or_v2(message.version()) {
+    if !(fee_features.enable_tx_v1_8k || fee_features.enable_tx_v1_12k)
+        || !is_v1_or_v2(message.version())
+    {
         return 0;
     }
     billable_transaction_size(message, typed_signers)
@@ -930,6 +937,7 @@ mod tests {
             enable_mldsa_precompile: false,
             enable_mldsa_87: false,
             enable_tx_v1_8k: false,
+            enable_tx_v1_12k: false,
             enable_x1_tx_v1_fees: false,
             alpenglow: false,
             alpenglow_genesis_reached: false,
@@ -1171,6 +1179,7 @@ mod tests {
             enable_mldsa_precompile: false,
             enable_mldsa_87: false,
             enable_tx_v1_8k: false,
+            enable_tx_v1_12k: false,
             enable_x1_tx_v1_fees: false,
             alpenglow: false,
             alpenglow_genesis_reached: false,
@@ -1818,6 +1827,7 @@ mod tests {
     fn fee_features_8k(enable_tx_v1_8k: bool) -> FeeFeatures {
         FeeFeatures {
             enable_tx_v1_8k,
+            enable_tx_v1_12k: false,
             ..fee_features(true, true, true)
         }
     }
@@ -2420,6 +2430,7 @@ mod tests {
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
             enable_tx_v1_8k: true,
+            enable_tx_v1_12k: true,
             enable_x1_tx_v1_fees: true,
             ..fee_features(true, true, true)
         };
@@ -2734,6 +2745,7 @@ mod tests {
             enable_mldsa_precompile: true,
             enable_mldsa_87: true,
             enable_tx_v1_8k: true,
+            enable_tx_v1_12k: true,
             ..fee_features(true, false, true)
         }
     }
@@ -2776,6 +2788,7 @@ mod tests {
         // `enable_mldsa_accounts` nor the v1 auth entry cap applies.
         let features = FeeFeatures {
             enable_tx_v1_8k: false,
+            enable_tx_v1_12k: false,
             ..v2_fee_features()
         };
         assert!(!features.enable_mldsa_accounts);
@@ -2830,6 +2843,7 @@ mod tests {
         );
         let off = FeeFeatures {
             enable_tx_v1_8k: false,
+            enable_tx_v1_12k: false,
             ..features
         };
         assert_eq!(typed_fee(&v2, 2, 0, off).transaction_fee(), cu_fee);

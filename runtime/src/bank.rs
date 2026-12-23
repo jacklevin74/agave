@@ -5292,18 +5292,20 @@ impl Bank {
 
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
-        // enable_tx_v1 (and therefore also enable_tx_v1_8k): bound the summed
-        // wire size of a block's v1 transactions so large, cheap-per-byte v1
-        // transactions cannot overflow the slot's data shreds. Legacy and v0
-        // transactions do not count, so no block without v1 transactions is
-        // affected. Gate off: no byte budget (unchanged behaviour).
+        // enable_tx_v1 (and therefore also the large-transaction gates): bound
+        // the summed wire size of a block's v1 transactions so large,
+        // cheap-per-byte v1 transactions cannot overflow the slot's data
+        // shreds. Legacy and v0 transactions do not count, so no block without
+        // v1 transactions is affected. Gate off: no byte budget (unchanged
+        // behaviour).
         //
         // X1 4.5 port: 4.5 also has the leader-only entry byte budget
         // (`max_entry_bytes_per_slot`); this one is the consensus (replay)
         // check of X1 and bounds only v1 bytes.
         let features = self.feature_set.snapshot();
         cost_tracker.set_block_tx_bytes_limit(
-            (features.enable_tx_v1 || features.enable_tx_v1_8k).then_some(MAX_BLOCK_TX_BYTES),
+            (features.enable_tx_v1 || features.enable_tx_v1_8k || features.enable_tx_v1_12k)
+                .then_some(MAX_BLOCK_TX_BYTES),
         );
     }
 
@@ -5923,15 +5925,12 @@ impl Bank {
         {
             return Err(TransactionError::UnsupportedVersion);
         }
-        // legacy / v0: PACKET_DATA_SIZE; v1 and v2: 4096, or 12288 once
-        // `enable_tx_v1_8k` is active (versions that are not accepted were
+        // legacy / v0: PACKET_DATA_SIZE; v1 and v2: 4096, 8192 with
+        // `enable_tx_v1_8k`, or 12288 with `enable_tx_v1_12k` (versions that are not accepted were
         // rejected above). X1 4.5 port: replaces the hard-coded
         // `solana_message::v1::MAX_TRANSACTION_SIZE`; the external
         // agave-transaction-view sanitizer does not check the v1 size.
-        let max_transaction_size = agave_feature_set::max_transaction_size(
-            is_v1 || is_v2,
-            feature_snapshot.enable_tx_v1_8k,
-        );
+        let max_transaction_size = feature_snapshot.max_transaction_size(is_v1 || is_v2);
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.

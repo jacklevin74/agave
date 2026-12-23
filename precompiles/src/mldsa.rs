@@ -33,7 +33,7 @@
 //!
 //! Transaction size: only a single ML-DSA-44 verification fits in a 4096-byte
 //! v1 transaction (SIMD-0385); a single ML-DSA-87 verification needs the
-//! 12288-byte v1 limit (`enable_tx_v1_8k`). See the `x1-mldsa-program` crate
+//! 8192-byte v1 limit (`enable_tx_v1_8k`). See the `x1-mldsa-program` crate
 //! docs.
 
 use {

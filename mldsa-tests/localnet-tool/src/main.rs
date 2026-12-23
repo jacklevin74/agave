@@ -679,7 +679,7 @@ fn main() {
                 );
             }
             "size-12288" | "size-12289" => {
-                // The 12 KB v1 cap (enable_tx_v1_8k): one ML-DSA precompile
+                // The 12 KB v1 cap (enable_tx_v1_12k): one ML-DSA precompile
                 // instruction (valid signature) over a message whose length
                 // is chosen so that the whole wire transaction is exactly
                 // 12,288 bytes (largest accepted) or 12,289 bytes (refused).
@@ -713,9 +713,9 @@ fn main() {
                 assert_eq!(size, target, "could not build a {target}-byte transaction");
                 let note = if target == 12_288 {
                     "v1 tx of exactly 12,288 bytes (ML-DSA-44 precompile over a long message): at \
-                     the enable_tx_v1_8k cap, accepted"
+                     the enable_tx_v1_12k cap, accepted"
                 } else {
-                    "v1 tx of 12,289 bytes (one byte over the enable_tx_v1_8k cap): refused \
+                    "v1 tx of 12,289 bytes (one byte over the enable_tx_v1_12k cap): refused \
                      (expected to fail)"
                 };
                 ctx.run(scenario, &tx, target == 12_288, note);

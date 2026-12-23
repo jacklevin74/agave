@@ -437,6 +437,7 @@ mod tests {
     fn sigverify_stage_verdict_with_gates(
         enable_tx_v1: bool,
         enable_tx_v1_8k: bool,
+        enable_tx_v1_12k: bool,
         enable_x1_tx_v1_fees: bool,
         mldsa: bool,
         tx: Vec<u8>,
@@ -446,6 +447,7 @@ mod tests {
         for (enabled, id) in [
             (enable_tx_v1, agave_feature_set::enable_tx_v1::id()),
             (enable_tx_v1_8k, agave_feature_set::enable_tx_v1_8k::id()),
+            (enable_tx_v1_12k, agave_feature_set::enable_tx_v1_12k::id()),
             (
                 enable_x1_tx_v1_fees,
                 agave_feature_set::enable_x1_tx_v1_fees::id(),
@@ -503,8 +505,20 @@ mod tests {
         valid
     }
 
-    fn sigverify_stage_verdict(enable_tx_v1: bool, enable_tx_v1_8k: bool, tx: Vec<u8>) -> bool {
-        sigverify_stage_verdict_with_gates(enable_tx_v1, enable_tx_v1_8k, true, false, tx)
+    fn sigverify_stage_verdict(
+        enable_tx_v1: bool,
+        enable_tx_v1_8k: bool,
+        enable_tx_v1_12k: bool,
+        tx: Vec<u8>,
+    ) -> bool {
+        sigverify_stage_verdict_with_gates(
+            enable_tx_v1,
+            enable_tx_v1_8k,
+            enable_tx_v1_12k,
+            true,
+            false,
+            tx,
+        )
     }
 
     #[test_case(false, false; "tx_v1_disabled")]
@@ -513,6 +527,7 @@ mod tests {
         assert_eq!(
             sigverify_stage_verdict(
                 enable_tx_v1,
+                false,
                 false,
                 wincode::serialize(&test_tx_v1()).unwrap()
             ),
@@ -533,6 +548,7 @@ mod tests {
         assert_eq!(
             sigverify_stage_verdict_with_gates(
                 enable_tx_v1,
+                false,
                 false,
                 enable_x1_tx_v1_fees,
                 false,
@@ -569,24 +585,32 @@ mod tests {
         tx
     }
 
-    // (enable_tx_v1, enable_tx_v1_8k, size, expected_valid)
-    #[test_case(true, false, 4096, true; "gate_off_4096")]
-    #[test_case(true, false, 4097, false; "gate_off_4097")]
-    #[test_case(true, false, 8192, false; "gate_off_8192")]
-    #[test_case(true, true, 4097, true; "gate_on_4097")]
-    #[test_case(true, true, 8192, true; "gate_on_8192")]
-    #[test_case(true, true, 8193, true; "gate_on_8193")]
-    #[test_case(true, true, 12_288, true; "gate_on_12288")]
-    #[test_case(true, true, 12_289, false; "gate_on_12289")]
-    #[test_case(false, true, 8192, false; "tx_v1_disabled_8192")]
-    fn test_sigverify_stage_tx_v1_8k_feature_gate(
+    // (enable_tx_v1, enable_tx_v1_8k, enable_tx_v1_12k, size, expected_valid)
+    #[test_case(true, false, false, 4096, true; "no_large_gate_4096")]
+    #[test_case(true, false, false, 4097, false; "no_large_gate_4097")]
+    #[test_case(true, true, false, 4097, true; "8k_4097")]
+    #[test_case(true, true, false, 8192, true; "8k_8192")]
+    #[test_case(true, true, false, 8193, false; "8k_only_8193")]
+    #[test_case(true, true, false, 12_288, false; "8k_only_12288")]
+    #[test_case(true, true, true, 8193, true; "12k_8193")]
+    #[test_case(true, true, true, 12_288, true; "12k_12288")]
+    #[test_case(true, false, true, 12_288, true; "12k_alone_12288")]
+    #[test_case(true, true, true, 12_289, false; "12k_12289")]
+    #[test_case(false, true, true, 8192, false; "tx_v1_disabled_8192")]
+    fn test_sigverify_stage_tx_v1_size_gates(
         enable_tx_v1: bool,
         enable_tx_v1_8k: bool,
+        enable_tx_v1_12k: bool,
         size: usize,
         expected_valid: bool,
     ) {
         assert_eq!(
-            sigverify_stage_verdict(enable_tx_v1, enable_tx_v1_8k, test_tx_v1_of_size(size)),
+            sigverify_stage_verdict(
+                enable_tx_v1,
+                enable_tx_v1_8k,
+                enable_tx_v1_12k,
+                test_tx_v1_of_size(size)
+            ),
             expected_valid
         );
     }
@@ -617,6 +641,7 @@ mod tests {
             sigverify_stage_verdict_with_gates(
                 true,
                 enable_tx_v1_8k,
+                false,
                 true,
                 mldsa,
                 wincode::serialize(&tx).unwrap()

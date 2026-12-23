@@ -178,7 +178,7 @@ fn test_limits() {
     assert!(load(&bytes).is_ok());
 
     let base = v2_bytes(&[Kind::MlDsa44, Kind::MlDsa44], 1, 0).len();
-    let max = agave_feature_set::max_transaction_size(true, true);
+    let max = agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE;
     assert!(load(&v2_bytes(&[Kind::MlDsa44, Kind::MlDsa44], 1, max - base)).is_ok());
     assert!(
         load(&v2_bytes(

@@ -13,7 +13,7 @@
 //!   `getFeeForMessage`, and the negatives, for both levels.
 //! * `mldsa87-off`: `enable_mldsa_87` inactive. ML-DSA-44 works; ML-DSA-87 is
 //!   rejected (RPC error names the gate) and never lands.
-//! * `tx8k-off`: `enable_tx_v1_8k` inactive. ML-DSA-44 at 4,000 bytes works;
+//! * `tx8k-off`: `enable_tx_v1_8k` and `enable_tx_v1_12k` inactive. ML-DSA-44 at 4,000 bytes works;
 //!   the 4,114-byte ML-DSA-44 hybrid and every ML-DSA-87 transaction are too
 //!   large.
 //! * `accts-off`: `enable_mldsa_accounts` inactive. Both levels are rejected.
@@ -1166,7 +1166,7 @@ fn main() {
         "tx8k-off" => {
             e.transfer(
                 "S44",
-                "enable_tx_v1_8k OFF: ML-DSA-44 transfer (4,000 bytes) still works",
+                "large-transaction gates OFF: ML-DSA-44 transfer (4,000 bytes) still works",
                 &Who::Ml(&k44[0]),
                 &ed2.pubkey(),
                 1_000_000,
@@ -1188,8 +1188,9 @@ fn main() {
                 let fee_msg = e.fee_for_message(&tx);
                 e.row(
                     "S44b",
-                    "enable_tx_v1_8k OFF: ML-DSA-44 hybrid of exactly 4,096 bytes",
-                    "lands (4,096 is the limit without enable_tx_v1_8k); fee == getFeeForMessage",
+                    "large-transaction gates OFF: ML-DSA-44 hybrid of exactly 4,096 bytes",
+                    "lands (4,096 is the limit without the large-transaction gates); fee == \
+                     getFeeForMessage",
                     r["status"] == "ok" && r["size"] == 4096 && fee_msg == r["fee"],
                     json!({"size": r["size"], "status": r["status"], "fee": r["fee"],
                            "fee_for_message": fee_msg, "err": r["err"], "error": r["error"]}),
@@ -1214,7 +1215,10 @@ fn main() {
                 assert!(size > 4096, "{size}");
                 e.rejected(
                     "S44h",
-                    &format!("enable_tx_v1_8k OFF: ML-DSA-44 hybrid of {size} bytes is too large"),
+                    &format!(
+                        "large-transaction gates OFF: ML-DSA-44 hybrid of {size} bytes is too \
+                         large"
+                    ),
                     &tx,
                     &[
                         k44[0].address(),
@@ -1228,7 +1232,7 @@ fn main() {
             let tx = e.build(&Who::Ml(&k87[0]), &ed2.pubkey(), 1_000_000, false);
             e.rejected(
                 "S87",
-                "enable_tx_v1_8k OFF: ML-DSA-87 transfer (7,487 bytes) is too large",
+                "large-transaction gates OFF: ML-DSA-87 transfer (7,487 bytes) is too large",
                 &tx,
                 &[k87[0].address(), ed2.pubkey()],
                 None,

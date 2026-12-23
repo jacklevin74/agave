@@ -19,7 +19,7 @@ GROUPS = [
     ("native", "Native ML-DSA accounts (v1 transactions signed by ML-DSA keys)"),
     ("precompile", "ML-DSA precompile"),
     ("syscall", "sol_mldsa_verify syscall (verify-example programs)"),
-    ("size", "12 KB v1 transactions (enable_tx_v1_8k)"),
+    ("size", "12 KB v1 transactions (enable_tx_v1_12k)"),
     ("fees", "Fees (X1 v1 fee model)"),
     ("rpc", "RPC"),
     ("versions", "Transaction versions"),

@@ -1633,11 +1633,15 @@ fn finish_send(
 ) -> Result<()> {
     let size = tx::check_size(tx)?;
     if tx::needs_tx_v1_8k(size) {
+        let (gate, cap) = if tx::needs_tx_v1_12k(size) {
+            ("enable_tx_v1_12k", tx::MAX_V1_TX_SIZE_12K)
+        } else {
+            ("enable_tx_v1_8k", tx::MAX_V1_TX_SIZE_8K)
+        };
         eprintln!(
-            "note: {size} bytes is over the {}-byte v1 limit; the cluster needs enable_tx_v1_8k \
-             (v1 up to {} bytes)",
+            "note: {size} bytes is over the {}-byte v1 limit; the cluster needs {gate} (v1 up to \
+             {cap} bytes)",
             tx::MAX_V1_TX_SIZE,
-            tx::MAX_V1_TX_SIZE_8K
         );
     }
     if txo.dry_run {

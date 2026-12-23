@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test for mldsa-cli against a running ML-DSA-enabled validator
 # (enable_tx_v1 + enable_mldsa_precompile active). The key is ML-DSA-87 by
-# default, which also needs enable_mldsa_87 and enable_tx_v1_8k (12 KB v1);
+# default, which also needs enable_mldsa_87 and enable_tx_v1_8k (8 KB v1);
 # MLDSA_SMOKE_PARAM=44 uses an ML-DSA-44 key (fits 4096-byte v1).
 #
 #   tools/mldsa-cli/scripts/smoke.sh [RPC_URL] [OUT_DIR]

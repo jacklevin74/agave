@@ -19,7 +19,7 @@ cargo test -p x1-mldsa-cli                            # unit tests (derivation, 
 - `enable_tx_v1` and `enable_mldsa_precompile` must be active. An ML-DSA-44 public key plus signature is 3732 bytes,
   so these transactions only fit the v1 (SIMD-0385) format (4096 bytes).
 - Anything over 4096 bytes (every ML-DSA-87 transaction: key + signature are 7219 bytes) needs `enable_tx_v1_8k`
-  (v1 up to 12288 bytes). Any ML-DSA-87 object (native account, precompile parameter set 87) also needs
+  (v1 up to 8192 bytes; above that, `enable_tx_v1_12k`, up to 12288). Any ML-DSA-87 object (native account, precompile parameter set 87) also needs
   `enable_mldsa_87`. Gate IDs: `docs/mldsa/rollout.md`.
 - RPC `sendTransaction` must accept v1 transactions of that size. That needs tachyon PR #63, which this branch
   includes.
@@ -81,8 +81,8 @@ Options shared by `verify-send` and `hybrid-send`:
 
 `hybrid-send` keeps the message once, inside the ML-DSA instruction. The Ed25519 instruction reads it from
 instruction 0, at `message_instruction_index = 0`. If the transaction is larger than 12288 bytes (the v1 limit with
-`enable_tx_v1_8k`), the CLI refuses to build it and prints how many bytes it is over. Between 4097 and 12288 bytes it
-builds and sends it, with a note on stderr that the cluster needs `enable_tx_v1_8k` (4096 bytes without it).
+`enable_tx_v1_12k`), the CLI refuses to build it and prints how many bytes it is over. Between 4097 and 12288 bytes it
+builds and sends it, with a note on stderr that the cluster needs `enable_tx_v1_8k` (up to 8192) or `enable_tx_v1_12k` (above).
 
 ## Native ML-DSA accounts
 

@@ -957,6 +957,7 @@ fn test_mldsa_87_payer_with_ed25519_cosigner() {
         vec![AccountMeta::new_readonly(cosigner.pubkey(), true)],
     );
     let tx = build_v1_transaction(&key, &[ix], &[&cosigner], bh(), default_config()).unwrap();
+    // the `enable_tx_v1_8k` cap (this crate does not depend on the feature set)
     assert!(wire_size(&tx) <= 8192, "{}", wire_size(&tx));
     check(&tx, true).unwrap();
     let mut bad = tx.clone();

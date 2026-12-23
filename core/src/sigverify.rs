@@ -274,6 +274,7 @@ fn sigverify_features(bank: &Bank) -> sigverify::SigverifyFeatures {
         // X1: v1 needs `enable_tx_v1` and `enable_x1_tx_v1_fees`.
         enable_tx_v1: snapshot.accepts_tx_v1(),
         enable_tx_v1_8k: snapshot.enable_tx_v1_8k,
+        enable_tx_v1_12k: snapshot.enable_tx_v1_12k,
         enable_mldsa_accounts: mldsa.enable_mldsa_accounts,
         enable_mldsa_87: mldsa.enable_mldsa_87,
         enable_mldsa_account_rekey: mldsa.enable_rekey_auth,
@@ -321,29 +322,38 @@ fn apply_priority_floor_to_batch(
 mod tests {
     use {super::*, solana_runtime::genesis_utils::create_genesis_config, test_case::test_case};
 
-    /// The v1 size limit sigverify derives from `SigverifyFeatures` matches
-    /// the feature-set's `max_transaction_size` (perf cannot depend on the
-    /// feature-set crate, so it keeps its own copy of the 12288 constant).
-    #[test_case(false, false; "v1_off")]
-    #[test_case(false, true; "v1_off_8k_on")]
-    #[test_case(true, false; "v1_4k")]
-    #[test_case(true, true; "v1_8k")]
-    fn test_sigverify_features_max_v1_size(enable_tx_v1: bool, enable_tx_v1_8k: bool) {
+    /// The v1 and v2 size limits sigverify derives from `SigverifyFeatures`
+    /// match the feature-set's `max_transaction_size` for every gate
+    /// combination (perf cannot depend on the feature-set crate, so it keeps
+    /// its own copy of the constants).
+    #[test_case(false, false, false; "off")]
+    #[test_case(false, true, false; "off_8k")]
+    #[test_case(false, false, true; "off_12k")]
+    #[test_case(true, false, false; "on_4k")]
+    #[test_case(true, true, false; "on_8k")]
+    #[test_case(true, false, true; "on_12k_alone")]
+    #[test_case(true, true, true; "on_8k_12k")]
+    fn test_sigverify_features_max_size(accepted: bool, large_8k: bool, large_12k: bool) {
         let features = sigverify::SigverifyFeatures {
-            enable_tx_v1,
-            enable_tx_v1_8k,
+            enable_tx_v1: accepted,
+            enable_tx_v1_8k: large_8k,
+            enable_tx_v1_12k: large_12k,
             enable_mldsa_accounts: false,
             enable_mldsa_87: false,
             enable_mldsa_account_rekey: false,
-            enable_tx_v2: false,
+            enable_tx_v2: accepted,
         };
-        assert_eq!(
-            features.max_v1_transaction_size(),
-            enable_tx_v1.then(|| agave_feature_set::max_transaction_size(true, enable_tx_v1_8k)),
-        );
+        let expected =
+            accepted.then(|| agave_feature_set::max_transaction_size(true, large_8k, large_12k));
+        assert_eq!(features.max_v1_transaction_size(), expected);
+        assert_eq!(features.max_v2_transaction_size(), expected);
         assert_eq!(
             sigverify::TX_V1_8K_MAX_TRANSACTION_SIZE,
             agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+        );
+        assert_eq!(
+            sigverify::TX_V1_12K_MAX_TRANSACTION_SIZE,
+            agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE
         );
         assert_eq!(
             solana_message::v1::MAX_TRANSACTION_SIZE,
@@ -357,6 +367,7 @@ mod tests {
         let ids = [
             agave_feature_set::enable_tx_v1::id(),
             agave_feature_set::enable_tx_v1_8k::id(),
+            agave_feature_set::enable_tx_v1_12k::id(),
             agave_feature_set::enable_x1_tx_v1_fees::id(),
             agave_feature_set::enable_mldsa_accounts::id(),
             agave_feature_set::enable_mldsa_87::id(),
@@ -383,6 +394,7 @@ mod tests {
             sigverify::SigverifyFeatures {
                 enable_tx_v1: true,
                 enable_tx_v1_8k: true,
+                enable_tx_v1_12k: true,
                 enable_mldsa_accounts: true,
                 enable_mldsa_87: true,
                 enable_mldsa_account_rekey: false,

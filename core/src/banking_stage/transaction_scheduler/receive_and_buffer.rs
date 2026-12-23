@@ -167,11 +167,11 @@ pub(crate) fn translate_to_runtime_view<D: AsRef<[u8]>>(
     )
 }
 
-/// Largest v1 transaction the banking stage accepts on `bank`: 4096 bytes, or
-/// 12288 bytes once `enable_tx_v1_8k` is active. (Whether v1 is accepted at
+/// Largest v1 transaction the banking stage accepts on `bank`: 4096 bytes,
+/// 8192 with `enable_tx_v1_8k`, or 12288 with `enable_tx_v1_12k`. (Whether v1 is accepted at
 /// all is checked separately by sigverify and the bank.)
 pub(crate) fn max_v1_transaction_size(bank: &Bank) -> usize {
-    agave_feature_set::max_transaction_size(true, bank.feature_set.snapshot().enable_tx_v1_8k)
+    bank.feature_set.snapshot().max_transaction_size(true)
 }
 
 /// X1: the external transaction-view sanitizer bounds legacy / v0
@@ -911,17 +911,20 @@ mod tests {
     /// 4096 bytes, or 12288 bytes once the gate is active on the bank used for
     /// translation; legacy transactions keep `PACKET_DATA_SIZE`
     /// (transaction-view sanitization).
-    // (enable_tx_v1_8k, size, expected_ok)
-    #[test_case(false, 4096, true; "gate_off_4096")]
-    #[test_case(false, 4097, false; "gate_off_4097")]
-    #[test_case(false, 8192, false; "gate_off_8192")]
-    #[test_case(true, 4097, true; "gate_on_4097")]
-    #[test_case(true, 8192, true; "gate_on_8192")]
-    #[test_case(true, 8193, true; "gate_on_8193")]
-    #[test_case(true, 12_288, true; "gate_on_12288")]
-    #[test_case(true, 12_289, false; "gate_on_12289")]
+    // (enable_tx_v1_8k, enable_tx_v1_12k, size, expected_ok)
+    #[test_case(false, false, 4096, true; "no_large_gate_4096")]
+    #[test_case(false, false, 4097, false; "no_large_gate_4097")]
+    #[test_case(true, false, 4097, true; "8k_4097")]
+    #[test_case(true, false, 8192, true; "8k_8192")]
+    #[test_case(true, false, 8193, false; "8k_only_8193")]
+    #[test_case(true, false, 12_288, false; "8k_only_12288")]
+    #[test_case(true, true, 8193, true; "12k_8193")]
+    #[test_case(true, true, 12_288, true; "12k_12288")]
+    #[test_case(false, true, 12_288, true; "12k_alone_12288")]
+    #[test_case(true, true, 12_289, false; "12k_12289")]
     fn test_translate_to_runtime_view_tx_v1_size(
         enable_tx_v1_8k: bool,
+        enable_tx_v1_12k: bool,
         size: usize,
         expected_ok: bool,
     ) {
@@ -930,9 +933,12 @@ mod tests {
         if !enable_tx_v1_8k {
             bank.deactivate_feature(&agave_feature_set::enable_tx_v1_8k::id());
         }
+        if !enable_tx_v1_12k {
+            bank.deactivate_feature(&agave_feature_set::enable_tx_v1_12k::id());
+        }
         assert_eq!(
             max_v1_transaction_size(&bank),
-            if enable_tx_v1_8k { 12_288 } else { 4096 }
+            agave_feature_set::max_transaction_size(true, enable_tx_v1_8k, enable_tx_v1_12k)
         );
         let bytes = v1_transaction_bytes_of_size(&Keypair::new(), size);
         let result = translate_to_runtime_view(

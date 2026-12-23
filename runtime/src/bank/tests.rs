@@ -5762,7 +5762,8 @@ fn x1_feature_ids() -> Vec<Pubkey> {
 }
 
 /// X1: the gates of the post-quantum gap work (`docs/x1-pq`) that
-/// `FeatureSet::all_enabled` activates (the opt-in ones it leaves off). Their
+/// `FeatureSet::all_enabled` activates (the opt-in ones it leaves off), and
+/// `enable_tx_v1_12k` and `enable_tx_v2`, added after the hashes were pinned. Their
 /// feature accounts change the genesis hash, so the pinned "with the X1
 /// gates" hashes (the PR #3 gates) are computed without them.
 fn x1_pq_gap_feature_ids() -> Vec<Pubkey> {
@@ -5775,6 +5776,8 @@ fn x1_pq_gap_feature_ids() -> Vec<Pubkey> {
         f::enable_mldsa_crds_attestation::id(),
         f::enable_mldsa_peer_attestation::id(),
         f::enable_mldsa_repair_sessions::id(),
+        f::enable_tx_v1_12k::id(),
+        f::enable_tx_v2::id(),
     ]
 }
 
@@ -10416,6 +10419,7 @@ fn calculate_test_fee(message: &impl SVMMessage, fee_structure: &FeeStructure) -
             enable_mldsa_precompile: false,
             enable_mldsa_87: false,
             enable_tx_v1_8k: false,
+            enable_tx_v1_12k: false,
             enable_x1_tx_v1_fees: false,
             alpenglow: false,
             alpenglow_genesis_reached: false,
@@ -13713,12 +13717,12 @@ fn test_v1_fee_gate_does_not_change_legacy_fees() {
     assert_eq!(fees[0][1], (10_001_500, 10_001_500));
 }
 
-// enable_tx_v1 (or enable_tx_v1_8k): the per-block v1 transaction byte
+// enable_tx_v1 (or a large-transaction gate): the per-block v1 transaction byte
 // budget is set when the feature activates (or is active at genesis) and
-// inherited by child banks; with both features inactive there is no byte
-// budget.
+// inherited by child banks; with all of them inactive there is no byte budget.
 #[test_case(feature_set::enable_tx_v1::id(); "enable_tx_v1")]
 #[test_case(feature_set::enable_tx_v1_8k::id(); "enable_tx_v1_8k")]
+#[test_case(feature_set::enable_tx_v1_12k::id(); "enable_tx_v1_12k")]
 fn test_block_tx_bytes_limit_follows_enable_tx_v1(feature_id: Pubkey) {
     use solana_cost_model::block_cost_limits::MAX_BLOCK_TX_BYTES;
 
@@ -13728,6 +13732,7 @@ fn test_block_tx_bytes_limit_follows_enable_tx_v1(feature_id: Pubkey) {
         &vec![
             feature_set::enable_tx_v1::id(),
             feature_set::enable_tx_v1_8k::id(),
+            feature_set::enable_tx_v1_12k::id(),
         ],
     );
     let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
@@ -13795,17 +13800,26 @@ fn signed_v1_transaction_of_size(keypair: &Keypair, size: usize) -> VersionedTra
     tx
 }
 
-#[test_case(false; "tx_v1_8k_off")]
-#[test_case(true; "tx_v1_8k_on")]
-fn test_verify_transaction_tx_v1_8k_size_gate(enable_tx_v1_8k: bool) {
+// Every combination of the two large-transaction gates. In particular a bank
+// with only `enable_tx_v1_8k` rejects 8193..=12288 bytes.
+#[test_case(false, false, 4096; "no_large_gate")]
+#[test_case(true, false, 8192; "tx_v1_8k_only")]
+#[test_case(false, true, 12_288; "tx_v1_12k_only")]
+#[test_case(true, true, 12_288; "tx_v1_8k_and_12k")]
+fn test_verify_transaction_tx_v1_size_gates(large_8k: bool, large_12k: bool, cap: usize) {
     let GenesisConfigInfo { genesis_config, .. } =
         create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
     let mut bank = Bank::new_for_tests(&genesis_config);
     bank.activate_feature(&feature_set::enable_tx_v1::id());
-    if enable_tx_v1_8k {
-        bank.activate_feature(&feature_set::enable_tx_v1_8k::id());
-    } else {
-        bank.deactivate_feature(&feature_set::enable_tx_v1_8k::id());
+    for (on, id) in [
+        (large_8k, feature_set::enable_tx_v1_8k::id()),
+        (large_12k, feature_set::enable_tx_v1_12k::id()),
+    ] {
+        if on {
+            bank.activate_feature(&id);
+        } else {
+            bank.deactivate_feature(&id);
+        }
     }
     let keypair = Keypair::new();
     let verify = |size| {
@@ -13816,17 +13830,13 @@ fn test_verify_transaction_tx_v1_8k_size_gate(enable_tx_v1_8k: bool) {
         )
     };
 
-    assert!(verify(4096).is_ok());
-    if enable_tx_v1_8k {
-        assert!(verify(4097).is_ok());
-        assert!(verify(8193).is_ok());
-        assert!(verify(12_288).is_ok());
-    } else {
-        assert_matches!(verify(4097), Err(TransactionError::SanitizeFailure));
-        assert_matches!(verify(8193), Err(TransactionError::SanitizeFailure));
-        assert_matches!(verify(12_288), Err(TransactionError::SanitizeFailure));
+    for size in [4096, 4097, 8192, 8193, 12_288, 12_289] {
+        if size <= cap {
+            assert!(verify(size).is_ok(), "{size}");
+        } else {
+            assert_matches!(verify(size), Err(TransactionError::SanitizeFailure));
+        }
     }
-    assert_matches!(verify(12_289), Err(TransactionError::SanitizeFailure));
 
     // Legacy stays at PACKET_DATA_SIZE whatever the gate.
     let ix = Instruction::new_with_bytes(Pubkey::new_unique(), &[7u8; 1200], vec![]);
@@ -14472,6 +14482,7 @@ fn test_mldsa_native_account_transfer_with_tx_v1_8k_gate(enable_tx_v1_8k: bool) 
     let mut inactive = vec![gate];
     if !enable_tx_v1_8k {
         inactive.push(feature_set::enable_tx_v1_8k::id());
+        inactive.push(feature_set::enable_tx_v1_12k::id());
     }
     crate::genesis_utils::deactivate_features(&mut genesis_config, &inactive);
     let mut bank = Bank::new_for_tests(&genesis_config);
@@ -14535,6 +14546,7 @@ fn test_mldsa_87_native_account_transfer(enable_mldsa_87: bool, enable_tx_v1_8k:
     }
     if !enable_tx_v1_8k {
         inactive.push(feature_set::enable_tx_v1_8k::id());
+        inactive.push(feature_set::enable_tx_v1_12k::id());
     }
     crate::genesis_utils::deactivate_features(&mut genesis_config, &inactive);
     let mut bank = Bank::new_for_tests(&genesis_config);
@@ -15150,9 +15162,9 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
              {separate} bytes (separate fee payer)"
         );
         // Over the 4096-byte v1 limit for -87, and within the
-        // enable_tx_v1_8k cap for both.
+        // enable_tx_v1_12k cap for both.
         assert!(
-            separate as usize <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+            separate as usize <= feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE
                 && node_pays < separate
         );
         if level == 87 {
@@ -15462,7 +15474,7 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
         );
         // With a separate withdrawer, ML-DSA-44 fits the cap; ML-DSA-87 does not.
         assert_eq!(
-            size as usize <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+            size as usize <= feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE,
             level == 44
         );
         // R9b: with the new identity as the vote account's withdrawer too (one
@@ -15489,7 +15501,7 @@ fn test_mldsa_identity_anchor_set_rotate_and_rejections() {
              identity pays and is the withdrawer)"
         );
         assert_eq!(
-            one_signer_size as usize <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+            one_signer_size as usize <= feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE,
             level == 44
         );
     }
@@ -16419,7 +16431,7 @@ fn test_require_mldsa_identity_anchor_set_needs_mldsa_withdrawer(gate: bool) {
     .unwrap();
     let one_size = wincode::serialized_size(&one_tx).unwrap() as usize;
     assert!(
-        one_size > 8192 && one_size <= feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE,
+        one_size > 8192 && one_size <= feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE,
         "{one_size}"
     );
     let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
@@ -17182,7 +17194,7 @@ fn test_mldsa_rekey_commitments(sunset: bool) {
         loaded_accounts_data_size_limit: Some(1024 * 1024),
         ..v1::TransactionConfig::empty()
     };
-    let max_v1 = agave_feature_set::max_transaction_size(true, false);
+    let max_v1 = agave_feature_set::max_transaction_size(true, false, false);
     // Sigverify (full verification, as on the TPU and replay), then process.
     let run = |tx: VersionedTransaction| -> Result<()> {
         assert!(wincode::serialize(&tx).unwrap().len() <= max_v1);
@@ -18474,12 +18486,17 @@ mod tx_v2 {
         assert_eq!(bank.get_balance(&payer.address().unwrap()), FUNDS);
     }
 
-    #[test_case(false; "tx_v1_8k_off")]
-    #[test_case(true; "tx_v1_8k_on")]
-    fn test_tx_v2_size_cap(enable_tx_v1_8k: bool) {
+    #[test_case(false, false, 4096; "no_large_gate")]
+    #[test_case(true, false, 8192; "tx_v1_8k_only")]
+    #[test_case(false, true, 12_288; "tx_v1_12k_only")]
+    #[test_case(true, true, 12_288; "tx_v1_8k_and_12k")]
+    fn test_tx_v2_size_cap(large_8k: bool, large_12k: bool, cap: usize) {
         let mut bank = v2_bank();
-        if !enable_tx_v1_8k {
+        if !large_8k {
             bank.deactivate_feature(&feature_set::enable_tx_v1_8k::id());
+        }
+        if !large_12k {
+            bank.deactivate_feature(&feature_set::enable_tx_v1_12k::id());
         }
         let keypair = Keypair::new();
         let payer = TypedSigner::Ed25519(&keypair);
@@ -18489,17 +18506,11 @@ mod tx_v2 {
             v2_wire(&bank, &[payer], &[instruction])
         };
         let overhead = wire(512).len() - 512;
-        for (size, accepted) in [
-            (4096, true),
-            (4097, enable_tx_v1_8k),
-            (8193, enable_tx_v1_8k),
-            (12_288, enable_tx_v1_8k),
-            (12_289, false),
-        ] {
+        for size in [4096, 4097, 8192, 8193, 12_288, 12_289] {
             let wire = wire(size - overhead);
             assert_eq!(wire.len(), size);
             let result = verify(&bank, &wire, FULL);
-            if accepted {
+            if size <= cap {
                 assert!(result.is_ok(), "{size}");
             } else {
                 assert_eq!(result.err(), Some(TransactionError::SanitizeFailure));
@@ -18513,7 +18524,7 @@ mod tx_v2 {
             TypedSigner::ml_dsa(&second).unwrap(),
         ];
         let wire = transfer_wire(&bank, &signers, &Pubkey::new_unique());
-        assert_eq!(verify(&bank, &wire, FULL).is_ok(), enable_tx_v1_8k);
+        assert_eq!(verify(&bank, &wire, FULL).is_ok(), cap > 4096);
     }
 
     /// Auth instruction entries are verified in v1 only, so a v2 transaction

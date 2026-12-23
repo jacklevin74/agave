@@ -584,7 +584,7 @@ mod tests {
                 .unwrap();
             native::verify_transaction(&tx).unwrap();
             assert_eq!(static_keys(&tx)[0], withdrawer_address);
-            assert!(tx::check_size(&tx).unwrap() <= tx::MAX_V1_TX_SIZE_8K);
+            assert!(tx::check_size(&tx).unwrap() <= tx::MAX_V1_TX_SIZE_12K);
         }
         // Signed by an Ed25519 withdrawer with a separate payer.
         let ed = Keypair::new();

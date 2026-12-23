@@ -58,16 +58,16 @@ pub(crate) fn validate_transaction_limits(
         TransactionVersion::Legacy(_) | TransactionVersion::Number(0) => {
             (MAX_LEGACY_AND_V0_TRANSACTION_SIZE, None, None)
         }
-        // X1 `enable_tx_v1_8k`: a v1 transaction may be up to 12288 bytes once
-        // the gate is active. This static check has no feature set, so it
+        // X1 large-transaction gates: a v1 transaction may be up to 8192 bytes
+        // with `enable_tx_v1_8k` and 12288 with `enable_tx_v1_12k`. This static check has no feature set, so it
         // admits the largest size any gate allows; the gated size
         // (`agave_feature_set::max_transaction_size`, 4096 bytes while
-        // `enable_tx_v1_8k` is inactive) is enforced per bank by
+        // both are inactive) is enforced per bank by
         // `Bank::verify_transaction` (replay, RPC) and the TPU ingest path.
         // SIMD-0759 v2 has the v1 message layout and shares its limits; the
         // serialized size includes the typed signatures.
         TransactionVersion::Number(1 | 2) => (
-            agave_feature_set::max_transaction_size(true, true),
+            agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE,
             Some(MAX_V1_SIGNATURES),
             Some(MAX_V1_ACCOUNTS),
         ),
@@ -401,8 +401,8 @@ mod tests {
             TransactionVersion::V1,
         ] {
             let max_size = if matches!(version, TransactionVersion::V1) {
-                // X1: the static limit is the 12 KiB `enable_tx_v1_8k` ceiling.
-                agave_feature_set::max_transaction_size(true, true)
+                // X1: the static limit is the 12 KiB `enable_tx_v1_12k` ceiling.
+                agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE
             } else {
                 MAX_LEGACY_AND_V0_TRANSACTION_SIZE
             };

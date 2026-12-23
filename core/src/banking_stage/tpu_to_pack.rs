@@ -80,7 +80,8 @@ struct TpuToPackStats {
     written: u64,
     /// Packets larger than the shared-memory allocator's largest size class
     /// (`rts_alloc::MAX_ALLOC_SIZE`, 4,096 bytes), e.g. v1 transactions of
-    /// 4,097..=12,288 bytes once `enable_tx_v1_8k` is active. They cannot be
+    /// 4,097..=8,192 bytes once `enable_tx_v1_8k` is active and up to 12,288 once
+    /// `enable_tx_v1_12k` is. They cannot be
     /// passed to the external scheduler and are dropped.
     dropped_oversize: u64,
     /// Packets that fit a size class but could not be allocated (the shared

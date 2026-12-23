@@ -94,6 +94,7 @@ gates = [
   ("enable_tx_v1 (X1 v4.1 id, X1-gated)", "4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv"),
   ("enable_x1_tx_v1_fees", "8oRe69f7enbEmxG4ZsKE2gSPTAK88sH7QryPARjSQQLZ"),
   ("enable_tx_v1_8k", "AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf"),
+  ("enable_tx_v1_12k", "H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG"),
   ("enable_mldsa_precompile", "5TBRDATkPMEhjpmD3RLsbnCwkKtFmg5Z4rFzktoZNXSP"),
   ("enable_mldsa_verify_syscall", "AHanGrTupWzUi8wgUgbWUQiwuBViBcRedgMqCsCMUiE9"),
   ("enable_mldsa_fee_model", "DPuiwamJ446r1iJWQ9nwnhwVWtRYnHLyLv5kuz8NBec8"),

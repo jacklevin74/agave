@@ -41,16 +41,17 @@ pub(crate) fn new_config(
         usize
     )?;
     // X1: TPU and TPU-forward streams accept the largest transaction any
-    // feature set accepts (12288-byte v1 transactions once `enable_tx_v1_8k` is
-    // active); the streamer cannot see the feature set, so sigverify / banking
-    // enforce the active limit (4096 bytes for v1 until `enable_tx_v1_8k`).
+    // feature set accepts (12288-byte v1 transactions once `enable_tx_v1_12k`
+    // is active); the streamer cannot see the feature set, so sigverify /
+    // banking enforce the active limit (4096 bytes for v1, 8192 with
+    // `enable_tx_v1_8k`).
     //
     // The per-stream receive window stays at upstream's 4096 bytes: a
     // 12288-byte stream still completes (QUIC extends a stream's credit as the
     // server reads it, which takes at least two more flow-control updates),
     // while the memory a peer can make the server buffer across its concurrent
-    // streams is not tripled before `enable_tx_v1_8k` is active.
-    let max_stream_data_bytes = agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE as u32;
+    // streams is not tripled for every peer.
+    let max_stream_data_bytes = agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE as u32;
     let stream_receive_window_size = agave_feature_set::V1_DEFAULT_MAX_TRANSACTION_SIZE as u32;
 
     let tpu_quic_server_config = SwQosQuicStreamerConfig {
@@ -296,7 +297,7 @@ mod tests {
     }
 
     /// X1: TPU and TPU-forward accept 12288-byte streams (v1 transactions with
-    /// `enable_tx_v1_8k`); votes keep `PACKET_DATA_SIZE`.
+    /// `enable_tx_v1_12k`); votes keep `PACKET_DATA_SIZE`.
     #[test]
     fn test_tpu_stream_sizes() {
         let (_, config) = new_test_config(&[]);
@@ -308,7 +309,7 @@ mod tests {
             assert_eq!(quic_streamer_config.max_stream_data_bytes, 12_288);
             assert_eq!(
                 quic_streamer_config.max_stream_data_bytes as usize,
-                agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE
+                agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE
             );
             // ... but the per-stream window is not doubled (the audit's
             // finding 8): it stays at upstream's 4096-byte v1 size.

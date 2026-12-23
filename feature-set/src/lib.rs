@@ -88,6 +88,7 @@ pub struct FeatureSnapshot {
     pub enable_tx_v1: bool,
     pub enable_tx_v2: bool,
     pub enable_tx_v1_8k: bool,
+    pub enable_tx_v1_12k: bool,
     pub enable_x1_tx_v1_fees: bool,
     pub enable_mldsa_verify_syscall: bool,
     pub enable_mldsa_87: bool,
@@ -120,6 +121,12 @@ impl FeatureSnapshot {
     /// admitted without v1/v2 fee pricing.
     pub fn accepts_tx_v2(&self) -> bool {
         self.enable_tx_v2 && self.enable_x1_tx_v1_fees
+    }
+
+    /// X1: the serialized size cap of a transaction of the given kind under
+    /// these gates ([`max_transaction_size`]).
+    pub fn max_transaction_size(&self, is_v1_or_v2: bool) -> usize {
+        max_transaction_size(is_v1_or_v2, self.enable_tx_v1_8k, self.enable_tx_v1_12k)
     }
 }
 
@@ -231,6 +238,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             enable_tx_v1: is_active(&enable_tx_v1::ID),
             enable_tx_v2: is_active(&enable_tx_v2::ID),
             enable_tx_v1_8k: is_active(&enable_tx_v1_8k::ID),
+            enable_tx_v1_12k: is_active(&enable_tx_v1_12k::ID),
             enable_x1_tx_v1_fees: is_active(&enable_x1_tx_v1_fees::ID),
             enable_mldsa_verify_syscall: is_active(&enable_mldsa_verify_syscall::ID),
             enable_mldsa_87: is_active(&enable_mldsa_87::ID),
@@ -507,6 +515,7 @@ pub const X1_REISSUED_FEATURES: &[(Pubkey, Pubkey)] = &[
 pub const X1_GATE_PREREQUISITES: &[(Pubkey, &[Pubkey])] = &[
     (enable_x1_tx_v1_fees::ID, &[enable_tx_v1::ID]),
     (enable_tx_v2::ID, &[enable_x1_tx_v1_fees::ID]),
+    (enable_tx_v1_12k::ID, &[enable_tx_v1_8k::ID]),
     (
         enable_mldsa_accounts::ID,
         &[
@@ -2072,48 +2081,76 @@ pub mod enable_tx_v2 {
     //!
     //! Accepted only when `enable_x1_tx_v1_fees` is also active
     //! ([`FeatureSnapshot::accepts_tx_v2`]). Size cap follows
-    //! [`super::max_transaction_size`] (4096 B default, 12288 B with
-    //! `enable_tx_v1_8k`).
+    //! [`super::max_transaction_size`] (4096 B default, 8192 B with
+    //! `enable_tx_v1_8k`, 12288 B with `enable_tx_v1_12k`).
     solana_pubkey::declare_id!("5E5aQuFrE6RbbZhdyxVHnGpw4QeteEmeKhs5JGajk677");
 }
 
 /// X1: raise the maximum serialized size of a v1 (SIMD-0385) transaction from
 /// `solana_message::v1::MAX_TRANSACTION_SIZE` (4096 bytes) to
-/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (12288 bytes, 12 KiB). Legacy and v0
+/// [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes). Legacy and v0
 /// transactions keep `PACKET_DATA_SIZE` (1232 bytes). Only meaningful while
 /// `enable_tx_v1` is active as well. The cap applies to SIMD-0759 v2
 /// transactions too.
-///
-/// The gate keeps its `8k` name and key from when the cap was 8192 bytes.
 ///
 /// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
 /// code: the team may rotate the key before a public release.
 pub mod enable_tx_v1_8k {
     solana_pubkey::declare_id!("AXdmPqqvmpXcrnNkeXChQR25v27ntCdPqb8Cr8HuHSXf");
 
-    /// Maximum serialized size of a v1 transaction once this feature is active.
+    /// Maximum serialized size of a v1 transaction once this feature is active
+    /// and `enable_tx_v1_12k` is not.
+    pub const MAX_TRANSACTION_SIZE: usize = 8 * 1024;
+}
+
+/// X1: raise the v1 and v2 transaction size cap to
+/// [`enable_tx_v1_12k::MAX_TRANSACTION_SIZE`] (12288 bytes). Its prerequisite is
+/// `enable_tx_v1_8k` (`X1_GATE_PREREQUISITES`, checked by the genesis and
+/// activation tools, not by the runtime): activate it after that gate. If it is
+/// active on its own, the cap is still 12288 bytes and the size surcharge still
+/// applies.
+///
+/// A gate of its own, so that the cap changes only when this gate activates and
+/// never because a node was upgraded (`docs/mldsa/rollout.md`, "New ids in
+/// this revision").
+///
+/// Feature key held by the X1 dev team (keypair kept off-repo). This is dev
+/// code: the team may rotate the key before a public release.
+pub mod enable_tx_v1_12k {
+    solana_pubkey::declare_id!("H1pGZU7CKRx4aBFUB1a9WKUNXtZf8YHRQNFgeBhb5RGG");
+
+    /// Maximum serialized size of a v1 or v2 transaction once this feature is
+    /// active.
     ///
     /// This is also the size every network-facing buffer on the transaction
     /// path (TPU QUIC streams, RPC decode) is sized for unconditionally, since
     /// those layers cannot see the feature set; acceptance of anything above
-    /// `solana_message::v1::MAX_TRANSACTION_SIZE` is gated by this feature in
-    /// sigverify, banking, the bank and RPC (see [`super::max_transaction_size`]).
+    /// `solana_message::v1::MAX_TRANSACTION_SIZE` is gated in sigverify,
+    /// banking, the bank and RPC (see [`super::max_transaction_size`]).
     pub const MAX_TRANSACTION_SIZE: usize = 12 * 1024;
 }
 
 /// Maximum serialized size of a transaction of the given kind.
 ///
 /// * legacy / v0: `PACKET_DATA_SIZE` (1232 bytes)
-/// * v1 with `enable_tx_v1_8k` inactive: 4096 bytes
-///   (`solana_message::v1::MAX_TRANSACTION_SIZE`)
-/// * v1 with `enable_tx_v1_8k` active: [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`]
-///   (12288 bytes)
+/// * v1 / v2 with `enable_tx_v1_12k` active:
+///   [`enable_tx_v1_12k::MAX_TRANSACTION_SIZE`] (12288 bytes)
+/// * else with `enable_tx_v1_8k` active:
+///   [`enable_tx_v1_8k::MAX_TRANSACTION_SIZE`] (8192 bytes)
+/// * else: 4096 bytes (`solana_message::v1::MAX_TRANSACTION_SIZE`)
 ///
-/// Whether v1 is accepted at all ([`FeatureSnapshot::accepts_tx_v1`]) is
-/// checked separately by the callers; this only answers the size question.
-pub const fn max_transaction_size(is_v1: bool, enable_tx_v1_8k: bool) -> usize {
+/// Whether v1 / v2 is accepted at all ([`FeatureSnapshot::accepts_tx_v1`],
+/// [`FeatureSnapshot::accepts_tx_v2`]) is checked separately by the callers;
+/// this only answers the size question.
+pub const fn max_transaction_size(
+    is_v1: bool,
+    enable_tx_v1_8k: bool,
+    enable_tx_v1_12k: bool,
+) -> usize {
     if !is_v1 {
         LEGACY_MAX_TRANSACTION_SIZE
+    } else if enable_tx_v1_12k {
+        enable_tx_v1_12k::MAX_TRANSACTION_SIZE
     } else if enable_tx_v1_8k {
         enable_tx_v1_8k::MAX_TRANSACTION_SIZE
     } else {
@@ -2126,9 +2163,10 @@ pub const fn max_transaction_size(is_v1: bool, enable_tx_v1_8k: bool) -> usize {
 pub const LEGACY_MAX_TRANSACTION_SIZE: usize = 1232;
 
 /// `solana_message::v1::MAX_TRANSACTION_SIZE`: the v1 size cap while
-/// `enable_tx_v1_8k` is inactive (checked against the SDK constant in the
-/// tests below). v1 bytes above this size are subject to the size fee
-/// surcharge in `solana_fee` once `enable_tx_v1_8k` is active.
+/// neither large-transaction gate is active (checked against the SDK constant
+/// in the tests below). v1 and v2 bytes above this size are subject to the size
+/// fee surcharge in `solana_fee` once `enable_tx_v1_8k` or `enable_tx_v1_12k`
+/// is active.
 pub const V1_DEFAULT_MAX_TRANSACTION_SIZE: usize = 4096;
 
 pub mod enable_x1_tx_v1_fees {
@@ -4070,6 +4108,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         ),
         (
             enable_tx_v1_8k::id(),
+            "X1: raise the v1 and v2 transaction size cap to 8192 bytes",
+        ),
+        (
+            enable_tx_v1_12k::id(),
             "X1: raise the v1 and v2 transaction size cap to 12288 bytes",
         ),
         (
@@ -4433,13 +4475,44 @@ mod test {
             V1_DEFAULT_MAX_TRANSACTION_SIZE,
             solana_message::v1::MAX_TRANSACTION_SIZE
         );
-        assert_eq!(enable_tx_v1_8k::MAX_TRANSACTION_SIZE, 12_288);
-        // legacy / v0 are unaffected by the gate
-        assert_eq!(max_transaction_size(false, false), 1232);
-        assert_eq!(max_transaction_size(false, true), 1232);
-        // v1: 4096 with the gate off, 12288 with it on
-        assert_eq!(max_transaction_size(true, false), 4096);
-        assert_eq!(max_transaction_size(true, true), 12_288);
+        assert_eq!(enable_tx_v1_8k::MAX_TRANSACTION_SIZE, 8_192);
+        assert_eq!(enable_tx_v1_12k::MAX_TRANSACTION_SIZE, 12_288);
+        // (8k, 12k, v1 / v2 cap): every gate combination
+        for (large_8k, large_12k, cap) in [
+            (false, false, 4096),
+            (true, false, 8192),
+            (false, true, 12_288),
+            (true, true, 12_288),
+        ] {
+            // legacy / v0 are unaffected by the gates
+            assert_eq!(max_transaction_size(false, large_8k, large_12k), 1232);
+            assert_eq!(max_transaction_size(true, large_8k, large_12k), cap);
+
+            let mut feature_set = FeatureSet::default();
+            if large_8k {
+                feature_set.activate(&enable_tx_v1_8k::id(), 0);
+            }
+            if large_12k {
+                feature_set.activate(&enable_tx_v1_12k::id(), 0);
+            }
+            let snapshot = feature_set.snapshot();
+            assert_eq!(snapshot.max_transaction_size(true), cap);
+            assert_eq!(snapshot.max_transaction_size(false), 1232);
+        }
+    }
+
+    #[test]
+    fn test_enable_tx_v1_12k_gate() {
+        assert_ne!(enable_tx_v1_12k::id(), enable_tx_v1_8k::id());
+        assert!(FEATURE_NAMES.contains_key(&enable_tx_v1_12k::id()));
+        assert!(!X1_OPT_IN_FEATURES.contains(&enable_tx_v1_12k::id()));
+        assert_eq!(
+            X1_GATE_PREREQUISITES
+                .iter()
+                .find(|(gate, _)| *gate == enable_tx_v1_12k::id())
+                .map(|(_, needs)| *needs),
+            Some(&[enable_tx_v1_8k::ID][..])
+        );
     }
 
     #[test]

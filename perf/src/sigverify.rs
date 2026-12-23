@@ -21,9 +21,11 @@ pub struct SigverifyFeatures {
     /// v1 transactions accepted: X1 `FeatureSnapshot::accepts_tx_v1`
     /// (`enable_tx_v1` and `enable_x1_tx_v1_fees`).
     pub enable_tx_v1: bool,
-    /// X1 `enable_tx_v1_8k`: v1 transactions up to 12288 bytes (instead of
+    /// X1 `enable_tx_v1_8k`: v1 transactions up to 8192 bytes (instead of
     /// 4096). Only meaningful while `enable_tx_v1` is active.
     pub enable_tx_v1_8k: bool,
+    /// X1 `enable_tx_v1_12k`: v1 transactions up to 12288 bytes.
+    pub enable_tx_v1_12k: bool,
     /// X1 `enable_mldsa_accounts`: native ML-DSA signers (CPU only).
     pub enable_mldsa_accounts: bool,
     /// X1 `enable_mldsa_87`: native ML-DSA-87 signers.
@@ -38,30 +40,36 @@ pub struct SigverifyFeatures {
 
 /// `agave_feature_set::enable_tx_v1_8k::MAX_TRANSACTION_SIZE` (perf does not
 /// depend on the feature-set crate; checked against it in core's tests).
-pub const TX_V1_8K_MAX_TRANSACTION_SIZE: usize = 12 * 1024;
+pub const TX_V1_8K_MAX_TRANSACTION_SIZE: usize = 8 * 1024;
+/// `agave_feature_set::enable_tx_v1_12k::MAX_TRANSACTION_SIZE`, likewise.
+pub const TX_V1_12K_MAX_TRANSACTION_SIZE: usize = 12 * 1024;
 
 impl SigverifyFeatures {
-    /// Largest v1 transaction sigverify accepts, or `None` while v1
-    /// transactions are not accepted: 4096 bytes
-    /// (`solana_message::v1::MAX_TRANSACTION_SIZE`), or 12288 bytes once
-    /// `enable_tx_v1_8k` is active.
-    pub fn max_v1_transaction_size(&self) -> Option<usize> {
-        self.enable_tx_v1.then_some(if self.enable_tx_v1_8k {
+    /// The v1 / v2 size cap under the large-transaction gates: the same rule as
+    /// `agave_feature_set::max_transaction_size`.
+    fn max_large_transaction_size(&self) -> usize {
+        if self.enable_tx_v1_12k {
+            TX_V1_12K_MAX_TRANSACTION_SIZE
+        } else if self.enable_tx_v1_8k {
             TX_V1_8K_MAX_TRANSACTION_SIZE
         } else {
             solana_message::v1::MAX_TRANSACTION_SIZE
-        })
+        }
+    }
+
+    /// Largest v1 transaction sigverify accepts, or `None` while v1
+    /// transactions are not accepted: 4096 bytes
+    /// (`solana_message::v1::MAX_TRANSACTION_SIZE`), 8192 bytes with
+    /// `enable_tx_v1_8k`, or 12288 bytes with `enable_tx_v1_12k`.
+    pub fn max_v1_transaction_size(&self) -> Option<usize> {
+        self.enable_tx_v1.then(|| self.max_large_transaction_size())
     }
 
     /// Largest v2 transaction sigverify accepts, or `None` while v2
     /// transactions are not accepted. The same caps as v1, but independent of
     /// `enable_tx_v1`.
     pub fn max_v2_transaction_size(&self) -> Option<usize> {
-        self.enable_tx_v2.then_some(if self.enable_tx_v1_8k {
-            TX_V1_8K_MAX_TRANSACTION_SIZE
-        } else {
-            solana_message::v1::MAX_TRANSACTION_SIZE
-        })
+        self.enable_tx_v2.then(|| self.max_large_transaction_size())
     }
 
     /// The native ML-DSA account gates.
@@ -95,8 +103,8 @@ fn verify_packet(
 
         // X1: the external transaction-view sanitizer bounds legacy / v0
         // transactions only ("V1 policy limits are enforced by the caller"):
-        // v1 is dropped while it is not accepted, and above 4096 bytes (12288
-        // with `enable_tx_v1_8k`).
+        // v1 is dropped while it is not accepted, and above 4096 bytes (8192
+        // with `enable_tx_v1_8k`, 12288 with `enable_tx_v1_12k`).
         if matches!(view.version(), TransactionVersion::V1)
             && features
                 .max_v1_transaction_size()
@@ -798,7 +806,11 @@ mod tests {
         let tx = test_tx_v1();
         let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
 
-        assert!(verify_packet(&mut packet, false, v1_features(true, false)));
+        assert!(verify_packet(
+            &mut packet,
+            false,
+            v1_features(true, false, false)
+        ));
     }
 
     /// X1 (external audit M3): an Ed25519-only v1 transaction carrying an
@@ -828,7 +840,7 @@ mod tests {
         let features = |rekey: bool| SigverifyFeatures {
             enable_mldsa_accounts: true,
             enable_mldsa_account_rekey: rekey,
-            ..v1_features(true, true)
+            ..v1_features(true, true, true)
         };
         for rekey in [false, true] {
             let mut packet = BytesPacket::from_bytes(None, Bytes::from(bytes.clone()));
@@ -854,7 +866,11 @@ mod tests {
         ));
         // The 8K gate alone does not accept v1.
         packet.meta_mut().set_discard(false);
-        assert!(!verify_packet(&mut packet, false, v1_features(false, true)));
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            v1_features(false, true, true)
+        ));
     }
 
     #[test]
@@ -873,7 +889,11 @@ mod tests {
             Err(TransactionViewError::SanitizeError)
         );
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            v1_features(true, true, true)
+        ));
     }
 
     /// A signed v1 transaction of exactly `size` serialized bytes.
@@ -899,36 +919,55 @@ mod tests {
         data
     }
 
-    fn v1_features(enable_tx_v1: bool, enable_tx_v1_8k: bool) -> SigverifyFeatures {
+    fn v1_features(enable_tx_v1: bool, large_8k: bool, large_12k: bool) -> SigverifyFeatures {
         SigverifyFeatures {
             enable_tx_v1,
-            enable_tx_v1_8k,
+            enable_tx_v1_8k: large_8k,
+            enable_tx_v1_12k: large_12k,
             ..SigverifyFeatures::default()
         }
     }
 
-    #[test_case(false, false, None; "v1_disabled")]
-    #[test_case(false, true, None; "v1_disabled_8k_on")]
-    #[test_case(true, false, Some(4096); "v1_4k")]
-    #[test_case(true, true, Some(12_288); "v1_8k")]
-    fn test_max_v1_transaction_size(v1: bool, v1_8k: bool, expected: Option<usize>) {
-        assert_eq!(v1_features(v1, v1_8k).max_v1_transaction_size(), expected);
+    #[test_case(false, false, false, None; "v1_disabled")]
+    #[test_case(false, true, true, None; "v1_disabled_large_on")]
+    #[test_case(true, false, false, Some(4096); "v1_4k")]
+    #[test_case(true, true, false, Some(8192); "v1_8k")]
+    #[test_case(true, false, true, Some(12_288); "v1_12k_alone")]
+    #[test_case(true, true, true, Some(12_288); "v1_8k_12k")]
+    fn test_max_v1_transaction_size(
+        v1: bool,
+        large_8k: bool,
+        large_12k: bool,
+        expected: Option<usize>,
+    ) {
+        assert_eq!(
+            v1_features(v1, large_8k, large_12k).max_v1_transaction_size(),
+            expected
+        );
     }
 
-    // (size, enable_tx_v1, enable_tx_v1_8k, expected)
-    #[test_case(4096, false, false, false; "v1_disabled")]
-    #[test_case(4096, true, false, true; "4096_gate_off")]
-    #[test_case(4097, true, false, false; "4097_gate_off")]
-    #[test_case(4097, true, true, true; "4097_gate_on")]
-    #[test_case(8192, true, true, true; "8192_gate_on")]
-    #[test_case(8193, true, true, true; "8193_gate_on")]
-    #[test_case(12_288, true, true, true; "12288_gate_on")]
-    #[test_case(12_289, true, true, false; "12289_gate_on")]
-    #[test_case(8193, true, false, false; "8193_gate_off")]
-    fn test_verify_packet_tx_v1_size(size: usize, v1: bool, v1_8k: bool, expected: bool) {
+    // (size, enable_tx_v1, enable_tx_v1_8k, enable_tx_v1_12k, expected)
+    #[test_case(4096, false, false, false, false; "v1_disabled")]
+    #[test_case(4096, true, false, false, true; "4096_no_large_gate")]
+    #[test_case(4097, true, false, false, false; "4097_no_large_gate")]
+    #[test_case(4097, true, true, false, true; "4097_8k")]
+    #[test_case(8192, true, true, false, true; "8192_8k")]
+    #[test_case(8193, true, true, false, false; "8193_8k_only")]
+    #[test_case(12_288, true, true, false, false; "12288_8k_only")]
+    #[test_case(8193, true, true, true, true; "8193_12k")]
+    #[test_case(12_288, true, true, true, true; "12288_12k")]
+    #[test_case(12_288, true, false, true, true; "12288_12k_alone")]
+    #[test_case(12_289, true, true, true, false; "12289_12k")]
+    fn test_verify_packet_tx_v1_size(
+        size: usize,
+        v1: bool,
+        large_8k: bool,
+        large_12k: bool,
+        expected: bool,
+    ) {
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(signed_v1_tx_of_size(size)));
         assert_eq!(
-            verify_packet(&mut packet, false, v1_features(v1, v1_8k)),
+            verify_packet(&mut packet, false, v1_features(v1, large_8k, large_12k)),
             expected,
         );
     }
@@ -948,7 +987,11 @@ mod tests {
         let data = wincode::serialize(&tx).unwrap();
         assert!(data.len() > solana_packet::PACKET_DATA_SIZE);
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            v1_features(true, true, true)
+        ));
 
         // Likewise v0.
         let message = solana_message::v0::Message::try_compile(
@@ -966,7 +1009,11 @@ mod tests {
         let data = wincode::serialize(&tx).unwrap();
         assert!(data.len() > solana_packet::PACKET_DATA_SIZE);
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!verify_packet(&mut packet, false, v1_features(true, true)));
+        assert!(!verify_packet(
+            &mut packet,
+            false,
+            v1_features(true, true, true)
+        ));
     }
 
     fn mldsa_transfer_tx() -> VersionedTransaction {
@@ -1049,6 +1096,7 @@ mod tests {
         let features = SigverifyFeatures {
             enable_tx_v1: true,
             enable_tx_v1_8k,
+            enable_tx_v1_12k: false,
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
             enable_mldsa_account_rekey: false,
@@ -1073,6 +1121,7 @@ mod tests {
         let features = SigverifyFeatures {
             enable_tx_v1: true,
             enable_tx_v1_8k,
+            enable_tx_v1_12k: false,
             enable_mldsa_accounts: true,
             enable_mldsa_87,
             enable_mldsa_account_rekey: false,
@@ -1096,6 +1145,7 @@ mod tests {
         let features = SigverifyFeatures {
             enable_tx_v1: true,
             enable_tx_v1_8k: true,
+            enable_tx_v1_12k: false,
             enable_mldsa_accounts: true,
             enable_mldsa_87: true,
             enable_mldsa_account_rekey: false,
@@ -1229,14 +1279,11 @@ mod tests {
         BytesPacket::from_bytes(None, Bytes::from(tx.serialize()))
     }
 
-    fn v2_features(
-        enable_tx_v2: bool,
-        enable_tx_v1_8k: bool,
-        enable_mldsa_87: bool,
-    ) -> SigverifyFeatures {
+    fn v2_features(enable_tx_v2: bool, large: bool, enable_mldsa_87: bool) -> SigverifyFeatures {
         SigverifyFeatures {
             enable_tx_v2,
-            enable_tx_v1_8k,
+            enable_tx_v1_8k: large,
+            enable_tx_v1_12k: large,
             enable_mldsa_87,
             ..SigverifyFeatures::default()
         }
@@ -1325,18 +1372,24 @@ mod tests {
         tx
     }
 
-    #[test_case(4096, false, true; "4096_gate_off")]
-    #[test_case(4097, false, false; "4097_gate_off")]
-    #[test_case(8193, false, false; "8193_gate_off")]
-    #[test_case(8193, true, true; "8193_gate_on")]
-    #[test_case(12_288, true, true; "12288_gate_on")]
-    #[test_case(12_289, true, false; "12289_gate_on")]
-    fn test_verify_packet_v2_size(size: usize, enable_tx_v1_8k: bool, expected: bool) {
+    // (size, enable_tx_v1_8k, enable_tx_v1_12k, expected)
+    #[test_case(4096, false, false, true; "4096_no_large_gate")]
+    #[test_case(4097, false, false, false; "4097_no_large_gate")]
+    #[test_case(8192, true, false, true; "8192_8k")]
+    #[test_case(8193, true, false, false; "8193_8k_only")]
+    #[test_case(12_288, true, false, false; "12288_8k_only")]
+    #[test_case(8193, true, true, true; "8193_12k")]
+    #[test_case(12_288, true, true, true; "12288_12k")]
+    #[test_case(12_288, false, true, true; "12288_12k_alone")]
+    #[test_case(12_289, true, true, false; "12289_12k")]
+    fn test_verify_packet_v2_size(size: usize, large_8k: bool, large_12k: bool, expected: bool) {
         let tx = v2_tx_of_size(size);
-        assert_eq!(
-            v2_verifies(&tx, v2_features(true, enable_tx_v1_8k, false)),
-            expected
-        );
+        let features = SigverifyFeatures {
+            enable_tx_v1_8k: large_8k,
+            enable_tx_v1_12k: large_12k,
+            ..v2_features(true, false, false)
+        };
+        assert_eq!(v2_verifies(&tx, features), expected);
     }
 
     #[test]

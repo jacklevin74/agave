@@ -85,7 +85,7 @@ start_validator() { # run-label [validator args]
 collect() { # run-label
   grep -h "cost_tracker_stats" "$LEDGER"/validator*.log "$OUT/validator-$1.out" 2>/dev/null | tail -50 > "$OUT/cost-$1.txt" || true
   rpc getVersion > "$OUT/version-$1.json" || true
-  for f in $G_TX_V1 $G_X1_TX_V1_FEES $G_TX_V1_8K $G_PRECOMPILE $G_ACCOUNTS $G_FEE_MODEL $G_SYSCALL $G_MLDSA_87 $G_IDENTITY_BINDING $G_IDENTITY_ANCHOR $G_SLOT_SIGNATURES; do
+  for f in $G_TX_V1 $G_X1_TX_V1_FEES $G_TX_V1_8K $G_TX_V1_12K $G_PRECOMPILE $G_ACCOUNTS $G_FEE_MODEL $G_SYSCALL $G_MLDSA_87 $G_IDENTITY_BINDING $G_IDENTITY_ANCHOR $G_SLOT_SIGNATURES; do
     rpc getAccountInfo "[\"$f\",{\"encoding\":\"base64\"}]" \
       | python3 -c "import sys,json; v=json.load(sys.stdin)['result']['value']; print('$f', 'active' if v else 'inactive')"
   done > "$OUT/features-$1.txt" 2>&1 || true
@@ -231,7 +231,7 @@ for RUN in $RUNS; do
       tool m87off-v3-87 "$V3" 87 register --expect-reject
       ;;
     tx8k-off)
-      start_validator tx8k-off --deactivate-feature "$G_TX_V1_8K" || { status "tx8k-off validator failed"; stop_validator; continue; }
+      start_validator tx8k-off --deactivate-feature "$G_TX_V1_8K" --deactivate-feature "$G_TX_V1_12K" || { status "tx8k-off validator failed"; stop_validator; continue; }
       accounts tx8k-off tx8k-off
       tool tx8koff-v0-44 "$V0" 44 precompile,register,syscall-only
       tool tx8koff-v0-87 "$V0" 87 precompile,register,syscall-only --expect-reject-for precompile,syscall-only
@@ -258,7 +258,7 @@ for RUN in $RUNS; do
       # an unsupported version or too large; bank and RPC tests cover that).
       ALLOFF=(--deactivate-feature "$G_PRECOMPILE" --deactivate-feature "$G_SYSCALL"
               --deactivate-feature "$G_FEE_MODEL" --deactivate-feature "$G_ACCOUNTS"
-              --deactivate-feature "$G_MLDSA_87" --deactivate-feature "$G_TX_V1_8K")
+              --deactivate-feature "$G_MLDSA_87" --deactivate-feature "$G_TX_V1_8K" --deactivate-feature "$G_TX_V1_12K")
       # 1. Programs that call sol_mldsa_verify (verify-example) cannot be
       #    loaded while the syscall does not exist: the validator refuses its
       #    genesis programs.
@@ -285,7 +285,7 @@ for RUN in $RUNS; do
       V1OFF=(--deactivate-feature "$G_X1_TX_V1_FEES" --deactivate-feature "$G_PRECOMPILE"
              --deactivate-feature "$G_SYSCALL" --deactivate-feature "$G_FEE_MODEL"
              --deactivate-feature "$G_ACCOUNTS" --deactivate-feature "$G_MLDSA_87"
-             --deactivate-feature "$G_TX_V1_8K")
+             --deactivate-feature "$G_TX_V1_8K" --deactivate-feature "$G_TX_V1_12K")
       [ "$RUN" = none ] && V1OFF+=(--deactivate-feature "$G_TX_V1")
       RUN_PROGS=()
       start_validator "$RUN" "${V1OFF[@]}" || { status "$RUN validator failed"; stop_validator; RUN_PROGS=("${PROGS[@]}"); continue; }

@@ -1431,7 +1431,7 @@ mod block_tx_bytes_tests {
         FeatureSet::all_enabled()
     }
 
-    // enable_tx_v1_8k on: the byte budget rejects the transaction that would
+    // A large-transaction gate on: the byte budget rejects the transaction that would
     // push the block past it, atomically, and `remove` gives the bytes back.
     /// ML-DSA-87: a block of native ML-DSA-87 transfers (7,487 bytes
     /// each) stops at `MAX_BLOCK_TX_BYTES` when only the byte budget limits
@@ -1498,15 +1498,15 @@ mod block_tx_bytes_tests {
 
     #[test]
     fn test_block_tx_bytes_limit_enforced_8k() {
-        run_block_tx_bytes_limit_enforced(7_900, 8_192);
+        run_block_tx_bytes_limit_enforced(7_900, 8_000, 8_192);
     }
 
     #[test]
     fn test_block_tx_bytes_limit_enforced_12k() {
-        run_block_tx_bytes_limit_enforced(12_000, 12_288);
+        run_block_tx_bytes_limit_enforced(12_000, 12_000, 12_288);
     }
 
-    fn run_block_tx_bytes_limit_enforced(data_len: usize, max_size: u64) {
+    fn run_block_tx_bytes_limit_enforced(data_len: usize, min_size: u64, max_size: u64) {
         let payer = Keypair::new();
         let txs: Vec<_> = (0..3)
             .map(|_| {
@@ -1522,7 +1522,7 @@ mod block_tx_bytes_tests {
             .map(|tx| CostModel::calculate_cost(tx, &feature_set))
             .collect();
         let size = transaction_wire_size(&txs[0]);
-        assert!(size > data_len as u64 && size <= max_size, "{size}");
+        assert!(size > min_size && size <= max_size, "{size}");
 
         let mut tracker = CostTracker::default();
         tracker.set_block_tx_bytes_limit(Some(2 * size));

@@ -1256,6 +1256,10 @@ fn cluster_gates_row(checks: &mut Checks, rpc: &RpcClient, slot_time_off: bool) 
         ),
         ("enable_tx_v1_8k", agave_feature_set::enable_tx_v1_8k::id()),
         (
+            "enable_tx_v1_12k",
+            agave_feature_set::enable_tx_v1_12k::id(),
+        ),
+        (
             "enable_mldsa_precompile",
             agave_feature_set::enable_mldsa_precompile::id(),
         ),
