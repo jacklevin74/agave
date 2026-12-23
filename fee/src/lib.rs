@@ -1858,20 +1858,48 @@ mod tests {
         assert_eq!(v1_billable_transaction_size(&message), size as u64 - 12);
     }
 
+    /// A v1 message without config values whose transaction is exactly `size`
+    /// bytes on the wire.
     #[allow(clippy::arithmetic_side_effects)]
+    fn v1_message_of_wire_size(size: usize) -> SanitizedMessage {
+        let config = solana_message::v1::TransactionConfig::default;
+        let (_, probe_size) = v1_sized_message(512, config());
+        let (message, actual) = v1_sized_message(size - (probe_size - 512), config());
+        assert_eq!(actual, size);
+        message
+    }
+
+    /// `enable_tx_v1_12k` charges the surcharge on its own, without
+    /// `enable_tx_v1_8k`.
+    #[test_case(4096, 0)]
+    #[test_case(4097, 10)]
+    #[test_case(8192, 40_960)]
+    #[test_case(8193, 40_970)]
+    #[test_case(12_288, 81_920)]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn test_large_transaction_size_fee_12k_gate_alone(size: usize, surcharge: u64) {
+        let on = FeeFeatures {
+            enable_tx_v1_8k: false,
+            enable_tx_v1_12k: true,
+            ..fee_features(true, true, true)
+        };
+        let off = FeeFeatures {
+            enable_tx_v1_12k: false,
+            ..on
+        };
+        let message = v1_message_of_wire_size(size);
+        assert_eq!(large_transaction_size_fee(&message, on), surcharge);
+        assert_eq!(large_transaction_size_fee(&message, off), 0);
+        // The surcharge reaches the fee that is charged.
+        assert_eq!(
+            calculate_fee(&message, 5000, 0, on) - calculate_fee(&message, 5000, 0, off),
+            surcharge
+        );
+    }
+
     #[test]
     fn test_large_transaction_size_fee() {
-        let at = |size: usize| {
-            let (probe, probe_size) =
-                v1_sized_message(512, solana_message::v1::TransactionConfig::default());
-            let _ = probe;
-            let (message, actual) = v1_sized_message(
-                size - (probe_size - 512),
-                solana_message::v1::TransactionConfig::default(),
-            );
-            assert_eq!(actual, size);
-            message
-        };
+        let at = v1_message_of_wire_size;
         // gate off: never a surcharge
         assert_eq!(
             large_transaction_size_fee(&at(8192), fee_features_8k(false)),
