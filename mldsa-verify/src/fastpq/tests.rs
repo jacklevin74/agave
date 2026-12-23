@@ -4,6 +4,11 @@
 //!
 //! `X1_MLDSA_FASTPQ_ITERS` sets the number of inputs per class and parameter
 //! set (default 64). Run with `--nocapture` to see the counts.
+//!
+//! Which targets that covers depends on the processor. If
+//! `X1_MLDSA_FASTPQ_COVERAGE_FILE` is set, every class that passed appends one
+//! line `<target> <parameter set> <inputs>` per target to that file;
+//! `ci/test-mldsa-differential.sh` fails if a target it requires is missing.
 #![allow(clippy::arithmetic_side_effects)]
 
 use {
@@ -123,6 +128,19 @@ impl Tally {
             names.join(", ")
         );
         assert_eq!(self.mismatches, 0, "ML-DSA-{} {class}", level.as_u8());
+        if let Some(path) = std::env::var_os("X1_MLDSA_FASTPQ_COVERAGE_FILE") {
+            let lines: String = names
+                .iter()
+                .map(|name| format!("{name} {} {}\n", level.as_u8(), self.inputs))
+                .collect();
+            // One append per class: the tests run in parallel.
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(lines.as_bytes()))
+                .unwrap();
+        }
     }
 }
 
