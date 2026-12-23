@@ -1,0 +1,21 @@
+# X1: a workspace of the vendored, patched SDK crates, so that their tests,
+# clippy and rustfmt run the normal way:
+#
+#     cargo test --manifest-path patched-crates/Cargo.toml
+#
+# The root, dev-bins and programs/sbf workspaces use these crates through
+# `[patch.crates-io]`; they are not members of those workspaces.
+[workspace]
+members = [
+    "agave-transaction-view",
+    "solana-message",
+    "solana-svm-transaction",
+    "solana-transaction",
+]
+resolver = "2"
+
+[patch.crates-io]
+agave-transaction-view = { path = "agave-transaction-view" }
+solana-message = { path = "solana-message" }
+solana-svm-transaction = { path = "solana-svm-transaction" }
+solana-transaction = { path = "solana-transaction" }

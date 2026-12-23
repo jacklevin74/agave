@@ -15,6 +15,6 @@ pub mod transaction_config_view;
 mod transaction_frame;
 pub mod transaction_version;
 pub mod transaction_view;
-pub mod typed_signature_view;
 #[cfg(test)]
 mod typed_signature_tests;
+pub mod typed_signature_view;

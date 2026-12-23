@@ -85,6 +85,8 @@ wincode = [
 [lib]
 name = "solana_transaction"
 path = "src/lib.rs"
+# X1: the doc examples use dev-dependencies that the published manifest drops.
+doctest = false
 
 [dependencies.serde]
 version = "1.0.226"
@@ -164,6 +166,10 @@ version = "1.0.96"
 [dev-dependencies.bincode]
 version = "1.3.3"
 
+[dev-dependencies.solana-address]
+version = "2.8.0"
+features = ["atomic"]
+
 [dev-dependencies.borsh]
 version = "1.5.5"
 features = [
@@ -209,6 +215,16 @@ features = ["sha2"]
 [dev-dependencies.solana-system-interface]
 version = "3.3"
 features = ["bincode"]
+
+# X1: the tests use these features; this lets `cargo test -p solana-transaction`
+# run.
+[dev-dependencies.solana-transaction]
+path = "."
+features = [
+    "serde",
+    "verify",
+    "wincode",
+]
 
 [dev-dependencies.solana-vote-interface]
 version = "7.2.0"

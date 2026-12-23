@@ -34,6 +34,8 @@ all-features = true
 rustdoc-args = ["--cfg=docsrs"]
 
 [features]
+# X1: scripts/cargo-clippy.sh passes this to every workspace.
+dummy-for-ci-check = []
 blake3 = ["dep:blake3"]
 default = ["std"]
 dev-context-only-utils = [
@@ -75,6 +77,8 @@ wincode = [
 [lib]
 name = "solana_message"
 path = "src/lib.rs"
+# X1: the doc examples use dev-dependencies that the published manifest drops.
+doctest = false
 
 [dependencies.blake3]
 version = "1.5.5"
@@ -171,6 +175,10 @@ features = [
     "bytemuck",
 ]
 
+[dev-dependencies.solana-address]
+version = "2.8.0"
+features = ["atomic"]
+
 [dev-dependencies.solana-hash]
 version = "4.7.0"
 features = ["atomic"]
@@ -183,6 +191,15 @@ default-features = false
 
 [dev-dependencies.solana-instruction-error]
 version = "3.1.0"
+
+# X1: the tests use these features; this lets `cargo test -p solana-message` run.
+[dev-dependencies.solana-message]
+path = "."
+features = [
+    "blake3",
+    "serde",
+    "wincode",
+]
 
 [dev-dependencies.solana-nonce]
 version = "3.4.0"

@@ -142,6 +142,7 @@ exclude = [
     "dev-bins",
     "mldsa-program/verify-example",
     "mldsa-tests/localnet-tool",
+    "patched-crates",
     "programs/sbf",
     "svm/tests/example-programs",
 ]
