@@ -5292,20 +5292,24 @@ impl Bank {
 
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
-        // enable_tx_v1 (and therefore also the large-transaction gates): bound
-        // the summed wire size of a block's v1 transactions so large,
-        // cheap-per-byte v1 transactions cannot overflow the slot's data
-        // shreds. Legacy and v0 transactions do not count, so no block without
-        // v1 transactions is affected. Gate off: no byte budget (unchanged
+        // enable_tx_v1 (and the large-transaction gates), or v2 accepted
+        // (`accepts_tx_v2`, which does not need enable_tx_v1): bound the summed
+        // wire size of a block's v1 and v2 transactions so large,
+        // cheap-per-byte ones cannot overflow the slot's data shreds. Legacy
+        // and v0 transactions do not count, so no block without v1 or v2
+        // transactions is affected. All off: no byte budget (unchanged
         // behaviour).
         //
         // X1 4.5 port: 4.5 also has the leader-only entry byte budget
         // (`max_entry_bytes_per_slot`); this one is the consensus (replay)
-        // check of X1 and bounds only v1 bytes.
+        // check of X1 and bounds only v1 and v2 bytes.
         let features = self.feature_set.snapshot();
         cost_tracker.set_block_tx_bytes_limit(
-            (features.enable_tx_v1 || features.enable_tx_v1_8k || features.enable_tx_v1_12k)
-                .then_some(MAX_BLOCK_TX_BYTES),
+            (features.enable_tx_v1
+                || features.enable_tx_v1_8k
+                || features.enable_tx_v1_12k
+                || features.accepts_tx_v2())
+            .then_some(MAX_BLOCK_TX_BYTES),
         );
     }
 

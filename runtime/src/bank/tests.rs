@@ -13717,12 +13717,15 @@ fn test_v1_fee_gate_does_not_change_legacy_fees() {
     assert_eq!(fees[0][1], (10_001_500, 10_001_500));
 }
 
-// enable_tx_v1 (or a large-transaction gate): the per-block v1 transaction byte
-// budget is set when the feature activates (or is active at genesis) and
-// inherited by child banks; with all of them inactive there is no byte budget.
+// enable_tx_v1, a large-transaction gate, or v2 acceptance: the per-block v1 /
+// v2 transaction byte budget is set when the feature activates (or is active at
+// genesis) and inherited by child banks; with all of them inactive there is no
+// byte budget. v2 needs `enable_x1_tx_v1_fees` (active here) but not
+// `enable_tx_v1`.
 #[test_case(feature_set::enable_tx_v1::id(); "enable_tx_v1")]
 #[test_case(feature_set::enable_tx_v1_8k::id(); "enable_tx_v1_8k")]
 #[test_case(feature_set::enable_tx_v1_12k::id(); "enable_tx_v1_12k")]
+#[test_case(feature_set::enable_tx_v2::id(); "enable_tx_v2")]
 fn test_block_tx_bytes_limit_follows_enable_tx_v1(feature_id: Pubkey) {
     use solana_cost_model::block_cost_limits::MAX_BLOCK_TX_BYTES;
 
@@ -13733,6 +13736,7 @@ fn test_block_tx_bytes_limit_follows_enable_tx_v1(feature_id: Pubkey) {
             feature_set::enable_tx_v1::id(),
             feature_set::enable_tx_v1_8k::id(),
             feature_set::enable_tx_v1_12k::id(),
+            feature_set::enable_tx_v2::id(),
         ],
     );
     let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
@@ -13775,6 +13779,28 @@ fn test_block_tx_bytes_limit_follows_enable_tx_v1(feature_id: Pubkey) {
     assert_eq!(
         bank.read_cost_tracker().unwrap().get_block_tx_bytes_limit(),
         Some(MAX_BLOCK_TX_BYTES)
+    );
+}
+
+// `enable_tx_v2` without `enable_x1_tx_v1_fees` accepts nothing, so it sets no
+// byte budget either.
+#[test]
+fn test_block_tx_bytes_limit_off_for_v2_without_fee_gate() {
+    let (mut genesis_config, _keypair) = create_genesis_config(100_000);
+    crate::genesis_utils::deactivate_features(
+        &mut genesis_config,
+        &vec![
+            feature_set::enable_tx_v1::id(),
+            feature_set::enable_tx_v1_8k::id(),
+            feature_set::enable_tx_v1_12k::id(),
+            feature_set::enable_x1_tx_v1_fees::id(),
+        ],
+    );
+    let bank = Bank::new_for_tests(&genesis_config);
+    assert!(bank.feature_set.is_active(&feature_set::enable_tx_v2::id()));
+    assert_eq!(
+        bank.read_cost_tracker().unwrap().get_block_tx_bytes_limit(),
+        None
     );
 }
 
