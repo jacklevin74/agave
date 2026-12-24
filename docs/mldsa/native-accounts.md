@@ -213,8 +213,9 @@ switched on by `enable_x1_tx_v1_fees` (or either ML-DSA fee gate), not by
   ML-DSA verifier run on every packet that carries the magic. Both are
   bounds-checked and fuzzable, but they are new attack surface. The verifier
   is AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0, version-checked and
-  self-tested at start-up) on every architecture in a default build, differentially tested in CI
-  against RustCrypto `ml-dsa =0.1.2` and the ACVP / Wycheproof vectors. An
+  self-tested at start-up) on every architecture in a default build, differentially tested
+  against RustCrypto `ml-dsa =0.1.2` and the ACVP / Wycheproof vectors (run by
+  hand with `ci/test-mldsa-differential.sh`). An
   unexpected AWS-LC error after start-up rejects the signature and is logged.
 * **DoS.** An account-signer verify costs ~26 us (ML-DSA-44) or ~65-70 us
   (ML-DSA-87). Sigverify cost per packet rises;

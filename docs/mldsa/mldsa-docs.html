@@ -1137,7 +1137,7 @@ signers in sigverify, replay, bank and RPC preflight). On every architecture a d
 linking a system AWS-LC) and checked at start-up by a known-answer self-test and a version check
 (<code>x1_mldsa_verify::init</code>, the only place that aborts the validator). After start-up, an unexpected AWS-LC
 error rejects the signature and is logged. AWS-LC dispatches to AVX2 or portable C; a differential test
-(<code>ci/test-mldsa-differential.sh</code>, a CI step) compares it with RustCrypto <code>ml-dsa =0.1.2</code>, including NIST
+(<code>ci/test-mldsa-differential.sh</code>, run by hand) compares it with RustCrypto <code>ml-dsa =0.1.2</code>, including NIST
 ACVP and Wycheproof vectors, with the portable code path forced on x86_64. RustCrypto is a test and
 signing dependency only, never a verify backend. Lengths and the context length are checked before AWS-LC
 sees the input. On-chain programs (SBF) verify through the precompile or the <code>sol_mldsa_verify</code> syscall.</p>
@@ -1624,7 +1624,7 @@ that is rejected. Each step is checked against the outcome expected for that run
 transaction is captured with <code>getTransaction</code>. The step and transaction counts of the run for this release are
 in <code>mldsa-tests/README.md</code>. The validator identity keys have their own runs (binding on / off; anchor with a
 key, without a key, gates off; each replayed afterwards with <code>agave-ledger-tool verify</code>) and a three-node local
-cluster with the slot-signature gate on and off (<a href="#testing"><code>TESTING.md</code></a>). The AWS-LC / RustCrypto differential test runs in CI on x86_64
+cluster with the slot-signature gate on and off (<a href="#testing"><code>TESTING.md</code></a>). The AWS-LC / RustCrypto differential test is run by hand on x86_64
 (<code>ci/test-mldsa-differential.sh</code>); X1 validators are x86_64 only. An optional qemu-user run for aarch64 also
 passed once (an extra check, not a requirement).
 See <code>mldsa-tests/README.md</code>, §14 of the technical design guide for the unit-test and e2e results, and its
@@ -1695,7 +1695,7 @@ introspection of a <code>MLDSASigVerify1111…</code> instruction in the same tr
 <tbody>
 <tr>
 <td><code>x1-mldsa-verify</code> (<code>mldsa-verify/</code>)</td>
-<td>the verifier: AWS-LC (<code>aws-lc-sys =0.47.0</code>, AWS-LC 5.12.0, vendored, version-checked and self-tested at start-up) is the only consensus backend of a default build, on every architecture (the cargo feature <code>fastpq</code>, off by default and not for a live network, verifies -44 and -87 with the vendored <a href="../../third_party/fastpq/README.md">fastpq</a> instead). RustCrypto <code>ml-dsa =0.1.2</code> is a dev/test dependency only: test signing and the differential oracle (<code>tests/differential.rs</code>: random, tampered, ACVP, Wycheproof; run in CI by <code>ci/test-mldsa-differential.sh</code> with the portable AWS-LC code path forced on x86_64)</td>
+<td>the verifier: AWS-LC (<code>aws-lc-sys =0.47.0</code>, AWS-LC 5.12.0, vendored, version-checked and self-tested at start-up) is the only consensus backend of a default build, on every architecture (the cargo feature <code>fastpq</code>, off by default and not for a live network, verifies -44 and -87 with the vendored <a href="../../third_party/fastpq/README.md">fastpq</a> instead). RustCrypto <code>ml-dsa =0.1.2</code> is a dev/test dependency only: test signing and the differential oracle (<code>tests/differential.rs</code>: random, tampered, ACVP, Wycheproof; run by hand with <code>ci/test-mldsa-differential.sh</code> with the portable AWS-LC code path forced on x86_64)</td>
 </tr>
 <tr>
 <td><code>x1-mldsa-program</code> (<code>mldsa-program/</code>)</td>
@@ -2282,8 +2282,8 @@ clusters, single-gate-off runs not in this list) are in §17. The re-signed-copy
 covered below the e2e level, where batches can be controlled: runtime (<code>prepare_sanitized_batch</code>, entry, child
 bank), banking consumer, <code>process_entries</code> and the unified scheduler, all <code>AlreadyProcessed</code> for the copy.</p>
 <p>The AWS-LC vs RustCrypto differential test (<code>mldsa-verify/tests/differential.rs</code>, incl. Wycheproof and ACVP
-vectors, with the portable AWS-LC code path forced on x86_64) runs in CI (<code>ci/test-mldsa-differential.sh</code>,
-Buildkite step, x86_64). X1 validators are x86_64 only. As an optional extra check (not a release requirement),
+vectors, with the portable AWS-LC code path forced on x86_64) is run by hand (<code>ci/test-mldsa-differential.sh</code>,
+x86_64). X1 validators are x86_64 only. As an optional extra check (not a release requirement),
 <code>ci/test-mldsa-differential.sh --aarch64-qemu</code> runs it for aarch64 under qemu-user (done once for this release,
 all agree).</p>
 <p>Every command exits non-zero if anything it ran failed. The only accepted unit-test failures are tests that
@@ -2932,7 +2932,7 @@ safe while all ML-DSA gates are inactive.</p>
   and <code>enable_tx_v1</code> alone). Single-gate-off runs for <code>enable_mldsa_precompile</code>, <code>enable_mldsa_verify_syscall</code> and <code>enable_x1_tx_v1_fees</code>,
   and a mixed-binary run (base v4.1 binary next to this one, gates off), are covered only by unit and bank tests
   (left for later).</li>
-<li>Validators are x86_64 only (owner decision); the differential tests run on x86_64 in CI. aarch64 is not a
+<li>Validators are x86_64 only (owner decision); the differential tests are run by hand on x86_64. aarch64 is not a
   supported validator architecture; an optional qemu-user run of the differential tests passed once.</li>
 <li>Legacy/v0 transactions stay at 1,232 bytes; there are no lookup tables in v1.</li>
 <li>Votes and gossip values are still verified as Ed25519 only (votes: wait for a post-quantum Alpenglow
@@ -3332,7 +3332,7 @@ costs 417,530 including the 8 KB size surcharge. Details: <code>TECH-DESIGN-GUID
 <p>Checking the offsets' <em>instruction indexes</em> matters: the record can point at bytes in any instruction. This is the same class of pitfall as with ed25519 introspection.
 2. <strong>Replay.</strong> ML-DSA signatures are not bound to a transaction. The signed message must include a nonce or sequence number kept by the program, or a recent blockhash/slot, plus the account address and the program id. The program has to enforce it.
 3. <strong>Signature malleability.</strong> For a given key and message, several valid ML-DSA signatures can exist (hedged signing). Never use the signature bytes as a unique identifier or a replay key.
-4. <strong>Strictness.</strong> Malformed hints and out-of-range <code>z</code> are rejected, by a cheap pre-check in <code>x1_mldsa_verify::verify</code> before AWS-LC is called (AWS-LC applies the same FIPS 204 rules to everything that passes, so the verdict is the same). Public keys need no validation. Behaviour is pinned by <code>aws-lc-sys =0.47.0</code> (AWS-LC 5.12.0, version-checked and self-tested at start-up by <code>x1_mldsa_verify::init</code>, which aborts start-up on a mismatch), the only verify backend of a default build on every architecture. (The experimental cargo feature <code>fastpq</code>, off by default, verifies -44 and -87 with another library and must not be enabled on a live network, see <a href="../../third_party/fastpq/README.md"><code>third_party/fastpq/README.md</code></a>.) A differential test against RustCrypto <code>ml-dsa =0.1.2</code> and NIST ACVP and Wycheproof vectors, with the portable AWS-LC code path forced on x86_64, runs in CI (<code>ci/test-mldsa-differential.sh</code>, <code>mldsa-verify/tests</code>). Changing the AWS-LC version is a consensus change that must be gated. An unexpected AWS-LC error after start-up rejects the signature and is logged; it never aborts the validator.
+4. <strong>Strictness.</strong> Malformed hints and out-of-range <code>z</code> are rejected, by a cheap pre-check in <code>x1_mldsa_verify::verify</code> before AWS-LC is called (AWS-LC applies the same FIPS 204 rules to everything that passes, so the verdict is the same). Public keys need no validation. Behaviour is pinned by <code>aws-lc-sys =0.47.0</code> (AWS-LC 5.12.0, version-checked and self-tested at start-up by <code>x1_mldsa_verify::init</code>, which aborts start-up on a mismatch), the only verify backend of a default build on every architecture. (The experimental cargo feature <code>fastpq</code>, off by default, verifies -44 and -87 with another library and must not be enabled on a live network, see <a href="../../third_party/fastpq/README.md"><code>third_party/fastpq/README.md</code></a>.) A differential test against RustCrypto <code>ml-dsa =0.1.2</code> and NIST ACVP and Wycheproof vectors, with the portable AWS-LC code path forced on x86_64, is run by hand (<code>ci/test-mldsa-differential.sh</code>, <code>mldsa-verify/tests</code>). Changing the AWS-LC version is a consensus change that must be gated. An unexpected AWS-LC error after start-up rejects the signature and is logged; it never aborts the validator.
 5. <strong>Determinism.</strong> The verifier has no randomness and no floating point. Rejection of malformed input does not depend on the order in which validators verify (pass 1 checks everything first).
 6. <strong>Side channels.</strong> Verification uses only public data. The RustSec advisory RUSTSEC-2025-0144 for <code>ml-dsa</code> concerns <em>signing</em> timing; <code>ml-dsa</code> is not on the verify path.
 7. <strong>DoS.</strong> Up to 8 signatures per instruction. Each declared signature costs 14,400 CU (38,400 for parameter set 87 with <code>enable_mldsa_87</code>) in the fee and in block cost; a 0-signature instruction is charged as 1, and at most 8 are counted per instruction.
@@ -3343,7 +3343,7 @@ costs 417,530 including the 8 KB size surcharge. Details: <code>TECH-DESIGN-GUID
 context; wrong message, key or context; tampered, all-zero and all-0xFF signatures; header and offset errors,
 offsets checked before verification; multiple signatures across instructions; hybrid Ed25519 + ML-DSA; feature
 gate on/off; <code>test_mldsa_87_feature_gate</code>; reserved context), <code>x1-mldsa-program</code>, <code>x1-mldsa-verify</code>
-(differential AWS-LC vs RustCrypto, ACVP, Wycheproof; in CI via <code>ci/test-mldsa-differential.sh</code>), bank tests
+(differential AWS-LC vs RustCrypto, ACVP, Wycheproof; run by hand with <code>ci/test-mldsa-differential.sh</code>), bank tests
 (including legacy / v0 rejection and precompile on with the fee model off), and the localnet e2e (<code>mldsa-tests/</code>,
 precompile rows at both levels, including bad signature, wrong message, zero signatures, CPI introspection, and a
 run with the precompile on and the fee model off in which legacy / v0 precompile transactions are rejected). Results:
@@ -3580,8 +3580,9 @@ switched on by <code>enable_x1_tx_v1_fees</code> (or either ML-DSA fee gate), no
   ML-DSA verifier run on every packet that carries the magic. Both are
   bounds-checked and fuzzable, but they are new attack surface. The verifier
   is AWS-LC (<code>aws-lc-sys =0.47.0</code>, AWS-LC 5.12.0, version-checked and
-  self-tested at start-up) on every architecture in a default build, differentially tested in CI
-  against RustCrypto <code>ml-dsa =0.1.2</code> and the ACVP / Wycheproof vectors. An
+  self-tested at start-up) on every architecture in a default build, differentially tested
+  against RustCrypto <code>ml-dsa =0.1.2</code> and the ACVP / Wycheproof vectors (run by
+  hand with <code>ci/test-mldsa-differential.sh</code>). An
   unexpected AWS-LC error after start-up rejects the signature and is logged.</li>
 <li><strong>DoS.</strong> An account-signer verify costs ~26 us (ML-DSA-44) or ~65-70 us
   (ML-DSA-87). Sigverify cost per packet rises;
@@ -5840,7 +5841,7 @@ cases).</p>
     '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;getAccountInfo&quot;,&quot;params&quot;:[&quot;4uvXM3get2DpA9KpNCXuLWvE5GAu87YYdR12mwQMQYHv&quot;,{&quot;encoding&quot;:&quot;base64&quot;}]}'
 done   # &quot;value&quot;:null = not activated or pending
 </code></pre>
-<p>Architectures: <strong>X1 validators are x86_64 only</strong> (owner decision, 2026-12-07: X1 will not run ARM / aarch64 validators). The differential tests (AWS-LC against RustCrypto <code>ml-dsa</code>, ACVP, Wycheproof, random and tampered inputs) run in CI on x86_64, on AWS-LC's dispatched SIMD path and, SIMD masked, on its portable C path. As an optional extra check, not a release requirement, <code>ci/test-mldsa-differential.sh --aarch64-qemu</code> runs the same tests for aarch64 under qemu-user (run once for this release: all agree).</p>
+<p>Architectures: <strong>X1 validators are x86_64 only</strong> (owner decision, 2026-12-07: X1 will not run ARM / aarch64 validators). The differential tests (AWS-LC against RustCrypto <code>ml-dsa</code>, ACVP, Wycheproof, random and tampered inputs) are run by hand on x86_64 (<code>ci/test-mldsa-differential.sh</code>), on AWS-LC's dispatched SIMD path and, SIMD masked, on its portable C path. As an optional extra check, not a release requirement, <code>ci/test-mldsa-differential.sh --aarch64-qemu</code> runs the same tests for aarch64 under qemu-user (run once for this release: all agree).</p>
 <h2 id="rollout-not-gated-what-changes-with-the-binary">Not gated: what changes with the binary</h2>
 <p>The consensus rules of this work sit behind feature gates, except the vote-fee rule below, which follows <code>alpenglow</code>
 and has no X1 gate. Some local rules come with the binary, and the anchor pin changes the rule of an existing gate.

@@ -72,7 +72,7 @@ signers in sigverify, replay, bank and RPC preflight). On every architecture a d
 linking a system AWS-LC) and checked at start-up by a known-answer self-test and a version check
 (`x1_mldsa_verify::init`, the only place that aborts the validator). After start-up, an unexpected AWS-LC
 error rejects the signature and is logged. AWS-LC dispatches to AVX2 or portable C; a differential test
-(`ci/test-mldsa-differential.sh`, a CI step) compares it with RustCrypto `ml-dsa =0.1.2`, including NIST
+(`ci/test-mldsa-differential.sh`, run by hand) compares it with RustCrypto `ml-dsa =0.1.2`, including NIST
 ACVP and Wycheproof vectors, with the portable code path forced on x86_64. RustCrypto is a test and
 signing dependency only, never a verify backend. Lengths and the context length are checked before AWS-LC
 sees the input. On-chain programs (SBF) verify through the precompile or the `sol_mldsa_verify` syscall.
@@ -439,7 +439,7 @@ that is rejected. Each step is checked against the outcome expected for that run
 transaction is captured with `getTransaction`. The step and transaction counts of the run for this release are
 in `mldsa-tests/README.md`. The validator identity keys have their own runs (binding on / off; anchor with a
 key, without a key, gates off; each replayed afterwards with `agave-ledger-tool verify`) and a three-node local
-cluster with the slot-signature gate on and off ([`TESTING.md`](TESTING.md)). The AWS-LC / RustCrypto differential test runs in CI on x86_64
+cluster with the slot-signature gate on and off ([`TESTING.md`](TESTING.md)). The AWS-LC / RustCrypto differential test is run by hand on x86_64
 (`ci/test-mldsa-differential.sh`); X1 validators are x86_64 only. An optional qemu-user run for aarch64 also
 passed once (an extra check, not a requirement).
 See `mldsa-tests/README.md`, §14 of the technical design guide for the unit-test and e2e results, and its

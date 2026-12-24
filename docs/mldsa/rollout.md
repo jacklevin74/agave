@@ -157,7 +157,7 @@ for url in https://rpc.mainnet.x1.xyz https://rpc.testnet.x1.xyz; do
 done   # "value":null = not activated or pending
 ```
 
-Architectures: **X1 validators are x86_64 only** (owner decision, 2026-12-07: X1 will not run ARM / aarch64 validators). The differential tests (AWS-LC against RustCrypto `ml-dsa`, ACVP, Wycheproof, random and tampered inputs) run in CI on x86_64, on AWS-LC's dispatched SIMD path and, SIMD masked, on its portable C path. As an optional extra check, not a release requirement, `ci/test-mldsa-differential.sh --aarch64-qemu` runs the same tests for aarch64 under qemu-user (run once for this release: all agree).
+Architectures: **X1 validators are x86_64 only** (owner decision, 2026-12-07: X1 will not run ARM / aarch64 validators). The differential tests (AWS-LC against RustCrypto `ml-dsa`, ACVP, Wycheproof, random and tampered inputs) are run by hand on x86_64 (`ci/test-mldsa-differential.sh`), on AWS-LC's dispatched SIMD path and, SIMD masked, on its portable C path. As an optional extra check, not a release requirement, `ci/test-mldsa-differential.sh --aarch64-qemu` runs the same tests for aarch64 under qemu-user (run once for this release: all agree).
 
 ## Not gated: what changes with the binary
 

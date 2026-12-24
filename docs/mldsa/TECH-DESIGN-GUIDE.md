@@ -48,7 +48,7 @@ introspection of a `MLDSASigVerify1111…` instruction in the same transaction) 
 
 | crate (path) | role |
 |---|---|
-| `x1-mldsa-verify` (`mldsa-verify/`) | the verifier: AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0, vendored, version-checked and self-tested at start-up) is the only consensus backend of a default build, on every architecture (the cargo feature `fastpq`, off by default and not for a live network, verifies -44 and -87 with the vendored [fastpq](../../third_party/fastpq/README.md) instead). RustCrypto `ml-dsa =0.1.2` is a dev/test dependency only: test signing and the differential oracle (`tests/differential.rs`: random, tampered, ACVP, Wycheproof; run in CI by `ci/test-mldsa-differential.sh` with the portable AWS-LC code path forced on x86_64) |
+| `x1-mldsa-verify` (`mldsa-verify/`) | the verifier: AWS-LC (`aws-lc-sys =0.47.0`, AWS-LC 5.12.0, vendored, version-checked and self-tested at start-up) is the only consensus backend of a default build, on every architecture (the cargo feature `fastpq`, off by default and not for a live network, verifies -44 and -87 with the vendored [fastpq](../../third_party/fastpq/README.md) instead). RustCrypto `ml-dsa =0.1.2` is a dev/test dependency only: test signing and the differential oracle (`tests/differential.rs`: random, tampered, ACVP, Wycheproof; run by hand with `ci/test-mldsa-differential.sh` with the portable AWS-LC code path forced on x86_64) |
 | `x1-mldsa-program` (`mldsa-program/`) | precompile id and instruction layout (`MlDsaSignatureOffsets`), builders, the one place for prices (`MLDSA_VERIFY_COMPUTE_UNITS`, `MLDSA_87_VERIFY_COMPUTE_UNITS`, `verify_compute_units`), `MAX_SIGNATURES_PER_INSTRUCTION` (8), `RESERVED_CONTEXTS`, the syscall ABI (`syscall.rs`: params, cost, return codes, registered-key layout) |
 | `mldsa-program/verify-example` (stand-alone) | example SBF program using `sol_mldsa_verify` with a registered key (Register / Verify / Consume); `.so` builds for SBPF v0 and v3 are checked in |
 | `agave-precompiles` (`precompiles/`) | `mldsa.rs` (precompile verify: parse all records, then verify; reserved context refused), `mldsa_account.rs` (auth precompile: structure only) |
@@ -406,8 +406,8 @@ covered below the e2e level, where batches can be controlled: runtime (`prepare_
 bank), banking consumer, `process_entries` and the unified scheduler, all `AlreadyProcessed` for the copy.
 
 The AWS-LC vs RustCrypto differential test (`mldsa-verify/tests/differential.rs`, incl. Wycheproof and ACVP
-vectors, with the portable AWS-LC code path forced on x86_64) runs in CI (`ci/test-mldsa-differential.sh`,
-Buildkite step, x86_64). X1 validators are x86_64 only. As an optional extra check (not a release requirement),
+vectors, with the portable AWS-LC code path forced on x86_64) is run by hand (`ci/test-mldsa-differential.sh`,
+x86_64). X1 validators are x86_64 only. As an optional extra check (not a release requirement),
 `ci/test-mldsa-differential.sh --aarch64-qemu` runs it for aarch64 under qemu-user (done once for this release,
 all agree).
 
@@ -964,7 +964,7 @@ safe while all ML-DSA gates are inactive.
   and `enable_tx_v1` alone). Single-gate-off runs for `enable_mldsa_precompile`, `enable_mldsa_verify_syscall` and `enable_x1_tx_v1_fees`,
   and a mixed-binary run (base v4.1 binary next to this one, gates off), are covered only by unit and bank tests
   (left for later).
-* Validators are x86_64 only (owner decision); the differential tests run on x86_64 in CI. aarch64 is not a
+* Validators are x86_64 only (owner decision); the differential tests are run by hand on x86_64. aarch64 is not a
   supported validator architecture; an optional qemu-user run of the differential tests passed once.
 * Legacy/v0 transactions stay at 1,232 bytes; there are no lookup tables in v1.
 * Votes and gossip values are still verified as Ed25519 only (votes: wait for a post-quantum Alpenglow
