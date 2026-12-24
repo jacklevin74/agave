@@ -28,9 +28,11 @@
 # tests for aarch64-unknown-linux-gnu (AWS-LC's aarch64 build) and runs them
 # under qemu-user. Needs the Rust target aarch64-unknown-linux-gnu,
 # aarch64-linux-gnu-gcc (Debian: gcc-aarch64-linux-gnu, libc6-dev-arm64-cross)
-# and qemu-aarch64 (Debian: qemu-user). The Buildkite step runs x86_64 only.
+# and qemu-aarch64 (Debian: qemu-user).
+#
+# No CI step runs this script: run it by hand, on a CPU as described above.
 # X1 validators are x86_64 only (docs/mldsa/rollout.md): the x86_64 runs
-# (CI, dispatched and portable paths) are the required ones. The aarch64 run
+# (dispatched and portable paths) are the required ones. The aarch64 run
 # under qemu-user is an optional extra check, not a release requirement. It
 # covers both parts, fastpq with its assembly and with its portable C.
 

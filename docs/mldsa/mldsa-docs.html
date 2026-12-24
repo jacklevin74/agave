@@ -209,7 +209,7 @@ commands).</p>
 <tr>
 <td>CI</td>
 <td><code>ci/test-mldsa-differential.sh</code>, <code>ci/xtask</code> (Buildkite pipeline)</td>
-<td>AWS-LC vs RustCrypto differential tests on x86_64 (dispatched SIMD and portable C paths) in the Buildkite PR pipeline; GitHub Actions in this fork are guarded by <code>github.repository == 'anza-xyz/agave'</code> and do not run, Buildkite is the CI</td>
+<td>differential tests on x86_64: AWS-LC vs RustCrypto (dispatched SIMD and portable C paths), and the optional fastpq backend (feature <code>fastpq</code>, off by default) vs AWS-LC on every fastpq target. Run by hand, no CI step runs the script; it needs a CPU with AVX-512 F, BW, DQ, VL, VBMI, VBMI2 and VNNI. GitHub Actions in this fork are guarded by <code>github.repository == 'anza-xyz/agave'</code> and do not run, Buildkite is the CI</td>
 <td><a href="#testing">TESTING</a></td>
 </tr>
 </tbody>
@@ -7686,15 +7686,15 @@ order, AWS-LC unexpected-failure handling and its counter.</p>
   transactions against the Rust CLI, shared address vectors, the -87 default, deterministic-only signing, the
   reserved context and the 8,192 / 8,193-byte boundary. Rerun for this documentation update: 29 / 29.</li>
 <li><strong>Differential tests</strong> (<code>mldsa-verify/tests/differential.rs</code>): AWS-LC against RustCrypto <code>ml-dsa</code> on random
-  keys and messages, tampered inputs, ACVP and Wycheproof vectors, at every parameter set. The Buildkite PR
-  pipeline runs <code>ci/test-mldsa-differential.sh</code> (x86_64: dispatched path, then portable path with every SIMD
-  extension masked). <code>--aarch64-qemu</code> cross-builds the same tests and runs them under qemu-user: an optional
-  extra check (X1 validators are x86_64 only), run once for this release. The script also tests the optional
+  keys and messages, tampered inputs, ACVP and Wycheproof vectors, at every parameter set. They are run
+  by hand with <code>ci/test-mldsa-differential.sh</code> (x86_64: dispatched path, then portable path with every SIMD
+  extension masked); no CI step runs the script. <code>--aarch64-qemu</code> cross-builds the same tests
+  and runs them under qemu-user: an optional extra check (X1 validators are x86_64 only), run once for this release. The script also tests the optional
   <a href="../../third_party/fastpq/README.md">fastpq</a> backend (feature <code>fastpq</code>, off by default), added after the results in the
   summary table: the same tests with fastpq behind <code>verify</code>, and fastpq against AWS-LC for -44 and -87 on every fastpq
   target, with its assembly and with its portable C (<code>fastpq-portable</code>). It prints the inputs verified per target and
   fails if one of portable, avx2, avx512y, avx512 or zen was not exercised, so on x86_64 it needs a processor with
-  AVX-512 VBMI2 and VNNI (or an emulator).</li>
+  AVX-512 F, BW, DQ, VL, VBMI, VBMI2 and VNNI (Intel from Ice Lake, AMD from Zen 4) or an emulator.</li>
 <li><strong>clippy</strong> <code>-D warnings</code> with the repository's lint flags (<code>default_trait_access</code>, <code>arithmetic_side_effects</code>,
   <code>manual_let_else</code>, <code>uninlined-format-args</code>, <code>used_underscore_binding</code>) on <code>--lib --bins --tests --examples</code> of
   the touched crates, and on the stand-alone localnet tool: clean.</li>
@@ -9035,8 +9035,11 @@ they cost:</p>
 <h2 id="known-limits-ci">CI</h2>
 <ul>
 <li><strong>Buildkite is the CI.</strong> The GitHub Actions workflows are guarded by <code>github.repository == 'anza-xyz/agave'</code>
-  and do not run in this fork; that guard is left as is. The differential test step is in the Buildkite PR
-  pipeline (<code>ci/test-mldsa-differential.sh</code>, x86_64).</li>
+  and do not run in this fork; that guard is left as is.</li>
+<li><strong>The differential tests are not in CI.</strong> No CI step runs <code>ci/test-mldsa-differential.sh</code> (AWS-LC against
+  RustCrypto, and the optional fastpq backend against AWS-LC): run it by hand. It fails unless every x86_64 fastpq
+  target ran, so it needs an x86_64 processor with AVX-512 F, BW, DQ, VL, VBMI, VBMI2 and VNNI (Intel from Ice
+  Lake, AMD from Zen 4).</li>
 </ul></article><article id="pr-map"><p class="gen">PR-MAP.md</p><h1 id="pr-map-old-prs-62-70-pr-71">Old PRs #62-#70 → PR #71</h1>
 <p>PR #71 (branch <code>feat/mldsa-v41-combined</code>) carries all of the ML-DSA work that was split over PRs #62 to #70. This
 page maps each old PR to where its work lives now and records the coverage check that was made for it.</p>

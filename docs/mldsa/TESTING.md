@@ -325,15 +325,15 @@ order, AWS-LC unexpected-failure handling and its counter.
   transactions against the Rust CLI, shared address vectors, the -87 default, deterministic-only signing, the
   reserved context and the 8,192 / 8,193-byte boundary. Rerun for this documentation update: 29 / 29.
 * **Differential tests** (`mldsa-verify/tests/differential.rs`): AWS-LC against RustCrypto `ml-dsa` on random
-  keys and messages, tampered inputs, ACVP and Wycheproof vectors, at every parameter set. The Buildkite PR
-  pipeline runs `ci/test-mldsa-differential.sh` (x86_64: dispatched path, then portable path with every SIMD
-  extension masked). `--aarch64-qemu` cross-builds the same tests and runs them under qemu-user: an optional
-  extra check (X1 validators are x86_64 only), run once for this release. The script also tests the optional
+  keys and messages, tampered inputs, ACVP and Wycheproof vectors, at every parameter set. They are run
+  by hand with `ci/test-mldsa-differential.sh` (x86_64: dispatched path, then portable path with every SIMD
+  extension masked); no CI step runs the script. `--aarch64-qemu` cross-builds the same tests
+  and runs them under qemu-user: an optional extra check (X1 validators are x86_64 only), run once for this release. The script also tests the optional
   [fastpq](../../third_party/fastpq/README.md) backend (feature `fastpq`, off by default), added after the results in the
   summary table: the same tests with fastpq behind `verify`, and fastpq against AWS-LC for -44 and -87 on every fastpq
   target, with its assembly and with its portable C (`fastpq-portable`). It prints the inputs verified per target and
   fails if one of portable, avx2, avx512y, avx512 or zen was not exercised, so on x86_64 it needs a processor with
-  AVX-512 VBMI2 and VNNI (or an emulator).
+  AVX-512 F, BW, DQ, VL, VBMI, VBMI2 and VNNI (Intel from Ice Lake, AMD from Zen 4) or an emulator.
 * **clippy** `-D warnings` with the repository's lint flags (`default_trait_access`, `arithmetic_side_effects`,
   `manual_let_else`, `uninlined-format-args`, `used_underscore_binding`) on `--lib --bins --tests --examples` of
   the touched crates, and on the stand-alone localnet tool: clean.

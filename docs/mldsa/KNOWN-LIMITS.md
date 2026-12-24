@@ -381,5 +381,8 @@ they cost:
 ## CI
 
 * **Buildkite is the CI.** The GitHub Actions workflows are guarded by `github.repository == 'anza-xyz/agave'`
-  and do not run in this fork; that guard is left as is. The differential test step is in the Buildkite PR
-  pipeline (`ci/test-mldsa-differential.sh`, x86_64).
+  and do not run in this fork; that guard is left as is.
+* **The differential tests are not in CI.** No CI step runs `ci/test-mldsa-differential.sh` (AWS-LC against
+  RustCrypto, and the optional fastpq backend against AWS-LC): run it by hand. It fails unless every x86_64 fastpq
+  target ran, so it needs an x86_64 processor with AVX-512 F, BW, DQ, VL, VBMI, VBMI2 and VNNI (Intel from Ice
+  Lake, AMD from Zen 4).
